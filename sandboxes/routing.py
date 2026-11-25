@@ -23,6 +23,8 @@ from .models import (
 )
 from .managed_process import ManagedProcessRecord
 from .routing_transitions import (
+    PROGRAM_REQUEST_STATES,
+    PROGRAM_STATE_RANK as _PROGRAM_STATE_RANK,
     classify_absent_node_routes,
     plan_node_epoch_retirement,
     plan_observed_route_updates,
@@ -113,16 +115,6 @@ def close_routing_store(path: Path) -> None:
 
 
 SANDBOX_WORKER_STATES = ("attached", "detaching", "detached")
-PROGRAM_REQUEST_STATES = (
-    "model_wait",
-    "ready_to_wake",
-    "waking",
-    "acting",
-    "terminal",
-)
-_PROGRAM_STATE_RANK = {
-    state: index for index, state in enumerate(PROGRAM_REQUEST_STATES)
-}
 
 
 class SandboxRouteConflictError(RuntimeError):

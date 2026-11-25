@@ -10,6 +10,7 @@ from tests import test_control_plane as fixtures
 from tests import test_direct_provisioner as direct_fixtures
 from tests.gateway_support import gateway_services
 from sandboxes import control_plane, placement_accounting
+from sandboxes.gateway import migrations as gateway_migrations
 from sandboxes.control_state import ControlStateStore
 from sandboxes.gateway.migrations import migration_runtime_capability
 from sandboxes.registry import heartbeat_to_dict
@@ -172,8 +173,8 @@ class WakeCapacityTests(unittest.TestCase):
             )
             store.upsert_heartbeat(destination)
             route = handler.routing_store.upsert_sandbox(self.route())
-            with patch.object(control_plane, 'node_available_resources',
-                              wraps=control_plane.node_available_resources) as available:
+            with patch.object(gateway_migrations, 'node_available_resources',
+                              wraps=gateway_migrations.node_available_resources) as available:
                 selected = handler._select_migration_destination(
                     route, requested_node_id="", require_active_resources=True,
                 )

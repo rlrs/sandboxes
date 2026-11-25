@@ -19,11 +19,15 @@ from .models import (
 )
 from .storage_native_registry import StorageSnapshotPublication
 
+PROGRAM_REQUEST_STATES: tuple[str, ...] = (
+    "model_wait",
+    "ready_to_wake",
+    "waking",
+    "acting",
+    "terminal",
+)
 PROGRAM_STATE_RANK: dict[str, int] = {
-    "model_wait": 1,
-    "ready_to_wake": 2,
-    "waking": 3,
-    "acting": 4,
+    state: index for index, state in enumerate(PROGRAM_REQUEST_STATES)
 }
 
 

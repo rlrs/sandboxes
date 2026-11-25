@@ -26,8 +26,11 @@ from sandboxes.agent import (
 )
 from sandboxes import control_plane
 from sandboxes.control_state import ControlStateStore
-from sandboxes.capabilities import HIBERNATE_LOCAL_CAPABILITY
-from sandboxes.gateway import image_resolution, node_rpc, placement, registry_refs
+from sandboxes.capabilities import (
+    HIBERNATE_LOCAL_CAPABILITY,
+    RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX,
+)
+from sandboxes.gateway import build_service, image_resolution, node_rpc, placement, registry_refs
 from sandboxes.gateway.groups import group_budget
 from sandboxes.image_inventory_cache import ImageInventoryCache, ImageInventorySnapshot
 from tests.gateway_support import gateway_services
@@ -1684,7 +1687,7 @@ class ControlPlaneTests(unittest.TestCase):
                     capabilities=(
                         *legacy_destination.capabilities,
                         HIBERNATE_LOCAL_CAPABILITY,
-                        control_plane.RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX
+                        RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX
                         + snapshot.manifest.runtime.node_compatibility_sha256,
                     ),
                 )
@@ -3736,7 +3739,7 @@ class ControlPlaneTests(unittest.TestCase):
         sleeper = Mock()
         clock = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
         clock.sleep = sleeper
-        with patch.object(control_plane, "time", clock):
+        with patch.object(build_service, "time", clock):
             response = handler._pull_image_on_node(heartbeat, "image")
 
         self.assertEqual(response.status, 200)
