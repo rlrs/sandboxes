@@ -32,59 +32,88 @@ from .resource_admission import (
 )
 
 
-def evaluate_scale(
+@dataclass(frozen=True)
+class _PoolSnapshot:
+    pool_nodes: tuple[SandboxNode, ...]
+    capacity_nodes: tuple[SandboxNode, ...]
+    ready_nodes: tuple[SandboxNode, ...]
+    provisioning_nodes: tuple[SandboxNode, ...]
+    unreachable_nodes: tuple[SandboxNode, ...]
+    unreachable_stop_candidates: tuple[SandboxNode, ...]
+    retiring_candidates: tuple[SandboxNode, ...]
+    total_nodes: int
+    available_pool_nodes: int
+    oldest_pending_seconds: int
+    effective_scale_down_idle_seconds: int
+    effective_policy: ScalePolicy
+
+
+@dataclass(frozen=True)
+class _DemandForecast:
+    placement_requests: tuple[SandboxPlacementRequest, ...]
+    unschedulable_placements: int
+    desired_resources: ResourceQuantity
+    forecast_node_memory: int
+    pressure_scale_up: bool
+    backlog_scale_up: bool
+    create_pressure_scale_up: bool
+    pending_backlog_nodes: int
+
+
+@dataclass(frozen=True)
+class _CapacityAssessment:
+    projected_free_resources: ResourceQuantity
+    resource_deficit: ResourceQuantity
+    placement_nodes: int
+    soft_drain: SoftDrainPlan
+    soft_drain_released: bool
+
+
+def _classify_pool(
     nodes: list[SandboxNode],
     demand: SandboxDemand,
     policy: ScalePolicy,
-    *,
-    now: datetime | None = None,
-    live_signals: LiveScaleSignals | None = None,
-) -> ScaleDecision:
-    if now is None:
-        now = utc_now()
+    now: datetime,
+    live_signals: LiveScaleSignals | None,
+) -> _PoolSnapshot:
     stop_budget = max(0, policy.max_stop_per_cycle)
-    unreachable_stop_candidates = _unreachable_stop_candidates(
-        nodes,
-        policy,
-        now=now,
-    )[:stop_budget]
+    unreachable_stop_candidates = tuple(
+        _unreachable_stop_candidates(nodes, policy, now=now)[:stop_budget]
+    )
     unreachable_job_ids = {node.job_id for node in unreachable_stop_candidates}
-    retiring_candidates = retiring_stop_candidates(
-        [node for node in nodes if node.job_id not in unreachable_job_ids],
-        now=now,
-        max_cpu_check_ms=policy.max_cpu_check_ms,
-    )[: max(0, stop_budget - len(unreachable_stop_candidates))]
-    pool_nodes = [node for node in nodes if _counts_as_pool_node(node, policy, now, 0)]
-    capacity_nodes = [
+    retiring_candidates = tuple(
+        retiring_stop_candidates(
+            [node for node in nodes if node.job_id not in unreachable_job_ids],
+            now=now,
+            max_cpu_check_ms=policy.max_cpu_check_ms,
+        )[: max(0, stop_budget - len(unreachable_stop_candidates))]
+    )
+    pool_nodes = tuple(
+        node for node in nodes if _counts_as_pool_node(node, policy, now, 0)
+    )
+    capacity_nodes = tuple(
         node
         for node in pool_nodes
         # A retiring host (repeated reboots, a slow VM) keeps serving what it
         # holds while it retires; demand is planned without it.
-        if not retiring_reason(node.heartbeat, now, max_cpu_check_ms=policy.max_cpu_check_ms)
-    ]
-    ready_nodes = [node for node in capacity_nodes if node.is_schedulable]
-
+        if not retiring_reason(
+            node.heartbeat, now, max_cpu_check_ms=policy.max_cpu_check_ms
+        )
+    )
+    ready_nodes = tuple(node for node in capacity_nodes if node.is_schedulable)
     oldest_pending_seconds = max(0, demand.oldest_pending_seconds)
-    provisioning_nodes = [
+    provisioning_nodes = tuple(
         node
         for node in pool_nodes
         if _counts_as_active_provisioning(
-            node,
-            policy,
-            now,
-            oldest_pending_seconds,
+            node, policy, now, oldest_pending_seconds
         )
-    ]
-    unreachable_nodes = [
+    )
+    unreachable_nodes = tuple(
         node
         for node in pool_nodes
-        if _counts_as_unreachable(
-            node,
-            policy,
-            now,
-            oldest_pending_seconds,
-        )
-    ]
+        if _counts_as_unreachable(node, policy, now, oldest_pending_seconds)
+    )
     total_nodes = len(pool_nodes)
     # A RUNNING provider job with an expired worker heartbeat is billable but
     # not useful capacity. Keep it in total_nodes for accounting and eventual
@@ -109,16 +138,39 @@ def evaluate_scale(
         policy,
         scale_down_idle_seconds=effective_scale_down_idle_seconds,
     )
+    return _PoolSnapshot(
+        pool_nodes=pool_nodes,
+        capacity_nodes=capacity_nodes,
+        ready_nodes=ready_nodes,
+        provisioning_nodes=provisioning_nodes,
+        unreachable_nodes=unreachable_nodes,
+        unreachable_stop_candidates=unreachable_stop_candidates,
+        retiring_candidates=retiring_candidates,
+        total_nodes=total_nodes,
+        available_pool_nodes=available_pool_nodes,
+        oldest_pending_seconds=oldest_pending_seconds,
+        effective_scale_down_idle_seconds=effective_scale_down_idle_seconds,
+        effective_policy=effective_policy,
+    )
+
+
+def _forecast_demand(
+    nodes: list[SandboxNode],
+    pool: _PoolSnapshot,
+    demand: SandboxDemand,
+    policy: ScalePolicy,
+    now: datetime,
+    live_signals: LiveScaleSignals | None,
+) -> _DemandForecast:
+    ready_list = list(pool.ready_nodes)
     pressure_scale_up = _live_pressure_requires_capacity(
-        policy,
-        live_signals,
-    ) and not any(node.is_idle for node in ready_nodes)
+        policy, live_signals
+    ) and not any(node.is_idle for node in pool.ready_nodes)
     backlog_scale_up = _startup_backlog_requires_capacity(
-        policy, demand, ready_nodes, live_signals
+        policy, demand, ready_list, live_signals
     )
     create_pressure_scale_up = backlog_scale_up or _create_pressure_requires_capacity(
-        policy,
-        live_signals,
+        policy, live_signals
     )
     pending_backlog_nodes = (
         _ceil_div(
@@ -165,56 +217,100 @@ def evaluate_scale(
     # A pending cold start is future resident demand, not a permanent charge
     # for its sandbox limit. Once assigned, its transient worker reservation
     # replaces this promise; once running, measured working memory replaces it.
-    pending_resources = replace(pending_resources, memory_mb=(
-        _cold_memory_forecast(demand.placement_requests, maximum_request, policy)
-        if demand.placement_requests else math.ceil(
-            pending_resources.memory_mb / policy.target_memory_utilization)))
-    prepared_resources = replace(prepared_resources, memory_mb=
-        _cold_memory_forecast(demand.prepared_placement_requests, maximum_request, policy))
-    resident_forecast = sum(_resident_memory_forecast(node, policy, now) for node in ready_nodes)
+    pending_resources = replace(
+        pending_resources,
+        memory_mb=(
+            _cold_memory_forecast(demand.placement_requests, maximum_request, policy)
+            if demand.placement_requests
+            else math.ceil(
+                pending_resources.memory_mb / policy.target_memory_utilization
+            )
+        ),
+    )
+    prepared_resources = replace(
+        prepared_resources,
+        memory_mb=_cold_memory_forecast(
+            demand.prepared_placement_requests, maximum_request, policy
+        ),
+    )
+    resident_forecast = sum(
+        _resident_memory_forecast(node, policy, now) for node in pool.ready_nodes
+    )
     demand_resources = _add_resources(pending_resources, prepared_resources)
-    demand_resources = replace(demand_resources,
-        memory_mb=demand_resources.memory_mb + resident_forecast)
+    demand_resources = replace(
+        demand_resources,
+        memory_mb=demand_resources.memory_mb + resident_forecast,
+    )
     forecast_node_memory = _forecast_node_memory(nodes, policy)
     desired_resources = _add_resources(demand_resources, policy.warm_resources)
+    return _DemandForecast(
+        placement_requests=placement_requests,
+        unschedulable_placements=unschedulable_placements,
+        desired_resources=desired_resources,
+        forecast_node_memory=forecast_node_memory,
+        pressure_scale_up=pressure_scale_up,
+        backlog_scale_up=backlog_scale_up,
+        create_pressure_scale_up=create_pressure_scale_up,
+        pending_backlog_nodes=pending_backlog_nodes,
+    )
+
+
+def _assess_capacity_and_soft_drain(
+    nodes: list[SandboxNode],
+    pool: _PoolSnapshot,
+    forecast: _DemandForecast,
+    demand: SandboxDemand,
+    policy: ScalePolicy,
+    now: datetime,
+) -> _CapacityAssessment:
     soft_drain = plan_soft_drain(
         nodes,
         policy,
         now,
-        required_resources=desired_resources,
-        placement_requests=placement_requests,
-        oldest_pending_seconds=oldest_pending_seconds,
+        required_resources=forecast.desired_resources,
+        placement_requests=forecast.placement_requests,
+        oldest_pending_seconds=pool.oldest_pending_seconds,
         pending_count=demand.pending_count,
         allow_select=False,
     )
 
-    def scale_up_capacity(withheld: str):
+    def scale_up_capacity(
+        withheld: str,
+    ) -> tuple[ResourceQuantity, ResourceQuantity, int]:
         # Creates avoid a soft-drained worker, so its capacity must not
         # hide demand from scale-up either.
-        scale_nodes = [node for node in capacity_nodes if node.job_id != withheld]
+        scale_nodes = [
+            node for node in pool.capacity_nodes if node.job_id != withheld
+        ]
         projected = _projected_free_resources(
-            scale_nodes,
-            policy,
-            now,
-            oldest_pending_seconds,
+            scale_nodes, policy, now, pool.oldest_pending_seconds
         )
-        return projected, _subtract_resources(desired_resources, projected), (
+        return (
+            projected,
+            _subtract_resources(forecast.desired_resources, projected),
             _nodes_for_unplaced_requests(
                 scale_nodes,
-                placement_requests,
+                forecast.placement_requests,
                 policy,
                 now=now,
-                oldest_pending_seconds=oldest_pending_seconds,
-            )
+                oldest_pending_seconds=pool.oldest_pending_seconds,
+            ),
         )
 
-    projected_free_resources, resource_deficit, placement_nodes = (
-        scale_up_capacity(soft_drain.job_id)
+    projected_free_resources, resource_deficit, placement_nodes = scale_up_capacity(
+        soft_drain.job_id
     )
     soft_drain_released = False
-    if soft_drain.job_id and not soft_drain.retiring and (
-        placement_nodes > 0
-        or (_has_resources(desired_resources) and _has_resources(resource_deficit))
+    if (
+        soft_drain.job_id
+        and not soft_drain.retiring
+        and (
+            placement_nodes > 0
+            or (
+                _has_resources(forecast.desired_resources)
+                and _has_resources(resource_deficit)
+            )
+        )
     ):
         # Reopening the drained worker is cheaper than buying a new one.
         soft_drain_released = True
@@ -225,186 +321,204 @@ def evaluate_scale(
         projected_free_resources, resource_deficit, placement_nodes = (
             scale_up_capacity("")
         )
-    reasons: list[str] = []
-    actions: list[ScaleAction] = []
+    return _CapacityAssessment(
+        projected_free_resources=projected_free_resources,
+        resource_deficit=resource_deficit,
+        placement_nodes=placement_nodes,
+        soft_drain=soft_drain,
+        soft_drain_released=soft_drain_released,
+    )
 
-    if unschedulable_placements > 0:
-        reasons.append(
-            f"{unschedulable_placements} placement request(s) exceed the "
-            "configured schedulable node shape and were excluded from create demand"
-        )
 
-    if demand.suppressed_pending_count > 0:
-        reasons.append(
-            f"{demand.suppressed_pending_count} non-capacity pending failure(s) "
-            "excluded from fleet demand"
-        )
-
-    if unreachable_stop_candidates:
-        job_ids = tuple(node.job_id for node in unreachable_stop_candidates)
+def _plan_mandatory_stops(
+    pool: _PoolSnapshot,
+    actions: list[ScaleAction],
+    reasons: list[str],
+) -> None:
+    if pool.unreachable_stop_candidates:
+        job_ids = tuple(node.job_id for node in pool.unreachable_stop_candidates)
         reason = "unreachable empty sandbox node(s) exceeded the eviction lease"
         actions.append(
             ScaleAction(
-                kind="stop",
-                count=len(job_ids),
-                job_ids=job_ids,
-                reason=reason,
+                kind="stop", count=len(job_ids), job_ids=job_ids, reason=reason
             )
         )
         reasons.append(reason)
-
-    if retiring_candidates:
-        job_ids = tuple(node.job_id for node in retiring_candidates)
+    if pool.retiring_candidates:
+        job_ids = tuple(node.job_id for node in pool.retiring_candidates)
         reason = "idle sandbox node(s) are retiring (repeated reboots or slow CPU)"
         actions.append(
             ScaleAction(
-                kind="stop",
-                count=len(job_ids),
-                job_ids=job_ids,
-                reason=reason,
+                kind="stop", count=len(job_ids), job_ids=job_ids, reason=reason
             )
         )
         reasons.append(reason)
 
-    if available_pool_nodes < policy.min_nodes:
-        missing_nodes = policy.min_nodes - available_pool_nodes
-        create_count = min(
-            missing_nodes,
-            _create_budget(
-                policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
-                actions,
-            ),
-        )
-        if create_count > 0:
-            reason = f"below min_nodes={policy.min_nodes}"
-            actions.append(
-                ScaleAction(kind="create", count=create_count, reason=reason)
-            )
-            reasons.append(reason)
-        else:
-            reason = _create_limit_reason(
-                policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
-                actions,
-            )
-            if reason:
-                reasons.append(f"cannot satisfy min_nodes={policy.min_nodes}: {reason}")
 
-    if placement_nodes > 0 or (
-        _has_resources(desired_resources) and _has_resources(resource_deficit)
+def _plan_min_nodes_create(
+    pool: _PoolSnapshot,
+    policy: ScalePolicy,
+    actions: list[ScaleAction],
+    reasons: list[str],
+) -> None:
+    if pool.available_pool_nodes >= policy.min_nodes:
+        return
+    missing_nodes = policy.min_nodes - pool.available_pool_nodes
+    create_count = min(
+        missing_nodes,
+        _create_budget(
+            policy, pool.available_pool_nodes, len(pool.provisioning_nodes), actions
+        ),
+    )
+    if create_count > 0:
+        reason = f"below min_nodes={policy.min_nodes}"
+        actions.append(ScaleAction(kind="create", count=create_count, reason=reason))
+        reasons.append(reason)
+        return
+    reason = _create_limit_reason(
+        policy, pool.available_pool_nodes, len(pool.provisioning_nodes), actions
+    )
+    if reason:
+        reasons.append(f"cannot satisfy min_nodes={policy.min_nodes}: {reason}")
+
+
+def _plan_deficit_create(
+    pool: _PoolSnapshot,
+    forecast: _DemandForecast,
+    capacity: _CapacityAssessment,
+    policy: ScalePolicy,
+    actions: list[ScaleAction],
+    reasons: list[str],
+) -> None:
+    if not (
+        capacity.placement_nodes > 0
+        or (
+            _has_resources(forecast.desired_resources)
+            and _has_resources(capacity.resource_deficit)
+        )
     ):
-        deficit_nodes = (
-            _nodes_for_resource_deficit(resource_deficit, policy, memory_capacity_mb=forecast_node_memory)
-            if _has_resources(resource_deficit)
-            else 0
+        return
+    deficit_nodes = (
+        _nodes_for_resource_deficit(
+            capacity.resource_deficit,
+            policy,
+            memory_capacity_mb=forecast.forecast_node_memory,
         )
-        # A node already planned to restore ``min_nodes`` contributes the same
-        # default schedulable shape as a resource-deficit create.  Count it
-        # once; otherwise loss of the final node produces one replacement for
-        # the minimum and a second replacement for the exact same demand.
-        needed_nodes = max(
-            0,
-            max(deficit_nodes, placement_nodes) - _planned_creates(actions),
-        )
-        create_count = min(
-            needed_nodes,
-            _create_budget(
-                policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
-                actions,
-            ),
-        )
-        if create_count > 0:
-            if placement_nodes > deficit_nodes:
-                reason = (
-                    f"{placement_nodes} additional node(s) required because "
-                    "pending sandbox shapes do not fit any single projected node"
-                )
-            else:
-                reason = (
-                    "projected free resources "
-                    f"{_resource_label(projected_free_resources)} below desired "
-                    f"{_resource_label(desired_resources)}"
-                )
-            actions.append(
-                ScaleAction(kind="create", count=create_count, reason=reason)
+        if _has_resources(capacity.resource_deficit)
+        else 0
+    )
+    # A node already planned to restore ``min_nodes`` contributes the same
+    # default schedulable shape as a resource-deficit create.  Count it
+    # once; otherwise loss of the final node produces one replacement for
+    # the minimum and a second replacement for the exact same demand.
+    needed_nodes = max(
+        0, max(deficit_nodes, capacity.placement_nodes) - _planned_creates(actions)
+    )
+    create_count = min(
+        needed_nodes,
+        _create_budget(
+            policy, pool.available_pool_nodes, len(pool.provisioning_nodes), actions
+        ),
+    )
+    if create_count > 0:
+        if capacity.placement_nodes > deficit_nodes:
+            reason = (
+                f"{capacity.placement_nodes} additional node(s) required because "
+                "pending sandbox shapes do not fit any single projected node"
             )
-            reasons.append(reason)
         else:
-            reason = _create_limit_reason(
-                policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
-                actions,
+            reason = (
+                "projected free resources "
+                f"{_resource_label(capacity.projected_free_resources)} below desired "
+                f"{_resource_label(forecast.desired_resources)}"
             )
-            if reason:
-                reasons.append(
-                    "cannot create for resource deficit "
-                    f"{_resource_label(resource_deficit)}: {reason}"
-                )
+        actions.append(ScaleAction(kind="create", count=create_count, reason=reason))
+        reasons.append(reason)
+        return
+    reason = _create_limit_reason(
+        policy, pool.available_pool_nodes, len(pool.provisioning_nodes), actions
+    )
+    if reason:
+        reasons.append(
+            "cannot create for resource deficit "
+            f"{_resource_label(capacity.resource_deficit)}: {reason}"
+        )
 
-    if pending_backlog_nodes > 0:
+
+def _plan_pressure_creates(
+    pool: _PoolSnapshot,
+    forecast: _DemandForecast,
+    demand: SandboxDemand,
+    policy: ScalePolicy,
+    live_signals: LiveScaleSignals | None,
+    actions: list[ScaleAction],
+    reasons: list[str],
+) -> None:
+    if forecast.pending_backlog_nodes > 0:
         # Pending create/wake rows are requests that the current fleet already
         # failed to admit. Nominal CPU and RAM limits remain reusable; only a
         # simultaneous real-pressure signal turns the retry backlog into
         # additional pipeline capacity.
         target_nodes = min(
             policy.max_nodes,
-            available_pool_nodes + pending_backlog_nodes,
+            pool.available_pool_nodes + forecast.pending_backlog_nodes,
         )
         needed_nodes = max(
             0,
-            target_nodes - available_pool_nodes - _planned_creates(actions),
+            target_nodes - pool.available_pool_nodes - _planned_creates(actions),
         )
         create_count = min(
             needed_nodes,
             _create_budget(
                 policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
+                pool.available_pool_nodes,
+                len(pool.provisioning_nodes),
                 actions,
             ),
         )
         if create_count > 0:
             reason = (
                 f"{demand.pending_count} pressure-confirmed pending request(s) "
-                f"require {pending_backlog_nodes} additional create pipeline "
+                f"require {forecast.pending_backlog_nodes} additional create pipeline "
                 f"node(s); targeting {target_nodes} node(s)"
             )
             actions.append(
                 ScaleAction(kind="create", count=create_count, reason=reason)
             )
             reasons.append(reason)
-        elif target_nodes > available_pool_nodes + _planned_creates(actions):
+        elif target_nodes > pool.available_pool_nodes + _planned_creates(actions):
             reason = _create_limit_reason(
                 policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
+                pool.available_pool_nodes,
+                len(pool.provisioning_nodes),
                 actions,
             )
             if reason:
                 reasons.append("cannot create for pending request backlog: " + reason)
 
     if (
-        pressure_scale_up
+        forecast.pressure_scale_up
         # Create saturation is a more specific interpretation of this same
         # live-pressure sample and owns its rejection-wave calculation below.
         # Letting the generic branch act first would undercount a sustained
         # gateway backlog on every later cycle.
-        and not create_pressure_scale_up
-        and ready_nodes
+        and not forecast.create_pressure_scale_up
+        and pool.ready_nodes
     ):
-        pressure_target = min(policy.max_nodes, len(ready_nodes) + policy.max_create_per_cycle)
+        pressure_target = min(
+            policy.max_nodes, len(pool.ready_nodes) + policy.max_create_per_cycle
+        )
         create_count = min(
-            max(0, pressure_target - available_pool_nodes - _planned_creates(actions)),
+            max(
+                0,
+                pressure_target
+                - pool.available_pool_nodes
+                - _planned_creates(actions),
+            ),
             _create_budget(
                 policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
+                pool.available_pool_nodes,
+                len(pool.provisioning_nodes),
                 actions,
             ),
         )
@@ -416,193 +530,264 @@ def evaluate_scale(
             reasons.append(reason)
         else:
             reason = _create_limit_reason(
-                policy, available_pool_nodes, len(provisioning_nodes), actions
+                policy,
+                pool.available_pool_nodes,
+                len(pool.provisioning_nodes),
+                actions,
             )
             if reason:
                 reasons.append("cannot create for live pressure: " + reason)
 
-    if create_pressure_scale_up and not any(node.is_idle for node in ready_nodes):
-        assert live_signals is not None
-        baseline_nodes = max(len(ready_nodes), policy.min_nodes)
-        if _has_resources(desired_resources):
-            baseline_nodes = max(
-                baseline_nodes,
-                _nodes_for_resource_deficit(desired_resources, policy, memory_capacity_mb=forecast_node_memory),
-            )
-        elif available_pool_nodes > 0:
-            baseline_nodes = max(baseline_nodes, 1)
-        pipeline_nodes = _ceil_div(
-            max(1, live_signals.sandbox_create_limit),
-            max(1, policy.create_target_concurrency_per_node),
+    if forecast.create_pressure_scale_up and not any(
+        node.is_idle for node in pool.ready_nodes
+    ):
+        _plan_create_pipeline_headroom(
+            pool, forecast, demand, policy, live_signals, actions, reasons
         )
-        if backlog_scale_up:
-            pipeline_nodes = max(
-                pipeline_nodes,
-                len(ready_nodes)
-                + _ceil_div(
-                    demand.pending_count,
-                    max(1, policy.create_target_concurrency_per_node),
-                ),
-            )
-        # Saturation on an already larger fleet still warrants its configured
-        # headroom; an absolute pipeline count must not suppress live pressure.
-        pipeline_nodes = max(pipeline_nodes, baseline_nodes + min(
-            policy.max_create_per_cycle, policy.create_pressure_max_headroom_nodes))
-        target_nodes = min(
-            policy.max_nodes,
-            max(
-                baseline_nodes,
-                min(
-                    pipeline_nodes,
-                    baseline_nodes + max(0, policy.create_pressure_max_headroom_nodes),
-                ),
-            ),
-        )
-        needed_nodes = max(
-            0,
-            target_nodes - available_pool_nodes - _planned_creates(actions),
-        )
-        create_count = min(
-            needed_nodes,
-            _create_budget(
+
+
+def _plan_create_pipeline_headroom(
+    pool: _PoolSnapshot,
+    forecast: _DemandForecast,
+    demand: SandboxDemand,
+    policy: ScalePolicy,
+    live_signals: LiveScaleSignals | None,
+    actions: list[ScaleAction],
+    reasons: list[str],
+) -> None:
+    assert live_signals is not None
+    baseline_nodes = max(len(pool.ready_nodes), policy.min_nodes)
+    if _has_resources(forecast.desired_resources):
+        baseline_nodes = max(
+            baseline_nodes,
+            _nodes_for_resource_deficit(
+                forecast.desired_resources,
                 policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
-                actions,
+                memory_capacity_mb=forecast.forecast_node_memory,
             ),
         )
-        if create_count > 0:
-            reason = (
-                (
-                    f"{demand.pending_count} capacity request(s) queued for "
-                    f"{demand.oldest_capacity_pending_seconds}s; targeting "
-                    f"{target_nodes} temporary startup node(s)"
-                )
-                if backlog_scale_up
-                else (
-                    "sandbox create pipeline saturated at "
-                    f"{live_signals.sandbox_create_limit} concurrent request(s); "
-                    f"targeting {target_nodes} temporary node(s) after "
-                    f"{live_signals.sandbox_create_rejections} recent rejection(s)"
-                )
+    elif pool.available_pool_nodes > 0:
+        baseline_nodes = max(baseline_nodes, 1)
+    pipeline_nodes = _ceil_div(
+        max(1, live_signals.sandbox_create_limit),
+        max(1, policy.create_target_concurrency_per_node),
+    )
+    if forecast.backlog_scale_up:
+        pipeline_nodes = max(
+            pipeline_nodes,
+            len(pool.ready_nodes)
+            + _ceil_div(
+                demand.pending_count,
+                max(1, policy.create_target_concurrency_per_node),
+            ),
+        )
+    # Saturation on an already larger fleet still warrants its configured
+    # headroom; an absolute pipeline count must not suppress live pressure.
+    pipeline_nodes = max(
+        pipeline_nodes,
+        baseline_nodes
+        + min(policy.max_create_per_cycle, policy.create_pressure_max_headroom_nodes),
+    )
+    target_nodes = min(
+        policy.max_nodes,
+        max(
+            baseline_nodes,
+            min(
+                pipeline_nodes,
+                baseline_nodes + max(0, policy.create_pressure_max_headroom_nodes),
+            ),
+        ),
+    )
+    needed_nodes = max(
+        0,
+        target_nodes - pool.available_pool_nodes - _planned_creates(actions),
+    )
+    create_count = min(
+        needed_nodes,
+        _create_budget(
+            policy, pool.available_pool_nodes, len(pool.provisioning_nodes), actions
+        ),
+    )
+    if create_count > 0:
+        reason = (
+            (
+                f"{demand.pending_count} capacity request(s) queued for "
+                f"{demand.oldest_capacity_pending_seconds}s; targeting "
+                f"{target_nodes} temporary startup node(s)"
+            )
+            if forecast.backlog_scale_up
+            else (
+                "sandbox create pipeline saturated at "
+                f"{live_signals.sandbox_create_limit} concurrent request(s); "
+                f"targeting {target_nodes} temporary node(s) after "
+                f"{live_signals.sandbox_create_rejections} recent rejection(s)"
+            )
+        )
+        actions.append(ScaleAction(kind="create", count=create_count, reason=reason))
+        reasons.append(reason)
+    elif target_nodes > pool.available_pool_nodes + _planned_creates(actions):
+        reason = _create_limit_reason(
+            policy, pool.available_pool_nodes, len(pool.provisioning_nodes), actions
+        )
+        if reason:
+            reasons.append(
+                "cannot create temporary sandbox-create headroom: " + reason
+            )
+
+
+def _plan_scale_down_and_soft_drain(
+    nodes: list[SandboxNode],
+    pool: _PoolSnapshot,
+    forecast: _DemandForecast,
+    capacity: _CapacityAssessment,
+    demand: SandboxDemand,
+    policy: ScalePolicy,
+    now: datetime,
+    live_signals: LiveScaleSignals | None,
+    actions: list[ScaleAction],
+    reasons: list[str],
+) -> SoftDrainPlan:
+    soft_drain = capacity.soft_drain
+    if (
+        _planned_creates(actions) != 0
+        or _has_resources(capacity.resource_deficit)
+        or capacity.placement_nodes != 0
+    ):
+        return soft_drain
+    excess_nodes = pool.total_nodes - policy.min_nodes
+    stop_budget = max(0, policy.max_stop_per_cycle - planned_stops(actions))
+    latest_capacity_pressure_age = _latest_capacity_pressure_age(policy, live_signals)
+    pressure_cooldown = bool(
+        (policy.live_pressure_enabled or policy.create_pressure_enabled)
+        and live_signals is not None
+        and latest_capacity_pressure_age is not None
+        and latest_capacity_pressure_age < policy.pressure_scale_down_cooldown_seconds
+    )
+    if pressure_cooldown:
+        reasons.append("recent live pressure retains ready capacity during cooldown")
+    elif excess_nodes > 0 and stop_budget > 0:
+        ready_list = list(pool.ready_nodes)
+        stop_candidates = _stop_candidates(
+            ready_list,
+            pool.effective_policy,
+            now,
+            required_resources=forecast.desired_resources,
+            max_count=min(excess_nodes, stop_budget),
+            placement_nodes=list(pool.capacity_nodes),
+            placement_requests=forecast.placement_requests,
+            oldest_pending_seconds=pool.oldest_pending_seconds,
+        )
+        if stop_candidates:
+            job_ids = tuple(node.job_id for node in stop_candidates)
+            reason = _stop_reason(
+                ready_list,
+                policy,
+                required_resources=forecast.desired_resources,
+                job_ids=job_ids,
             )
             actions.append(
-                ScaleAction(kind="create", count=create_count, reason=reason)
+                ScaleAction(
+                    kind="stop", count=len(job_ids), job_ids=job_ids, reason=reason
+                )
             )
             reasons.append(reason)
-        elif target_nodes > available_pool_nodes + _planned_creates(actions):
-            reason = _create_limit_reason(
-                policy,
-                available_pool_nodes,
-                len(provisioning_nodes),
-                actions,
-            )
-            if reason:
-                reasons.append(
-                    "cannot create temporary sandbox-create headroom: " + reason
-                )
-
-    planned_creates = _planned_creates(actions)
+    # A busy worker is surplus by memory claims long before it is surplus
+    # for create throughput. Consolidating it in a rollout step's tail left
+    # the next step one worker short until a new one provisioned, so new
+    # creates hold selection off for the same idle time that stops wait.
+    recent_creates = bool(
+        live_signals is not None
+        and live_signals.latest_schedule_age_seconds is not None
+        and live_signals.latest_schedule_age_seconds
+        < pool.effective_policy.scale_down_idle_seconds
+    )
     if (
-        planned_creates == 0
-        and not _has_resources(resource_deficit)
-        and placement_nodes == 0
+        not pressure_cooldown
+        and not recent_creates
+        and not soft_drain.job_id
+        and not capacity.soft_drain_released
     ):
-        excess_nodes = total_nodes - policy.min_nodes
-        stop_budget = max(0, policy.max_stop_per_cycle - planned_stops(actions))
-        latest_capacity_pressure_age = _latest_capacity_pressure_age(
+        selected = plan_soft_drain(
+            nodes,
             policy,
-            live_signals,
+            now,
+            required_resources=forecast.desired_resources,
+            placement_requests=forecast.placement_requests,
+            oldest_pending_seconds=pool.oldest_pending_seconds,
+            pending_count=demand.pending_count,
+            excluded_job_ids=_planned_stop_job_ids(actions),
         )
-        pressure_cooldown = bool(
-            (policy.live_pressure_enabled or policy.create_pressure_enabled)
-            and live_signals is not None
-            and latest_capacity_pressure_age is not None
-            and latest_capacity_pressure_age
-            < policy.pressure_scale_down_cooldown_seconds
+        soft_drain = replace(
+            selected,
+            clear_job_ids=tuple(
+                dict.fromkeys((*soft_drain.clear_job_ids, *selected.clear_job_ids))
+            ),
         )
-        if pressure_cooldown:
-            reasons.append(
-                "recent live pressure retains ready capacity during cooldown"
-            )
-        elif excess_nodes > 0 and stop_budget > 0:
-            stop_candidates = _stop_candidates(
-                ready_nodes,
-                effective_policy,
-                now,
-                required_resources=desired_resources,
-                max_count=min(excess_nodes, stop_budget),
-                placement_nodes=capacity_nodes,
-                placement_requests=placement_requests,
-                oldest_pending_seconds=oldest_pending_seconds,
-            )
-            if stop_candidates:
-                job_ids = tuple(node.job_id for node in stop_candidates)
-                reason = _stop_reason(
-                    ready_nodes,
-                    policy,
-                    required_resources=desired_resources,
-                    job_ids=job_ids,
-                )
-                actions.append(
-                    ScaleAction(
-                        kind="stop",
-                        count=len(job_ids),
-                        job_ids=job_ids,
-                        reason=reason,
-                    )
-                )
-                reasons.append(reason)
-        # A busy worker is surplus by memory claims long before it is surplus
-        # for create throughput. Consolidating it in a rollout step's tail left
-        # the next step one worker short until a new one provisioned, so new
-        # creates hold selection off for the same idle time that stops wait.
-        recent_creates = bool(
-            live_signals is not None and live_signals.latest_schedule_age_seconds is not None
-            and live_signals.latest_schedule_age_seconds < effective_policy.scale_down_idle_seconds
+    return soft_drain
+
+
+def evaluate_scale(
+    nodes: list[SandboxNode],
+    demand: SandboxDemand,
+    policy: ScalePolicy,
+    *,
+    now: datetime | None = None,
+    live_signals: LiveScaleSignals | None = None,
+) -> ScaleDecision:
+    if now is None:
+        now = utc_now()
+    pool = _classify_pool(nodes, demand, policy, now, live_signals)
+    forecast = _forecast_demand(nodes, pool, demand, policy, now, live_signals)
+    capacity = _assess_capacity_and_soft_drain(
+        nodes, pool, forecast, demand, policy, now
+    )
+
+    reasons: list[str] = []
+    actions: list[ScaleAction] = []
+    if forecast.unschedulable_placements > 0:
+        reasons.append(
+            f"{forecast.unschedulable_placements} placement request(s) exceed the "
+            "configured schedulable node shape and were excluded from create demand"
         )
-        if not pressure_cooldown and not recent_creates and not soft_drain.job_id and not soft_drain_released:
-            selected = plan_soft_drain(
-                nodes,
-                policy,
-                now,
-                required_resources=desired_resources,
-                placement_requests=placement_requests,
-                oldest_pending_seconds=oldest_pending_seconds,
-                pending_count=demand.pending_count,
-                excluded_job_ids=_planned_stop_job_ids(actions),
-            )
-            soft_drain = replace(
-                selected,
-                clear_job_ids=tuple(
-                    dict.fromkeys((*soft_drain.clear_job_ids, *selected.clear_job_ids))
-                ),
-            )
+    if demand.suppressed_pending_count > 0:
+        reasons.append(
+            f"{demand.suppressed_pending_count} non-capacity pending failure(s) "
+            "excluded from fleet demand"
+        )
+
+    _plan_mandatory_stops(pool, actions, reasons)
+    _plan_min_nodes_create(pool, policy, actions, reasons)
+    _plan_deficit_create(pool, forecast, capacity, policy, actions, reasons)
+    _plan_pressure_creates(
+        pool, forecast, demand, policy, live_signals, actions, reasons
+    )
+    soft_drain = _plan_scale_down_and_soft_drain(
+        nodes, pool, forecast, capacity, demand, policy, now, live_signals, actions, reasons
+    )
     if soft_drain.reason:
         reasons.append(f"soft-drain: {soft_drain.reason}")
-
     if not actions and not reasons:
         reasons.append("current pool matches demand and policy")
 
     return ScaleDecision(
         actions=tuple(actions),
-        ready_nodes=len(ready_nodes),
-        provisioning_nodes=len(provisioning_nodes),
-        total_nodes=total_nodes,
-        unreachable_nodes=len(unreachable_nodes),
+        ready_nodes=len(pool.ready_nodes),
+        provisioning_nodes=len(pool.provisioning_nodes),
+        total_nodes=pool.total_nodes,
+        unreachable_nodes=len(pool.unreachable_nodes),
         pending_resources=demand.pending_resources,
         suppressed_pending_resources=demand.suppressed_pending_resources,
         pending_count=demand.pending_count,
         suppressed_pending_count=demand.suppressed_pending_count,
         prepared_resources=demand.prepared_resources,
-        desired_resources=desired_resources,
-        projected_free_resources=projected_free_resources,
-        resource_deficit=resource_deficit,
+        desired_resources=forecast.desired_resources,
+        projected_free_resources=capacity.projected_free_resources,
+        resource_deficit=capacity.resource_deficit,
         reasons=tuple(reasons),
         live_signals=live_signals,
-        pressure_scale_up=pressure_scale_up,
-        create_pressure_scale_up=create_pressure_scale_up,
-        effective_scale_down_idle_seconds=effective_scale_down_idle_seconds,
+        pressure_scale_up=forecast.pressure_scale_up,
+        create_pressure_scale_up=forecast.create_pressure_scale_up,
+        effective_scale_down_idle_seconds=pool.effective_scale_down_idle_seconds,
         soft_drain_job_id=soft_drain.job_id,
         soft_drain_selected=soft_drain.selected,
         soft_drain_clear_job_ids=soft_drain.clear_job_ids,

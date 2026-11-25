@@ -2,14 +2,16 @@
 
 from dataclasses import replace
 import unittest
-from unittest.mock import patch
 
 from tests.test_cli import (
     owned_heartbeat,
     sandbox_route,
     temporary_root,
 )
-from sandboxes import cli
+from sandboxes.autoscaler import (
+    guest_continuity_matches,
+    quarantine_unverified_guests,
+)
 from sandboxes.control_state import (
     ControlStateStore, QUARANTINE_REASON,
 )
@@ -47,13 +49,20 @@ def continuity_pair():
 
 class GuestContinuityTests(unittest.TestCase):
     def continuity_cycle(self, store, job, probe, route, routing=None):
-        with patch.object(cli, "_probe_unreachable_node", return_value=probe) as probed:
-            jobs, _ = cli._quarantine_unverified_guests(
-                [job], store.load_heartbeats(), control_state=store, policy=ScalePolicy(),
-                deployment_id="prod-a", route_reservations={"owned": (route,)},
-                execution_authorized=True, bearer_token="test-token", routing_store=routing,
-            )
-        return jobs[0].phase, probed.call_count
+        calls = 0
+
+        def probe_nodes(heartbeats, _token, _ttl):
+            nonlocal calls
+            calls += len(heartbeats)
+            return {job_id: probe for job_id in heartbeats}
+
+        jobs, _ = quarantine_unverified_guests(
+            [job], store.load_heartbeats(), control_state=store, policy=ScalePolicy(),
+            deployment_id="prod-a", route_reservations={"owned": (route,)},
+            execution_authorized=True, bearer_token="test-token", routing_store=routing,
+            probe_nodes_fn=probe_nodes,
+        )
+        return jobs[0].phase, calls
 
     def test_quarantine_survives_push_restart_and_rejects_obsolete_recovery(self):
         with temporary_root() as root:
@@ -93,6 +102,6 @@ class GuestContinuityTests(unittest.TestCase):
         for fresh in invalid:
             with self.subTest(fresh=fresh):
                 self.assertFalse(
-                    cli._guest_continuity_matches(heartbeat, fresh, (route,))
+                    guest_continuity_matches(heartbeat, fresh, (route,))
                 )
-        self.assertTrue(cli._guest_continuity_matches(heartbeat, heartbeat, (route,)))
+        self.assertTrue(guest_continuity_matches(heartbeat, heartbeat, (route,)))

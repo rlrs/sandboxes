@@ -265,8 +265,6 @@
   "test_import": 1
  },
  "test_guest_continuity.py": {
-  "private": 3,
-  "private_patch": 1,
   "test_import": 1
  },
  "test_guest_environment.py": {
