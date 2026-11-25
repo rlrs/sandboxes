@@ -17,6 +17,7 @@ from .fleet import FleetView
 from .groups import GroupCreate
 from .heartbeats import HeartbeatIngest, RebootReaper, WorkerDelete
 from .image_resolution import ImageResolution
+from .migration_service import SandboxMigrations
 from .operator import OperatorDrains, QueuedCreates
 from .placement import Placement
 from .registry_refs import RegistryReferences
@@ -39,6 +40,7 @@ class GatewayServices:
     images: ImageResolution
     drains: OperatorDrains
     queued_creates: QueuedCreates
+    migrations: SandboxMigrations
 
 
 def build_services(
@@ -65,6 +67,7 @@ def build_services(
         target_creates_per_node=create_target_concurrency_per_node,
         api_processes=api_processes,
     )
+    placement = Placement(routing_store, telemetry=telemetry)
     return GatewayServices(
         registry_refs=registry_refs,
         fleet=fleet,
@@ -76,7 +79,7 @@ def build_services(
                 metrics_store=metrics_store, delete_on_worker=delete_on_worker,
             ) if delete_on_worker is not None else None,
         ),
-        placement=Placement(routing_store, telemetry=telemetry),
+        placement=placement,
         creates=creates,
         groups=GroupCreate(creates, target_creates_per_node=create_target_concurrency_per_node),
         images=ImageResolution(
@@ -86,4 +89,10 @@ def build_services(
         ),
         drains=OperatorDrains(store, routing_store),
         queued_creates=QueuedCreates(routing_store),
+        migrations=SandboxMigrations(
+            routing_store=routing_store,
+            registry_refs=registry_refs,
+            fleet=fleet,
+            placement=placement,
+        ),
     )

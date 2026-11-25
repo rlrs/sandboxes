@@ -300,3 +300,43 @@ def select_migration_destination(
             heartbeat.node_id,
         ),
     )
+
+
+def migration_pending_demand_id(sandbox_id: str) -> str:
+    return f"__migration__:{sandbox_id}"
+
+
+def parse_detach_request(raw: Any) -> tuple[bool, dict[str, Any] | None]:
+    """Validate a worker-detach JSON payload and return ``(require_cold, if_cold)``."""
+    if not isinstance(raw, dict) or (raw and set(raw) != {"if_cold"}):
+        raise ValueError("sandbox detach payload must be empty or contain if_cold")
+    if not raw:
+        return False, None
+    if_cold = raw["if_cold"]
+    if not isinstance(if_cold, dict):
+        raise ValueError("conditional detach requires an owner observation")
+    return True, if_cold
+
+
+def cold_offload_fence_matches(
+    expected: dict[str, Any],
+    provided: dict[str, Any],
+) -> bool:
+    """Return whether a client's conditional detach observation matches the route fence."""
+    return provided == expected and all(
+        type(provided[key]) is type(value) for key, value in expected.items()
+    )
+
+
+def parse_migration_request(
+    raw: Any,
+    *,
+    default_migration_id: str,
+) -> tuple[str, str, bool]:
+    """Validate a migration POST payload and return ``(migration_id, destination, soft_drain)``."""
+    if not isinstance(raw, dict):
+        raise ValueError("migration payload must be a JSON object")
+    migration_id = str(raw.get("migration_id") or default_migration_id).strip()
+    requested_destination = str(raw.get("destination_node_id") or "").strip()
+    soft_drain = raw.get("soft_drain") is True
+    return migration_id, requested_destination, soft_drain
