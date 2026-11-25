@@ -450,11 +450,63 @@ log_init_phase "buildkit-cache"
 '''
 
 
-def render_vm_init_script(options: VmInitOptions) -> str:
-    validate_vm_init_options(options)
-    if options.role == "store":
-        from .chunk_store_node import store_init_script
-        return store_init_script(options)
+@dataclass(frozen=True)
+class _VmInitRenderContext:
+    options: VmInitOptions
+    work_dir: str
+    agent_bin: str
+    storage_agent_bin: str
+    docker_data_root: str
+    docker_quota_image: str
+    docker_quota_root: str
+    swap_file: str
+    state_dir: str
+    package_cache_dir: str
+    static_runtime_receipt: str
+    cached_agent_runtime_dir: str
+    direct_runsc: str
+    storage_native_backend: str
+    storage_native_backend_socket: str
+    storage_native_service_socket: str
+    storage_native_root: str
+    storage_native_cache_root: str
+    storage_native_backend_config: str
+    storage_native_resize_backend_config: str
+    env_file: str
+    node_service: str
+    storage_backend_service: str
+    storage_service: str
+    authorized_keys_shell: str
+    runtime_role: str
+    runtime_packages_python: str
+    runtime_kernel_modules_python: str
+    runtime_kernel_modules_shell: str
+    storage_publication_args: str
+    telemetry_args: str
+    writable_disk_mb: int
+    direct_agent_command: str
+    node_service_user: str
+    node_service_group: str
+    node_service_supplementary_groups: str
+    node_service_exec_start_pre: str
+    node_service_wants: str
+    node_service_after: str
+    node_service_requires: str
+    noded_setup: str
+    noded_start: str
+    environment_setup: str
+    environment_start: str
+    chunk_store_environment: str
+    buildkit_setup: str
+    buildkit_service_environment: str
+    memory_filesystem_prestart: str
+    storage_runtime_root: str
+    docker_registry_mirrors: list[str]
+    docker_insecure_registries: list[str]
+    nydusd_pin_check: str
+
+
+def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContext:
     work_dir = _clean_posix_path(options.work_dir)
     agent_bin = str(PurePosixPath(work_dir) / "bin" / "sandboxes")
     storage_agent_bin = str(
@@ -746,7 +798,89 @@ fi
         nydusd_pin_check = (
             '    [ "${UCLOUD_BUNDLED_NYDUSD_SHA256:-}" = ' + options.environment_chunk_nydusd_sha256 + ' ] || '
             '{ echo "chunk_store.nydusd pins a nydusd this bundle does not carry" >&2; exit 1; }\n')
-    script = f"""#!/usr/bin/env bash
+    return _VmInitRenderContext(
+        options=options,
+        work_dir=work_dir,
+        agent_bin=agent_bin,
+        storage_agent_bin=storage_agent_bin,
+        docker_data_root=docker_data_root,
+        docker_quota_image=docker_quota_image,
+        docker_quota_root=docker_quota_root,
+        swap_file=swap_file,
+        state_dir=state_dir,
+        package_cache_dir=package_cache_dir,
+        static_runtime_receipt=static_runtime_receipt,
+        cached_agent_runtime_dir=cached_agent_runtime_dir,
+        direct_runsc=direct_runsc,
+        storage_native_backend=storage_native_backend,
+        storage_native_backend_socket=storage_native_backend_socket,
+        storage_native_service_socket=storage_native_service_socket,
+        storage_native_root=storage_native_root,
+        storage_native_cache_root=storage_native_cache_root,
+        storage_native_backend_config=storage_native_backend_config,
+        storage_native_resize_backend_config=storage_native_resize_backend_config,
+        env_file=env_file,
+        node_service=node_service,
+        storage_backend_service=storage_backend_service,
+        storage_service=storage_service,
+        authorized_keys_shell=authorized_keys_shell,
+        runtime_role=runtime_role,
+        runtime_packages_python=runtime_packages_python,
+        runtime_kernel_modules_python=runtime_kernel_modules_python,
+        runtime_kernel_modules_shell=runtime_kernel_modules_shell,
+        storage_publication_args=storage_publication_args,
+        telemetry_args=telemetry_args,
+        writable_disk_mb=writable_disk_mb,
+        direct_agent_command=direct_agent_command,
+        node_service_user=node_service_user,
+        node_service_group=node_service_group,
+        node_service_supplementary_groups=node_service_supplementary_groups,
+        node_service_exec_start_pre=node_service_exec_start_pre,
+        node_service_wants=node_service_wants,
+        node_service_after=node_service_after,
+        node_service_requires=node_service_requires,
+        noded_setup=noded_setup,
+        noded_start=noded_start,
+        environment_setup=environment_setup,
+        environment_start=environment_start,
+        chunk_store_environment=chunk_store_environment,
+        buildkit_setup=buildkit_setup,
+        buildkit_service_environment=buildkit_service_environment,
+        memory_filesystem_prestart=memory_filesystem_prestart,
+        storage_runtime_root=storage_runtime_root,
+        docker_registry_mirrors=docker_registry_mirrors,
+        docker_insecure_registries=docker_insecure_registries,
+        nydusd_pin_check=nydusd_pin_check,
+    )
+
+
+def _render_vm_init_header_and_env(ctx: _VmInitRenderContext) -> str:
+    options = ctx.options
+    work_dir = ctx.work_dir
+    agent_bin = ctx.agent_bin
+    storage_agent_bin = ctx.storage_agent_bin
+    docker_data_root = ctx.docker_data_root
+    docker_quota_image = ctx.docker_quota_image
+    docker_quota_root = ctx.docker_quota_root
+    swap_file = ctx.swap_file
+    state_dir = ctx.state_dir
+    package_cache_dir = ctx.package_cache_dir
+    static_runtime_receipt = ctx.static_runtime_receipt
+    cached_agent_runtime_dir = ctx.cached_agent_runtime_dir
+    direct_runsc = ctx.direct_runsc
+    storage_native_backend = ctx.storage_native_backend
+    storage_native_backend_socket = ctx.storage_native_backend_socket
+    storage_native_service_socket = ctx.storage_native_service_socket
+    storage_native_root = ctx.storage_native_root
+    storage_native_cache_root = ctx.storage_native_cache_root
+    storage_native_backend_config = ctx.storage_native_backend_config
+    storage_native_resize_backend_config = ctx.storage_native_resize_backend_config
+    authorized_keys_shell = ctx.authorized_keys_shell
+    runtime_role = ctx.runtime_role
+    writable_disk_mb = ctx.writable_disk_mb
+    docker_registry_mirrors = ctx.docker_registry_mirrors
+    docker_insecure_registries = ctx.docker_insecure_registries
+    return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -910,7 +1044,15 @@ if [ -n "$UCLOUD_NODE_CONTROL_BEARER_TOKEN_FILE" ] && [ -n "$UCLOUD_NODE_CONTROL
   $SUDO chmod 600 "$UCLOUD_NODE_CONTROL_BEARER_TOKEN_FILE"
 fi
 log_init_phase "users-and-secrets"
+"""
 
+
+def _render_vm_init_packages_and_runtime(ctx: _VmInitRenderContext) -> str:
+    options = ctx.options
+    runtime_role = ctx.runtime_role
+    runtime_packages_python = ctx.runtime_packages_python
+    runtime_kernel_modules_python = ctx.runtime_kernel_modules_python
+    return f"""
 wait_for_base_image_initialization() {{
   local cloud_init_status
   if ! command -v cloud-init >/dev/null 2>&1; then
@@ -1433,7 +1575,13 @@ else
 fi
 command -v docker >/dev/null 2>&1
 log_init_phase "runtime-bundle"
+"""
 
+
+def _render_vm_init_host_and_storage(ctx: _VmInitRenderContext) -> str:
+    nydusd_pin_check = ctx.nydusd_pin_check
+    runtime_kernel_modules_shell = ctx.runtime_kernel_modules_shell
+    return f"""
 if [ "$UCLOUD_HOST_ALIASES_JSON" != "[]" ]; then
   echo "Installing host aliases"
   export UCLOUD_HOST_ALIASES_JSON
@@ -1906,7 +2054,35 @@ if [ "$UCLOUD_DOCKER_MTU" -gt 0 ] && ip link show docker0 >/dev/null 2>&1; then
 fi
 $SUDO usermod -aG docker "$UCLOUD_SERVICE_USER"
 log_init_phase "docker-daemon"
+"""
 
+
+def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
+    work_dir = ctx.work_dir
+    env_file = ctx.env_file
+    node_service = ctx.node_service
+    storage_backend_service = ctx.storage_backend_service
+    storage_service = ctx.storage_service
+    storage_publication_args = ctx.storage_publication_args
+    telemetry_args = ctx.telemetry_args
+    direct_agent_command = ctx.direct_agent_command
+    node_service_user = ctx.node_service_user
+    node_service_group = ctx.node_service_group
+    node_service_supplementary_groups = ctx.node_service_supplementary_groups
+    node_service_exec_start_pre = ctx.node_service_exec_start_pre
+    node_service_wants = ctx.node_service_wants
+    node_service_after = ctx.node_service_after
+    node_service_requires = ctx.node_service_requires
+    noded_setup = ctx.noded_setup
+    noded_start = ctx.noded_start
+    environment_setup = ctx.environment_setup
+    environment_start = ctx.environment_start
+    chunk_store_environment = ctx.chunk_store_environment
+    buildkit_setup = ctx.buildkit_setup
+    buildkit_service_environment = ctx.buildkit_service_environment
+    memory_filesystem_prestart = ctx.memory_filesystem_prestart
+    storage_runtime_root = ctx.storage_runtime_root
+    return f"""
 {buildkit_setup}
 
 echo "Activating bundled sandboxes runtime"
@@ -2140,7 +2316,22 @@ fi
 echo "UCloud sandbox node init complete. Waiting for heartbeat readiness in the control plane."
 log_init_phase "systemd-services"
 """
-    return script
+
+
+def render_vm_init_script(options: VmInitOptions) -> str:
+    validate_vm_init_options(options)
+    if options.role == "store":
+        from .chunk_store_node import store_init_script
+        return store_init_script(options)
+    ctx = _build_vm_init_render_context(options)
+    return "".join(
+        (
+            _render_vm_init_header_and_env(ctx),
+            _render_vm_init_packages_and_runtime(ctx),
+            _render_vm_init_host_and_storage(ctx),
+            _render_vm_init_python_and_services(ctx),
+        )
+    )
 
 
 def _validate_core_vm_init_options(options: VmInitOptions) -> None:
