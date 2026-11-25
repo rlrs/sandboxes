@@ -7,7 +7,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, RLock
+from threading import Event
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -198,9 +198,12 @@ class FleetStatusTests(StatusProjectionContracts, unittest.TestCase):
                         raise TimeoutError("test reader not released")
                 return json.dumps(ids).encode()
 
+        from sandboxes.gateway.state import GatewayRuntimeState, SingleflightCoalescer
+
         class Handler(ControlPlaneHandler):
-            fleet_response_lock = RLock()
-            fleet_status_futures = {}
+            runtime_state = GatewayRuntimeState(
+                fleet_status=SingleflightCoalescer(future_factory=ObservedFuture)
+            )
             fleet_snapshot_reader = Reader()
 
             def _write_bytes(self, body, content_type):
@@ -211,8 +214,7 @@ class FleetStatusTests(StatusProjectionContracts, unittest.TestCase):
             handler._list_sandbox_statuses(ids)
             return handler.response
 
-        with (patch("sandboxes.control_plane.Future", ObservedFuture),
-              ThreadPoolExecutor(max_workers=2) as pool):
+        with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(read, ("a",))
             self.assertTrue(entered.wait(3))
             try:
@@ -224,10 +226,10 @@ class FleetStatusTests(StatusProjectionContracts, unittest.TestCase):
                 release.set()
             self.assertEqual(first.result(2), b'["a"]')
             self.assertEqual(same.result(2), b'["a"]')
-        self.assertEqual(Handler.fleet_status_futures, {})
+        self.assertEqual(Handler.runtime_state.fleet_status.in_flight_count, 0)
         with patch.object(Handler.fleet_snapshot_reader, "read_status", side_effect=ValueError("failed")):
             with self.assertRaisesRegex(ValueError, "failed"):
                 read(("a",))
-        self.assertEqual(Handler.fleet_status_futures, {})
+        self.assertEqual(Handler.runtime_state.fleet_status.in_flight_count, 0)
         self.assertEqual(read(("a",)), b'["a"]')
 

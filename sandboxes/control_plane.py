@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -112,6 +111,7 @@ from .gateway.request_parsing import (
 )
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.services import GatewayServices, build_services
+from .gateway.state import GatewayRuntimeState
 from .host_locks import HOST_LOCKS
 from .http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
@@ -433,15 +433,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     image_manager: ImageManager
     build_context_store: BuildContextBlobStore
     metrics_store: MetricsStore
-    image_build_owners: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
-    image_build_owners_lock = RLock()
-    image_build_metrics_seen: OrderedDict[tuple[str, str], None] = OrderedDict()
-    metrics_response_cache: bytes | None
-    metrics_response_cache_at: float
-    metrics_response_lock: RLock
-    fleet_response_lock: RLock
-    fleet_response_future: Future | None
-    fleet_status_futures: dict[tuple[str, ...], Future]
+    runtime_state: GatewayRuntimeState
     sandbox_create_limiter: FairCapacity | None
     upload_memory_limiter: FairCapacity
     admission_wait_seconds = 30.0
@@ -1640,17 +1632,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         refresh_registry: bool,
     ) -> bytes:
         cacheable = not full and not refresh_registry
-        handler_cls = type(self)
-        with handler_cls.metrics_response_lock:
-            now = time.monotonic()
-            if (
-                cacheable
-                and handler_cls.metrics_response_cache is not None
-                and now - handler_cls.metrics_response_cache_at
-                <= METRICS_RESPONSE_CACHE_TTL_SECONDS
-            ):
-                return handler_cls.metrics_response_cache
 
+        def compute() -> tuple[bytes, bytes]:
             load_metrics = getattr(self.routing_store, "load_metrics", None)
             routing_state = (
                 self.routing_store.load() if load_metrics is None else load_metrics()
@@ -1708,17 +1691,23 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 separators=(",", ":"),
                 sort_keys=True,
             ).encode("utf-8")
-            if cacheable:
-                cached_registry = dict(snapshot.get("registry") or {})
-                cached_registry["cached"] = True
-                snapshot["registry"] = cached_registry
-                handler_cls.metrics_response_cache = json.dumps(
-                    snapshot,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ).encode("utf-8")
-                handler_cls.metrics_response_cache_at = time.monotonic()
-            return body
+            if not cacheable:
+                return body, body
+            cached_registry = dict(snapshot.get("registry") or {})
+            cached_registry["cached"] = True
+            snapshot["registry"] = cached_registry
+            cached_body = json.dumps(
+                snapshot,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            return body, cached_body
+
+        return self.runtime_state.metrics_cache.get_or_compute(
+            ttl_seconds=METRICS_RESPONSE_CACHE_TTL_SECONDS,
+            cacheable=cacheable,
+            compute=compute,
+        )
 
     def _list_prepared_capacity(self) -> None:
         self._write_json(
@@ -1871,23 +1860,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         # Concurrent public polls need the same observation. Share the scan
         # and JSON encoding, not merely a lock that makes every waiter rescan.
         # There is no TTL: a request after completion takes a new snapshot.
-        handler_cls = type(self)
-        with handler_cls.fleet_response_lock:
-            future = handler_cls.fleet_response_future
-            owner = future is None
-            if owner:
-                future = Future()
-                handler_cls.fleet_response_future = future
-        if owner:
-            try:
-                future.set_result(self._sandbox_list_response())
-            except BaseException as exc:
-                future.set_exception(exc)
-                raise
-            finally:
-                with handler_cls.fleet_response_lock:
-                    handler_cls.fleet_response_future = None
-        self._write_bytes(future.result(), "application/json")
+        payload = self.runtime_state.fleet_list.run(None, self._sandbox_list_response)
+        self._write_bytes(payload, "application/json")
 
     def _sandbox_list_response(self) -> bytes:
         reader = getattr(type(self), "fleet_snapshot_reader", None)
@@ -1900,27 +1874,21 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         # Coalesce identical in-flight projections only; full reads and other
         # filters must never receive this response. Completion retains no TTL.
         handler_cls = type(self)
-        with handler_cls.fleet_response_lock:
-            future = handler_cls.fleet_status_futures.get(sandbox_ids)
-            owner = future is None
-            if owner:
-                future = Future()
-                handler_cls.fleet_status_futures[sandbox_ids] = future
-        if owner:
-            try:
-                reader = getattr(handler_cls, "fleet_snapshot_reader", None)
-                payload = (reader.read_status(sandbox_ids) if reader is not None else
-                           _sandbox_list_bytes(self.services.fleet.store, self.routing_store,
-                               self.services.fleet.heartbeat_ttl_seconds, status_only=True,
-                               sandbox_ids=sandbox_ids))
-                future.set_result(payload)
-            except BaseException as exc:
-                future.set_exception(exc)
-                raise
-            finally:
-                with handler_cls.fleet_response_lock:
-                    del handler_cls.fleet_status_futures[sandbox_ids]
-        self._write_bytes(future.result(), "application/json")
+
+        def compute() -> bytes:
+            reader = getattr(handler_cls, "fleet_snapshot_reader", None)
+            if reader is not None:
+                return reader.read_status(sandbox_ids)
+            return _sandbox_list_bytes(
+                self.services.fleet.store,
+                self.routing_store,
+                self.services.fleet.heartbeat_ttl_seconds,
+                status_only=True,
+                sandbox_ids=sandbox_ids,
+            )
+
+        payload = self.runtime_state.fleet_status.run(sandbox_ids, compute)
+        self._write_bytes(payload, "application/json")
 
     def _list_sandboxes_across_nodes(self) -> None:
         sandboxes: list[dict[str, Any]] = []
@@ -2188,8 +2156,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         builders = [
             h for h in self.services.fleet.ready_heartbeats() if "image-build" in h.capabilities
         ]
-        with self.image_build_owners_lock:
-            owner = self.image_build_owners.get(build_key)
+        owner = self.runtime_state.builds.get_owner(build_key)
 
         def identity(heartbeat: NodeHeartbeat) -> tuple[str, str, str]:
             return (heartbeat.job_id, heartbeat.node_id, heartbeat.node_epoch)
@@ -2213,11 +2180,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             build = dict(raw)
             build.update(location=heartbeat.node_id, node=_node_metadata(heartbeat))
             if raw.get("build_id") == build_key:
-                with self.image_build_owners_lock:
-                    self.image_build_owners[build_key] = identity(heartbeat)
-                    self.image_build_owners.move_to_end(build_key)
-                    while len(self.image_build_owners) > 4096:
-                        self.image_build_owners.popitem(last=False)
+                self.runtime_state.builds.record_owner(build_key, identity(heartbeat))
             return build
 
         if owner is not None and not any(
@@ -2296,30 +2259,26 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if store is None:
             return
         key = (str(build["build_id"]), str(build.get("updated_at", "")))
-        with self.image_build_owners_lock:
-            if key in self.image_build_metrics_seen:
-                return
-            timings = build.get("timings") or {}
-            if not isinstance(timings, dict):
-                return
-            summary = {name: build.get(name, "") for name in (
-                "build_id", "image_id", "status", "created_at", "started_at", "finished_at", "location")}
-            summary["timings"] = {
-                "total_ms": timings.get("total_ms"),
-                **{name: timings[name] for name in ("preparation_ms", "queue_wait_ms", "end_to_end_ms")
-                   if type(timings.get(name)) in {int, float}},
-                **{name: {k: v for k, v in (timings.get(name) or {}).items()
-                          if type(v) in {int, float}}
-                   for name in ("phases", "environment") if isinstance(timings.get(name), dict)},
-            }
-            try:
-                store.append("image_build_completed", summary)
-            except (OSError, sqlite3.Error, ValueError):
-                # Observability must not turn a successful build into a retry.
-                return
-            self.image_build_metrics_seen[key] = None
-            while len(self.image_build_metrics_seen) > 4096:
-                self.image_build_metrics_seen.popitem(last=False)
+        timings = build.get("timings") or {}
+        if not isinstance(timings, dict):
+            return
+        summary = {name: build.get(name, "") for name in (
+            "build_id", "image_id", "status", "created_at", "started_at", "finished_at", "location")}
+        summary["timings"] = {
+            "total_ms": timings.get("total_ms"),
+            **{name: timings[name] for name in ("preparation_ms", "queue_wait_ms", "end_to_end_ms")
+               if type(timings.get(name)) in {int, float}},
+            **{name: {k: v for k, v in (timings.get(name) or {}).items()
+                      if type(v) in {int, float}}
+               for name in ("phases", "environment") if isinstance(timings.get(name), dict)},
+        }
+        try:
+            self.runtime_state.builds.record_metric_once(
+                key, lambda: store.append("image_build_completed", summary)
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            # Observability must not turn a successful build into a retry.
+            return
 
     def _record_successful_build_image(self, build: dict[str, Any]) -> None:
         self._record_terminal_build_metrics(build)
@@ -5480,21 +5439,13 @@ def build_server(
     BoundHandler.heartbeat_bearer_token = heartbeat_bearer_token
     BoundHandler.node_control_bearer_token = node_control_bearer_token
     BoundHandler.image_manager = image_manager
-    BoundHandler.image_build_owners = OrderedDict()
-    BoundHandler.image_build_metrics_seen = OrderedDict()
-    BoundHandler.image_build_owners_lock = RLock()
+    BoundHandler.runtime_state = GatewayRuntimeState()
     BoundHandler.build_context_store = build_context_store
     from .prepared_images import PreparedImageCatalog, catalog_path
     BoundHandler.prepared_image_catalog = PreparedImageCatalog(catalog_path(image_file))
     BoundHandler.base_regeneration = base_regeneration
     BoundHandler.metrics_store = metrics_store
     BoundHandler.build_history = build_history
-    BoundHandler.metrics_response_cache = None
-    BoundHandler.metrics_response_cache_at = 0.0
-    BoundHandler.metrics_response_lock = RLock()
-    BoundHandler.fleet_response_lock = RLock()
-    BoundHandler.fleet_response_future = None
-    BoundHandler.fleet_status_futures = {}
     from .fleet_reader import FleetSnapshotReader
     fleet_reader = (FleetSnapshotReader(control_state_file, routing_file, heartbeat_ttl_seconds)
                     if isolate_fleet_reads else None)

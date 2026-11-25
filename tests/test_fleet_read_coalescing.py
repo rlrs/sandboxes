@@ -1,9 +1,10 @@
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Event, Lock, RLock
+from threading import Event, Lock
 import unittest
 from unittest.mock import patch
 
 from sandboxes.control_plane import ControlPlaneHandler
+from sandboxes.gateway.state import GatewayRuntimeState, SingleflightCoalescer
 
 
 class FleetReadCoalescingTests(unittest.TestCase):
@@ -23,8 +24,9 @@ class FleetReadCoalescingTests(unittest.TestCase):
                 return super().result(*args, **kwargs)
 
         class Handler(ControlPlaneHandler):
-            fleet_response_lock = RLock()
-            fleet_response_future = None
+            runtime_state = GatewayRuntimeState(
+                fleet_list=SingleflightCoalescer(future_factory=ObservedFuture)
+            )
 
             def _sandbox_list_response(self):
                 calls.append(True)
@@ -43,24 +45,23 @@ class FleetReadCoalescingTests(unittest.TestCase):
             handler._list_sandboxes_from_cache()
             return handler.response
 
-        with patch('sandboxes.control_plane.Future', ObservedFuture):
-            with ThreadPoolExecutor(max_workers=24) as pool:
-                first = pool.submit(read)
-                self.assertTrue(entered.wait(3))
-                others = [pool.submit(read) for _ in range(23)]
-                try:
-                    self.assertTrue(joined.wait(3))
-                    self.assertEqual(len(calls), 1)
-                finally:
-                    release.set()
-                for future in [first, *others]:
-                    if fail:
-                        with self.assertRaisesRegex(ValueError, 'injected scan failure'):
-                            future.result(3)
-                    else:
-                        self.assertEqual(future.result(3), (b'first', 'application/json'))
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            first = pool.submit(read)
+            self.assertTrue(entered.wait(3))
+            others = [pool.submit(read) for _ in range(23)]
+            try:
+                self.assertTrue(joined.wait(3))
+                self.assertEqual(len(calls), 1)
+            finally:
+                release.set()
+            for future in [first, *others]:
+                if fail:
+                    with self.assertRaisesRegex(ValueError, 'injected scan failure'):
+                        future.result(3)
+                else:
+                    self.assertEqual(future.result(3), (b'first', 'application/json'))
         # No old snapshot or exception is retained after the concurrent wave.
-        self.assertIsNone(Handler.fleet_response_future)
+        self.assertEqual(Handler.runtime_state.fleet_list.in_flight_count, 0)
         with patch.object(Handler, '_sandbox_list_response', return_value=b'fresh') as scan:
             self.assertEqual(read(), (b'fresh', 'application/json'))
             scan.assert_called_once()
