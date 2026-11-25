@@ -9,7 +9,7 @@ from unittest.mock import patch
 from tests.support import wait_until
 from tests.test_control_plane import _gateway_server, _sandbox_route, build_heartbeat
 from tests import test_wake_capacity as capacity_fixtures
-from sandboxes import control_plane
+from sandboxes.gateway.sandbox_proxy import LocalWakeBatcher
 from sandboxes.models import ResourceQuantity
 from sandboxes.routing import RoutingUnavailable
 
@@ -52,7 +52,7 @@ class WakeBatchTests(unittest.TestCase):
     def test_waiting_callers_share_commit_and_observe_durable_results(self):
         with TemporaryDirectory() as temp:
             handler, routes = self.fixture(Path(temp), 12)
-            batcher = control_plane._LocalWakeBatcher()
+            batcher = LocalWakeBatcher()
             held, release = Event(), Event()
 
             def hold_worker_turn():
@@ -106,7 +106,7 @@ class WakeBatchTests(unittest.TestCase):
                 store.reserve_sandbox_wakes([(r, 'wake:' + r.sandbox_id) for r in routes])
             self.assertEqual([store.get_sandbox(r.sandbox_id).state for r in routes],
                              ["parked", "parked"])
-            batcher = control_plane._LocalWakeBatcher()
+            batcher = LocalWakeBatcher()
             with self.assertRaises(RoutingUnavailable):
                 batcher.reserve(handler, routes[1])
             with store._transaction() as conn:

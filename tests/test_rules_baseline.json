@@ -768,7 +768,7 @@
  },
  "test_wake_batch.py": {
   "new": 1,
-  "private": 6,
+  "private": 4,
   "test_import": 2
  },
  "test_wake_capacity.py": {

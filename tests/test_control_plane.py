@@ -362,6 +362,7 @@ def _prepare_wake_route(handler, route):
 class ControlPlaneTests(unittest.TestCase):
     def test_expected_park_deferral_does_not_write_program_error(self):
         handler = object.__new__(control_plane.ControlPlaneHandler)
+        handler.services = gateway_services()
         route = _sandbox_route(sandbox_id="warm", node_id="node", job_id="job", node_url="http://node.invalid")
         for code, retryable, expected in (("park_deferred", True, 0), ("park_deferred", False, 1), ("other_conflict", True, 1)):
             with self.subTest(code=code, retryable=retryable):

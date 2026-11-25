@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
 from http import HTTPStatus
 import hashlib
 import json
-import math
 from pathlib import Path
 import sqlite3
 from threading import RLock, Thread
@@ -30,13 +28,10 @@ from .image_import import (
     import_image_id,
 )
 from .placement_accounting import (
-    node_available_resources,
-    node_has_storage_device_capacity,
     route_targets_node,
 )
 
 from .worker_receipts import (
-    record_generation,
     create_incarnation_unowned,
     route_with_sandbox_record,
     sandbox_create_request_body,
@@ -60,12 +55,7 @@ from .gateway.create import (
 )
 from .gateway.fleet import heartbeat_has_image, node_metadata
 from .gateway.groups import GROUP_PATH, group_id_from_path, parse_group_request
-from .gateway.heartbeats import PULL_TIMEOUT_SECONDS
 from .gateway.operator import CREATES_CANCEL_PATH, CREATES_PATH, drain_job_id_from_path
-from .gateway.job_reads import (
-    cache_parked_job, cached_job_logs_response, cached_job_status_response,
-    job_read_timeout_seconds, job_read_wait_ms, project_job_response, record_job_response,
-)
 from .gateway.image_resolution import (
     TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES, image_record_available_to_sandboxes,
     image_reference_kind_from_headers,
@@ -75,9 +65,6 @@ from .gateway.node_rpc import (
     PROXY_STREAM_CHUNK_BYTES, ProxiedResponse, ProxyResponseTooLargeError, async_proxy_response,
     node_request_headers, node_transport_error_response, proxy_content_length,
     proxy_response_too_large, read_bounded_proxy_body, structured_proxy_error,
-)
-from .gateway.placement import (
-    node_can_fit_available,
 )
 from .gateway.registry_refs import (
     RegistryImageReferenceUnavailable, managed_registry_build_tag, registry_operation_lease_owner,
@@ -95,11 +82,9 @@ from .gateway.state import GatewayRuntimeState
 from .http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
     HighBacklogThreadingHTTPServer,
-    RequestBodyStream,
-    TRANSFER_CHUNK_BYTES,
     traced_http_request,
 )
-from .http_contract import UPLOAD_ACTIONS, SandboxHttpRoute, match_sandbox_http_route
+from .http_contract import SandboxHttpRoute, match_sandbox_http_route
 from .images import (
     DockerImageRuntime,
     ImageManager,
@@ -117,7 +102,6 @@ from .metrics import (
     GatewayBusySampler,
     MetricsStore,
     build_metrics_snapshot,
-    record_sandbox_pending_deleted,
     record_sandbox_scheduled,
 )
 from .metrics_prometheus import CONTENT_TYPE as PROMETHEUS_CONTENT_TYPE, render_snapshot
@@ -133,15 +117,11 @@ from .models import (
 from .control_state import ControlStateStore
 from .wake_admission import WakeAdmission
 from .wake_placement import (
-    WakePlaced, WakePlacement, WakePlacementPorts, WakeUnavailable,
-)
-from .lifecycle_commit import (
-    InvalidLifecycleReceipt, LifecycleCommitter, LifecycleRouteChanged,
-    SnapshotReferences,
+    WakePlacement, WakeUnavailable,
 )
 from .exec_routing import (ExecRoutingService, ExecRouteUnavailable,
     heartbeat_proves_route_absent as _heartbeat_proves_route_absent)
-from .exec_session_routes import EXEC_SESSION_PREFIX_HEADER, ExecSessionRoutes
+from .exec_session_routes import ExecSessionRoutes
 from .registry import (
     heartbeat_to_dict,
 )
@@ -154,7 +134,6 @@ from .routing import (
     RoutingStore,
     SandboxGroup,
     SandboxRoute,
-    SandboxRouteConflictError,
     is_portable_parked_route,
 )
 from .sandbox import SandboxSpec, sandbox_spec_fingerprint, sandbox_specs_match
@@ -194,53 +173,6 @@ SANDBOX_TRANSPORT_EPOCH_HEADER = "X-UCloud-Sandbox-Transport-Epoch"
 DEFAULT_METRICS_EVENT_LIMIT = 500
 FULL_METRICS_EVENT_LIMIT = 10000
 METRICS_RESPONSE_CACHE_TTL_SECONDS = 1.0
-
-
-def _is_warm_wake_route(route: SandboxRoute | None, generation: int | None = None) -> bool:
-    """A resident owner needs no placement; its worker fences the wake itself."""
-    return bool(
-        route is not None
-        and not route.delete_operation_id
-        and route.worker_state == "attached"
-        and (route.state or "").lower() in {"running", "waking"}
-        and (generation is None or route.generation == generation)
-    )
-
-
-def _sandbox_supports_managed_lifecycle(spec: dict[str, Any]) -> bool:
-    """Return whether request-bound relay park/wake is valid for this spec."""
-
-    try:
-        parsed = SandboxSpec.from_dict(spec)
-    except (TypeError, ValueError):
-        return False
-    return parsed.parkable and parsed.managed_process
-
-
-def _sandbox_transport_epoch(
-    route: SandboxRoute,
-    migrations: list[Any],
-) -> str:
-    """Hash every committed route handoff for this sandbox incarnation."""
-
-    committed = sorted(
-        migration.migration_id
-        for migration in migrations
-        if migration.sandbox_id == route.sandbox_id
-        and migration.generation == route.generation
-        and migration.create_operation_id == route.create_operation_id
-        and migration.phase in {"routed", "activated", "complete"}
-    )
-    return hashlib.sha256(
-        "\0".join(
-            (
-                route.sandbox_id,
-                str(route.generation),
-                route.create_operation_id,
-                *committed,
-            )
-        ).encode("utf-8")
-    ).hexdigest()
 
 
 class SandboxShapeUnschedulableError(ValueError):
@@ -299,59 +231,6 @@ class CreateImagePullTasks:
             with self.lock:
                 if task.done() and self.tasks.get(key) is task:
                     del self.tasks[key]
-
-
-class _LocalWakeBatcher:
-    """Coalesce waiting local admissions without a timer or a concurrency cap."""
-
-    def __init__(self):
-        self.lock = RLock()
-        self.pending = []
-        self.running = False
-
-    def reserve(self, handler, route):
-        future = Future()
-        with self.lock:
-            self.pending.append((handler, route, future))
-            if not self.running:
-                self.running = True
-                Thread(target=self._drain, name="local-wake-admission", daemon=True).start()
-        observation = (handler.telemetry.span("gateway.wake.await_admission")
-                       if handler.telemetry is not None else nullcontext())
-        with observation:
-            return future.result()
-
-    def _drain(self):
-        while True:
-            with self.lock:
-                if not self.pending:
-                    self.running = False
-                    return
-                leader = self.pending[0][0]
-            batch = []
-            try:
-                # Callers that arrived while the previous batch's placement
-                # transaction ran share this inventory read and durable commit.
-                with self.lock:
-                    batch, self.pending = self.pending, []
-                results = leader.services.placement.atomic(lambda: leader._reserve_local_wake_batch(batch),worker_id=batch[0][1].job_id)
-                for (_, _, future), result in zip(batch, results, strict=True):
-                    future.set_result(result)
-            except BaseException as exc:
-                if not batch:
-                    with self.lock:
-                        batch, self.pending = self.pending, []
-                for _, _, future in batch:
-                    future.set_exception(exc)
-
-
-_LOCAL_WAKE_BATCHERS_LOCK = RLock()
-_LOCAL_WAKE_BATCHERS: dict[tuple[Path,str], _LocalWakeBatcher] = {}
-
-
-def _local_wake_batcher(path: Path, *, owner: str = '') -> _LocalWakeBatcher:
-    with _LOCAL_WAKE_BATCHERS_LOCK:
-        return _LOCAL_WAKE_BATCHERS.setdefault((path.resolve(),owner), _LocalWakeBatcher())
 
 
 def _create_image_pull_pending_response() -> ProxiedResponse:
@@ -1258,7 +1137,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                             keep_route=stored_route,
                         )
                         if stored_route is not None:
-                            self._cache_parked_job(stored_route, record)
+                            self.services.sandbox_proxy.cache_parked_job(
+                            self, stored_route, record
+                        )
                 if stored_route is None:
                     continue
                 sandboxes.append(_enrich_sandbox_record(record, heartbeat))
@@ -2220,170 +2101,34 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         )
 
     def _route_sandbox_request(self, sandbox_id: str, path: str) -> None:
-        action = match_sandbox_http_route(self.command, path)
-        if action and action.action=='delete':
-            self.routing_store.cancel_create_commands(sandbox_id)
-        if action and action.action=='wake' and getattr(self,'placement_queue',None) is not None:
-            try:
-                body=self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
-                raw=json.loads(body)
-                if not isinstance(raw,dict) or not raw.get('operation_id') or int(raw.get('generation',0))<1:
-                    raise ValueError('wake requires operation_id and generation')
-            except (ValueError,TypeError) as exc:
-                self._write_json({'error':str(exc)},status=400)
-                return
-            if not self._warm_wake_route(sandbox_id,int(raw['generation'])):
-                self._prefetched_route = None
-                self._defer_placement('wake',sandbox_id,path,body)
-                return
-            # A running owner already holds its capacity: there is no placement
-            # to serialize. Forward the worker-fenced wake directly instead of
-            # paying the durable queue round trip. Admission re-reads the route
-            # and returns to the queue if it parked in between.
-            self._placement_request_body=body
-            self._warm_wake_fallback=(path,body)
-        try:
-            weight = max(1, int(self.headers.get("Content-Length", "0")))
-            if weight > DEFAULT_MAX_PROXY_BODY_BYTES:
-                raise ValueError("request exceeds gateway body limit")
-        except ValueError as exc:
-            self.close_connection = True
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        buffered_bulk = self.command in {"POST", "PUT", "PATCH"} and (
-            weight > 64 * 1024
-            or (action is not None and action.action == "files")
-        ) and not (self.command == "PUT" and action is not None and action.action in UPLOAD_ACTIONS)
-        if buffered_bulk:
-            with self._startup_request_admission(weight=weight) as admitted:
-                if admitted:
-                    self._route_sandbox_request_admitted(sandbox_id, path)
-        else:
-            self._route_sandbox_request_admitted(sandbox_id, path)
-
-    def _warm_wake_route(self, sandbox_id: str, generation: int) -> bool:
-        try:
-            route = self.routing_store.get_sandbox_readonly(sandbox_id)
-        except sqlite3.DatabaseError:
-            return False  # The durable queue owns availability errors.
-        # The admitted path runs immediately (a wake body is never buffered
-        # behind admission), so it reuses this read instead of repeating it.
-        self._prefetched_route = (sandbox_id, route)
-        return _is_warm_wake_route(route, generation)
-
-    def _write_missing_sandbox_route(self, sandbox_id: str) -> None:
-        loss = self.routing_store.get_sandbox_loss(sandbox_id)
-        if loss is not None:
-            self._write_json(
-                {
-                    "error": "sandbox worker was lost; this sandbox incarnation cannot resume",
-                    "error_code": "node_lost",
-                    "reason": loss["reason"],
-                    "retryable": False,
-                    "sandbox_id": sandbox_id,
-                    "sandbox_generation": loss["generation"],
-                    "lost_at": loss["lost_at"],
-                },
-                status=HTTPStatus.GONE,
-            )
-            return
-        self._write_json(
-            {"error": "sandbox route not found"}, status=HTTPStatus.NOT_FOUND
+        self.services.sandbox_proxy.route_sandbox_request(
+            self,
+            sandbox_id,
+            path,
+            warm_wake_route=self._warm_wake_route,
+            route_admitted=self._route_sandbox_request_admitted,
         )
 
+    def _warm_wake_route(self, sandbox_id: str, generation: int) -> bool:
+        return self.services.sandbox_proxy.warm_wake_route(self, sandbox_id, generation)
+
+    def _write_missing_sandbox_route(self, sandbox_id: str) -> None:
+        self.services.sandbox_proxy.write_missing_sandbox_route(self, sandbox_id)
+
     def _write_absent_route(self, sandbox_id: str) -> None:
-        if self.command == "DELETE":
-            pending_before = self.routing_store.get_pending(sandbox_id)
-            self.routing_store.delete_sandbox(sandbox_id)
-            record_sandbox_pending_deleted(
-                self.metrics_store,
-                sandbox_id=sandbox_id,
-                pending=pending_before,
-            )
-            self._write_json({"ok": True, "deleted": False})
-            return
-        self._write_missing_sandbox_route(sandbox_id)
+        self.services.sandbox_proxy.write_absent_route(self, sandbox_id)
 
-    def _resolve_admitted_route(self, sandbox_id: str) -> SandboxRoute | None:
-        prefetched, self._prefetched_route = getattr(self, "_prefetched_route", None), None
-        if prefetched is not None and prefetched[0] == sandbox_id:
-            route = prefetched[1]
-        else:
-            route = self.routing_store.get_sandbox(sandbox_id)
-        fallback, self._warm_wake_fallback = getattr(self, "_warm_wake_fallback", None), None
-        if fallback is not None and not _is_warm_wake_route(route):
-            # Placement belongs to the durable queue; never reserve it here.
-            self._placement_request_body = None
-            self._defer_placement("wake", sandbox_id, *fallback)
-            return None
-        if route is None:
-            self._write_absent_route(sandbox_id)
-            return None
-        if self.command != "DELETE" and route.delete_operation_id:
-            self._write_json(
-                {
-                    "error": "sandbox deletion is in progress",
-                    "error_code": "sandbox_delete_pending",
-                    "retryable": False,
-                },
-                status=HTTPStatus.CONFLICT,
-            )
-            return None
-        # Placement is durable before provisioning begins. Do not forward
-        # tool traffic into a registration that is still planned, quota-ready,
-        # or preparing its rootfs. Reconcile a completed node record first;
-        # otherwise keep the caller on the retryable create boundary.
-        if self.command != "DELETE":
-            return self._reconcile_routable_sandbox(route)
-        return route
-
-    def _read_admitted_proxy_body(
-        self, sandbox_http_route: SandboxHttpRoute | None
-    ) -> tuple[bool, bytes | RequestBodyStream | None]:
-        try:
-            if (
-                self.command == "PUT"
-                and sandbox_http_route is not None
-                and sandbox_http_route.action in UPLOAD_ACTIONS
-            ):
-                length = self._request_content_length(
-                    max_bytes=DEFAULT_MAX_PROXY_BODY_BYTES
-                )
-                body: bytes | RequestBodyStream | None = (
-                    self._read_raw_body(max_bytes=TRANSFER_CHUNK_BYTES)
-                    if length <= TRANSFER_CHUNK_BYTES
-                    else RequestBodyStream(self.rfile, length)
-                )
-            else:
-                body = (
-                    self._read_raw_body(max_bytes=DEFAULT_MAX_PROXY_BODY_BYTES)
-                    if self.command in {"POST", "PUT", "PATCH"}
-                    else None
-                )
-        except ValueError as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return False, None
-        return True, body
-
-    def _try_serve_parked_job_read(
-        self, route: SandboxRoute, sandbox_http_route: SandboxHttpRoute | None
-    ) -> bool:
-        if (route.state or "unknown").lower() not in {
-            "parking",
-            "parked",
-            "moving",
-            "restoring",
-            "waking",
-        }:
-            return False
-        if sandbox_http_route is not None and sandbox_http_route.action == "job_status":
-            self._serve_cached_job_status(
-                route,
-                sandbox_http_route,
-                missing_status=HTTPStatus.NOT_FOUND,
-            )
-            return True
-        return bool(self._serve_cached_job_logs(route, sandbox_http_route))
+    def _route_sandbox_request_admitted(self, sandbox_id: str, path: str) -> None:
+        self.services.sandbox_proxy.route_sandbox_request_admitted(
+            self,
+            sandbox_id,
+            path,
+            parse_lifecycle=self._parse_lifecycle_request,
+            prepare_program=self._prepare_program_lifecycle,
+            prepare_forwarding=self._prepare_route_for_forwarding,
+            lifecycle_body=self._lifecycle_proxy_body,
+            finalize_response=self._finalize_sandbox_proxy_response,
+        )
 
     def _prepare_route_for_forwarding(
         self,
@@ -2393,86 +2138,18 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         lifecycle_action: str,
         lifecycle_payload: dict[str, Any],
     ) -> tuple[SandboxRoute, bool] | None:
-        request_wakes = bool(
-            sandbox_http_route is not None and sandbox_http_route.wakes
+        return self.services.sandbox_proxy.prepare_route_for_forwarding(
+            self,
+            sandbox_id,
+            route,
+            sandbox_http_route,
+            lifecycle_action,
+            lifecycle_payload,
+            prepare_wake_placement=self._prepare_wake_placement,
+            record_program_transition=self._record_program_request_transition,
+            prepare_delete=self._prepare_delete_route,
+            perform_implicit_wake=self._perform_implicit_wake,
         )
-        transport_reset = False
-        implicit_wake = bool(
-            not lifecycle_action
-            and request_wakes
-            and (route.state or "unknown").lower() in {"parked", "waking"}
-        )
-        if (route.state or "unknown").lower() == "parked" and request_wakes:
-            placement = self._prepare_wake_placement(route)
-            if placement is None:
-                return None
-            route, transport_reset = placement
-        if (
-            lifecycle_action == "wake"
-            and lifecycle_payload.get("request_id")
-            and not self._program_wake_started
-        ):
-            self._record_program_request_transition(
-                route, lifecycle_payload, state="waking"
-            )
-        if self.command == "DELETE":
-            prepared_delete = self._prepare_delete_route(route)
-            if prepared_delete is None:
-                return None
-            route = prepared_delete
-        if not self._route_worker_is_fresh(route, pull=True):
-            if self.routing_store.get_sandbox_readonly(sandbox_id) is None:
-                # The pull proved a new boot, whose ingest retired this route.
-                self._write_absent_route(sandbox_id)
-                return None
-            if self._serve_cached_job_status(route, sandbox_http_route):
-                return None
-            self._write_route_worker_unreachable(route)
-            return None
-        if implicit_wake:
-            completed_wake = self._perform_implicit_wake(route)
-            if completed_wake is None:
-                return None
-            route = completed_wake
-        return route, transport_reset
-
-    def _build_sandbox_proxy_headers(
-        self,
-        route: SandboxRoute,
-        sandbox_http_route: SandboxHttpRoute | None,
-        body: bytes | RequestBodyStream | None,
-    ) -> tuple[bool, dict[str, str] | None]:
-        extra_headers: dict[str, str] | None = (
-            {
-                SANDBOX_GENERATION_HEADER: str(route.generation),
-                SANDBOX_OPERATION_ID_HEADER: route.delete_operation_id,
-            }
-            if self.command == "DELETE"
-            else None
-        )
-        if (
-            self.command == "PUT"
-            and sandbox_http_route is not None
-            and sandbox_http_route.action in UPLOAD_ACTIONS
-        ):
-            assert body is not None
-            extra_headers = {
-                "Content-Length": str(
-                    body.length if isinstance(body, RequestBodyStream) else len(body)
-                ),
-                SANDBOX_GENERATION_HEADER: str(route.generation),
-            }
-        if sandbox_http_route is not None and sandbox_http_route.action == "exec":
-            # The worker names the session under this signed route, so later
-            # requests for it route without any stored state.
-            try:
-                extra_headers = {
-                    EXEC_SESSION_PREFIX_HEADER: self.exec_routing.signed_prefix(route)
-                }
-            except ExecRouteUnavailable as exc:
-                self._write_json(exc.payload, status=exc.status, headers=exc.headers)
-                return False, None
-        return True, extra_headers
 
     def _finalize_sandbox_proxy_response(
         self,
@@ -2483,166 +2160,16 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         transport_reset: bool,
         response: ProxiedResponse,
     ) -> None:
-        if self._serve_cached_transition_job_read(
-            route, sandbox_http_route, response
-        ):
-            return
-        if not self._record_successful_sandbox_proxy_state(
-            route, sandbox_http_route, response
-        ):
-            return
-        if lifecycle_action == "park" and response.status == HTTPStatus.ACCEPTED:
-            # Publication is pending; the route commits from inventory later.
-            self._cache_parked_job(route, response.json().get("sandbox"))
-            self._send_proxied_response(response)
-            return
-        if lifecycle_action:
-            lifecycle_route = self._handle_lifecycle_proxy_response(
-                route, lifecycle_action, lifecycle_payload, response
-            )
-            if lifecycle_route is None:
-                return
-            route = lifecycle_route
-        if self.command == "DELETE" and 200 <= response.status < 300:
-            if not self._commit_successful_worker_delete(route, response):
-                return
-        response_headers: dict[str, str] | None = None
-        if lifecycle_action:
-            response_headers = {
-                SANDBOX_TRANSPORT_EPOCH_HEADER: _sandbox_transport_epoch(
-                    route,
-                    self.routing_store.sandbox_migrations(
-                        active_only=False, sandbox_id=route.sandbox_id
-                    ),
-                )
-            }
-            if transport_reset:
-                response_headers[SANDBOX_TRANSPORT_RESET_HEADER] = "true"
-        self._send_proxied_response(response, extra_headers=response_headers)
-
-    def _route_sandbox_request_admitted(self, sandbox_id: str, path: str) -> None:
-        route = self._resolve_admitted_route(sandbox_id)
-        if route is None:
-            return
-        sandbox_http_route = match_sandbox_http_route(self.command, path)
-        body_ok, body = self._read_admitted_proxy_body(sandbox_http_route)
-        if not body_ok:
-            return
-        lifecycle_payload: dict[str, Any] = {}
-        lifecycle_action = (
-            sandbox_http_route.action
-            if sandbox_http_route is not None
-            and sandbox_http_route.action in {"park", "wake"}
-            else ""
-        )
-        if lifecycle_action:
-            parsed_lifecycle = self._parse_lifecycle_request(
-                route, lifecycle_action, body
-            )
-            if parsed_lifecycle is None:
-                return
-            lifecycle_payload = parsed_lifecycle
-        job_read_wait = job_read_wait_ms(sandbox_http_route, self.path)
-        if self._try_serve_parked_job_read(route, sandbox_http_route):
-            return
-        self._prepare_program_lifecycle(route, lifecycle_action, lifecycle_payload)
-        prepared = self._prepare_route_for_forwarding(
-            sandbox_id, route, sandbox_http_route, lifecycle_action, lifecycle_payload
-        )
-        if prepared is None:
-            return
-        route, transport_reset = prepared
-        headers_ok, extra_headers = self._build_sandbox_proxy_headers(
-            route, sandbox_http_route, body
-        )
-        if not headers_ok:
-            return
-        if (
-            sandbox_http_route is not None
-            and sandbox_http_route.action == "files"
-            and self.command == "GET"
-        ):
-            self._stream_proxy_request(
-                route.node_url,
-                self.path,
-                method=self.command,
-                extra_headers=extra_headers,
-            )
-            return
-        proxy_body = body
-        if lifecycle_action:
-            proxy_body = self._lifecycle_proxy_body(
-                route, lifecycle_action, lifecycle_payload
-            )
-            if proxy_body is None:
-                return
-        if (
-            self.command == "PUT"
-            and sandbox_http_route is not None
-            and sandbox_http_route.action in UPLOAD_ACTIONS
-            and isinstance(proxy_body, bytes)
-            and len(proxy_body) <= TRANSFER_CHUNK_BYTES
-            and self._defer_node_response(
-                route.node_url,
-                self.path,
-                method="PUT",
-                body=proxy_body,
-                extra_headers=extra_headers,
-            )
-        ):
-            return
-        if job_read_wait is not None and self._defer_job_read(
-            route, sandbox_http_route, job_read_wait
-        ):
-            return
-        response = self._proxy_request(
-            route.node_url,
-            self.path,
-            method=self.command,
-            body=proxy_body,
-            extra_headers=extra_headers,
-            timeout_seconds=job_read_timeout_seconds(job_read_wait),
-        )
-        self._finalize_sandbox_proxy_response(
+        self.services.sandbox_proxy.finalize_sandbox_proxy_response(
+            self,
             route,
             sandbox_http_route,
             lifecycle_action,
             lifecycle_payload,
             transport_reset,
             response,
+            handle_lifecycle_response=self._handle_lifecycle_proxy_response,
         )
-
-    def _reconcile_routable_sandbox(
-        self,
-        route: SandboxRoute,
-    ) -> SandboxRoute | None:
-        """Promote a completed create before forwarding sandbox traffic."""
-
-        if route.state.lower() not in {
-            "creating",
-            "unknown",
-            "planned",
-            "quota_ready",
-            "rootfs_ready",
-        }:
-            return route
-        try:
-            routed_spec = SandboxSpec.from_dict(route.spec)
-        except (TypeError, ValueError):
-            routed_spec = None
-        if not self._route_worker_is_fresh(route):
-            self._write_create_in_progress_response(route.sandbox_id)
-            return None
-        record = self._sandbox_record_on_node(route.node_url, route.sandbox_id)
-        if (
-            routed_spec is None
-            or record is None
-            or not sandbox_record_matches_route(record, route, routed_spec)
-            or not _sandbox_record_is_ready(record)
-        ):
-            self._write_create_in_progress_response(route.sandbox_id)
-            return None
-        return self._confirm_sandbox_observation(route_with_sandbox_record(route, record))
 
     def _prepare_program_lifecycle(
         self,
@@ -2650,39 +2177,23 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         action: str,
         payload: dict[str, Any],
     ) -> None:
-        self._program_wake_started = False
-        self._warm_program_wake_observation = None
-        request_id = str(payload.get("request_id") or "").strip()
-        if not action or not request_id:
-            return
-        if action == "wake" and route.state.lower() == "running" and payload.get("durable_lifecycle"):
-            # PostgreSQL has already committed this response and wake intent.
-            # A running owner needs no placement demand. Persist the local
-            # observational timestamps with the outcome, rather than make a
-            # warm wake wait for an extra SQLite commit before contacting it.
-            self._warm_program_wake_observation = (
-                request_id, route.sandbox_id, route.generation, utc_now().isoformat(),
-            )
-            self._program_wake_started = True
-            return
-        warm_wake = action == "wake" and route.state.lower() in {"running", "waking"}
-        # Warm work has no placement wait between response-ready and dispatch.
-        # Persist both timestamps in one transition instead of queueing twice.
-        transition = {"response_ready": True} if warm_wake else {}
-        program, _changed = self._record_program_request_transition(
+        self.services.sandbox_proxy.prepare_program_lifecycle(
+            self,
             route,
+            action,
             payload,
-            state=("waking" if warm_wake else "model_wait" if action == "park" else "ready_to_wake"),
-            **transition,
+            record_program_transition=self._record_program_request_transition,
         )
-        self._program_wake_started = warm_wake and program is not None
 
-    def _prepare_wake_placement(self, route: SandboxRoute) -> tuple[SandboxRoute, bool] | None:
-        outcome = self._wake_placement().place(route)
-        if isinstance(outcome, WakePlaced):
-            return outcome.route, outcome.owner_changed
-        self._write_wake_unavailable(outcome)
-        return None
+    def _prepare_wake_placement(
+        self, route: SandboxRoute
+    ) -> tuple[SandboxRoute, bool] | None:
+        return self.services.sandbox_proxy.prepare_wake_placement(
+            self,
+            route,
+            wake_placement=self._wake_placement,
+            write_wake_unavailable=self._write_wake_unavailable,
+        )
 
     def _lifecycle_proxy_body(
         self,
@@ -2690,12 +2201,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         action: str,
         payload: dict[str, Any],
     ) -> bytes | None:
-        try:
-            node_payload = lifecycle_node_payload(route.generation, action, payload)
-        except ValueError as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return None
-        return json.dumps(node_payload, separators=(",", ":")).encode("utf-8")
+        return self.services.sandbox_proxy.lifecycle_proxy_body(
+            self, route, action, payload
+        )
 
     def _parse_lifecycle_request(
         self,
@@ -2703,275 +2211,24 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         action: str,
         body: bytes | None,
     ) -> dict[str, Any] | None:
-        """Parse and authorize one explicit lifecycle request."""
-
-        try:
-            payload = json.loads((body or b"{}").decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("sandbox lifecycle payload must be an object")
-            request_id = str(payload.get("request_id") or "").strip()
-            rollout_id = str(payload.get("rollout_id") or "").strip()
-            if "durable_lifecycle" in payload and (payload["durable_lifecycle"] is not True or not request_id):
-                raise ValueError("durable lifecycle requires a request binding")
-            if bool(request_id) != bool(rollout_id):
-                raise ValueError(
-                    "program lifecycle requires both request_id and rollout_id"
-                )
-            generation = payload.get("generation")
-            operation_id = str(payload.get("operation_id") or "").strip()
-            if not operation_id:
-                raise ValueError("sandbox lifecycle operation_id is required")
-            if action == "wake" and generation is None:
-                raise ValueError("wake generation is required")
-            if generation is not None and int(generation) != route.generation:
-                self._write_json(
-                    {
-                        "error": (
-                            f"{action} generation does not own the current "
-                            "sandbox route"
-                        ),
-                        "retryable": False,
-                    },
-                    status=HTTPStatus.CONFLICT,
-                )
-                return None
-        except (TypeError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return None
-        if request_id and not _sandbox_supports_managed_lifecycle(route.spec):
-            self._write_json(
-                {
-                    "error": (
-                        f"request-bound {action} requires a parkable "
-                        "managed_process sandbox"
-                    ),
-                    "retryable": False,
-                },
-                status=HTTPStatus.CONFLICT,
-            )
-            return None
-        if action == "park" and payload.get("durable_lifecycle"):
-            program = self.routing_store.program_request_readonly(request_id)
-            if (program is not None and program.sandbox_id == route.sandbox_id
-                    and program.sandbox_generation == route.generation
-                    and program.rollout_id == rollout_id and program.state != "model_wait"):
-                self._write_json({"skipped": True, "reason": "model_result_ready"})
-                return None
-        return payload
+        return self.services.sandbox_proxy.parse_lifecycle_request(
+            self, route, action, body
+        )
 
     def _prepare_delete_route(self, route: SandboxRoute) -> SandboxRoute | None:
-        """Resolve detach/migration state before proxying a durable delete."""
-
-        sandbox_id = route.sandbox_id
-        route = self.routing_store.prepare_sandbox_delete(sandbox_id) or route
-        if route.worker_state != "detached":
-            migration_error = self._resolve_sandbox_migrations_for_delete(sandbox_id)
-            if migration_error:
-                self._write_json(
-                    {"error": migration_error, "retryable": True},
-                    status=HTTPStatus.SERVICE_UNAVAILABLE,
-                    headers={"X-UCloud-Sandbox-Retryable": "true"},
-                )
-                return None
-        current = self.routing_store.get_sandbox_readonly(sandbox_id)
-        if current is None:
-            self._write_json({"deleted": None})
-            return None
-        route = current
-        if route.worker_state == "detaching":
-            detached, error_message = self._finish_sandbox_detach(route)
-            if detached is None:
-                self._write_json(
-                    {
-                        "error": error_message or "worker detach is incomplete",
-                        "retryable": True,
-                    },
-                    status=HTTPStatus.SERVICE_UNAVAILABLE,
-                    headers={"X-UCloud-Sandbox-Retryable": "true"},
-                )
-                return None
-            route = detached
-        if route.worker_state != "detached":
-            return route
-        route = self.routing_store.prepare_sandbox_delete(sandbox_id) or route
-        removed = self.routing_store.delete_sandbox_if_current(
-            sandbox_id,
-            generation=route.generation,
-            delete_operation_id=route.delete_operation_id,
-        )
-        if removed is not None:
-            self.services.registry_refs.release_route_reference(removed)
-        self._write_json(
-            {"deleted": removed.to_dict() if removed is not None else None}
-        )
-        return None
-
-    def _serve_cached_job_status(
-        self,
-        route: SandboxRoute,
-        http_route: SandboxHttpRoute | None,
-        *,
-        missing_status: HTTPStatus | None = None,
-    ) -> bool:
-        cached = cached_job_status_response(
-            self.routing_store,
+        return self.services.sandbox_proxy.prepare_delete_route(
+            self,
             route,
-            http_route,
-            wait_ms=job_read_wait_ms(http_route, self.path),
-            missing_status=missing_status,
+            resolve_migrations=self._resolve_sandbox_migrations_for_delete,
+            finish_detach=self._finish_sandbox_detach,
         )
-        if cached is None:
-            return False
-        self._send_proxied_response(cached)
-        return True
-
-    def _serve_cached_job_logs(
-        self,
-        route: SandboxRoute,
-        http_route: SandboxHttpRoute | None,
-    ) -> bool:
-        cached = cached_job_logs_response(
-            self.routing_store,
-            route,
-            http_route,
-            self.path,
-            wait_ms=job_read_wait_ms(http_route, self.path),
-        )
-        if cached is None:
-            return False
-        self._send_proxied_response(cached)
-        return True
-
-    def _defer_job_read(
-        self,
-        route: SandboxRoute,
-        http_route: SandboxHttpRoute,
-        wait_ms: int,
-    ) -> bool:
-        """Hand a waiting job read to the asynchronous response owner.
-
-        The worker may hold it for up to wait_ms, so it must not hold a handler
-        thread (docs/architecture.md). Its record is cached off the
-        I/O loop before the reply, as the synchronous path does.
-        """
-        if self.async_responses is None or (
-            self.headers.get("Transfer-Encoding")
-            or self.headers.get("Content-Length", "0") != "0"
-        ):
-            # Unread body bytes would remain on the transferred socket.
-            return False
-        routing_store, path = self.routing_store, self.path
-
-        def project(status, headers, body):
-            response = ProxiedResponse(status, headers, body)
-            try:
-                projected = project_job_response(
-                    routing_store, route, http_route, path, response, wait_ms=wait_ms,
-                )
-            except sqlite3.DatabaseError:
-                return (
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    {"Content-Type": "application/json"},
-                    b'{"error":"routing state unavailable","retryable":true}',
-                )
-            if projected is None:
-                return status, headers, body
-            return projected.status, projected.headers, projected.body
-
-        try:
-            proxied = self._build_proxy_request(route.node_url, path, method="GET")
-            self.server.defer_proxy_response(
-                self.request, url=proxied.full_url, headers=node_request_headers(proxied),
-                trace_headers=self.telemetry.current_trace_headers(), telemetry=self.telemetry,
-                method="GET", event_poll=False, timeout=job_read_timeout_seconds(wait_ms),
-                held_read=True, project=project,
-            )
-        except (OSError, error.URLError, RuntimeError) as exc:
-            self._send_proxied_response(node_transport_error_response(exc))
-            return True
-        self.close_connection = True
-        return True
 
     def _perform_implicit_wake(self, route: SandboxRoute) -> SandboxRoute | None:
-        response = self._proxy_request(
-            route.node_url,
-            f"/v1/sandboxes/{quote(route.sandbox_id, safe='')}/wake",
-            method="POST",
-            body=json.dumps(
-                {
-                    "generation": route.generation,
-                    "operation_id": f"activity-wake:{uuid4().hex}",
-                },
-                separators=(",", ":"),
-            ).encode("utf-8"),
-            extra_headers={"Content-Type": "application/json"},
-        )
-        if response.status < 300:
-            return self._commit_lifecycle_response(route, "wake", response)
-        if str(response.json().get("lifecycle_state") or "").lower() == "parked":
-            rolled_back = self.routing_store.set_sandbox_state_if_current(
-                route,
-                expected_states={"waking"},
-                state="parked",
-            )
-            if rolled_back is not None:
-                self._cache_parked_job(rolled_back, response.json().get("sandbox"))
-        if response.transport_error_kind:
-            # Only the internal wake was attempted. The caller's exec, upload
-            # or job mutation has not been dispatched, even if the wake reply
-            # timed out after resume began. Certify that boundary for existing
-            # SDKs without claiming the sandbox is still parked.
-            self._write_json(
-                {
-                    "error": "sandbox wake is unavailable; requested operation has not started",
-                    "error_code": "node_restore_busy",
-                    "cause_code": response.json().get("code", "node_transport_error"),
-                    "retryable": True,
-                },
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-                headers={"Retry-After": "1", "X-UCloud-Sandbox-Retryable": "true"},
-            )
-            return None
-        self._send_proxied_response(response)
-        return None
-
-    def _serve_cached_transition_job_read(
-        self,
-        route: SandboxRoute,
-        http_route: SandboxHttpRoute | None,
-        response: ProxiedResponse,
-    ) -> bool:
-        if not 400 <= response.status < 500:
-            return False
-        cached = project_job_response(
-            self.routing_store,
+        return self.services.sandbox_proxy.perform_implicit_wake(
+            self,
             route,
-            http_route,
-            self.path,
-            response,
-            wait_ms=job_read_wait_ms(http_route, self.path),
+            commit_lifecycle=self._commit_lifecycle_response,
         )
-        if cached is None:
-            return False
-        self._send_proxied_response(cached)
-        return True
-
-    def _record_successful_sandbox_proxy_state(
-        self,
-        route: SandboxRoute,
-        http_route: SandboxHttpRoute | None,
-        response: ProxiedResponse,
-    ) -> bool:
-        """Project successful node responses into the gateway-owned ledgers."""
-
-        if http_route is None or not 200 <= response.status < 300:
-            return True
-        if http_route.action in {"job_create", "job_status", "job_signal", "job_logs"}:
-            invalid = record_job_response(self.routing_store, route, http_route, response)
-            if invalid is not None:
-                self._send_proxied_response(invalid)
-                return False
-        return True
 
     def _handle_lifecycle_proxy_response(
         self,
@@ -2980,216 +2237,49 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         payload: dict[str, Any],
         response: ProxiedResponse,
     ) -> SandboxRoute | None:
-        if response.status >= 300:
-            if action == "park" and response.status == HTTPStatus.CONFLICT:
-                try:
-                    deferred = response.json()
-                except (TypeError, ValueError):
-                    deferred = {}
-                if (
-                    isinstance(deferred, dict)
-                    and deferred.get("error_code") == "park_deferred"
-                    and deferred.get("retryable") is True
-                ):
-                    # Retention is expected scheduling, not a failed park.
-                    # Keep model_wait without another durable error write.
-                    return route
-            if action == "wake":
-                try:
-                    failed_state = str(
-                        response.json().get("lifecycle_state") or ""
-                    ).lower()
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    failed_state = ""
-                if failed_state == "parked":
-                    rolled_back = self.routing_store.set_sandbox_state_if_current(
-                        route,
-                        expected_states={"waking"},
-                        state="parked",
-                    )
-                    if rolled_back is not None:
-                        route = rolled_back
-                        self._cache_parked_job(route, response.json().get("sandbox"))
-            self._record_program_request_transition(
-                route,
-                payload,
-                state=("waking" if action == "wake" else "model_wait"),
-                last_error=_lifecycle_proxy_error(response),
-            )
-            return route
-        if not 200 <= response.status < 300:
-            return route
-        updated = self._commit_lifecycle_response(
-            route, action, response, lifecycle_payload=payload if action == "wake" else None,
+        return self.services.sandbox_proxy.handle_lifecycle_proxy_response(
+            self,
+            route,
+            action,
+            payload,
+            response,
+            record_program_transition=self._record_program_request_transition,
+            commit_lifecycle=self._commit_lifecycle_response,
+            record_completed=self._record_completed_program_lifecycle,
         )
-        if updated is None:
-            return None
-        if action != "wake":
-            self._record_completed_program_lifecycle(updated, action, payload)
-        return updated
 
     def _commit_lifecycle_response(
         self,
         route: SandboxRoute,
         action: str,
         response: ProxiedResponse,
-        *, lifecycle_payload: dict[str, Any] | None = None,
+        *,
+        lifecycle_payload: dict[str, Any] | None = None,
     ) -> SandboxRoute | None:
-        """Decode worker HTTP evidence and translate domain commit outcomes."""
-        commit = LifecycleCommitter(
-            self.routing_store,
-            heartbeat=lambda job_id: self._heartbeat_for_route(
-                job_id=job_id, include_inventory=False),
-            snapshots=SnapshotReferences(
-                protect=lambda candidate: self.services.registry_refs.ensure_snapshot_reference(
-                    candidate, repository=candidate.snapshot_repository,
-                    tag=candidate.snapshot_tag, digest=candidate.snapshot_manifest_digest),
-                release=self.services.registry_refs.release_snapshot_reference,
-            ),
+        return self.services.sandbox_proxy.commit_lifecycle_response(
+            self,
+            route,
+            action,
+            response,
+            lifecycle_payload=lifecycle_payload,
+            record_completed=self._record_completed_program_lifecycle,
         )
-        try:
-            try:
-                receipt = response.json()
-            except (ValueError, TypeError) as exc:
-                raise InvalidLifecycleReceipt("invalid node lifecycle response: expected JSON object") from exc
-            if not isinstance(receipt, dict):
-                raise InvalidLifecycleReceipt("invalid node lifecycle response: expected JSON object")
-            if action == "wake":
-                outcome = commit.wake(route, receipt, program_transition=(
-                    self._program_request_transition_args(
-                        route, lifecycle_payload, state="acting", clear_error=True,
-                    ) if lifecycle_payload is not None else None))
-            else:
-                outcome = commit.park(route, receipt)
-        except InvalidLifecycleReceipt as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
-            return None
-        except LifecycleRouteChanged as exc:
-            self._write_json({"error": str(exc), "retryable": True},
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-                headers={"X-UCloud-Sandbox-Retryable": "true"})
-            return None
-        except RegistryImageReferenceUnavailable as exc:
-            self._write_registry_lease_unavailable(exc)
-            return None
-        if action != "wake":
-            self._cache_parked_job(outcome.route, receipt.get("sandbox"))
-        if action == "wake" and lifecycle_payload is not None:
-            self._record_completed_program_lifecycle(
-                outcome.route, action, lifecycle_payload,
-                committed=outcome.program_transition)
-        return outcome.route
-
-    def _cache_parked_job(self, route: SandboxRoute, sandbox_record: object) -> None:
-        """Cache the exact job record a parked worker sandbox record carries."""
-        cache_parked_job(self.routing_store, route, sandbox_record)
 
     def _record_completed_program_lifecycle(
         self,
         route: SandboxRoute,
         action: str,
         payload: dict[str, Any],
-        *, committed=None,
-    ) -> None:
-        if not payload.get("request_id"):
-            return
-        if action == "park":
-            self._record_program_request_transition(
-                route,
-                payload,
-                state="model_wait",
-                parked_at=utc_now().isoformat(),
-                clear_error=True,
-            )
-            return
-        if committed is None:
-            _program, changed = self._record_program_request_transition(
-                route, payload, state="acting", clear_error=True,
-            )
-        else:
-            _program, changed = committed
-            if changed:
-                self.metrics_store.append("program_state_transition", _program.to_dict())
-        if not changed:
-            return
-        self.metrics_store.append(
-            "program_wake_actual",
-            {
-                "request_id": str(payload.get("request_id") or "").strip(),
-                "rollout_id": str(payload.get("rollout_id") or "").strip(),
-                "sandbox_id": route.sandbox_id,
-                "sandbox_generation": route.generation,
-                "node_id": route.node_id,
-                "job_id": route.job_id,
-            },
-        )
-
-    def _commit_successful_worker_delete(
-        self,
-        route: SandboxRoute,
-        response: ProxiedResponse,
-    ) -> bool:
-        deleted = response.json().get("deleted")
-        response_generation = record_generation(deleted)
-        if (
-            isinstance(deleted, dict)
-            and response_generation is not None
-            and response_generation != route.generation
-        ):
-            self._write_json(
-                {
-                    "error": "node delete response confirmed a different generation",
-                    "retryable": True,
-                },
-                status=HTTPStatus.BAD_GATEWAY,
-            )
-            return False
-        removed = self.routing_store.delete_sandbox_if_current(
-            route.sandbox_id,
-            generation=route.generation,
-            delete_operation_id=route.delete_operation_id,
-        )
-        if removed is not None:
-            self.services.registry_refs.release_route_reference(removed)
-        return True
-
-    def _program_request_transition_args(
-        self,
-        route: SandboxRoute,
-        lifecycle_payload: dict[str, Any],
         *,
-        state: str,
-        parked_at: str | None = None,
-        response_ready: bool = False,
-        last_error: str = "",
-        clear_error: bool = False,
-    ) -> dict[str, Any] | None:
-        request_id = str(lifecycle_payload.get("request_id") or "").strip()
-        rollout_id = str(lifecycle_payload.get("rollout_id") or "").strip()
-        if not request_id or not rollout_id:
-            return None
-        observed = getattr(self, "_warm_program_wake_observation", None)
-        warm_started_at = (
-            observed[3] if observed is not None
-            and observed[:3] == (request_id, route.sandbox_id, route.generation)
-            and state in {"waking", "acting"} else None
-        )
-        accepted_at = ""
-        try:
-            raw_created_at = float(lifecycle_payload.get("request_created_at"))
-            if math.isfinite(raw_created_at) and raw_created_at >= 0:
-                accepted_at = datetime.fromtimestamp(
-                    raw_created_at,
-                    tz=timezone.utc,
-                ).isoformat()
-        except (TypeError, ValueError, OverflowError, OSError):
-            pass
-        return dict(
-            request_id=request_id, rollout_id=rollout_id, state=state,
-            accepted_at=accepted_at or None, parked_at=parked_at,
-            response_ready_at=warm_started_at or (utc_now().isoformat() if response_ready else None),
-            **({"wake_started_at": warm_started_at} if warm_started_at else {}),
-            last_error=last_error, clear_error=clear_error,
+        committed=None,
+    ) -> None:
+        self.services.sandbox_proxy.record_completed_program_lifecycle(
+            self,
+            route,
+            action,
+            payload,
+            committed=committed,
+            record_program_transition=self._record_program_request_transition,
         )
 
     def _record_program_request_transition(
@@ -3203,115 +2293,49 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         last_error: str = "",
         clear_error: bool = False,
     ) -> tuple[ProgramRequestState | None, bool]:
-        args = self._program_request_transition_args(
-            route, lifecycle_payload, state=state, parked_at=parked_at,
-            response_ready=response_ready, last_error=last_error, clear_error=clear_error,
+        return self.services.sandbox_proxy.record_program_request_transition(
+            self,
+            route,
+            lifecycle_payload,
+            state=state,
+            parked_at=parked_at,
+            response_ready=response_ready,
+            last_error=last_error,
+            clear_error=clear_error,
         )
-        if args is None:
-            return None, False
-        try:
-            program, changed = self.routing_store.upsert_program_request_transition_with_change(route, **args)
-        except (OSError, sqlite3.Error, ValueError, SandboxRouteConflictError) as exc:
-            self.metrics_store.append(
-                "program_state_projection_error",
-                {
-                    "request_id": args["request_id"],
-                    "rollout_id": args["rollout_id"],
-                    "sandbox_id": route.sandbox_id,
-                    "sandbox_generation": route.generation,
-                    "state": state,
-                    "error": str(exc),
-                },
-            )
-            return None, False
-        if changed:
-            self.metrics_store.append(
-                "program_state_transition",
-                program.to_dict(),
-            )
-        return program, changed
 
     def _read_worker_heartbeat(self, node_url: str) -> Any:
-        response = self._proxy_request(
-            node_url, "/v1/heartbeat", method="GET", timeout_seconds=PULL_TIMEOUT_SECONDS)
-        return response.json().get("heartbeat") if response.status == HTTPStatus.OK else None
+        return self.services.sandbox_proxy.read_worker_heartbeat(self, node_url)
 
     def _refresh_worker(self, heartbeat: NodeHeartbeat) -> NodeHeartbeat | None:
-        return self.services.heartbeats.refresh(heartbeat, self._read_worker_heartbeat)
+        return self.services.sandbox_proxy.refresh_worker(self, heartbeat)
 
     def _refresh_wake_capacity(self, route: SandboxRoute) -> None:
-        # A blocked owner may be stale, or fresh but full: only a live sample
-        # can admit locally. The pull is shared with every other caller.
-        owner = self.services.fleet.store.get_heartbeat(route.job_id, include_inventory=False)
-        if owner is not None:
-            self._refresh_worker(owner)
-
-    def _request_wake_publication(self, route: SandboxRoute) -> dict[str, Any] | None:
-        response = self._proxy_request(
-            route.node_url, f"/v1/sandboxes/{quote(route.sandbox_id, safe='')}/snapshot/publish",
-            method="POST", body=json.dumps({"generation": route.generation}).encode(),
-            timeout_seconds=2.0)
-        return response.json() if response.status < 400 else None
-
-    def _decode_wake_publication(self, route: SandboxRoute, payload: dict[str, Any]) -> SandboxRoute | None:
-        record = payload.get("sandbox")
-        if not isinstance(record, dict) or record.get("state") != "parked":
-            return None
-        if not sandbox_record_matches_route(record, route, SandboxSpec.from_dict(route.spec)):
-            return None
-        self._cache_parked_job(route, record)
-        return route_with_sandbox_record(route, record)
+        self.services.sandbox_proxy.refresh_wake_capacity(self, route)
 
     def _wake_placement(self) -> WakePlacement:
-        placement = self.services.placement
-        return WakePlacement(self.routing_store, self._wake_admission(), WakePlacementPorts(
-            owner=lambda job_id: self._heartbeat_for_route(job_id=job_id),
-            occupants=placement.routes_for_node,
-            destination=lambda route: self._select_migration_destination(
-                route, requested_node_id="", require_active_resources=True),
-            reserve_local=self._reserve_local_wake,
+        return self.services.sandbox_proxy.wake_placement(
+            self,
+            select_destination=lambda route: self._select_migration_destination(
+                route, requested_node_id="", require_active_resources=True
+            ),
             finish_detach=self._finish_sandbox_detach,
             advance_migration=self._prepare_and_advance_sandbox_migration,
             refresh_capacity=self._refresh_wake_capacity,
-            publish=self._request_wake_publication,
-            decode_publication=self._decode_wake_publication,
-            atomic=placement.atomic,
-        ))
-
-    def _reserve_local_wake(self, route):
-        return _local_wake_batcher(self.routing_store.path,owner=route.job_id).reserve(self,route)
-
-    def _write_wake_unavailable(self, outcome: WakeUnavailable) -> None:
-        if outcome.missing_sandbox_id:
-            self._write_missing_sandbox_route(outcome.missing_sandbox_id)
-            return
-        payload = {"error": outcome.message, "retryable": True, **outcome.details}
-        if outcome.error_code:
-            payload["error_code"] = outcome.error_code
-        if outcome.pending_resources is not None:
-            payload["pending_resources"] = outcome.pending_resources.to_dict()
-        if outcome.migration is not None:
-            payload["migration"] = outcome.migration.to_dict()
-        self._write_json(payload, status=HTTPStatus.SERVICE_UNAVAILABLE, headers={
-            "Retry-After": str(outcome.retry_after), "X-UCloud-Sandbox-Retryable": "true"})
-
-    def _wake_admission(self) -> WakeAdmission:
-        return WakeAdmission(
-            self.routing_store,
-            read_owner=self.services.fleet.store.get_heartbeat,
-            read_placement=self.services.placement.routes_for_node,
-            can_admit=lambda owner, routes, requested: (
-                node_has_storage_device_capacity(owner, routes)
-                and node_can_fit_available(
-                    owner, requested, node_available_resources(owner, routes),
-                )
-            ),
-            heartbeat_ttl_seconds=self.services.fleet.heartbeat_ttl_seconds,
+            reserve_local=self._reserve_local_wake,
         )
 
+    def _reserve_local_wake(self, route):
+        return self.services.sandbox_proxy.reserve_local_wake(self, route)
+
+    def _write_wake_unavailable(self, outcome: WakeUnavailable) -> None:
+        self.services.sandbox_proxy.write_wake_unavailable(self, outcome)
+
+    def _wake_admission(self) -> WakeAdmission:
+        return self.services.sandbox_proxy.wake_admission(self)
+
     def _reserve_local_wake_batch(self, batch):
-        decisions = self._wake_admission().reserve_batch([route for _, route, _ in batch])
-        return [decision.route for decision in decisions]
+        return self.services.sandbox_proxy.reserve_local_wake_batch(self, batch)
 
     def _route_exec_request(self, session_id: str) -> None:
         try:
@@ -4381,31 +3405,3 @@ def _worker_delete(node_token: str, telemetry: Telemetry):
 
 
 
-
-def lifecycle_node_payload(generation: int, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """The worker's body for a parsed park or wake request on this route generation."""
-    node_payload: dict[str, Any] = {"operation_id": str(payload["operation_id"]).strip()}
-    if payload.get("durable_lifecycle"):
-        node_payload["relay_request_id"] = payload["request_id"]
-        node_payload["generation"] = generation
-    if action == "wake":
-        node_payload["generation"] = generation
-    elif "background" in payload:
-        if not isinstance(payload["background"], bool):
-            raise ValueError("park background must be a boolean")
-        node_payload["background"] = payload["background"]
-    return node_payload
-
-
-def _lifecycle_proxy_error(response: ProxiedResponse) -> str:
-    detail = ""
-    try:
-        payload = response.json()
-        if isinstance(payload, dict):
-            detail = str(payload.get("error") or "").strip()
-    except (TypeError, ValueError, json.JSONDecodeError):
-        pass
-    if not detail:
-        detail = response.body[:500].decode("utf-8", errors="replace").strip()
-    prefix = f"HTTP {int(response.status)}"
-    return f"{prefix}: {detail}" if detail else prefix
