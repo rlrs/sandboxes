@@ -2143,9 +2143,7 @@ log_init_phase "systemd-services"
     return script
 
 
-def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
-    from .environment_bootstrap import validate as validate_environment_bootstrap
-    validate_environment_bootstrap(options)
+def _validate_core_vm_init_options(options: VmInitOptions) -> None:
     if not options.job_id:
         raise ValueError("job id is required.")
     if not options.heartbeat_url:
@@ -2165,134 +2163,160 @@ def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
     if options.role not in {"sandbox", "builder", "store"}:
         raise ValueError("node role must be sandbox, builder or store")
     from .chunk_store_node import validate_store_options
+
     validate_store_options(options)
-    for name in ("direct_ram_memory_backing", "direct_reflink_memory_restore",
-                 "direct_pause_tier_zswap", "direct_node_rust_admission"):
+    for name in (
+        "direct_ram_memory_backing",
+        "direct_reflink_memory_restore",
+        "direct_pause_tier_zswap",
+        "direct_node_rust_admission",
+    ):
         if not isinstance(getattr(options, name), bool):
             raise ValueError(f"{name} must be a boolean")
-    if options.role != "sandbox" and (options.direct_ram_memory_backing or options.direct_reflink_memory_restore):
+    if options.role != "sandbox" and (
+        options.direct_ram_memory_backing or options.direct_reflink_memory_restore
+    ):
         raise ValueError("split memory backing is only supported by sandbox workers")
     grant = options.direct_workspace_initial_grant_mb
     if isinstance(grant, bool) or not isinstance(grant, int) or (grant and grant < 512):
         raise ValueError("direct_workspace_initial_grant_mb must be 0 or at least 512")
-    if options.role == "sandbox":
-        if options.storage_native_snapshot_backend != "registry":
-            raise ValueError("split memory backing requires registry checkpoint publication; "
-                             "S3 split checkpoints are unsupported")
-        if not re.fullmatch(r"[0-9a-f]{40}", options.direct_runsc_commit):
-            raise ValueError(
-                "direct runtime requires an exact 40-character runsc commit"
-            )
-        if options.direct_network not in {"none", "sandbox"}:
-            raise ValueError(
-                "direct runtime network must be either 'none' or 'sandbox'."
-            )
-        from .relay_network import parse_network_relays
 
-        parse_network_relays(options.network_relays or {})
-        if options.network_relays and options.direct_network != "sandbox":
-            raise ValueError("network relays require sandbox networking")
-        for endpoint in options.direct_network_allow_tcp:
-            DirectNetworkTcpEgress.parse(endpoint)
-        if options.direct_network == "none" and options.direct_network_allow_tcp:
-            raise ValueError("direct network TCP egress requires sandbox networking.")
-        if options.docker_quota_image_gb < 1:
-            raise ValueError(
-                "direct runtime requires bounded Docker image infrastructure."
-            )
-        if not re.fullmatch(r"https?://[^/\s]+", options.storage_native_registry_url):
-            raise ValueError(
-                "direct runtime requires an HTTP(S) storage-native Registry origin"
-            )
-        if options.storage_native_snapshot_backend not in {"registry", "s3"}:
-            raise ValueError("storage-native snapshot backend must be registry or s3")
-        if options.storage_native_snapshot_backend == "s3":
-            if not re.fullmatch(r"https?://[^\s]+", options.storage_native_s3_endpoint):
-                raise ValueError("storage-native S3 endpoint must be HTTP(S)")
-            if (
-                not options.storage_native_s3_bucket
-                or "/" in options.storage_native_s3_bucket
-                or not options.storage_native_s3_region
-                or not options.storage_native_s3_prefix.strip("/")
-            ):
-                raise ValueError(
-                    "storage-native S3 bucket, region, and prefix are required"
-                )
-            if (
-                not options.storage_native_s3_access_key_id
-                or not options.storage_native_s3_secret_access_key
-            ):
-                raise ValueError("storage-native S3 credentials are required")
+
+def _validate_sandbox_role_storage_options(options: VmInitOptions) -> None:
+    if options.storage_native_snapshot_backend not in {"registry", "s3"}:
+        raise ValueError("storage-native snapshot backend must be registry or s3")
+    if options.storage_native_snapshot_backend == "s3":
+        if not re.fullmatch(r"https?://[^\s]+", options.storage_native_s3_endpoint):
+            raise ValueError("storage-native S3 endpoint must be HTTP(S)")
         if (
-            not options.storage_native_repository
-            or options.storage_native_repository.startswith("/")
-            or options.storage_native_repository.endswith("/")
-            or not re.fullmatch(
-                r"[a-z0-9]+(?:[._/-][a-z0-9]+)*",
-                options.storage_native_repository,
-            )
-        ):
-            raise ValueError("invalid storage-native repository")
-        if options.storage_native_cache_gb < 1:
-            raise ValueError("storage-native cache size must be positive.")
-        if options.storage_native_pool_low_watermark < 0:
-            raise ValueError("storage-native pool low watermark cannot be negative.")
-        if options.storage_native_pool_high_watermark < 1:
-            raise ValueError("storage-native pool high watermark must be positive.")
-        if (
-            options.storage_native_pool_low_watermark
-            > options.storage_native_pool_high_watermark
+            not options.storage_native_s3_bucket
+            or "/" in options.storage_native_s3_bucket
+            or not options.storage_native_s3_region
+            or not options.storage_native_s3_prefix.strip("/")
         ):
             raise ValueError(
-                "storage-native pool low watermark cannot exceed high watermark."
+                "storage-native S3 bucket, region, and prefix are required"
             )
-        if options.storage_native_max_ublk_devices < 0:
-            raise ValueError("storage-native maximum ublk devices cannot be negative.")
         if (
-            options.storage_native_max_ublk_devices > 0
-            and options.storage_native_pool_high_watermark
-            > options.storage_native_max_ublk_devices
+            not options.storage_native_s3_access_key_id
+            or not options.storage_native_s3_secret_access_key
         ):
-            raise ValueError(
-                "storage-native pool high watermark cannot exceed maximum ublk devices."
-            )
-        if options.storage_native_max_concurrent_publications < 1:
-            raise ValueError(
-                "storage-native publication concurrency must be positive."
-            )
-        if (options.storage_native_max_concurrent_prepares < 0
-                or options.storage_native_prepare_concurrency() < 1):
-            raise ValueError("storage-native prepare concurrency must be positive.")
-        if options.direct_disk_headroom_mb < 1:
-            raise ValueError("direct runtime disk headroom must be positive.")
-        guaranteed_mb = (
-            int(options.total_resources.disk_mb)
-            - options.docker_quota_image_gb * 1024
-            - options.swap_gb * 1024
-            - options.storage_native_cache_gb * 1024
-            - options.direct_disk_headroom_mb
+            raise ValueError("storage-native S3 credentials are required")
+    if (
+        not options.storage_native_repository
+        or options.storage_native_repository.startswith("/")
+        or options.storage_native_repository.endswith("/")
+        or not re.fullmatch(
+            r"[a-z0-9]+(?:[._/-][a-z0-9]+)*",
+            options.storage_native_repository,
         )
-        if guaranteed_mb < 1:
-            raise ValueError(
-                "direct runtime physical disk cannot guarantee Docker, swap, "
-                "cache, headroom, and one writable MiB"
-            )
-        if options.direct_max_concurrent_startups < 1:
-            raise ValueError("direct max concurrent startups must be positive.")
-        if options.direct_max_concurrent_restores < 1:
-            raise ValueError("direct max concurrent restores must be positive.")
+    ):
+        raise ValueError("invalid storage-native repository")
+    if options.storage_native_cache_gb < 1:
+        raise ValueError("storage-native cache size must be positive.")
+    if options.storage_native_pool_low_watermark < 0:
+        raise ValueError("storage-native pool low watermark cannot be negative.")
+    if options.storage_native_pool_high_watermark < 1:
+        raise ValueError("storage-native pool high watermark must be positive.")
+    if (
+        options.storage_native_pool_low_watermark
+        > options.storage_native_pool_high_watermark
+    ):
+        raise ValueError(
+            "storage-native pool low watermark cannot exceed high watermark."
+        )
+    if options.storage_native_max_ublk_devices < 0:
+        raise ValueError("storage-native maximum ublk devices cannot be negative.")
+    if (
+        options.storage_native_max_ublk_devices > 0
+        and options.storage_native_pool_high_watermark
+        > options.storage_native_max_ublk_devices
+    ):
+        raise ValueError(
+            "storage-native pool high watermark cannot exceed maximum ublk devices."
+        )
+    if options.storage_native_max_concurrent_publications < 1:
+        raise ValueError(
+            "storage-native publication concurrency must be positive."
+        )
+    if (
+        options.storage_native_max_concurrent_prepares < 0
+        or options.storage_native_prepare_concurrency() < 1
+    ):
+        raise ValueError("storage-native prepare concurrency must be positive.")
+
+
+def _validate_sandbox_role_options(options: VmInitOptions) -> None:
+    if options.storage_native_snapshot_backend != "registry":
+        raise ValueError(
+            "split memory backing requires registry checkpoint publication; "
+            "S3 split checkpoints are unsupported"
+        )
+    if not re.fullmatch(r"[0-9a-f]{40}", options.direct_runsc_commit):
+        raise ValueError(
+            "direct runtime requires an exact 40-character runsc commit"
+        )
+    if options.direct_network not in {"none", "sandbox"}:
+        raise ValueError(
+            "direct runtime network must be either 'none' or 'sandbox'."
+        )
+    from .relay_network import parse_network_relays
+
+    parse_network_relays(options.network_relays or {})
+    if options.network_relays and options.direct_network != "sandbox":
+        raise ValueError("network relays require sandbox networking")
+    for endpoint in options.direct_network_allow_tcp:
+        DirectNetworkTcpEgress.parse(endpoint)
+    if options.direct_network == "none" and options.direct_network_allow_tcp:
+        raise ValueError("direct network TCP egress requires sandbox networking.")
+    if options.docker_quota_image_gb < 1:
+        raise ValueError(
+            "direct runtime requires bounded Docker image infrastructure."
+        )
+    if not re.fullmatch(r"https?://[^/\s]+", options.storage_native_registry_url):
+        raise ValueError(
+            "direct runtime requires an HTTP(S) storage-native Registry origin"
+        )
+    _validate_sandbox_role_storage_options(options)
+    if options.direct_disk_headroom_mb < 1:
+        raise ValueError("direct runtime disk headroom must be positive.")
+    guaranteed_mb = (
+        int(options.total_resources.disk_mb)
+        - options.docker_quota_image_gb * 1024
+        - options.swap_gb * 1024
+        - options.storage_native_cache_gb * 1024
+        - options.direct_disk_headroom_mb
+    )
+    if guaranteed_mb < 1:
+        raise ValueError(
+            "direct runtime physical disk cannot guarantee Docker, swap, "
+            "cache, headroom, and one writable MiB"
+        )
+    if options.direct_max_concurrent_startups < 1:
+        raise ValueError("direct max concurrent startups must be positive.")
+    if options.direct_max_concurrent_restores < 1:
+        raise ValueError("direct max concurrent restores must be positive.")
+
+
+def _validate_vm_init_limits_and_strings(options: VmInitOptions) -> None:
     if options.docker_quota_image_gb < 0:
         raise ValueError("docker quota image size cannot be negative.")
     if options.swap_gb < 0:
         raise ValueError("swap size cannot be negative.")
     if options.max_concurrent_image_pulls < 1:
         raise ValueError("max concurrent image pulls must be positive.")
-    if (type(options.max_finishing_image_builds) is not int
-            or not 0 <= options.max_finishing_image_builds <= 2):
-        raise ValueError("max finishing image builds must be an integer between 0 and 2.")
-    if (type(options.build_execution_timeout_seconds) not in {int, float}
-            or not math.isfinite(options.build_execution_timeout_seconds)
-            or options.build_execution_timeout_seconds <= 0):
+    if (
+        type(options.max_finishing_image_builds) is not int
+        or not 0 <= options.max_finishing_image_builds <= 2
+    ):
+        raise ValueError(
+            "max finishing image builds must be an integer between 0 and 2."
+        )
+    if (
+        type(options.build_execution_timeout_seconds) not in {int, float}
+        or not math.isfinite(options.build_execution_timeout_seconds)
+        or options.build_execution_timeout_seconds <= 0
+    ):
         raise ValueError("build execution timeout must be positive and finite.")
     _validate_service_user(options.service_user)
     for value_name, value in {
@@ -2334,6 +2358,9 @@ def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
     ):
         if not value.strip():
             raise ValueError(f"{name} is required")
+
+
+def _validate_vm_init_lists_and_buildx(options: VmInitOptions) -> None:
     for registry in options.docker_insecure_registries:
         if not registry.strip():
             raise ValueError("docker insecure registry cannot be empty.")
@@ -2360,19 +2387,41 @@ def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
     _reject_newline("buildx cache registry URL", options.buildx_cache_registry_url)
     if options.buildx_cache_registry_url:
         cache_url = urlsplit(options.buildx_cache_registry_url)
-        if (not options.buildx_cache_ref or cache_url.scheme not in {"http", "https"}
-                or not cache_url.hostname or cache_url.username is not None
-                or cache_url.password is not None or cache_url.path not in {"", "/"}
-                or cache_url.query or cache_url.fragment or any(c.isspace() for c in cache_url.netloc)):
-            raise ValueError("buildx cache registry URL requires a cache ref and an HTTP(S) registry authority")
+        if (
+            not options.buildx_cache_ref
+            or cache_url.scheme not in {"http", "https"}
+            or not cache_url.hostname
+            or cache_url.username is not None
+            or cache_url.password is not None
+            or cache_url.path not in {"", "/"}
+            or cache_url.query
+            or cache_url.fragment
+            or any(c.isspace() for c in cache_url.netloc)
+        ):
+            raise ValueError(
+                "buildx cache registry URL requires a cache ref and an HTTP(S) registry authority"
+            )
         if options.buildx_cache_ref.split("/", 1)[0] != cache_url.netloc:
-            raise ValueError("buildx cache registry URL must match the cache ref registry")
+            raise ValueError(
+                "buildx cache registry URL must match the cache ref registry"
+            )
     for key in options.init_authorized_keys:
         if not key.strip():
             raise ValueError("init authorized keys cannot contain empty keys.")
         _reject_newline("init authorized key", key)
         if "\0" in key:
             raise ValueError("init authorized key cannot contain NUL.")
+
+
+def validate_vm_init_options(options: VmInitOptions) -> None:
+    from .environment_bootstrap import validate as validate_environment_bootstrap
+
+    validate_environment_bootstrap(options)
+    _validate_core_vm_init_options(options)
+    if options.role == "sandbox":
+        _validate_sandbox_role_options(options)
+    _validate_vm_init_limits_and_strings(options)
+    _validate_vm_init_lists_and_buildx(options)
 
 
 def ssh_init_command(

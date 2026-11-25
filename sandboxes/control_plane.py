@@ -47,7 +47,7 @@ from .worker_receipts import (
 )
 
 from .admission import FairCapacity
-from .build_admission import BUILD_ADMISSION_CAPACITY_LABEL, build_admission_capacity
+from .build_admission import build_admission_capacity
 from .build_context_store import (
     BuildContextBlobStore,
     BuildContextHttpHandler,
@@ -62,6 +62,14 @@ from .storage_native_migration import (
 # Patch node transport via node_rpc; its pools, limits and opener are not imported here.
 from .gateway import node_rpc
 from .gateway.auth import _is_sdk_api_request, _token_matches
+from .gateway.builds import (
+    builder_owns_active_build,
+    image_build_response_is_terminal,
+    is_builder_heartbeat,
+    merge_refreshed_builder_heartbeat,
+    normalize_build_spec,
+    rank_image_cache_candidates,
+)
 from .gateway.create import (
     SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, _is_duplicate_sandbox_response, _node_create_rejection_reason,
 )
@@ -74,7 +82,10 @@ from .gateway.job_reads import (
     job_read_timeout_seconds, job_read_wait_ms, project_job_response, record_job_response,
 )
 from .gateway.migrations import (
+    build_migration_destination_route,
     select_migration_destination,
+    validate_prepared_migration_metadata,
+    validate_staged_migration_metadata,
 )
 from .gateway.image_resolution import (
     TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES, _image_record_available_to_sandboxes,
@@ -87,11 +98,10 @@ from .gateway.node_rpc import (
     _proxy_response_too_large, _read_bounded_proxy_body, _structured_proxy_error,
 )
 from .gateway.placement import (
-    _has_resource_values, _node_can_fit, _node_can_fit_available,
+    _node_can_fit_available,
 )
 from .gateway.registry_refs import (
-    RegistryImageReferenceUnavailable, _managed_registry_build_tag, _managed_registry_worker_reference,
-    _portable_snapshot_for_route, _registry_operation_lease_owner,
+    RegistryImageReferenceUnavailable, _managed_registry_build_tag, _portable_snapshot_for_route, _registry_operation_lease_owner,
 )
 from .gateway.request_parsing import (
     _builder_prepare_id_from_path, _exec_session_id_from_path, _image_build_key_from_path,
@@ -114,7 +124,6 @@ from .http_contract import UPLOAD_ACTIONS, SandboxHttpRoute, match_sandbox_http_
 from .gateway.base_regeneration import BaseRegenerating, BaseReleased
 from .images import (
     DockerImageRuntime,
-    ImageBuildSpec,
     ImageManager,
     ImageRecord,
     ImageStore,
@@ -1144,6 +1153,268 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             return self._advance_sandbox_migration(
                 current, timings_ms=timings_ms, wake_on_complete=wake_on_complete)
 
+    def _advance_migration_planned(
+        self, migration, measured: dict[str, float]
+    ):
+        source_route = self.routing_store.get_sandbox_readonly(migration.sandbox_id)
+        route_snapshot: StorageNativeMigration | None = None
+        if source_route is not None and is_portable_parked_route(source_route):
+            try:
+                route_snapshot = _portable_snapshot_for_route(source_route)
+            except ValueError:
+                route_snapshot = None
+        phase_started = time.monotonic()
+        if source_route is None:
+            return self._record_migration_error(
+                migration, error_message="migration source route disappeared"
+            )
+        if source_route.worker_state == "detached":
+            if route_snapshot is None:
+                return self._record_migration_error(
+                    migration,
+                    error_message="detached route has no valid published snapshot",
+                )
+            migration = (
+                self.routing_store.advance_sandbox_migration(
+                    migration.migration_id,
+                    expected_phases={"planned"},
+                    phase="prepared",
+                    storage_schema=route_snapshot.schema,
+                    snapshot_sha256=route_snapshot.sha256,
+                    storage_snapshot=route_snapshot.to_dict(),
+                    source_fenced=False,
+                    error="",
+                )
+                or migration
+            )
+        elif source_route.worker_state == "attached":
+            response = self._proxy_request(
+                migration.source_node_url,
+                (
+                    f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}"
+                    "/migration/prepare"
+                ),
+                method="POST",
+                body=json.dumps(
+                    {
+                        "migration_id": migration.migration_id,
+                        "format": STORAGE_NATIVE_MIGRATION_SCHEMA,
+                    }
+                ).encode("utf-8"),
+                extra_headers={"Content-Type": "application/json"},
+                timeout_seconds=3600,
+            )
+            if response.status >= 400:
+                return self._record_migration_error(migration, response)
+            prepared = response.json().get("migration")
+            if not isinstance(prepared, dict):
+                return self._record_migration_error(
+                    migration,
+                    error_message="source returned invalid migration metadata",
+                )
+            try:
+                storage_schema, snapshot_sha256, snapshot_dict = (
+                    validate_prepared_migration_metadata(prepared)
+                )
+            except ValueError as exc:
+                return self._record_migration_error(
+                    migration,
+                    error_message=f"source returned invalid snapshot: {exc}",
+                )
+            migration = (
+                self.routing_store.advance_sandbox_migration(
+                    migration.migration_id,
+                    expected_phases={"planned"},
+                    phase="prepared",
+                    storage_schema=storage_schema,
+                    snapshot_sha256=snapshot_sha256,
+                    storage_snapshot=snapshot_dict,
+                    source_fenced=True,
+                    error="",
+                )
+                or migration
+            )
+        else:
+            return self._record_migration_error(
+                migration, error_message="migration source is still detaching"
+            )
+        measured["prepare_export"] = _precise_elapsed_ms(phase_started)
+        return migration
+
+    def _advance_migration_prepared(
+        self, migration, measured: dict[str, float]
+    ):
+        phase_started = time.monotonic()
+        if migration.storage_schema not in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS:
+            return self._record_migration_error(
+                migration,
+                error_message="migration is missing storage-native metadata",
+            )
+        import_payload = {
+            "migration_id": migration.migration_id,
+            "sandbox_id": migration.sandbox_id,
+            "snapshot_sha256": migration.snapshot_sha256,
+            "storage_schema": migration.storage_schema,
+            "storage_snapshot": migration.storage_snapshot,
+        }
+        response = self._proxy_request(
+            migration.destination_node_url,
+            "/v1/migrations/import",
+            method="POST",
+            body=json.dumps(import_payload).encode("utf-8"),
+            extra_headers={"Content-Type": "application/json"},
+            timeout_seconds=3600,
+        )
+        measured["transfer_and_stage"] = _precise_elapsed_ms(phase_started)
+        if response.status >= 400:
+            return self._record_migration_error(migration, response)
+        try:
+            destination_snapshot = validate_staged_migration_metadata(
+                response.json(),
+                expected_schema=migration.storage_schema,
+                source_snapshot=migration.storage_snapshot,
+            )
+        except ValueError as exc:
+            return self._record_migration_error(
+                migration,
+                error_message=f"destination returned invalid snapshot: {exc}",
+            )
+        return (
+            self.routing_store.advance_sandbox_migration(
+                migration.migration_id,
+                expected_phases={"prepared"},
+                phase="staged",
+                storage_snapshot=destination_snapshot,
+                error="",
+            )
+            or migration
+        )
+
+    def _advance_migration_staged(
+        self, migration, measured: dict[str, float]
+    ):
+        phase_started = time.monotonic()
+        source_route = self.routing_store.get_sandbox_readonly(migration.sandbox_id)
+        destination_route: SandboxRoute | None = None
+        try:
+            destination_route = build_migration_destination_route(
+                source_route, migration
+            )
+            # Both the image and portable snapshot must be protected under
+            # the destination owner before routing can point at it.
+            self.services.registry_refs.ensure_route_reference(
+                destination_route, touch=True
+            )
+        except (RegistryImageReferenceUnavailable, ValueError) as exc:
+            if destination_route is not None and source_route is not None:
+                self.services.registry_refs.release_route_reference(
+                    destination_route, keep_route=source_route
+                )
+            return self._record_migration_error(
+                migration,
+                error_message=(
+                    f"destination registry references could not be persisted: {exc}"
+                ),
+            )
+        try:
+            routed = self.routing_store.route_sandbox_migration(migration.migration_id)
+        except BaseException:
+            try:
+                current_route = self.routing_store.get_sandbox_readonly(
+                    migration.sandbox_id
+                )
+            except BaseException:
+                raise
+            self.services.registry_refs.release_route_reference(
+                destination_route, keep_route=current_route
+            )
+            raise
+        measured["route_commit"] = _precise_elapsed_ms(phase_started)
+        if routed is None:
+            self.services.registry_refs.release_route_reference(
+                destination_route, keep_route=source_route
+            )
+            return self._record_migration_error(
+                migration,
+                error_message="sandbox route changed before migration commit",
+            )
+        migration, destination_route = routed
+        self.services.registry_refs.release_route_reference(
+            source_route, keep_route=destination_route
+        )
+        return migration
+
+    def _advance_migration_routed(
+        self, migration, measured: dict[str, float]
+    ):
+        phase_started = time.monotonic()
+        response = self._proxy_request(
+            migration.destination_node_url,
+            (
+                f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}"
+                "/migration/activate"
+            ),
+            method="POST",
+            body=json.dumps(
+                {
+                    "snapshot_sha256": migration.snapshot_sha256,
+                    "migration_id": migration.migration_id,
+                }
+            ).encode("utf-8"),
+            extra_headers={"Content-Type": "application/json"},
+            timeout_seconds=3600,
+        )
+        measured["activate_destination"] = _precise_elapsed_ms(phase_started)
+        if response.status >= 400:
+            return self._record_migration_error(migration, response)
+        return (
+            self.routing_store.advance_sandbox_migration(
+                migration.migration_id,
+                expected_phases={"routed"},
+                phase="activated",
+                error="",
+            )
+            or migration
+        )
+
+    def _advance_migration_activated(
+        self, migration, measured: dict[str, float], *, wake_on_complete: bool
+    ):
+        phase_started = time.monotonic()
+        if not migration.source_fenced:
+            measured["finalize_source"] = 0.0
+            return (
+                self.routing_store.complete_sandbox_migration(
+                    migration.migration_id, wake_destination=wake_on_complete
+                )
+                or migration
+            )
+        response = self._proxy_request(
+            migration.source_node_url,
+            (
+                f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}"
+                "/migration/finalize"
+            ),
+            method="POST",
+            body=json.dumps(
+                {
+                    "snapshot_sha256": migration.snapshot_sha256,
+                    "migration_id": migration.migration_id,
+                }
+            ).encode("utf-8"),
+            extra_headers={"Content-Type": "application/json"},
+            timeout_seconds=3600,
+        )
+        measured["finalize_source"] = _precise_elapsed_ms(phase_started)
+        if response.status >= 400:
+            return self._record_migration_error(migration, response)
+        return (
+            self.routing_store.complete_sandbox_migration(
+                migration.migration_id, wake_destination=wake_on_complete
+            )
+            or migration
+        )
+
     def _advance_sandbox_migration(
         self,
         migration,
@@ -1154,306 +1425,16 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         advance_started = time.monotonic()
         measured = timings_ms if timings_ms is not None else {}
         if migration.phase == "planned":
-            source_route = self.routing_store.get_sandbox_readonly(migration.sandbox_id)
-            route_snapshot: StorageNativeMigration | None = None
-            if source_route is not None and is_portable_parked_route(source_route):
-                try:
-                    route_snapshot = _portable_snapshot_for_route(source_route)
-                except ValueError:
-                    route_snapshot = None
-            phase_started = time.monotonic()
-            if source_route is None:
-                return self._record_migration_error(
-                    migration,
-                    error_message="migration source route disappeared",
-                )
-            if source_route.worker_state == "detached":
-                if route_snapshot is None:
-                    return self._record_migration_error(
-                        migration,
-                        error_message="detached route has no valid published snapshot",
-                    )
-                migration = (
-                    self.routing_store.advance_sandbox_migration(
-                        migration.migration_id,
-                        expected_phases={"planned"},
-                        phase="prepared",
-                        storage_schema=route_snapshot.schema,
-                        snapshot_sha256=route_snapshot.sha256,
-                        storage_snapshot=route_snapshot.to_dict(),
-                        source_fenced=False,
-                        error="",
-                    )
-                    or migration
-                )
-            elif source_route.worker_state == "attached":
-                response = self._proxy_request(
-                    migration.source_node_url,
-                    (
-                        f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}"
-                        "/migration/prepare"
-                    ),
-                    method="POST",
-                    body=json.dumps(
-                        {
-                            "migration_id": migration.migration_id,
-                            "format": STORAGE_NATIVE_MIGRATION_SCHEMA,
-                        }
-                    ).encode("utf-8"),
-                    extra_headers={"Content-Type": "application/json"},
-                    timeout_seconds=3600,
-                )
-                if response.status >= 400:
-                    return self._record_migration_error(migration, response)
-                prepared = response.json().get("migration")
-                if not isinstance(prepared, dict):
-                    return self._record_migration_error(
-                        migration,
-                        error_message="source returned invalid migration metadata",
-                    )
-                storage_schema = str(prepared.get("storage_schema") or "")
-                try:
-                    if storage_schema not in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS:
-                        raise ValueError("unsupported migration storage schema")
-                    storage_snapshot = StorageNativeMigration.from_dict(
-                        prepared.get("storage_snapshot")
-                    )
-                    snapshot_sha256 = str(prepared.get("snapshot_sha256") or "")
-                    if storage_snapshot.schema != storage_schema:
-                        raise ValueError("source schema does not match snapshot descriptor")
-                    if storage_snapshot.sha256 != snapshot_sha256:
-                        raise ValueError(
-                            "source snapshot digest does not match metadata"
-                        )
-                except ValueError as exc:
-                    return self._record_migration_error(
-                        migration,
-                        error_message=f"source returned invalid snapshot: {exc}",
-                    )
-                migration = (
-                    self.routing_store.advance_sandbox_migration(
-                        migration.migration_id,
-                        expected_phases={"planned"},
-                        phase="prepared",
-                        storage_schema=storage_schema,
-                        snapshot_sha256=snapshot_sha256,
-                        storage_snapshot=storage_snapshot.to_dict(),
-                        source_fenced=True,
-                        error="",
-                    )
-                    or migration
-                )
-            else:
-                return self._record_migration_error(
-                    migration,
-                    error_message="migration source is still detaching",
-                )
-            measured["prepare_export"] = _precise_elapsed_ms(phase_started)
+            migration = self._advance_migration_planned(migration, measured)
         if migration.phase == "prepared":
-            phase_started = time.monotonic()
-            if migration.storage_schema not in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS:
-                return self._record_migration_error(
-                    migration,
-                    error_message="migration is missing storage-native metadata",
-                )
-            import_payload = {
-                "migration_id": migration.migration_id,
-                "sandbox_id": migration.sandbox_id,
-                "snapshot_sha256": migration.snapshot_sha256,
-                "storage_schema": migration.storage_schema,
-                "storage_snapshot": migration.storage_snapshot,
-            }
-            response = self._proxy_request(
-                migration.destination_node_url,
-                "/v1/migrations/import",
-                method="POST",
-                body=json.dumps(import_payload).encode("utf-8"),
-                extra_headers={"Content-Type": "application/json"},
-                timeout_seconds=3600,
-            )
-            measured["transfer_and_stage"] = _precise_elapsed_ms(phase_started)
-            if response.status >= 400:
-                return self._record_migration_error(migration, response)
-            destination_snapshot: dict[str, Any] | None = None
-            try:
-                response_body = response.json()
-                if (
-                    str(response_body.get("storage_schema") or "")
-                    != migration.storage_schema
-                ):
-                    raise ValueError("destination changed the storage schema")
-                parsed_destination = StorageNativeMigration.from_dict(
-                    response_body.get("storage_snapshot")
-                )
-                if (
-                    parsed_destination.manifest
-                    != StorageNativeMigration.from_dict(
-                        migration.storage_snapshot
-                    ).manifest
-                ):
-                    raise ValueError("destination changed portable migration metadata")
-                destination_snapshot = parsed_destination.to_dict()
-            except ValueError as exc:
-                return self._record_migration_error(
-                    migration,
-                    error_message=f"destination returned invalid snapshot: {exc}",
-                )
-            migration = (
-                self.routing_store.advance_sandbox_migration(
-                    migration.migration_id,
-                    expected_phases={"prepared"},
-                    phase="staged",
-                    storage_snapshot=destination_snapshot,
-                    error="",
-                )
-                or migration
-            )
+            migration = self._advance_migration_prepared(migration, measured)
         if migration.phase == "staged":
-            phase_started = time.monotonic()
-            source_route = self.routing_store.get_sandbox_readonly(migration.sandbox_id)
-            destination_route: SandboxRoute | None = None
-            try:
-                destination_snapshot = StorageNativeMigration.from_dict(
-                    migration.storage_snapshot
-                )
-                destination_publication = destination_snapshot.reference
-                if source_route is None:
-                    raise ValueError("source route disappeared")
-                destination_route = replace(
-                    source_route,
-                    node_id=migration.destination_node_id,
-                    job_id=migration.destination_job_id,
-                    node_url=migration.destination_node_url,
-                    storage_schema=migration.storage_schema,
-                    snapshot_manifest_digest=(destination_publication.manifest_digest),
-                    snapshot_repository=destination_publication.repository,
-                    snapshot_tag=destination_publication.tag,
-                    storage_snapshot=destination_snapshot.to_dict(),
-                )
-                # Both the image and portable snapshot must be protected under
-                # the destination owner before routing can point at it.
-                self.services.registry_refs.ensure_route_reference(
-                    destination_route,
-                    touch=True,
-                )
-            except (
-                RegistryImageReferenceUnavailable,
-                ValueError,
-            ) as exc:
-                if destination_route is not None and source_route is not None:
-                    self.services.registry_refs.release_route_reference(
-                        destination_route,
-                        keep_route=source_route,
-                    )
-                return self._record_migration_error(
-                    migration,
-                    error_message=(
-                        f"destination registry references could not be persisted: {exc}"
-                    ),
-                )
-            try:
-                routed = self.routing_store.route_sandbox_migration(
-                    migration.migration_id
-                )
-            except BaseException:
-                # A SQLite commit error is ambiguous: the destination route
-                # may already be durable. Release only after a read-back proves
-                # which owner still needs protection; a failed read leaks
-                # conservatively instead of risking live image/snapshot data.
-                try:
-                    current_route = self.routing_store.get_sandbox_readonly(
-                        migration.sandbox_id
-                    )
-                except BaseException:
-                    raise
-                self.services.registry_refs.release_route_reference(
-                    destination_route,
-                    keep_route=current_route,
-                )
-                raise
-            measured["route_commit"] = _precise_elapsed_ms(phase_started)
-            if routed is None:
-                self.services.registry_refs.release_route_reference(
-                    destination_route,
-                    keep_route=source_route,
-                )
-                return self._record_migration_error(
-                    migration,
-                    error_message="sandbox route changed before migration commit",
-                )
-            migration, destination_route = routed
-            self.services.registry_refs.release_route_reference(
-                source_route,
-                keep_route=destination_route,
-            )
+            migration = self._advance_migration_staged(migration, measured)
         if migration.phase == "routed":
-            phase_started = time.monotonic()
-            response = self._proxy_request(
-                migration.destination_node_url,
-                (
-                    f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}"
-                    "/migration/activate"
-                ),
-                method="POST",
-                body=json.dumps(
-                    {
-                        "snapshot_sha256": migration.snapshot_sha256,
-                        "migration_id": migration.migration_id,
-                    }
-                ).encode("utf-8"),
-                extra_headers={"Content-Type": "application/json"},
-                timeout_seconds=3600,
-            )
-            measured["activate_destination"] = _precise_elapsed_ms(phase_started)
-            if response.status >= 400:
-                return self._record_migration_error(migration, response)
-            migration = (
-                self.routing_store.advance_sandbox_migration(
-                    migration.migration_id,
-                    expected_phases={"routed"},
-                    phase="activated",
-                    error="",
-                )
-                or migration
-            )
+            migration = self._advance_migration_routed(migration, measured)
         if migration.phase == "activated":
-            phase_started = time.monotonic()
-            if not migration.source_fenced:
-                measured["finalize_source"] = 0.0
-                migration = (
-                    self.routing_store.complete_sandbox_migration(
-                        migration.migration_id,
-                        wake_destination=wake_on_complete,
-                    )
-                    or migration
-                )
-                measured["protocol_total"] = _precise_elapsed_ms(advance_started)
-                return migration
-            response = self._proxy_request(
-                migration.source_node_url,
-                (
-                    f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}"
-                    "/migration/finalize"
-                ),
-                method="POST",
-                body=json.dumps(
-                    {
-                        "snapshot_sha256": migration.snapshot_sha256,
-                        "migration_id": migration.migration_id,
-                    }
-                ).encode("utf-8"),
-                extra_headers={"Content-Type": "application/json"},
-                timeout_seconds=3600,
-            )
-            measured["finalize_source"] = _precise_elapsed_ms(phase_started)
-            if response.status >= 400:
-                return self._record_migration_error(migration, response)
-            migration = (
-                self.routing_store.complete_sandbox_migration(
-                    migration.migration_id,
-                    wake_destination=wake_on_complete,
-                )
-                or migration
+            migration = self._advance_migration_activated(
+                migration, measured, wake_on_complete=wake_on_complete
             )
         measured["protocol_total"] = _precise_elapsed_ms(advance_started)
         return migration
@@ -3227,38 +3208,18 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                     registry_disk_pressure_payload(pressure, action="image builds"),
                     {"Retry-After": str(REGISTRY_DISK_RETRY_AFTER_SECONDS), "X-UCloud-Sandbox-Retryable": "true"},
                 )
-            raw = dict(raw)
-            raw.pop("base_contexts", None)  # Only the gateway names regenerated bases.
             context_reference = uploaded_build_context_reference(
                 raw, self.build_context_store
             )
             if context_reference is not None:
                 # Keep it recent while this build is copied to a builder.
                 self.build_context_store.touch(context_reference[0])
-            spec = ImageBuildSpec.from_dict(raw)
-            push = bool(raw.get("push", False))
             refs = self.services.registry_refs
-            if not spec.tag.strip():
-                if not str(raw.get("id") or "").strip():
-                    raise ValueError("gateway-managed image builds require an image id")
-                spec = replace(
-                    spec,
-                    tag=_managed_registry_build_tag(spec.id, refs.registry_worker_url or ""),
-                )
-                push = True
-            elif refs.registry_url and refs.registry_worker_url:
-                spec = replace(
-                    spec,
-                    tag=_managed_registry_worker_reference(
-                        spec.tag,
-                        refs.registry_url,
-                        refs.registry_worker_url,
-                    ),
-                )
-            spec.validate()
-            raw = dict(raw)
-            raw["tag"] = spec.tag
-            raw["push"] = push
+            raw, spec, push = normalize_build_spec(
+                raw,
+                registry_url=refs.registry_url,
+                registry_worker_url=refs.registry_worker_url,
+            )
             prepared_resolution = None
             prepared_catalog = getattr(self, "prepared_image_catalog", None)
             if prepared_catalog is not None:
@@ -3381,15 +3342,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                             span.add_event("node.timings", node_timings)
                     if isinstance(response_payload.get("build"), dict):
                         self._record_terminal_build_metrics(response_payload["build"])
-                    accepted_build_response = 200 <= response.status < 300
-                    terminal_build_response = _image_build_response_terminal(
-                        response_payload
-                    ) or (
-                        not 200 <= response.status < 300
-                        and response.status < 500
-                        and response.status not in {408, 425, 429}
-                    )
-                    if accepted_build_response or terminal_build_response:
+                    if image_build_response_is_terminal(response.status, response_payload):
                         self.routing_store.clear_pending_image_build(spec.id)
                     if 200 <= response.status < 300:
                         raw_image = response_payload.get("image")
@@ -4873,25 +4826,11 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         sandbox_nodes_only: bool,
     ) -> list[NodeHeartbeat]:
         routes = list(self.routing_store.sandbox_routes_readonly())
-        candidates = []
-        for heartbeat in self.services.fleet.ready_heartbeats():
-            if "image-cache" not in heartbeat.capabilities:
-                continue
-            if sandbox_nodes_only and "sandbox" not in heartbeat.capabilities:
-                continue
-            if _has_resource_values(resources) and "sandbox" in heartbeat.capabilities:
-                if not _node_can_fit(heartbeat, resources, routes):
-                    continue
-            candidates.append(heartbeat)
-        return sorted(
-            candidates,
-            key=lambda heartbeat: (
-                0 if "sandbox" in heartbeat.capabilities else 1,
-                -heartbeat.free_resources.disk_mb,
-                -heartbeat.free_resources.memory_mb,
-                -heartbeat.free_resources.vcpu,
-                heartbeat.node_id,
-            ),
+        return rank_image_cache_candidates(
+            self.services.fleet.ready_heartbeats(),
+            routes,
+            resources=resources,
+            sandbox_nodes_only=sandbox_nodes_only,
         )
 
     def _select_builder_node(
@@ -4900,8 +4839,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         candidates = [
             heartbeat
             for heartbeat in self.services.fleet.ready_heartbeats()
-            if "image-build" in heartbeat.capabilities
-            and "sandbox" not in heartbeat.capabilities
+            if is_builder_heartbeat(heartbeat)
         ]
         if not candidates:
             return None
@@ -4938,17 +4876,10 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                     "failed",
                 }:
                     return None
-                if (build["status"] == "running"
-                        or build.get("admission_phase") in {"preparing_solving", "finishing"}):
-                    # Joining/conflicting with an existing build is allowed
-                    # even at capacity, including terminal cleanup ownership;
-                    # only new work needs another slot.
+                if builder_owns_active_build(build):
                     return _reserve_builder_candidate(
                         [heartbeat], baseline, reserve=reserve, allow_full=True,
                     )
-        # Periodic heartbeats can lag an entire burst, including on a one-node
-        # pool. Keep new work pending at the gateway until a live slot exists;
-        # accepted local queues otherwise strand work when peers become free.
         refreshed = []
         for heartbeat in candidates:
             response = self._proxy_request(
@@ -4964,33 +4895,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 current = heartbeat_from_dict(raw)
             except (ValueError, TypeError):
                 continue
-            if (
-                current is None
-                or current.job_id != heartbeat.job_id
-                or current.node_id != heartbeat.node_id
-                or current.deployment_id != heartbeat.deployment_id
-                or current.node_epoch != heartbeat.node_epoch
-                or current.draining
-                or not current.admission_open
-            ):
-                continue
-            # Keep gateway-owned metadata (for example quarantine labels),
-            # but take this scheduling hint from the same live sample as the
-            # admitted count. A response without it closes admission.
-            labels = dict(heartbeat.labels)
-            labels.pop(BUILD_ADMISSION_CAPACITY_LABEL, None)
-            if BUILD_ADMISSION_CAPACITY_LABEL in current.labels:
-                labels[BUILD_ADMISSION_CAPACITY_LABEL] = current.labels[
-                    BUILD_ADMISSION_CAPACITY_LABEL
-                ]
-            refreshed.append(
-                replace(
-                    heartbeat,
-                    active_image_builds=current.active_image_builds,
-                    physical_disk_free_mb=current.physical_disk_free_mb,
-                    labels=labels,
-                )
-            )
+            merged = merge_refreshed_builder_heartbeat(heartbeat, current)
+            if merged is not None:
+                refreshed.append(merged)
         return _reserve_builder_candidate(refreshed, baseline, reserve=reserve)
 
     def _nodes_with_image(

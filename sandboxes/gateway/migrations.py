@@ -7,8 +7,9 @@ No database queries, network I/O, or clocks: the gateway shell gathers
 
 from __future__ import annotations
 
+from dataclasses import replace
 import re
-from typing import Iterable
+from typing import Any, Iterable
 
 from ..capabilities import (
     HOST_EROFS_CAPABILITY,
@@ -25,10 +26,76 @@ from ..placement_accounting import (
     _placement_route_index,
 )
 from ..routing import SandboxMigration, SandboxRoute, is_portable_parked_route
-from ..storage_native_migration import SPLIT_MIGRATION_SCHEMA
+from ..storage_native_migration import (
+    SPLIT_MIGRATION_SCHEMA,
+    SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS,
+    StorageNativeMigration,
+)
 from .fleet import _heartbeat_has_image
 from .placement import _node_can_fit_available, _sandbox_required_capabilities
 from .registry_refs import _portable_snapshot_for_route
+
+
+def validate_prepared_migration_metadata(
+    prepared: Any,
+) -> tuple[str, str, dict[str, Any]]:
+    """Validate source /migration/prepare metadata; returns (schema, sha256, snapshot)."""
+    if not isinstance(prepared, dict):
+        raise ValueError("source returned invalid migration metadata")
+    storage_schema = str(prepared.get("storage_schema") or "")
+    if storage_schema not in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS:
+        raise ValueError("unsupported migration storage schema")
+    storage_snapshot = StorageNativeMigration.from_dict(
+        prepared.get("storage_snapshot")
+    )
+    snapshot_sha256 = str(prepared.get("snapshot_sha256") or "")
+    if storage_snapshot.schema != storage_schema:
+        raise ValueError("source schema does not match snapshot descriptor")
+    if storage_snapshot.sha256 != snapshot_sha256:
+        raise ValueError("source snapshot digest does not match metadata")
+    return storage_schema, snapshot_sha256, storage_snapshot.to_dict()
+
+
+def validate_staged_migration_metadata(
+    response_body: dict[str, Any],
+    *,
+    expected_schema: str,
+    source_snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate destination /v1/migrations/import metadata against source manifest."""
+    if str(response_body.get("storage_schema") or "") != expected_schema:
+        raise ValueError("destination changed the storage schema")
+    parsed_destination = StorageNativeMigration.from_dict(
+        response_body.get("storage_snapshot")
+    )
+    if (
+        parsed_destination.manifest
+        != StorageNativeMigration.from_dict(source_snapshot).manifest
+    ):
+        raise ValueError("destination changed portable migration metadata")
+    return parsed_destination.to_dict()
+
+
+def build_migration_destination_route(
+    source_route: SandboxRoute | None,
+    migration: SandboxMigration,
+) -> SandboxRoute:
+    """Project the destination SandboxRoute whose registry leases must be ensured."""
+    destination_snapshot = StorageNativeMigration.from_dict(migration.storage_snapshot)
+    destination_publication = destination_snapshot.reference
+    if source_route is None:
+        raise ValueError("source route disappeared")
+    return replace(
+        source_route,
+        node_id=migration.destination_node_id,
+        job_id=migration.destination_job_id,
+        node_url=migration.destination_node_url,
+        storage_schema=migration.storage_schema,
+        snapshot_manifest_digest=destination_publication.manifest_digest,
+        snapshot_repository=destination_publication.repository,
+        snapshot_tag=destination_publication.tag,
+        storage_snapshot=destination_snapshot.to_dict(),
+    )
 
 
 def migration_runtime_capability(
