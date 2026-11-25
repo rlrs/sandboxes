@@ -11,6 +11,7 @@ from tests import test_direct_provisioner as direct_fixtures
 from tests.gateway_support import gateway_services
 from sandboxes import control_plane, placement_accounting
 from sandboxes.control_state import ControlStateStore
+from sandboxes.gateway.migrations import migration_runtime_capability
 from sandboxes.registry import heartbeat_to_dict
 from sandboxes.direct_service import DirectSandboxService
 from sandboxes.models import NodeRuntimeMetrics, ResourceQuantity, SandboxInventoryEntry, utc_now
@@ -322,7 +323,7 @@ class WakeCapacityTests(unittest.TestCase):
             )
             capabilities = self.heartbeat().capabilities + (
                 "sandbox-migrate-storage-native-v1", "hibernate-local-v2",
-                control_plane._migration_runtime_capability(source, None))
+                migration_runtime_capability(source, None))
             former = replace(self.heartbeat(), capabilities=capabilities)
             holder = replace(former, node_id="holder", job_id="holder-job",
                              node_url="http://holder:8090", inventory=(stale,))

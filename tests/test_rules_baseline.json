@@ -421,8 +421,7 @@
   "test_import": 2
  },
  "test_migration_runtime_eligibility.py": {
-  "new": 1,
-  "private": 4,
+  "private": 2,
   "test_import": 1
  },
  "test_model_relay.py": {
@@ -775,7 +774,7 @@
  },
  "test_wake_capacity.py": {
   "new": 10,
-  "private": 58,
+  "private": 57,
   "private_patch": 3,
   "test_import": 2
  },

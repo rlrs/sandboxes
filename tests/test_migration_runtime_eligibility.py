@@ -1,15 +1,13 @@
 from dataclasses import replace
-from types import SimpleNamespace
 import unittest
 
 from tests import test_control_plane as fixtures
-from tests.gateway_support import gateway_services
 from sandboxes.capabilities import (
     HIBERNATE_LOCAL_CAPABILITY, HOST_EROFS_CAPABILITY,
     RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX, STORAGE_NATIVE_CAPABILITY,
     STORAGE_NATIVE_MIGRATION_CAPABILITY,
 )
-from sandboxes.control_plane import ControlPlaneHandler
+from sandboxes.gateway.migrations import select_migration_destination
 from sandboxes.models import NodeHeartbeat, NodeRuntimeMetrics, ResourceQuantity, utc_now
 
 
@@ -48,13 +46,14 @@ class MigrationRuntimeEligibilityTests(unittest.TestCase):
         return route, RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX + snapshot.manifest.runtime.node_compatibility_sha256
 
     def select(self, route, destinations, owner=None):
-        handler = object.__new__(ControlPlaneHandler)
-        handler.services = gateway_services(heartbeat_ttl_seconds=120)
-        handler.services.placement.routes = lambda: [route]
-        handler.routing_store = SimpleNamespace(sandbox_migrations=lambda **_: [])
-        handler.services.fleet.ready_sandbox_heartbeats = lambda **_kwargs: destinations
-        handler._heartbeat_for_route = lambda **_: owner
-        return handler._select_migration_destination(route, requested_node_id="")
+        return select_migration_destination(
+            route,
+            ready_heartbeats=destinations,
+            routes=[route],
+            active_migrations=[],
+            source_heartbeat=owner,
+            requested_node_id="",
+        )
 
     def test_source_less_checkpoint_requires_its_exact_advertised_runtime(self):
         route, capability = self.source(detached=True, published=True)
