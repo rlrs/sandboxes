@@ -178,7 +178,7 @@ class CreatePlacement:
                             self._ensure_reference(spec, route)
                         finally:
                             self.registry_refs.release_route_reference(previous)
-                    self.overlay.reserve(shared, _incarnation(route), request)
+                    self.overlay.reserve(shared, sandbox_incarnation(route), request)
                     release_hold()
                     rejected = self._attempt(
                         ex, spec, route, heartbeat, pending, root,
@@ -186,7 +186,7 @@ class CreatePlacement:
                     )
                     if rejected is None:
                         return
-                    self.overlay.release(route.job_id, _incarnation(route))
+                    self.overlay.release(route.job_id, sandbox_incarnation(route))
                     reason, rejections = rejected, rejections + 1
                     root.set_attribute("rejected_jobs", rejections)
         finally:
@@ -233,7 +233,7 @@ class CreatePlacement:
                 ex._send_proxied_response(image_response)
                 return None
             if image_response.status >= 400:
-                rejected = _image_check_rejection_reason(image_response)
+                rejected = image_check_rejection_reason(image_response)
                 if rejected is not None:
                     return rejected  # No create was dispatched.
                 self._abandon(spec, route, f"image_pull_http_{image_response.status}")
@@ -255,7 +255,7 @@ class CreatePlacement:
             payload = response.json()
             if isinstance(payload.get("timings"), dict):
                 span.add_event("node.timings", payload["timings"])
-        if _is_duplicate_sandbox_response(response, spec.id) and ex._send_existing_sandbox_response(
+        if is_duplicate_sandbox_response(response, spec.id) and ex._send_existing_sandbox_response(
             route, spec, status=HTTPStatus.CREATED, pending=pending,
         ):
             root.set_attribute("outcome", "recovered_duplicate")
@@ -281,16 +281,16 @@ class CreatePlacement:
             root.set_attribute("node_id", heartbeat.node_id)
             ex._send_proxied_response(response)
             return None
-        rejected = _node_create_rejection_reason(response)
+        rejected = node_create_rejection_reason(response)
         if rejected is not None:
             return rejected
         root.status = "error"
         root.set_attribute("outcome", "node_create_failed")
         root.set_attribute("status_code", int(response.status))
-        if _node_create_may_still_be_running(response):
+        if node_create_may_still_be_running(response):
             root.set_attribute("kept_durable_route", True)
         else:
-            self.overlay.release(route.job_id, _incarnation(route))
+            self.overlay.release(route.job_id, sandbox_incarnation(route))
             removed = self.routing_store.delete_sandbox_if_current(
                 spec.id, generation=route.generation, create_operation_id=route.create_operation_id,
             )
@@ -309,7 +309,7 @@ class CreatePlacement:
             raise
 
     def _abandon(self, spec: SandboxSpec, route: SandboxRoute, reason: str) -> SandboxRoute | None:
-        self.overlay.release(route.job_id, _incarnation(route))
+        self.overlay.release(route.job_id, sandbox_incarnation(route))
         removed = self.routing_store.delete_sandbox_if_current(
             spec.id, generation=route.generation, create_operation_id=route.create_operation_id,
         )
@@ -323,20 +323,20 @@ class CreatePlacement:
         return removed
 
 
-def _incarnation(route: SandboxRoute) -> SandboxIncarnation:
+def sandbox_incarnation(route: SandboxRoute) -> SandboxIncarnation:
     return SandboxIncarnation(
         route.sandbox_id, route.generation, route.spec_hash, route.create_operation_id,
     )
 
 
-def _is_duplicate_sandbox_response(response: ProxiedResponse, sandbox_id: str) -> bool:
+def is_duplicate_sandbox_response(response: ProxiedResponse, sandbox_id: str) -> bool:
     if response.status not in {HTTPStatus.BAD_REQUEST, HTTPStatus.CONFLICT}:
         return False
     error_message = str(response.json().get("error") or "").lower()
     return "already exists" in error_message and sandbox_id.lower() in error_message
 
 
-def _node_create_may_still_be_running(response: ProxiedResponse) -> bool:
+def node_create_may_still_be_running(response: ProxiedResponse) -> bool:
     if response.transport_error_kind == "dns":
         # DNS lookup failed before an HTTP connection could be established, so
         # the node cannot have received or persisted this create operation.
@@ -344,7 +344,7 @@ def _node_create_may_still_be_running(response: ProxiedResponse) -> bool:
     return response.status in {408, 425, 429, 500, 502, 503, 504}
 
 
-def _node_create_rejection_reason(response: ProxiedResponse) -> str | None:
+def node_create_rejection_reason(response: ProxiedResponse) -> str | None:
     if response.status != HTTPStatus.SERVICE_UNAVAILABLE:
         return None
     payload = response.json()
@@ -357,12 +357,12 @@ def _node_create_rejection_reason(response: ProxiedResponse) -> str | None:
     return None
 
 
-def _image_check_rejection_reason(response: ProxiedResponse) -> str | None:
+def image_check_rejection_reason(response: ProxiedResponse) -> str | None:
     """The image check runs before any create is dispatched, so a refusal there,
     explicit or retryable (the worker unreachable, timed out, busy), moves the
     create to another worker or back to pending. Other errors fail it."""
 
-    reason = _node_create_rejection_reason(response)
+    reason = node_create_rejection_reason(response)
     if reason is not None:
         return reason
     payload = response.json()

@@ -33,9 +33,9 @@ from ..worker_receipts import (
     route_with_sandbox_record, sandbox_create_request_body, sandbox_record_matches_route,
 )
 from .create import (
-    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, CreateExchange, CreatePlacement, _incarnation,
-    _image_check_rejection_reason, _is_duplicate_sandbox_response, _node_create_may_still_be_running,
-    _node_create_rejection_reason,
+    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, CreateExchange, CreatePlacement, sandbox_incarnation,
+    image_check_rejection_reason, is_duplicate_sandbox_response, node_create_may_still_be_running,
+    node_create_rejection_reason,
 )
 from .fleet import heartbeat_has_image
 from .placement import sandbox_required_capabilities
@@ -178,7 +178,7 @@ class GroupCreate:
             except SandboxGroupDeletedError:
                 for member in unplaced:  # Intents written before the delete are its to remove.
                     if member.route is not None:
-                        self.creates.overlay.release(member.route.job_id, _incarnation(member.route))
+                        self.creates.overlay.release(member.route.job_id, sandbox_incarnation(member.route))
                 results.update({m.id: _result(m.id, "deleted") for m in unplaced})
                 planned, unplaced = [], []
             if not batches + planned:
@@ -289,7 +289,7 @@ class GroupCreate:
                     self.creates.registry_refs.release_route_reference(previous)
                 placed.append(member)
             for member in placed:
-                self.creates.overlay.reserve(item.heartbeat, _incarnation(member.route), request)
+                self.creates.overlay.reserve(item.heartbeat, sandbox_incarnation(member.route), request)
             if placed:
                 batches.append((item.heartbeat, placed))
         return batches, remaining
@@ -310,7 +310,7 @@ class GroupCreate:
         width = min(MAX_GROUP_DISPATCH, sum(len(members) for _node, members in batches))
         with ThreadPoolExecutor(len(batches)) as workers, ThreadPoolExecutor(width) as posts:
             return [future.result() for future in [
-                workers.submit(_in_context(self._run_batch), ex, group, request, shared, members, posts)
+                workers.submit(in_context(self._run_batch), ex, group, request, shared, members, posts)
                 for shared, members in batches
             ]]
 
@@ -329,10 +329,10 @@ class GroupCreate:
             return {m.id: _result(m.id, "creating", m.route, error_code="image_warmup_pending")
                     for m in members}, []
         if image_response is not None and image_response.status >= 400:
-            reason = _image_check_rejection_reason(image_response)
+            reason = image_check_rejection_reason(image_response)
             for member in members:
                 if reason is not None:
-                    self.creates.overlay.release(member.route.job_id, _incarnation(member.route))
+                    self.creates.overlay.release(member.route.job_id, sandbox_incarnation(member.route))
                     rejected.append((member, reason))
                 else:
                     self.creates._abandon(member.spec, member.route, f"image_pull_http_{image_response.status}")
@@ -340,28 +340,28 @@ class GroupCreate:
                                                  pull=image_response.json())
             return results, rejected
         responses = [posts.submit(
-            _in_context(ex._proxy_request), node_url, "/v1/sandboxes", method="POST",
+            in_context(ex._proxy_request), node_url, "/v1/sandboxes", method="POST",
             body=sandbox_create_request_body(member.spec, member.route),
             timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
         ) for member in members]
         accepted: list[tuple[_Member, dict[str, Any]]] = []
         for member, future in zip(members, responses):
             response, route = future.result(), member.route
-            duplicate = _is_duplicate_sandbox_response(response, member.id)
+            duplicate = is_duplicate_sandbox_response(response, member.id)
             record = (ex._sandbox_record_on_node(node_url, member.id) if duplicate
                       else response.json().get("sandbox") if 200 <= response.status < 300 else None)
-            reason = _node_create_rejection_reason(response)
+            reason = node_create_rejection_reason(response)
             if isinstance(record, dict) and sandbox_record_matches_route(record, route, member.spec):
                 accepted.append((member, record))
             elif reason is not None:
-                self.creates.overlay.release(route.job_id, _incarnation(route))
+                self.creates.overlay.release(route.job_id, sandbox_incarnation(route))
                 rejected.append((member, reason))
-            elif duplicate or 200 <= response.status < 300 or _node_create_may_still_be_running(response):
+            elif duplicate or 200 <= response.status < 300 or node_create_may_still_be_running(response):
                 # The worker may hold this incarnation: keep its route and charge.
                 results[member.id] = _result(member.id, "creating", route,
                                              error_code=str(response.json().get("error_code") or ""))
             else:
-                self.creates.overlay.release(route.job_id, _incarnation(route))
+                self.creates.overlay.release(route.job_id, sandbox_incarnation(route))
                 removed = self.store.delete_sandbox_if_current(
                     member.id, generation=route.generation, create_operation_id=route.create_operation_id)
                 if removed is not None:
@@ -423,7 +423,7 @@ class GroupCreate:
         for member in set(group.member_ids()) - set(routed):
             self.store.clear_pending(member)
         with ThreadPoolExecutor(MEMBER_DELETE_CONCURRENCY) as pool:
-            answers = list(pool.map(_in_context(ex._loopback_delete), routed))
+            answers = list(pool.map(in_context(ex._loopback_delete), routed))
         outcomes = [{"id": member, "status_code": status, **({"error": body.get("error")} if status >= 300 else {})}
                     for member, (status, body) in zip(routed, answers)]
         payload = {**self._members(group), "deleted": outcomes}
@@ -433,7 +433,7 @@ class GroupCreate:
         return HTTPStatus.OK, payload, {}
 
 
-def _in_context(function: Callable[..., Any]) -> Callable[..., Any]:
+def in_context(function: Callable[..., Any]) -> Callable[..., Any]:
     """Run on a pool thread in a copy of the caller's context: its trace span
     and, on the placement worker, the durable command claim."""
 

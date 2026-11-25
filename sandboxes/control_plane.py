@@ -60,7 +60,7 @@ from .storage_native_migration import (
 )
 # Patch node transport via node_rpc; its pools, limits and opener are not imported here.
 from .gateway import node_rpc
-from .gateway.auth import _is_sdk_api_request, _token_matches
+from .gateway.auth import is_sdk_api_request, token_matches
 from .gateway.builds import (
     builder_owns_active_build,
     image_build_response_is_terminal,
@@ -70,7 +70,7 @@ from .gateway.builds import (
     rank_image_cache_candidates,
 )
 from .gateway.create import (
-    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, _is_duplicate_sandbox_response, _node_create_rejection_reason,
+    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, is_duplicate_sandbox_response, node_create_rejection_reason,
 )
 from .gateway.fleet import heartbeat_has_image, node_metadata, requested_image_cache_keys
 from .gateway.groups import GROUP_PATH, group_id_from_path, parse_group_request
@@ -87,20 +87,20 @@ from .gateway.migrations import (
     validate_staged_migration_metadata,
 )
 from .gateway.image_resolution import (
-    TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES, _image_record_available_to_sandboxes,
-    _image_reference_kind_from_headers,
+    TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES, image_record_available_to_sandboxes,
+    image_reference_kind_from_headers,
 )
 from .gateway.node_rpc import (
     DEFAULT_MAX_PROXY_ERROR_BYTES, DEFAULT_PROXY_TIMEOUT_SECONDS, NODE_CONNECT_TIMEOUT_SECONDS,
-    PROXY_STREAM_CHUNK_BYTES, ProxiedResponse, ProxyResponseTooLargeError, _async_proxy_response,
-    _node_request_headers, _node_transport_error_response, _proxy_content_length,
-    _proxy_response_too_large, _read_bounded_proxy_body, _structured_proxy_error,
+    PROXY_STREAM_CHUNK_BYTES, ProxiedResponse, ProxyResponseTooLargeError, async_proxy_response,
+    node_request_headers, node_transport_error_response, proxy_content_length,
+    proxy_response_too_large, read_bounded_proxy_body, structured_proxy_error,
 )
 from .gateway.placement import (
     node_can_fit_available,
 )
 from .gateway.registry_refs import (
-    RegistryImageReferenceUnavailable, _managed_registry_build_tag, _portable_snapshot_for_route, _registry_operation_lease_owner,
+    RegistryImageReferenceUnavailable, managed_registry_build_tag, portable_snapshot_for_route, registry_operation_lease_owner,
 )
 from .gateway.request_parsing import (
     builder_prepare_id_from_path, exec_session_id_from_path, image_build_key_from_path,
@@ -828,7 +828,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 raise SandboxRouteConflictError(
                     "only a fully published parked sandbox can detach from a worker"
                 )
-            _portable_snapshot_for_route(route)
+            portable_snapshot_for_route(route)
             self.services.registry_refs.ensure_route_reference(route, touch=True)
             fenced = self.routing_store.begin_sandbox_detach(route, require_cold=require_cold)
             if fenced is None:
@@ -1179,7 +1179,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         route_snapshot: StorageNativeMigration | None = None
         if source_route is not None and is_portable_parked_route(source_route):
             try:
-                route_snapshot = _portable_snapshot_for_route(source_route)
+                route_snapshot = portable_snapshot_for_route(source_route)
             except ValueError:
                 route_snapshot = None
         phase_started = time.monotonic()
@@ -2285,7 +2285,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if build.get("status") != "succeeded":
             return
         raw_image = build.get("image")
-        if not isinstance(raw_image, dict) or not _image_record_available_to_sandboxes(
+        if not isinstance(raw_image, dict) or not image_record_available_to_sandboxes(
             raw_image
         ):
             return
@@ -2794,7 +2794,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 status=HTTPStatus.OK,
             )
             return
-        if _is_duplicate_sandbox_response(response, spec.id) and (
+        if is_duplicate_sandbox_response(response, spec.id) and (
             self._send_existing_sandbox_response(
                 route,
                 spec,
@@ -2802,7 +2802,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             )
         ):
             return
-        rejection_reason = _node_create_rejection_reason(response)
+        rejection_reason = node_create_rejection_reason(response)
         if rejection_reason is not None:
             removed = self.routing_store.delete_sandbox_if_current(
                 spec.id,
@@ -3079,7 +3079,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             image = build.get("image")
             if build.get("sandbox_build") and self.sandbox_builds is not None:
                 image = self.sandbox_builds.adopt(build)
-            if isinstance(image, dict) and _image_record_available_to_sandboxes(image):
+            if isinstance(image, dict) and image_record_available_to_sandboxes(image):
                 image = self.services.images.record_with_digest(image)
                 try:
                     self.image_manager.store.upsert(ImageRecord.from_dict(image))
@@ -3213,7 +3213,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 raw, prepared_resolution = resolve_build(
                     prepared_catalog, self.build_context_store, raw, spec,
                     protect=lambda reference: self.services.registry_refs.ensure_image_lease(
-                        reference, _registry_operation_lease_owner("prepared-build", {
+                        reference, registry_operation_lease_owner("prepared-build", {
                             "id": spec.id, "context": raw["context_archive_digest"],
                         }), touch=True,
                     ),
@@ -3228,7 +3228,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                     yield from spec.build_args.values()
                 contexts, copies = regeneration.contexts(texts())
                 for copy in copies:  # Kept, and touched for the age rule, while the build runs.
-                    self.services.registry_refs.ensure_image_lease(copy, _registry_operation_lease_owner(
+                    self.services.registry_refs.ensure_image_lease(copy, registry_operation_lease_owner(
                         "regenerated-base", {"id": spec.id, "context": raw["context_archive_digest"]}), touch=True)
                 if contexts:
                     raw["base_contexts"] = contexts
@@ -3316,7 +3316,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                         raw_image = response_payload.get("image")
                         if isinstance(
                             raw_image, dict
-                        ) and _image_record_available_to_sandboxes(raw_image):
+                        ) and image_record_available_to_sandboxes(raw_image):
                             raw_image = self.services.images.record_with_digest(raw_image)
                             response_payload["image"] = raw_image
                             raw_build = response_payload.get("build")
@@ -3334,7 +3334,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                         raw_image = response_payload.get("image")
                         if isinstance(
                             raw_image, dict
-                        ) and _image_record_available_to_sandboxes(raw_image):
+                        ) and image_record_available_to_sandboxes(raw_image):
                             try:
                                 self.image_manager.store.upsert(
                                     ImageRecord.from_dict(raw_image)
@@ -3455,7 +3455,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
 
         self.services.registry_refs.ensure_image_lease(
             image,
-            _registry_operation_lease_owner(
+            registry_operation_lease_owner(
                 "image-pull",
                 {
                     "image": image,
@@ -4153,13 +4153,13 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         try:
             proxied = self._build_proxy_request(route.node_url, path, method="GET")
             self.server.defer_proxy_response(
-                self.request, url=proxied.full_url, headers=_node_request_headers(proxied),
+                self.request, url=proxied.full_url, headers=node_request_headers(proxied),
                 trace_headers=self.telemetry.current_trace_headers(), telemetry=self.telemetry,
                 method="GET", event_poll=False, timeout=job_read_timeout_seconds(wait_ms),
                 held_read=True, project=project,
             )
         except (OSError, error.URLError, RuntimeError) as exc:
-            self._send_proxied_response(_node_transport_error_response(exc))
+            self._send_proxied_response(node_transport_error_response(exc))
             return True
         self.close_connection = True
         return True
@@ -4638,7 +4638,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             proxied = self._build_proxy_request(
                 node_url, path, method=method, body=body, extra_headers=extra_headers,
             )
-            headers = _node_request_headers(proxied, allow_body_keep_alive=(
+            headers = node_request_headers(proxied, allow_body_keep_alive=(
                 getattr(self, "_pooled_node_body_origin", None) == node_url.rstrip("/")
             ))
             self.server.defer_proxy_response(
@@ -4653,7 +4653,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 release()
             if not isinstance(exc, (OSError, error.URLError, RuntimeError)):
                 raise
-            self._send_proxied_response(_node_transport_error_response(exc))
+            self._send_proxied_response(node_transport_error_response(exc))
             return True
 
     def _heartbeat_for_route(self, *, job_id: str, include_inventory: bool = True) -> NodeHeartbeat | None:
@@ -4796,7 +4796,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     def _resolve_request_image_reference(self, image: str) -> tuple[str, dict[str, Any] | None]:
         """Resolve with the reference kind this request's header selects."""
         try:
-            reference_kind = _image_reference_kind_from_headers(self.headers)
+            reference_kind = image_reference_kind_from_headers(self.headers)
         except ValueError as exc:
             return image, {
                 "error": str(exc),
@@ -4973,7 +4973,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             # registry image independently of that route's lifetime.
             self.services.registry_refs.ensure_image_lease(
                 image,
-                _registry_operation_lease_owner("create-image-pull", key),
+                registry_operation_lease_owner("create-image-pull", key),
                 touch=True,
             )
             return self._ensure_image_on_node(heartbeat, image, environment_root)
@@ -5168,32 +5168,32 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             )
         except error.HTTPError as exc:
             try:
-                response_body = _read_bounded_proxy_body(
+                response_body = read_bounded_proxy_body(
                     exc,
                     max_bytes=DEFAULT_MAX_PROXY_ERROR_BYTES,
                 )
             except ProxyResponseTooLargeError:
-                proxied_error = _proxy_response_too_large(DEFAULT_MAX_PROXY_ERROR_BYTES)
+                proxied_error = proxy_response_too_large(DEFAULT_MAX_PROXY_ERROR_BYTES)
             else:
                 proxied_error = ProxiedResponse(exc.code, exc.headers, response_body)
             self._send_proxied_response(proxied_error)
             return
         except error.URLError as exc:
-            self._send_proxied_response(_node_transport_error_response(exc.reason))
+            self._send_proxied_response(node_transport_error_response(exc.reason))
             return
         except OSError as exc:
-            self._send_proxied_response(_node_transport_error_response(exc))
+            self._send_proxied_response(node_transport_error_response(exc))
             return
 
         with response:
             if response.status >= 400:
                 try:
-                    response_body = _read_bounded_proxy_body(
+                    response_body = read_bounded_proxy_body(
                         response,
                         max_bytes=DEFAULT_MAX_PROXY_ERROR_BYTES,
                     )
                 except ProxyResponseTooLargeError:
-                    proxied_error = _proxy_response_too_large(
+                    proxied_error = proxy_response_too_large(
                         DEFAULT_MAX_PROXY_ERROR_BYTES
                     )
                 else:
@@ -5205,7 +5205,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 self._send_proxied_response(proxied_error)
                 return
             try:
-                content_length = _proxy_content_length(response.headers)
+                content_length = proxy_content_length(response.headers)
             except ValueError as exc:
                 self._write_json(
                     {"error": f"invalid upstream node response: {exc}"},
@@ -5229,7 +5229,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         *,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        structured_error = _structured_proxy_error(response)
+        structured_error = structured_proxy_error(response)
         if structured_error is not None:
             self._write_json(structured_error, status=response.status)
             return
@@ -5279,10 +5279,10 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             self.send_header("Content-Length", str(content_length))
 
     def _check_authorized(self) -> bool:
-        if _token_matches(self.headers, self.gateway_bearer_token, allow_ucloud_sandbox_header=True):
+        if token_matches(self.headers, self.gateway_bearer_token, allow_ucloud_sandbox_header=True):
             return True
-        if _token_matches(self.headers, self.sandbox_api_token, allow_ucloud_sandbox_header=True):
-            if _is_sdk_api_request(self.command, urlparse(self.path).path):
+        if token_matches(self.headers, self.sandbox_api_token, allow_ucloud_sandbox_header=True):
+            if is_sdk_api_request(self.command, urlparse(self.path).path):
                 return True
             self._write_json(
                 {"error": "sandbox API key is not authorized for this endpoint"},
@@ -5292,7 +5292,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         return self._write_unauthorized()
 
     def _check_heartbeat_authorized(self) -> bool:
-        if _token_matches(self.headers, self.heartbeat_bearer_token, allow_ucloud_sandbox_header=False):
+        if token_matches(self.headers, self.heartbeat_bearer_token, allow_ucloud_sandbox_header=False):
             return True
         return self._write_unauthorized()
 
@@ -5475,7 +5475,7 @@ def build_server(
         BoundHandler.sandbox_builds = SandboxBuilds(
             Spool(sandbox_builds["spool"]), catalog=BoundHandler.prepared_image_catalog,
             contexts=build_context_store, roots=dependency_resolver.image_roots, environments=environment_registry,
-            tag_for=lambda image_id: _managed_registry_build_tag(image_id, registry_worker_url or ""),
+            tag_for=lambda image_id: managed_registry_build_tag(image_id, registry_worker_url or ""),
             apt_proxy=sandbox_builds.get("apt_proxy"))
     from .gateway.image_recipes import ImageRecipeStore, recipes_path
     BoundHandler.image_recipes = ImageRecipeStore(recipes_path(image_file))
@@ -5525,7 +5525,7 @@ def build_server(
     BoundHandler.telemetry = resolved_telemetry
     from .gateway_response_proxy import AsyncGatewayResponses
     async_responses = (AsyncGatewayResponses(
-        response_policy=_async_proxy_response,
+        response_policy=async_proxy_response,
         response_limit=node_rpc.DEFAULT_MAX_PROXY_RESPONSE_BYTES,
         timeout=DEFAULT_PROXY_TIMEOUT_SECONDS,
         connect_timeout=NODE_CONNECT_TIMEOUT_SECONDS,

@@ -9,7 +9,7 @@ from urllib.parse import unquote
 from ..http_contract import match_sandbox_http_route
 
 
-def _token_matches(headers: Any, expected: str, *, allow_ucloud_sandbox_header: bool) -> bool:
+def token_matches(headers: Any, expected: str, *, allow_ucloud_sandbox_header: bool) -> bool:
     authorization = headers.get("Authorization") or ""
     prefix = "Bearer "
     bearer = authorization[len(prefix) :] if authorization.startswith(prefix) else ""
@@ -22,7 +22,7 @@ def _token_matches(headers: Any, expected: str, *, allow_ucloud_sandbox_header: 
     return False
 
 
-def _is_sdk_api_request(method: str, path: str) -> bool:
+def is_sdk_api_request(method: str, path: str) -> bool:
     """Return whether the least-privileged public SDK key may use a route."""
 
     method = method.upper()

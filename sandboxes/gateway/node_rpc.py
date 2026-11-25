@@ -81,7 +81,7 @@ _NODE_FILE_UPLOAD_HTTP_POOL = urllib3.PoolManager(
 )
 
 
-def _node_request_headers(req, *, allow_body_keep_alive=False):
+def node_request_headers(req, *, allow_body_keep_alive=False):
     headers = dict(req.header_items())
     if req.data is not None and (
         not allow_body_keep_alive or isinstance(req.data, RequestBodyStream)
@@ -104,7 +104,7 @@ def _open_node_request(
     # redirect target selected by a compromised node endpoint.
     if authenticated:
         try:
-            headers = _node_request_headers(req, allow_body_keep_alive=allow_body_keep_alive)
+            headers = node_request_headers(req, allow_body_keep_alive=allow_body_keep_alive)
             path = urlparse(req.full_url).path
             if buffer_response_bytes is not None and not isinstance(req.data, RequestBodyStream):
                 from ..node_http_async import node_http_pool
@@ -207,22 +207,22 @@ def proxy(
                 with telemetry.span("gateway.node_response_body", attributes={
                     **proxy_attributes, "http.response.status_code": response.status,
                 }) as body_span:
-                    response_body = _read_bounded_proxy_body(
+                    response_body = read_bounded_proxy_body(
                         response, max_bytes=DEFAULT_MAX_PROXY_RESPONSE_BYTES)
                     body_span.set_attribute("http.response.body.size", len(response_body))
             except ProxyResponseTooLargeError:
-                return _proxy_response_too_large(DEFAULT_MAX_PROXY_RESPONSE_BYTES)
+                return proxy_response_too_large(DEFAULT_MAX_PROXY_RESPONSE_BYTES)
             return ProxiedResponse(response.status, response.headers, response_body)
     except error.HTTPError as exc:
         try:
             with telemetry.span("gateway.node_response_body", attributes={
                 **proxy_attributes, "http.response.status_code": exc.code,
             }) as body_span:
-                response_body = _read_bounded_proxy_body(
+                response_body = read_bounded_proxy_body(
                     exc, max_bytes=DEFAULT_MAX_PROXY_ERROR_BYTES)
                 body_span.set_attribute("http.response.body.size", len(response_body))
         except ProxyResponseTooLargeError:
-            return _proxy_response_too_large(DEFAULT_MAX_PROXY_ERROR_BYTES)
+            return proxy_response_too_large(DEFAULT_MAX_PROXY_ERROR_BYTES)
         return ProxiedResponse(exc.code, exc.headers, response_body)
     except ValueError as exc:
         if not isinstance(body, RequestBodyStream):
@@ -233,24 +233,24 @@ def proxy(
             json.dumps({"error": str(exc)}).encode(),
         )
     except error.URLError as exc:
-        return _node_transport_error_response(exc.reason)
+        return node_transport_error_response(exc.reason)
     except (OSError, Urllib3HTTPError) as exc:
         # With preload_content=False, read/protocol failures can occur
         # after headers, outside _open_node_request's exception wrapper.
-        return _node_transport_error_response(exc)
+        return node_transport_error_response(exc)
 
 
-def _async_proxy_response(response, transport_error):
+def async_proxy_response(response, transport_error):
     """Apply the normal bounded/error contract to a completed async RPC."""
     if transport_error is not None:
-        proxied = _node_transport_error_response(transport_error)
+        proxied = node_transport_error_response(transport_error)
     else:
         with response:
             body = response.read()
-            proxied = (_proxy_response_too_large(DEFAULT_MAX_PROXY_RESPONSE_BYTES)
+            proxied = (proxy_response_too_large(DEFAULT_MAX_PROXY_RESPONSE_BYTES)
                        if len(body) > DEFAULT_MAX_PROXY_RESPONSE_BYTES
                        else ProxiedResponse(response.status, response.headers, body))
-    structured = _structured_proxy_error(proxied)
+    structured = structured_proxy_error(proxied)
     if structured is not None:
         return proxied.status, {"Content-Type": "application/json"}, json.dumps(structured).encode()
     return proxied.status, proxied.headers, proxied.body
@@ -281,7 +281,7 @@ def _node_proxy_span_attributes(
     }
 
 
-def _node_transport_error_response(reason: object) -> ProxiedResponse:
+def node_transport_error_response(reason: object) -> ProxiedResponse:
     if isinstance(reason, EmptyPoolError):
         # urllib3 failed to acquire a connection: no request bytes were sent.
         # Preserve that certainty so mutations can retry safely.
@@ -336,7 +336,7 @@ def _node_transport_error_response(reason: object) -> ProxiedResponse:
     )
 
 
-def _proxy_response_too_large(max_bytes: int) -> ProxiedResponse:
+def proxy_response_too_large(max_bytes: int) -> ProxiedResponse:
     body = json.dumps(
         {
             "error": "upstream sandbox node response exceeded the gateway limit",
@@ -351,8 +351,8 @@ def _proxy_response_too_large(max_bytes: int) -> ProxiedResponse:
     )
 
 
-def _proxy_content_length(headers: Any) -> int | None:
-    raw = _header_value(headers, "Content-Length").strip()
+def proxy_content_length(headers: Any) -> int | None:
+    raw = header_value(headers, "Content-Length").strip()
     if not raw:
         return None
     try:
@@ -364,8 +364,8 @@ def _proxy_content_length(headers: Any) -> int | None:
     return length
 
 
-def _read_bounded_proxy_body(response: Any, *, max_bytes: int) -> bytes:
-    content_length = _proxy_content_length(response.headers)
+def read_bounded_proxy_body(response: Any, *, max_bytes: int) -> bytes:
+    content_length = proxy_content_length(response.headers)
     if content_length is not None and content_length > max_bytes:
         raise ProxyResponseTooLargeError(
             f"upstream response exceeds the {max_bytes} byte limit"
@@ -385,7 +385,7 @@ def _read_bounded_proxy_body(response: Any, *, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _structured_proxy_error(response: ProxiedResponse) -> dict[str, Any] | None:
+def structured_proxy_error(response: ProxiedResponse) -> dict[str, Any] | None:
     if response.status < 400 or _response_looks_json(response):
         return None
     preview = response.body[:500].decode("utf-8", errors="replace").strip()
@@ -393,20 +393,20 @@ def _structured_proxy_error(response: ProxiedResponse) -> dict[str, Any] | None:
         "error": "upstream sandbox node returned a non-JSON error response",
         "status": int(response.status),
         "retryable": response.status in {408, 425, 429, 500, 502, 503, 504},
-        "upstream_content_type": _header_value(response.headers, "Content-Type"),
+        "upstream_content_type": header_value(response.headers, "Content-Type"),
         "upstream_body_preview": preview,
     }
 
 
 def _response_looks_json(response: ProxiedResponse) -> bool:
-    content_type = _header_value(response.headers, "Content-Type").lower()
+    content_type = header_value(response.headers, "Content-Type").lower()
     if "json" in content_type:
         return True
     stripped = response.body.lstrip()
     return stripped.startswith(b"{") or stripped.startswith(b"[")
 
 
-def _header_value(headers: Any, key: str) -> str:
+def header_value(headers: Any, key: str) -> str:
     try:
         value = headers.get(key, "")
     except AttributeError:

@@ -24,7 +24,7 @@ from ..routing import (
 from ..worker_receipts import record_generation
 from .job_reads import parked_job_record
 from .registry_refs import (
-    RegistryImageReferenceUnavailable, RegistryReferences, _portable_snapshot_for_route,
+    RegistryImageReferenceUnavailable, RegistryReferences, portable_snapshot_for_route,
 )
 
 # A pull stands in for a late push on a request thread: one bounded worker RPC,
@@ -331,7 +331,7 @@ class HeartbeatIngest:
                 if route is None:
                     raise ValueError("inventory snapshot has no assigned route")
                 candidate = route_with_inventory_snapshot(route, item)
-                snapshot = _portable_snapshot_for_route(candidate)
+                snapshot = portable_snapshot_for_route(candidate)
                 # The permanent Registry reference must be durable
                 # before the portable route becomes durable.
                 self.registry_refs.ensure_snapshot_reference(

@@ -33,7 +33,7 @@ from ..storage_native_migration import (
 )
 from .fleet import heartbeat_has_image
 from .placement import node_can_fit_available, sandbox_required_capabilities
-from .registry_refs import _portable_snapshot_for_route
+from .registry_refs import portable_snapshot_for_route
 
 
 def validate_prepared_migration_metadata(
@@ -109,7 +109,7 @@ def migration_runtime_capability(
     Runtime fingerprints deliberately exclude node-local paths and addresses.
     """
     if route.storage_snapshot:
-        snapshot = _portable_snapshot_for_route(route)
+        snapshot = portable_snapshot_for_route(route)
         return (
             RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX
             + snapshot.manifest.runtime.node_compatibility_sha256
@@ -140,7 +140,7 @@ def migration_cpu_capability(
     """The CPU feature identity a destination's import will require, if known."""
     if route.storage_snapshot:
         try:
-            snapshot = _portable_snapshot_for_route(route)
+            snapshot = portable_snapshot_for_route(route)
         except ValueError:
             return None
         return (

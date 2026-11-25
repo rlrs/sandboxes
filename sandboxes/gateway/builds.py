@@ -11,8 +11,8 @@ from ..models import NodeHeartbeat, ResourceQuantity
 from ..placement_accounting import PlacementRecord
 from .placement import has_resource_values, node_can_fit
 from .registry_refs import (
-    _managed_registry_build_tag,
-    _managed_registry_worker_reference,
+    managed_registry_build_tag,
+    managed_registry_worker_reference,
 )
 
 
@@ -101,13 +101,13 @@ def normalize_build_spec(
             raise ValueError("gateway-managed image builds require an image id")
         spec = replace(
             spec,
-            tag=_managed_registry_build_tag(spec.id, registry_worker_url or ""),
+            tag=managed_registry_build_tag(spec.id, registry_worker_url or ""),
         )
         push = True
     elif registry_url and registry_worker_url:
         spec = replace(
             spec,
-            tag=_managed_registry_worker_reference(
+            tag=managed_registry_worker_reference(
                 spec.tag, registry_url, registry_worker_url
             ),
         )

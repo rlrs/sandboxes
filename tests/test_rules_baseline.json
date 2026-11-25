@@ -444,7 +444,7 @@
   "private": 14
  },
  "test_node_http_pools.py": {
-  "private": 5,
+  "private": 3,
   "private_patch": 3
  },
  "test_node_response_errors.py": {

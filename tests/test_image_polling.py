@@ -10,7 +10,7 @@ from sandboxes.control_plane import (
     ControlPlaneHandler,
     ProxiedResponse,
 )
-from sandboxes.gateway.node_rpc import _node_transport_error_response
+from sandboxes.gateway.node_rpc import node_transport_error_response
 from sandboxes.gateway.state import GatewayRuntimeState
 from sandboxes.images import ImageRecord, ImageStore
 from sandboxes.models import utc_now
@@ -264,7 +264,7 @@ class ImagePollingTests(unittest.TestCase):
         success = SimpleNamespace(status=200, json=lambda: {"build": running})
         h._proxy_request = Mock(side_effect=[
             success,
-            _node_transport_error_response(TimeoutError("fixture timeout")),
+            node_transport_error_response(TimeoutError("fixture timeout")),
             success,
         ])
 

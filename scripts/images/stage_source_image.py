@@ -20,9 +20,9 @@ REPOSITORY = "ucloud-upstream"
 
 
 def publication_repositories(image_id, registry_url, cache_ref=""):
-    from sandboxes.gateway.registry_refs import _managed_registry_build_tag
+    from sandboxes.gateway.registry_refs import managed_registry_build_tag
     from sandboxes.managed_registry import registry_repository_tag_from_image_ref
-    target, _ = registry_repository_tag_from_image_ref(_managed_registry_build_tag(image_id, registry_url))
+    target, _ = registry_repository_tag_from_image_ref(managed_registry_build_tag(image_id, registry_url))
     repositories = [target]
     if cache_ref:
         authority = parse.urlparse(registry_url).netloc
