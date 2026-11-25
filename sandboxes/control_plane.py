@@ -624,7 +624,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             self._write_registry_lease_unavailable(exc)
             return True
 
-    def _route_to_nodes_unchecked(self, path: str) -> bool:
+    def _route_sandbox_collection_request(self, path: str) -> bool:
         if path == "/v1/sandboxes" and self.command == "GET":
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query, keep_blank_values=True)
@@ -633,6 +633,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 self._write_json({"error": "view must be full or status"}, status=400)
             elif view[0] == "status":
                 from .fleet_reader import status_ids
+
                 try:
                     ids = status_ids(query.get("id", []))
                     if _truthy_query_param(parsed, "refresh"):
@@ -642,7 +643,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 else:
                     self._list_sandbox_statuses(ids)
             elif "id" in query:
-                self._write_json({"error": "id filters require view=status"}, status=400)
+                self._write_json(
+                    {"error": "id filters require view=status"}, status=400
+                )
             elif _truthy_query_param(parsed, "refresh"):
                 self._list_sandboxes_across_nodes()
             else:
@@ -662,6 +665,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 status, payload, headers = self.services.groups.delete(self, group_id)
             self._write_json(payload, status=status, headers=headers)
             return True
+        return False
+
+    def _route_operator_and_capacity_request(self, path: str) -> bool:
         if path == CREATES_PATH and self.command == "GET":
             self._write_json(self.services.queued_creates.list())
             return True
@@ -677,19 +683,26 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         drain_job_id = drain_job_id_from_path(path)
         if drain_job_id is not None and self.command in {"POST", "DELETE"}:
             if self.command == "DELETE":
-                status, payload, headers = (*self.services.drains.undrain(drain_job_id), {})
+                status, payload, headers = (
+                    *self.services.drains.undrain(drain_job_id),
+                    {},
+                )
             else:
                 try:
                     raw = self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
                     options = json.loads(raw) if raw.strip() else {}
-                    if not isinstance(options, dict) or set(options) - {"evict"} \
-                            or not isinstance(options.get("evict", False), bool):
+                    if (
+                        not isinstance(options, dict)
+                        or set(options) - {"evict"}
+                        or not isinstance(options.get("evict", False), bool)
+                    ):
                         raise ValueError('the body is {"evict": <bool>} or empty')
                 except ValueError as exc:
                     self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     return True
                 status, payload, headers = self.services.drains.drain(
-                    self, drain_job_id, evict=options.get("evict", False))
+                    self, drain_job_id, evict=options.get("evict", False)
+                )
             self._write_json(payload, status=status, headers=headers)
             return True
         if path == "/v1/capacity/prepare" and self.command == "GET":
@@ -712,6 +725,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if builder_prepare_id is not None and self.command == "DELETE":
             self._delete_prepared_builder(builder_prepare_id)
             return True
+        return False
+
+    def _route_image_request(self, path: str) -> bool:
         if path == "/v1/images" and self.command == "GET":
             self._write_json(self.services.images.inventory(self))
             return True
@@ -741,6 +757,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if path == "/v1/images/pull" and self.command == "POST":
             self._route_image_pull()
             return True
+        return False
+
+    def _route_sandbox_resource_request(self, path: str) -> bool:
         migration_sandbox_id = _sandbox_migration_id_from_path(path)
         if migration_sandbox_id is not None and self.command == "POST":
             self._migrate_sandbox_on_node(migration_sandbox_id)
@@ -761,6 +780,14 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             self._route_exec_request(session_id)
             return True
         return False
+
+    def _route_to_nodes_unchecked(self, path: str) -> bool:
+        return (
+            self._route_sandbox_collection_request(path)
+            or self._route_operator_and_capacity_request(path)
+            or self._route_image_request(path)
+            or self._route_sandbox_resource_request(path)
+        )
 
     def _detach_sandbox_from_worker(self, sandbox_id: str) -> None:
         try:

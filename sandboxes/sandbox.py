@@ -620,7 +620,7 @@ class SandboxSpec:
             toolkits=_json_string_list(raw.get("toolkits", []), "toolkits"),
         )
 
-    def validate(self) -> None:
+    def _validate_identity_and_env(self) -> None:
         if not SANDBOX_ID_RE.match(self.id):
             raise ValueError(
                 "sandbox id must be 1-64 characters of letters, digits, _, . or - "
@@ -628,11 +628,16 @@ class SandboxSpec:
             )
         if not self.image.strip() or "\0" in self.image:
             raise ValueError("sandbox image is required.")
-        if self.environment_root is not None and not ENVIRONMENT_ROOT_RE.fullmatch(self.environment_root):
+        if self.environment_root is not None and not ENVIRONMENT_ROOT_RE.fullmatch(
+            self.environment_root
+        ):
             raise ValueError("environment_root must be a sha256 digest.")
         if len(self.toolkits) > MAX_TOOLKITS:
             raise ValueError(f"at most {MAX_TOOLKITS} toolkits are supported.")
-        names = [match[1] if (match := TOOLKIT_REF_RE.fullmatch(ref)) else None for ref in self.toolkits]
+        names = [
+            match[1] if (match := TOOLKIT_REF_RE.fullmatch(ref)) else None
+            for ref in self.toolkits
+        ]
         if None in names:
             raise ValueError("toolkits must be name:tag or name@sha256:<digest>.")
         if len(set(names)) != len(names):
@@ -656,6 +661,8 @@ class SandboxSpec:
                 "sandbox labels must not use the reserved "
                 f"{SANDBOX_RESERVED_LABEL_PREFIX!r} prefix: {reserved_labels[0]!r}"
             )
+
+    def _validate_resources_and_lifecycle(self) -> None:
         if self.memory_mb is not None and self.memory_mb <= 0:
             raise ValueError("memory_mb must be positive.")
         if self.cpus is not None and self.cpus <= 0:
@@ -693,6 +700,12 @@ class SandboxSpec:
             raise ValueError(
                 "profile must be one of: " + ", ".join(sorted(SANDBOX_PROFILES))
             )
+        if self.managed_process and self.security.supplementary_groups:
+            raise ValueError(
+                "managed_process does not yet support supplementary groups"
+            )
+
+    def _validate_networking_and_subspecs(self) -> None:
         if not isinstance(self.network_policy, SandboxNetworkPolicy):
             raise ValueError("network_policy must be a SandboxNetworkPolicy")
         if self.network_policy.egress == "relay":
@@ -704,10 +717,6 @@ class SandboxSpec:
                 )
         if self.network not in {"none", "bridge"}:
             raise ValueError("network must be either 'none' or 'bridge'.")
-        if self.managed_process and self.security.supplementary_groups:
-            raise ValueError(
-                "managed_process does not yet support supplementary groups"
-            )
         from .environment_contract import validate_requirements
 
         if len(self.required_features) > 64 or any(
@@ -730,6 +739,11 @@ class SandboxSpec:
             validate_container_path("working_dir", self.working_dir)
         if self.ssh.enabled and self.network != "bridge":
             raise ValueError("ssh-enabled sandboxes must use bridge networking.")
+
+    def validate(self) -> None:
+        self._validate_identity_and_env()
+        self._validate_resources_and_lifecycle()
+        self._validate_networking_and_subspecs()
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
