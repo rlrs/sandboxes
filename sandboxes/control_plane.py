@@ -31,18 +31,18 @@ from .image_import import (
     import_image_id,
 )
 from .placement_accounting import (
-    _node_available_resources,
-    _node_has_storage_device_capacity,
-    _route_targets_node,
+    node_available_resources,
+    node_has_storage_device_capacity,
+    route_targets_node,
 )
 
 from .worker_receipts import (
-    _record_generation,
+    record_generation,
     create_incarnation_unowned,
-    _route_with_sandbox_record,
-    _sandbox_create_request_body,
-    _sandbox_inventory_from_record,
-    _sandbox_record_matches_route,
+    route_with_sandbox_record,
+    sandbox_create_request_body,
+    sandbox_inventory_from_record,
+    sandbox_record_matches_route,
 )
 
 from .admission import FairCapacity
@@ -72,7 +72,7 @@ from .gateway.builds import (
 from .gateway.create import (
     SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, _is_duplicate_sandbox_response, _node_create_rejection_reason,
 )
-from .gateway.fleet import _heartbeat_has_image, _node_metadata, _requested_image_cache_keys
+from .gateway.fleet import heartbeat_has_image, node_metadata, requested_image_cache_keys
 from .gateway.groups import GROUP_PATH, group_id_from_path, parse_group_request
 from .gateway.heartbeats import PULL_TIMEOUT_SECONDS
 from .gateway.operator import CREATES_CANCEL_PATH, CREATES_PATH, drain_job_id_from_path
@@ -97,17 +97,17 @@ from .gateway.node_rpc import (
     _proxy_response_too_large, _read_bounded_proxy_body, _structured_proxy_error,
 )
 from .gateway.placement import (
-    _node_can_fit_available,
+    node_can_fit_available,
 )
 from .gateway.registry_refs import (
     RegistryImageReferenceUnavailable, _managed_registry_build_tag, _portable_snapshot_for_route, _registry_operation_lease_owner,
 )
 from .gateway.request_parsing import (
-    _builder_prepare_id_from_path, _exec_session_id_from_path, _image_build_key_from_path,
-    _image_build_cancel_key_from_path,
-    _prepare_id_from_path, _prepared_resources_from_payload, _sandbox_detach_id_from_path,
-    _sandbox_id_from_path, _sandbox_migration_id_from_path, _strict_positive_integer,
-    _truthy_query_param, _validate_prepared_resources,
+    builder_prepare_id_from_path, exec_session_id_from_path, image_build_key_from_path,
+    image_build_cancel_key_from_path,
+    prepare_id_from_path, prepared_resources_from_payload, sandbox_detach_id_from_path,
+    sandbox_id_from_path, sandbox_migration_id_from_path, strict_positive_integer,
+    truthy_query_param, validate_prepared_resources,
 )
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.services import GatewayServices, build_services
@@ -513,8 +513,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if parsed.path == "/v1/metrics":
             try:
                 body = self._metrics_response_bytes(
-                    full=_truthy_query_param(parsed, "full"),
-                    refresh_registry=_truthy_query_param(parsed, "refresh_registry"),
+                    full=truthy_query_param(parsed, "full"),
+                    refresh_registry=truthy_query_param(parsed, "refresh_registry"),
                 )
             except sqlite3.DatabaseError as exc:
                 self._write_routing_store_unavailable(exc)
@@ -628,7 +628,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
 
                 try:
                     ids = status_ids(query.get("id", []))
-                    if _truthy_query_param(parsed, "refresh"):
+                    if truthy_query_param(parsed, "refresh"):
                         raise ValueError("status view does not support refresh")
                 except ValueError as exc:
                     self._write_json({"error": str(exc)}, status=400)
@@ -638,7 +638,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 self._write_json(
                     {"error": "id filters require view=status"}, status=400
                 )
-            elif _truthy_query_param(parsed, "refresh"):
+            elif truthy_query_param(parsed, "refresh"):
                 self._list_sandboxes_across_nodes()
             else:
                 self._list_sandboxes_from_cache()
@@ -703,7 +703,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if path == "/v1/capacity/prepare" and self.command == "POST":
             self._prepare_capacity()
             return True
-        prepare_id = _prepare_id_from_path(path)
+        prepare_id = prepare_id_from_path(path)
         if prepare_id is not None and self.command == "DELETE":
             self._delete_prepared_capacity(prepare_id)
             return True
@@ -713,7 +713,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if path == "/v1/builders/prepare" and self.command == "POST":
             self._prepare_builder()
             return True
-        builder_prepare_id = _builder_prepare_id_from_path(path)
+        builder_prepare_id = builder_prepare_id_from_path(path)
         if builder_prepare_id is not None and self.command == "DELETE":
             self._delete_prepared_builder(builder_prepare_id)
             return True
@@ -735,11 +735,11 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if path.startswith("/v1/image-index") and self.command == "GET":
             self._read_image_index(path)
             return True
-        cancel_build_key = _image_build_cancel_key_from_path(path)
+        cancel_build_key = image_build_cancel_key_from_path(path)
         if cancel_build_key is not None and self.command == "POST":
             self._cancel_image_build(cancel_build_key)
             return True
-        build_key = _image_build_key_from_path(path)
+        build_key = image_build_key_from_path(path)
         if build_key is not None and self.command == "GET":
             self._get_image_build(build_key)
             return True
@@ -752,22 +752,22 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         return False
 
     def _route_sandbox_resource_request(self, path: str) -> bool:
-        migration_sandbox_id = _sandbox_migration_id_from_path(path)
+        migration_sandbox_id = sandbox_migration_id_from_path(path)
         if migration_sandbox_id is not None and self.command == "POST":
             self._migrate_sandbox_on_node(migration_sandbox_id)
             return True
         if migration_sandbox_id is not None and self.command == "DELETE":
             self._cancel_sandbox_migration(migration_sandbox_id)
             return True
-        detach_sandbox_id = _sandbox_detach_id_from_path(path)
+        detach_sandbox_id = sandbox_detach_id_from_path(path)
         if detach_sandbox_id is not None and self.command == "POST":
             self._detach_sandbox_from_worker(detach_sandbox_id)
             return True
-        sandbox_id = _sandbox_id_from_path(path)
+        sandbox_id = sandbox_id_from_path(path)
         if sandbox_id is not None:
             self._route_sandbox_request(sandbox_id, path)
             return True
-        session_id = _exec_session_id_from_path(path)
+        session_id = exec_session_id_from_path(path)
         if session_id is not None:
             self._route_exec_request(session_id)
             return True
@@ -1744,20 +1744,20 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             prepare_id = str(raw.get("id") or f"prep-{uuid4().hex[:16]}").strip()
             if not prepare_id or "/" in prepare_id:
                 raise ValueError("prepare id must be non-empty and cannot contain '/'.")
-            count = _strict_positive_integer(raw.get("count", 1), "count")
+            count = strict_positive_integer(raw.get("count", 1), "count")
             if count > MAX_PREPARED_CAPACITY_COUNT:
                 raise ValueError(f"count cannot exceed {MAX_PREPARED_CAPACITY_COUNT}.")
-            ttl_seconds = _strict_positive_integer(
+            ttl_seconds = strict_positive_integer(
                 raw.get("ttl_seconds", 900),
                 "ttl_seconds",
             )
-            resources = _prepared_resources_from_payload(raw)
+            resources = prepared_resources_from_payload(raw)
             image = str(raw.get("image") or "").strip()
             if count <= 0:
                 raise ValueError("count must be positive.")
             if ttl_seconds <= 0:
                 raise ValueError("ttl_seconds must be positive.")
-            _validate_prepared_resources(resources)
+            validate_prepared_resources(resources)
         except (TypeError, ValueError) as exc:
             self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
@@ -1820,8 +1820,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             ).strip()
             if not prepare_id or "/" in prepare_id:
                 raise ValueError("prepare id must be non-empty and cannot contain '/'.")
-            count = _strict_positive_integer(raw.get("count", 1), "count")
-            ttl_seconds = _strict_positive_integer(
+            count = strict_positive_integer(raw.get("count", 1), "count")
+            ttl_seconds = strict_positive_integer(
                 raw.get("ttl_seconds", 900),
                 "ttl_seconds",
             )
@@ -1924,7 +1924,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 if isinstance(sandbox_id, str) and sandbox_id:
                     reported_ids.add(sandbox_id)
                     try:
-                        observation = _sandbox_inventory_from_record(record)
+                        observation = sandbox_inventory_from_record(record)
                     except (TypeError, ValueError):
                         # Protect a known route from absence reconciliation, but do
                         # not publish malformed node state as a gateway record.
@@ -1953,7 +1953,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 record = records_by_id.get(sandbox_id)
                 if stored_route is None or record is None:
                     continue
-                if _route_targets_node(stored_route, heartbeat):
+                if route_targets_node(stored_route, heartbeat):
                     try:
                         # The record was sampled after this heartbeat revision,
                         # not after whichever route happens to be current when
@@ -1965,7 +1965,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                             node_epoch=heartbeat.node_epoch,
                             activity_epoch=heartbeat.activity_epoch,
                         )
-                        confirmed = _route_with_sandbox_record(
+                        confirmed = route_with_sandbox_record(
                             observed_route,
                             record,
                         )
@@ -2136,7 +2136,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if response.status not in statuses.values() or not isinstance(record, dict):
             unavailable(str((payload or {}).get("error") or f"the builder answered {response.status}"))
             return
-        record = {**record, "location": owner.node_id, "node": _node_metadata(owner)}
+        record = {**record, "location": owner.node_id, "node": node_metadata(owner)}
         if _image_build_response_terminal({"build": record}):
             self.routing_store.clear_pending_image_build(str(record.get("image_id") or ""))
             self._record_successful_build_image(record)
@@ -2178,7 +2178,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             ):
                 raise ImageBuildLookupUnavailableError(HTTPStatus.BAD_GATEWAY)
             build = dict(raw)
-            build.update(location=heartbeat.node_id, node=_node_metadata(heartbeat))
+            build.update(location=heartbeat.node_id, node=node_metadata(heartbeat))
             if raw.get("build_id") == build_key:
                 self.runtime_state.builds.record_owner(build_key, identity(heartbeat))
             return build
@@ -2238,7 +2238,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 if isinstance(record, dict):
                     enriched = dict(record)
                     enriched["location"] = heartbeat.node_id
-                    enriched["node"] = _node_metadata(heartbeat)
+                    enriched["node"] = node_metadata(heartbeat)
                     self._record_successful_build_image(enriched)
                     builds.append(enriched)
         return builds
@@ -2723,11 +2723,11 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         record = self._sandbox_record_on_node(route.node_url, spec.id)
         if (
             record is None
-            or not _sandbox_record_matches_route(record, route, spec)
+            or not sandbox_record_matches_route(record, route, spec)
             or not _sandbox_record_is_ready(record)
         ):
             return False
-        route = _route_with_sandbox_record(route, record)
+        route = route_with_sandbox_record(route, record)
         route=self._confirm_sandbox_observation(route)
         if route is None:
             return True
@@ -2773,18 +2773,18 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             route.node_url,
             "/v1/sandboxes",
             method="POST",
-            body=_sandbox_create_request_body(spec, route),
+            body=sandbox_create_request_body(spec, route),
             timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
         )
         payload = response.json()
         record = payload.get("sandbox")
         if 200 <= response.status < 300:
-            if not isinstance(record, dict) or not _sandbox_record_matches_route(
+            if not isinstance(record, dict) or not sandbox_record_matches_route(
                 record, route, spec
             ):
                 self._write_invalid_create_confirmation()
                 return
-            stored = self._confirm_sandbox_observation(_route_with_sandbox_record(route, record))
+            stored = self._confirm_sandbox_observation(route_with_sandbox_record(route, record))
             if stored is None:
                 return
             self.services.registry_refs.ensure_route_reference(stored, touch=True)
@@ -3437,8 +3437,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             image = str(raw.get("image") or "")
             if not image.strip():
                 raise ValueError("image is required.")
-            count = _strict_positive_integer(raw.get("count", 1), "count")
-            resources = _prepared_resources_from_payload(raw)
+            count = strict_positive_integer(raw.get("count", 1), "count")
+            resources = prepared_resources_from_payload(raw)
             sandbox_nodes_only = raw.get("sandbox_nodes_only", True)
             if not isinstance(sandbox_nodes_only, bool):
                 raise ValueError("sandbox_nodes_only must be a boolean.")
@@ -3909,12 +3909,12 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if (
             routed_spec is None
             or record is None
-            or not _sandbox_record_matches_route(record, route, routed_spec)
+            or not sandbox_record_matches_route(record, route, routed_spec)
             or not _sandbox_record_is_ready(record)
         ):
             self._write_create_in_progress_response(route.sandbox_id)
             return None
-        return self._confirm_sandbox_observation(_route_with_sandbox_record(route, record))
+        return self._confirm_sandbox_observation(route_with_sandbox_record(route, record))
 
     def _prepare_program_lifecycle(
         self,
@@ -4402,7 +4402,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         response: ProxiedResponse,
     ) -> bool:
         deleted = response.json().get("deleted")
-        response_generation = _record_generation(deleted)
+        response_generation = record_generation(deleted)
         if (
             isinstance(deleted, dict)
             and response_generation is not None
@@ -4529,10 +4529,10 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         record = payload.get("sandbox")
         if not isinstance(record, dict) or record.get("state") != "parked":
             return None
-        if not _sandbox_record_matches_route(record, route, SandboxSpec.from_dict(route.spec)):
+        if not sandbox_record_matches_route(record, route, SandboxSpec.from_dict(route.spec)):
             return None
         self._cache_parked_job(route, record)
-        return _route_with_sandbox_record(route, record)
+        return route_with_sandbox_record(route, record)
 
     def _wake_placement(self) -> WakePlacement:
         placement = self.services.placement
@@ -4573,9 +4573,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             read_owner=self.services.fleet.store.get_heartbeat,
             read_placement=self.services.placement.routes_for_node,
             can_admit=lambda owner, routes, requested: (
-                _node_has_storage_device_capacity(owner, routes)
-                and _node_can_fit_available(
-                    owner, requested, _node_available_resources(owner, routes),
+                node_has_storage_device_capacity(owner, routes)
+                and node_can_fit_available(
+                    owner, requested, node_available_resources(owner, routes),
                 )
             ),
             heartbeat_ttl_seconds=self.services.fleet.heartbeat_ttl_seconds,
@@ -4908,7 +4908,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if not probe_uncached or not uncached:
             return node_ids
         # Only workers whose heartbeat cache is unknown cost a node RPC.
-        image_keys = _requested_image_cache_keys(
+        image_keys = requested_image_cache_keys(
             image, image_id, require_digest=self.services.registry_refs.requires_digest_identity(image),
         )
         for heartbeat in uncached:
@@ -4940,7 +4940,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     ) -> bool:
         if not image.strip() and not image_id.strip():
             return False
-        image_keys = _requested_image_cache_keys(
+        image_keys = requested_image_cache_keys(
             image,
             image_id,
             require_digest=self.services.registry_refs.requires_digest_identity(image),
@@ -4961,7 +4961,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             # The create attaches its pinned chunk-store root itself. The node's
             # pull would resolve the annotation, the released old root (M2 §3.3).
             return None
-        if not image.strip() or _heartbeat_has_image(
+        if not image.strip() or heartbeat_has_image(
             heartbeat,
             image,
             require_digest=self.services.registry_refs.requires_digest_identity(image),
@@ -5026,7 +5026,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 break
             if self._node_has_image(heartbeat, image, image_id=image_id):
                 hit = {
-                    "node": _node_metadata(heartbeat),
+                    "node": node_metadata(heartbeat),
                     "image": {
                         "id": image_id or image_id_from_tag(image),
                         "tag": image,
@@ -5044,7 +5044,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 else {"id": image_id or image_id_from_tag(image), "tag": image}
             )
             item = {
-                "node": _node_metadata(heartbeat),
+                "node": node_metadata(heartbeat),
                 "status": int(response.status),
                 "image": image_record,
             }
@@ -5726,7 +5726,7 @@ def _enrich_sandbox_record(
     heartbeat: NodeHeartbeat,
 ) -> dict[str, Any]:
     enriched = dict(record)
-    enriched["node"] = _node_metadata(heartbeat)
+    enriched["node"] = node_metadata(heartbeat)
     return enriched
 
 
@@ -5782,7 +5782,7 @@ def _route_only_sandbox_record(
     if image:
         record["image"] = image
     if heartbeat is not None:
-        node = _node_metadata(heartbeat)
+        node = node_metadata(heartbeat)
         node["fresh"] = node_fresh
         node["attached"] = route.worker_state == "attached"
         record["node"] = node

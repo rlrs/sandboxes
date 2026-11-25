@@ -560,7 +560,7 @@ class ControlPlaneTests(unittest.TestCase):
             record = dict(spec=spec.to_dict(), state="running", generation=route.generation,
                           operation_id=route.create_operation_id, spec_hash=route.spec_hash,
                           node_epoch="boot-1", activity_epoch=21)
-            routing.upsert_sandbox(control_plane._route_with_sandbox_record(route, record))
+            routing.upsert_sandbox(control_plane.route_with_sandbox_record(route, record))
             # Sampled while create was pending (revision 20), received after
             # confirmation. Receipt timestamps alone cannot prove absence.
             removed, _ = routing.reconcile_sandboxes_for_node(
@@ -578,7 +578,7 @@ class ControlPlaneTests(unittest.TestCase):
             )
             self.assertEqual([r.sandbox_id for r in removed], [spec.id])
             with self.assertRaisesRegex(ValueError, "another node boot"):
-                control_plane._route_with_sandbox_record(route, dict(record, node_epoch="retired-boot"))
+                control_plane.route_with_sandbox_record(route, dict(record, node_epoch="retired-boot"))
 
     def test_relay_lifecycle_persists_program_request_transitions(self) -> None:
         with _temporary_root() as root:
@@ -2066,10 +2066,10 @@ class ControlPlaneTests(unittest.TestCase):
             state="creating",
         )
 
-        self.assertTrue(placement._node_can_fit(heartbeat, requested, []))
-        self.assertFalse(placement._node_can_fit(heartbeat, requested, [inflight]))
+        self.assertTrue(placement.node_can_fit(heartbeat, requested, []))
+        self.assertFalse(placement.node_can_fit(heartbeat, requested, [inflight]))
         self.assertFalse(
-            placement._node_can_fit(
+            placement.node_can_fit(
                 replace(
                     heartbeat,
                     runtime_metrics=replace(

@@ -399,7 +399,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
                 }
             )
             return
-        build_key = _image_build_key_from_path(parsed.path)
+        build_key = image_build_key_from_path(parsed.path)
         if build_key is not None:
             record = self.image_manager.get_build(build_key)
             if record is None:
@@ -1015,7 +1015,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"job": record.to_dict()})
 
     def _park_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/park")
+        sandbox_id = sandbox_id_from_path(path, suffix="/park")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1098,7 +1098,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
             generation = raw["generation"]
             if type(generation) is not int or generation <= 0:
                 raise ValueError("publication generation must be a positive integer")
-            sandbox_id = _sandbox_id_from_path(path, suffix="/snapshot/publish")
+            sandbox_id = sandbox_id_from_path(path, suffix="/snapshot/publish")
             self.manager.service.request_storage_publication(sandbox_id, generation=generation)
         except (RuntimeError, ValueError) as exc:
             self._write_exception(exc)
@@ -1173,7 +1173,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _wake_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/wake")
+        sandbox_id = sandbox_id_from_path(path, suffix="/wake")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1251,7 +1251,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _prepare_migration(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/migration/prepare")
+        sandbox_id = sandbox_id_from_path(path, suffix="/migration/prepare")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1328,7 +1328,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._complete_migration_action(path, action="abort-import")
 
     def _evict_published_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/evict-published")
+        sandbox_id = sandbox_id_from_path(path, suffix="/evict-published")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1357,7 +1357,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
                 raise CommitRefused("commit_export_unavailable", "commit export is not served here",
                                     status=HTTPStatus.NOT_FOUND)
             status, payload = self.commit_exports.request(
-                _sandbox_id_from_path(path, suffix="/commit-export"), self._read_json_body())
+                sandbox_id_from_path(path, suffix="/commit-export"), self._read_json_body())
         except CommitRefused as exc:
             self._write_json(exc.payload(), status=exc.status,
                              headers={"Retry-After": "1"} if exc.retryable else None)
@@ -1368,7 +1368,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json(payload, status=status)
 
     def _publish_parked_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/publish-parked")
+        sandbox_id = sandbox_id_from_path(path, suffix="/publish-parked")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1405,7 +1405,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _complete_migration_action(self, path: str, *, action: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix=f"/migration/{action}")
+        sandbox_id = sandbox_id_from_path(path, suffix=f"/migration/{action}")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1451,7 +1451,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         return self.manager.service
 
     def _exec_session(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path)
+        session_id = self.exec_session_id_from_path(path)
         session = self.exec_manager.get(session_id)
         if session is None:
             self._write_json(
@@ -1461,7 +1461,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"session": session.to_dict()})
 
     def _exec_events(self, parsed: Any) -> None:
-        session_id = self._exec_session_id_from_path(parsed.path, suffix="/events")
+        session_id = self.exec_session_id_from_path(parsed.path, suffix="/events")
         query = parse_qs(parsed.query)
         after = _int_query(query, "after", 0)
         limit = _int_query(query, "limit", 100)
@@ -1487,7 +1487,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _write_exec_stdin(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path, suffix="/stdin")
+        session_id = self.exec_session_id_from_path(path, suffix="/stdin")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1502,7 +1502,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"session": session.to_dict()})
 
     def _close_exec_stdin(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path, suffix="/close-stdin")
+        session_id = self.exec_session_id_from_path(path, suffix="/close-stdin")
         try:
             session = self.exec_manager.close_stdin(session_id)
         except ValueError as exc:
@@ -1511,7 +1511,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"session": session.to_dict()})
 
     def _signal_exec(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path, suffix="/signal")
+        session_id = self.exec_session_id_from_path(path, suffix="/signal")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict) or set(raw) != {"signal"}:
@@ -1550,7 +1550,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
 
     def _upload_file(self, parsed: Any, *, archive: bool = False) -> None:
         """Write one file, or extract an archive's files below the path (directory)."""
-        sandbox_id = _sandbox_id_from_path(parsed.path, suffix="/archive" if archive else "/files")
+        sandbox_id = sandbox_id_from_path(parsed.path, suffix="/archive" if archive else "/files")
         container_path = _file_path_from_query(parsed)
         if container_path is None:
             self._write_json(
@@ -1618,7 +1618,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json(result)
 
     def _download_file(self, parsed: Any) -> None:
-        sandbox_id = _sandbox_id_from_path(parsed.path, suffix="/files")
+        sandbox_id = sandbox_id_from_path(parsed.path, suffix="/files")
         container_path = _file_path_from_query(parsed)
         if container_path is None:
             self._write_json(
@@ -1890,7 +1890,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
             ),
         )
 
-    def _exec_session_id_from_path(self, path: str, *, suffix: str = "") -> str:
+    def exec_session_id_from_path(self, path: str, *, suffix: str = "") -> str:
         prefix = "/v1/exec/"
         if suffix:
             return unquote(path[len(prefix) : -len(suffix)])
@@ -2534,14 +2534,14 @@ def _elapsed_ms(started: float) -> int:
     return max(0, int((time.monotonic() - started) * 1000))
 
 
-def _sandbox_id_from_path(path: str, *, suffix: str = "") -> str:
+def sandbox_id_from_path(path: str, *, suffix: str = "") -> str:
     prefix = "/v1/sandboxes/"
     if suffix:
         return unquote(path[len(prefix) : -len(suffix)])
     return unquote(path[len(prefix) :])
 
 
-def _image_build_key_from_path(path: str) -> str | None:
+def image_build_key_from_path(path: str) -> str | None:
     prefix = "/v1/images/builds/"
     if not path.startswith(prefix):
         return None
@@ -2551,7 +2551,7 @@ def _image_build_key_from_path(path: str) -> str | None:
 
 def _image_build_cancel_id_from_path(path: str) -> str | None:
     """The build id of POST /v1/images/builds/<id>:cancel, else None."""
-    key = _image_build_key_from_path(path)
+    key = image_build_key_from_path(path)
     if key is None or not key.endswith(":cancel"):
         return None
     return key[: -len(":cancel")] or None

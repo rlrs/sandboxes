@@ -30,8 +30,8 @@ from .capabilities import has_capability
 from .models import NodeHeartbeat, ResourceQuantity, is_soft_drained
 from .placement_accounting import (
     PlacementRecord, PlacementReservation, PlacementRouteIndex,
-    _node_available_resources, _node_has_storage_device_capacity, _placement_route_index,
-    _route_initial_claim_mb,
+    node_available_resources, node_has_storage_device_capacity, placement_route_index,
+    route_initial_claim_mb,
 )
 from .resource_admission import node_accepts_dynamic_request, node_pressure_score
 
@@ -62,7 +62,7 @@ class FleetView:
     migrations) that their heartbeats do not show yet."""
 
     nodes: tuple[NodeHeartbeat, ...]
-    routes: PlacementRouteIndex = field(default_factory=lambda: _placement_route_index([]))
+    routes: PlacementRouteIndex = field(default_factory=lambda: placement_route_index([]))
 
     @classmethod
     def ready(
@@ -74,7 +74,7 @@ class FleetView:
             if heartbeat.node_url and not heartbeat.draining and heartbeat.admission_open
             and has_capability(heartbeat.capabilities, "sandbox")
             and heartbeat.is_fresh(now, ttl_seconds)
-        ), _placement_route_index(list(routes)))
+        ), placement_route_index(list(routes)))
 
 
 @dataclass(frozen=True)
@@ -101,8 +101,8 @@ def node_fits(
     """The reservation-time fit: each record charges hard disk and a storage
     device until the heartbeat shows it. CPU is only a ranking signal."""
 
-    return _node_has_storage_device_capacity(heartbeat, records) and node_accepts_dynamic_request(
-        heartbeat, requested, _node_available_resources(heartbeat, records), check_cpu=False,
+    return node_has_storage_device_capacity(heartbeat, records) and node_accepts_dynamic_request(
+        heartbeat, requested, node_available_resources(heartbeat, records), check_cpu=False,
     )
 
 
@@ -116,7 +116,7 @@ def initial_charge(heartbeat: NodeHeartbeat, request: PlacementRequest) -> Resou
     claim that placement_accounting charges an unobserved route."""
 
     claim = _Claim(request.resources, request.spec)
-    return replace(request.resources, disk_mb=_route_initial_claim_mb(claim, heartbeat))
+    return replace(request.resources, disk_mb=route_initial_claim_mb(claim, heartbeat))
 
 
 def fit_count(

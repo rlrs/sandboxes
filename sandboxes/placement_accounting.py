@@ -54,14 +54,14 @@ class PlacementRouteIndex:
         return matches
 
 
-def _node_available_resources(
+def node_available_resources(
     heartbeat: NodeHeartbeat,
     routes: list[PlacementRecord],
 ) -> ResourceQuantity:
-    route_reservations = _node_reserved_route_resources(heartbeat, routes)
+    route_reservations = node_reserved_route_resources(heartbeat, routes)
     free = heartbeat.free_resources
     disk_mb = max(0, free.disk_mb - route_reservations.disk_mb)
-    if not _node_has_storage_device_capacity(heartbeat, routes):
+    if not node_has_storage_device_capacity(heartbeat, routes):
         disk_mb = 0
     return ResourceQuantity(
         vcpu=max(0.0, free.vcpu - route_reservations.vcpu),
@@ -70,7 +70,7 @@ def _node_available_resources(
     )
 
 
-def _node_has_storage_device_capacity(
+def node_has_storage_device_capacity(
     heartbeat: NodeHeartbeat,
     routes: list[PlacementRecord],
 ) -> bool:
@@ -83,12 +83,12 @@ def _node_has_storage_device_capacity(
         return True
     return (
         metrics.storage_ublk_active_devices
-        + _node_reserved_storage_device_slots(heartbeat, routes)
+        + node_reserved_storage_device_slots(heartbeat, routes)
         < metrics.storage_ublk_max_devices
     )
 
 
-def _node_reserved_storage_device_slots(
+def node_reserved_storage_device_slots(
     heartbeat: NodeHeartbeat,
     routes: list[PlacementRecord],
 ) -> int:
@@ -101,9 +101,9 @@ def _node_reserved_storage_device_slots(
     seen: set[tuple[str, ...]] = set()
     reserved = 0
     for route in routes:
-        if not _route_targets_node(route, heartbeat):
+        if not route_targets_node(route, heartbeat):
             continue
-        identity = _placement_identity(route)
+        identity = placement_identity(route)
         if identity in seen:
             continue
         seen.add(identity)
@@ -135,7 +135,7 @@ def _node_reserved_storage_device_slots(
     return reserved
 
 
-def _node_reserved_route_resources(
+def node_reserved_route_resources(
     heartbeat: NodeHeartbeat,
     routes: list[PlacementRecord],
 ) -> ResourceQuantity:
@@ -153,9 +153,9 @@ def _node_reserved_route_resources(
             item,
         )
     for route in routes:
-        if not _route_targets_node(route, heartbeat):
+        if not route_targets_node(route, heartbeat):
             continue
-        identity = _placement_identity(route)
+        identity = placement_identity(route)
         if identity in seen_routes:
             continue
         seen_routes.add(identity)
@@ -178,7 +178,7 @@ def _node_reserved_route_resources(
                 and (matching_inventory.state or "unknown").lower() == "parked"
             ):
                 storage_disk = (
-                    _route_workspace_claim_mb(route, heartbeat)
+                    route_workspace_claim_mb(route, heartbeat)
                     if route.storage_schema
                     in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS
                     and bool(route.snapshot_manifest_digest)
@@ -199,7 +199,7 @@ def _node_reserved_route_resources(
         ):
             continue
         resources = resources + replace(
-            route.resources, disk_mb=_route_initial_claim_mb(route, heartbeat)
+            route.resources, disk_mb=route_initial_claim_mb(route, heartbeat)
         )
     return resources
 
@@ -218,7 +218,7 @@ def _dynamic_split_spec(route, heartbeat) -> tuple[int, int] | None:
     return disk_mb, memory_mb
 
 
-def _route_initial_claim_mb(route, heartbeat) -> int:
+def route_initial_claim_mb(route, heartbeat) -> int:
     """What a create not yet in the heartbeat will charge the worker registry.
 
     A node that advertises dynamic claims (docs/architecture.md) charges a new
@@ -236,13 +236,13 @@ def _route_initial_claim_mb(route, heartbeat) -> int:
     return min(full, workspace + memory)
 
 
-def _route_workspace_claim_mb(route, heartbeat) -> int:
+def route_workspace_claim_mb(route, heartbeat) -> int:
     """A woken published workspace: at most its ceiling, never the full claim."""
     split = _dynamic_split_spec(route, heartbeat)
     return route.resources.disk_mb if split is None else min(route.resources.disk_mb, split[0])
 
 
-def _placement_route_index(routes: list[PlacementRecord]) -> PlacementRouteIndex:
+def placement_route_index(routes: list[PlacementRecord]) -> PlacementRouteIndex:
     by_node_id: dict[str, list[PlacementRecord]] = {}
     by_job_id: dict[str, list[PlacementRecord]] = {}
     by_node_url: dict[str, list[PlacementRecord]] = {}
@@ -260,7 +260,7 @@ def _placement_route_index(routes: list[PlacementRecord]) -> PlacementRouteIndex
     )
 
 
-def _route_targets_node(route: PlacementRecord, heartbeat: NodeHeartbeat) -> bool:
+def route_targets_node(route: PlacementRecord, heartbeat: NodeHeartbeat) -> bool:
     return bool(
         (route.node_id and route.node_id == heartbeat.node_id)
         or (route.job_id and route.job_id == heartbeat.job_id)
@@ -272,7 +272,7 @@ def _route_targets_node(route: PlacementRecord, heartbeat: NodeHeartbeat) -> boo
     )
 
 
-def _placement_identity(route: PlacementRecord) -> tuple[str, ...]:
+def placement_identity(route: PlacementRecord) -> tuple[str, ...]:
     if isinstance(route, SandboxRoute):
         return (
             "sandbox",

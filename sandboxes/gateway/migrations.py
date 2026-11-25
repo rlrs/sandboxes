@@ -22,8 +22,8 @@ from ..capabilities import (
 from ..models import NodeHeartbeat, ResourceQuantity, is_soft_drained
 from ..placement_accounting import (
     PlacementRecord,
-    _node_available_resources,
-    _placement_route_index,
+    node_available_resources,
+    placement_route_index,
 )
 from ..routing import SandboxMigration, SandboxRoute, is_portable_parked_route
 from ..storage_native_migration import (
@@ -31,8 +31,8 @@ from ..storage_native_migration import (
     SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS,
     StorageNativeMigration,
 )
-from .fleet import _heartbeat_has_image
-from .placement import _node_can_fit_available, _sandbox_required_capabilities
+from .fleet import heartbeat_has_image
+from .placement import node_can_fit_available, sandbox_required_capabilities
 from .registry_refs import _portable_snapshot_for_route
 
 
@@ -214,7 +214,7 @@ def select_migration_destination(
         return None
     source_cpu = migration_cpu_capability(source, source_heartbeat)
 
-    required_destination_capabilities = _sandbox_required_capabilities(source.spec)
+    required_destination_capabilities = sandbox_required_capabilities(source.spec)
     if runtime_capability is not None:
         required_destination_capabilities = (
             *required_destination_capabilities,
@@ -248,7 +248,7 @@ def select_migration_destination(
             + route.resources.disk_mb
         )
 
-    route_index = _placement_route_index(route_list)
+    route_index = placement_route_index(route_list)
     available_by_node: dict[str, ResourceQuantity] = {}
     candidates: list[NodeHeartbeat] = []
     for heartbeat in ready_list:
@@ -270,13 +270,13 @@ def select_migration_destination(
         ):
             continue
         node_routes = route_index.routes_for(heartbeat)
-        available = _node_available_resources(heartbeat, node_routes)
+        available = node_available_resources(heartbeat, node_routes)
         requested = (
             source.resources
             if require_active_resources
             else ResourceQuantity(disk_mb=source.resources.disk_mb)
         )
-        if requested.disk_mb <= 0 or not _node_can_fit_available(
+        if requested.disk_mb <= 0 or not node_can_fit_available(
             heartbeat, requested, available
         ):
             continue
@@ -294,7 +294,7 @@ def select_migration_destination(
     return min(
         candidates,
         key=lambda heartbeat: (
-            0 if _heartbeat_has_image(heartbeat, image) else 1,
+            0 if heartbeat_has_image(heartbeat, image) else 1,
             reservations.get(heartbeat.node_id, 0),
             -available_by_node[heartbeat.node_id].disk_mb,
             heartbeat.node_id,

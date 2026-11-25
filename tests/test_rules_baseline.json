@@ -94,7 +94,7 @@
  },
  "test_control_plane.py": {
   "new": 9,
-  "private": 48,
+  "private": 43,
   "private_patch": 6
  },
  "test_control_state_cache.py": {
@@ -330,7 +330,6 @@
  },
  "test_image_roots.py": {
   "private": 5,
-  "private_patch": 1,
   "test_import": 1
  },
  "test_images.py": {
@@ -774,13 +773,13 @@
  },
  "test_wake_capacity.py": {
   "new": 10,
-  "private": 57,
-  "private_patch": 3,
+  "private": 48,
+  "private_patch": 2,
   "test_import": 2
  },
  "test_wake_owner_admission.py": {
   "new": 3,
-  "private": 8,
+  "private": 7,
   "private_patch": 2,
   "test_import": 1
  },

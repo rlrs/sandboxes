@@ -31,11 +31,11 @@ from ..routing import (
 from ..sandbox import SandboxSpec, sandbox_spec_fingerprint
 from ..telemetry import Telemetry
 from ..worker_receipts import (
-    _route_with_sandbox_record, _sandbox_create_request_body, _sandbox_record_matches_route,
+    route_with_sandbox_record, sandbox_create_request_body, sandbox_record_matches_route,
 )
 from .exchange import Exchange
 from .node_rpc import ProxiedResponse
-from .placement import _sandbox_required_capabilities, migration_reservations
+from .placement import sandbox_required_capabilities, migration_reservations
 from .registry_refs import RegistryImageReferenceUnavailable, RegistryReferences
 
 # Creation includes quota allocation, rootfs preparation, networking, and
@@ -100,7 +100,7 @@ class CreatePlacement:
     ) -> None:
         spec_dict = spec.to_dict()
         request = PlacementRequest(
-            spec.requested_resources(), capabilities=_sandbox_required_capabilities(spec_dict),
+            spec.requested_resources(), capabilities=sandbox_required_capabilities(spec_dict),
             image=spec.image, spec=spec_dict,
         )
         spec_hash = sandbox_spec_fingerprint(spec)
@@ -247,7 +247,7 @@ class CreatePlacement:
         }) as span:
             response = ex._proxy_request(
                 heartbeat.node_url or "", "/v1/sandboxes", method="POST",
-                body=_sandbox_create_request_body(spec, route),
+                body=sandbox_create_request_body(spec, route),
                 timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
                 extra_headers=None if wait is None else {ADMISSION_WAIT_HEADER: f"{wait:g}"},
             )
@@ -262,13 +262,13 @@ class CreatePlacement:
             return None
         if 200 <= response.status < 300:
             record = payload.get("sandbox")
-            if not isinstance(record, dict) or not _sandbox_record_matches_route(record, route, spec):
+            if not isinstance(record, dict) or not sandbox_record_matches_route(record, route, spec):
                 root.status = "error"
                 root.set_attribute("outcome", "invalid_create_confirmation")
                 ex._write_invalid_create_confirmation()
                 return None
             confirmed = ex._confirm_sandbox_observation(
-                _route_with_sandbox_record(route, record), self.routing_store.confirm_create,
+                route_with_sandbox_record(route, record), self.routing_store.confirm_create,
             )
             if confirmed is None:
                 return None

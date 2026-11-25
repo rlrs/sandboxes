@@ -106,7 +106,7 @@ class WakeOwnerAdmissionTests(unittest.TestCase):
                     placement = gateway_services(routing_store=routing).placement
                     full = placement.routes()
                     scoped = placement.routes_for_node(owner)
-                    expected = [r for r in full if control_plane._route_targets_node(r, owner)]
+                    expected = [r for r in full if control_plane.route_targets_node(r, owner)]
                     self.assertEqual(scoped, expected)
                     reservation = scoped[-1]
                     self.assertEqual(reservation.resources.memory_mb, 1024)

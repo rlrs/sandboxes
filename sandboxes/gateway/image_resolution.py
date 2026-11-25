@@ -19,7 +19,7 @@ from ..managed_registry import (
 )
 from ..registry_disk import RegistryDiskMonitor, RegistryDiskUsage
 from .exchange import Exchange
-from .fleet import FleetView, _node_metadata
+from .fleet import FleetView, node_metadata
 from .node_rpc import _header_value
 from .registry_refs import _managed_registry_image_coordinates, _managed_registry_worker_reference
 
@@ -163,7 +163,7 @@ class ImageResolution:
                     complete = False
                     continue
                 raw = dict(record)
-                raw["node"] = _node_metadata(heartbeat)
+                raw["node"] = node_metadata(heartbeat)
                 images.append(raw)
         return ImageInventorySnapshot.from_records(images, complete=complete)
 

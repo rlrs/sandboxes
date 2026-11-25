@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import unittest
 
 from sandboxes.config import SandboxPoolConfig
-from sandboxes.gateway.placement import _sandbox_required_capabilities
+from sandboxes.gateway.placement import sandbox_required_capabilities
 from sandboxes.direct_network import DirectNetworkError, DirectNetworkManager
 from sandboxes.direct_oci import DirectOciConfigBuilder, DirectOciConfigError
 from sandboxes.direct_provisioner import DirectSandboxProvisioner
@@ -41,7 +41,7 @@ class NetworkPolicyContractTests(unittest.TestCase):
             sandbox_spec_fingerprint(spec), sandbox_spec_fingerprint(restricted)
         )
         self.assertEqual(
-            _sandbox_required_capabilities(restricted.to_dict()),
+            sandbox_required_capabilities(restricted.to_dict()),
             ("network-policy-relay-v1:default",),
         )
         for invalid in (

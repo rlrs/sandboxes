@@ -9,7 +9,7 @@ from ..build_admission import BUILD_ADMISSION_CAPACITY_LABEL
 from ..images import ImageBuildSpec
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..placement_accounting import PlacementRecord
-from .placement import _has_resource_values, _node_can_fit
+from .placement import has_resource_values, node_can_fit
 from .registry_refs import (
     _managed_registry_build_tag,
     _managed_registry_worker_reference,
@@ -131,8 +131,8 @@ def rank_image_cache_candidates(
             continue
         if sandbox_nodes_only and "sandbox" not in heartbeat.capabilities:
             continue
-        if _has_resource_values(resources) and "sandbox" in heartbeat.capabilities:
-            if not _node_can_fit(heartbeat, resources, routes):
+        if has_resource_values(resources) and "sandbox" in heartbeat.capabilities:
+            if not node_can_fit(heartbeat, resources, routes):
                 continue
         candidates.append(heartbeat)
     return sorted(

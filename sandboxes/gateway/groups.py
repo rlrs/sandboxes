@@ -30,15 +30,15 @@ from ..routing import (
 )
 from ..sandbox import SandboxSpec, sandbox_spec_fingerprint
 from ..worker_receipts import (
-    _route_with_sandbox_record, _sandbox_create_request_body, _sandbox_record_matches_route,
+    route_with_sandbox_record, sandbox_create_request_body, sandbox_record_matches_route,
 )
 from .create import (
     SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, CreateExchange, CreatePlacement, _incarnation,
     _image_check_rejection_reason, _is_duplicate_sandbox_response, _node_create_may_still_be_running,
     _node_create_rejection_reason,
 )
-from .fleet import _heartbeat_has_image
-from .placement import _sandbox_required_capabilities
+from .fleet import heartbeat_has_image
+from .placement import sandbox_required_capabilities
 
 GROUP_PATH = "/v1/sandboxes:batch"
 # A member id appends "-dddd", within the 64 characters of a sandbox id.
@@ -158,7 +158,7 @@ class GroupCreate:
                 results[spec.id] = _result(spec.id, route.state.lower(), route)
         spec_dict = specs[0].to_dict()
         request = PlacementRequest(
-            specs[0].requested_resources(), capabilities=_sandbox_required_capabilities(spec_dict),
+            specs[0].requested_resources(), capabilities=sandbox_required_capabilities(spec_dict),
             image=specs[0].image, spec=spec_dict,
         )
         root.set_attribute("sandbox.group.unplaced", len(unplaced))
@@ -232,7 +232,7 @@ class GroupCreate:
         require_digest = self.creates.registry_refs.requires_digest_identity(request.image)
         resident = frozenset(
             node.job_id for node in view.nodes
-            if _heartbeat_has_image(node, request.image, require_digest=require_digest)
+            if heartbeat_has_image(node, request.image, require_digest=require_digest)
         )
         with self.creates.chooser.planning:  # The plan and its holds at once: concurrent groups see them.
             slices = self.creates.chooser.plan_group(
@@ -341,7 +341,7 @@ class GroupCreate:
             return results, rejected
         responses = [posts.submit(
             _in_context(ex._proxy_request), node_url, "/v1/sandboxes", method="POST",
-            body=_sandbox_create_request_body(member.spec, member.route),
+            body=sandbox_create_request_body(member.spec, member.route),
             timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
         ) for member in members]
         accepted: list[tuple[_Member, dict[str, Any]]] = []
@@ -351,7 +351,7 @@ class GroupCreate:
             record = (ex._sandbox_record_on_node(node_url, member.id) if duplicate
                       else response.json().get("sandbox") if 200 <= response.status < 300 else None)
             reason = _node_create_rejection_reason(response)
-            if isinstance(record, dict) and _sandbox_record_matches_route(record, route, member.spec):
+            if isinstance(record, dict) and sandbox_record_matches_route(record, route, member.spec):
                 accepted.append((member, record))
             elif reason is not None:
                 self.creates.overlay.release(route.job_id, _incarnation(route))
@@ -369,12 +369,12 @@ class GroupCreate:
                 results[member.id] = _result(member.id, "failed", status_code=int(response.status),
                                              error=response.json().get("error") or "node create failed")
         confirmed = self.store.confirm_creates(
-            [_route_with_sandbox_record(member.route, record) for member, record in accepted],
+            [route_with_sandbox_record(member.route, record) for member, record in accepted],
             group_id=group.group_id,
         ) if accepted else []
         for (member, record), route in zip(accepted, confirmed):
             if route is None:  # Deleted while it was being created.
-                ex._delete_unowned_create(_route_with_sandbox_record(member.route, record))
+                ex._delete_unowned_create(route_with_sandbox_record(member.route, record))
                 results[member.id] = _result(member.id, "deleted")
                 continue
             record_sandbox_scheduled(

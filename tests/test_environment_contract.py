@@ -16,13 +16,13 @@ class EnvironmentContractTests(unittest.TestCase):
         )
 
     def test_new_contracts_require_capable_nodes_during_placement(self):
-        from sandboxes.gateway.placement import _sandbox_required_capabilities
+        from sandboxes.gateway.placement import sandbox_required_capabilities
         from sandboxes.capabilities import (
             ENVIRONMENT_CONTRACT_CAPABILITY,
             STATIC_FILE_MANAGEMENT_CAPABILITY,
         )
 
-        self.assertEqual(_sandbox_required_capabilities(self.spec().to_dict()), ())
+        self.assertEqual(sandbox_required_capabilities(self.spec().to_dict()), ())
         for overrides in (
             {"dns_servers": ["9.9.9.9"]},
             {"profile": "linux_session"},
@@ -30,9 +30,9 @@ class EnvironmentContractTests(unittest.TestCase):
         ):
             self.assertIn(
                 ENVIRONMENT_CONTRACT_CAPABILITY,
-                _sandbox_required_capabilities(self.spec(**overrides).to_dict()),
+                sandbox_required_capabilities(self.spec(**overrides).to_dict()),
             )
-        required = _sandbox_required_capabilities(
+        required = sandbox_required_capabilities(
             self.spec(filesystem={"management_helper": "static"}).to_dict()
         )
         self.assertIn(STATIC_FILE_MANAGEMENT_CAPABILITY, required)

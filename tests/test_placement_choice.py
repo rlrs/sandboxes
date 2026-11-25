@@ -23,7 +23,7 @@ from sandboxes.models import (
 )
 from sandboxes.placement_accounting import (
     PlacementReservation,
-    _node_available_resources,
+    node_available_resources,
 )
 from sandboxes.placement_choice import (
     PENDING_RESIDENCY,
@@ -115,7 +115,7 @@ class FitTests(unittest.TestCase):
         ]
         self.assertTrue(node_fits(node, SHAPE, charges[:1]))
         self.assertFalse(node_fits(node, SHAPE, charges))
-        self.assertEqual(_node_available_resources(node, charges).disk_mb, 0)
+        self.assertEqual(node_available_resources(node, charges).disk_mb, 0)
         self.assertEqual(fit_count(node, PLAIN, [], 10), 2)
         self.assertEqual(fit_count(node, PLAIN, charges[:1], 10), 1)
         self.assertEqual(fit_count(heartbeat("b"), PLAIN, [], 5), 5)

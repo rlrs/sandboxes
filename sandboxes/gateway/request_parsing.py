@@ -20,11 +20,11 @@ def _collection_id_from_path(path: str, prefix: str) -> str | None:
     return unquote(rest.split("/", 1)[0])
 
 
-def _sandbox_id_from_path(path: str) -> str | None:
+def sandbox_id_from_path(path: str) -> str | None:
     return _collection_id_from_path(path, "/v1/sandboxes/")
 
 
-def _sandbox_migration_id_from_path(path: str) -> str | None:
+def sandbox_migration_id_from_path(path: str) -> str | None:
     prefix = "/v1/sandboxes/"
     suffix = "/migration"
     if not path.startswith(prefix) or not path.endswith(suffix):
@@ -36,7 +36,7 @@ def _sandbox_migration_id_from_path(path: str) -> str | None:
     return sandbox_id
 
 
-def _sandbox_detach_id_from_path(path: str) -> str | None:
+def sandbox_detach_id_from_path(path: str) -> str | None:
     prefix = "/v1/sandboxes/"
     suffix = "/detach"
     if not path.startswith(prefix) or not path.endswith(suffix):
@@ -48,38 +48,38 @@ def _sandbox_detach_id_from_path(path: str) -> str | None:
     return sandbox_id
 
 
-def _image_build_key_from_path(path: str) -> str | None:
+def image_build_key_from_path(path: str) -> str | None:
     return _collection_id_from_path(path, "/v1/images/builds/")
 
 
-def _image_build_cancel_key_from_path(path: str) -> str | None:
+def image_build_cancel_key_from_path(path: str) -> str | None:
     """The build id of POST /v1/images/builds/<id>:cancel, else None."""
-    key = _image_build_key_from_path(path)
+    key = image_build_key_from_path(path)
     if key is None or not key.endswith(":cancel") or "/" in path[len("/v1/images/builds/"):]:
         return None
     return key[: -len(":cancel")] or None
 
 
-def _exec_session_id_from_path(path: str) -> str | None:
+def exec_session_id_from_path(path: str) -> str | None:
     return _collection_id_from_path(path, "/v1/exec/")
 
 
-def _prepare_id_from_path(path: str) -> str | None:
+def prepare_id_from_path(path: str) -> str | None:
     return _collection_id_from_path(path, "/v1/capacity/prepare/")
 
 
-def _builder_prepare_id_from_path(path: str) -> str | None:
+def builder_prepare_id_from_path(path: str) -> str | None:
     return _collection_id_from_path(path, "/v1/builders/prepare/")
 
 
-def _truthy_query_param(parsed: Any, name: str) -> bool:
+def truthy_query_param(parsed: Any, name: str) -> bool:
     values = parse_qs(str(getattr(parsed, "query", ""))).get(name, [])
     return any(
         str(value).lower() in {"1", "true", "yes", "on", "full"} for value in values
     )
 
 
-def _prepared_resources_from_payload(raw: dict[str, Any]) -> ResourceQuantity:
+def prepared_resources_from_payload(raw: dict[str, Any]) -> ResourceQuantity:
     resources = {
         "vcpu": raw.get("cpus", 0),
         "memory_mb": raw.get("memory_mb", 0),
@@ -116,13 +116,13 @@ def _prepared_resources_from_payload(raw: dict[str, Any]) -> ResourceQuantity:
     )
 
 
-def _strict_positive_integer(value: object, label: str) -> int:
+def strict_positive_integer(value: object, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{label} must be a positive integer.")
     return value
 
 
-def _validate_prepared_resources(resources: ResourceQuantity) -> None:
+def validate_prepared_resources(resources: ResourceQuantity) -> None:
     if resources.vcpu < 0:
         raise ValueError("vcpu must be non-negative.")
     if resources.memory_mb < 0:

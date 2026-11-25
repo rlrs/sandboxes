@@ -70,7 +70,7 @@ class FleetView:
         """Nodes whose heartbeat cache proves the image; unknown caches are absent."""
         if not image.strip() and not image_id.strip():
             return set()
-        image_keys = _requested_image_cache_keys(
+        image_keys = requested_image_cache_keys(
             image, image_id, require_digest=self.registry_refs.requires_digest_identity(image),
         )
         return {
@@ -81,7 +81,7 @@ class FleetView:
         }
 
 
-def _node_metadata(heartbeat: NodeHeartbeat) -> dict[str, Any]:
+def node_metadata(heartbeat: NodeHeartbeat) -> dict[str, Any]:
     return {
         "node_id": heartbeat.node_id,
         "job_id": heartbeat.job_id,
@@ -90,7 +90,7 @@ def _node_metadata(heartbeat: NodeHeartbeat) -> dict[str, Any]:
     }
 
 
-def _heartbeat_has_image(
+def heartbeat_has_image(
     heartbeat: NodeHeartbeat,
     image: str,
     image_id: str = "",
@@ -99,7 +99,7 @@ def _heartbeat_has_image(
 ) -> bool:
     if not heartbeat.cached_images_known:
         return False
-    image_keys = _requested_image_cache_keys(
+    image_keys = requested_image_cache_keys(
         image,
         image_id,
         require_digest=require_digest,
@@ -107,7 +107,7 @@ def _heartbeat_has_image(
     return bool(image_keys.intersection(heartbeat.cached_images))
 
 
-def _requested_image_cache_keys(
+def requested_image_cache_keys(
     image: str,
     image_id: str = "",
     *,
