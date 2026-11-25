@@ -12,6 +12,7 @@ from ..metrics import MetricsStore
 from ..registry_disk import RegistryDiskMonitor
 from ..routing import RoutingStore
 from ..telemetry import Telemetry
+from .build_service import ImageBuilds
 from .create import CreatePlacement
 from .fleet import FleetView
 from .groups import GroupCreate
@@ -41,6 +42,7 @@ class GatewayServices:
     drains: OperatorDrains
     queued_creates: QueuedCreates
     migrations: SandboxMigrations
+    builds: ImageBuilds
 
 
 def build_services(
@@ -68,6 +70,11 @@ def build_services(
         api_processes=api_processes,
     )
     placement = Placement(routing_store, telemetry=telemetry)
+    images = ImageResolution(
+        image_manager=image_manager, registry_url=registry_url,
+        registry_worker_url=registry_worker_url, disk_monitor=registry_disk_monitor,
+        fleet=fleet, image_roots=getattr(dependency_resolver, "image_roots", None),
+    )
     return GatewayServices(
         registry_refs=registry_refs,
         fleet=fleet,
@@ -82,11 +89,7 @@ def build_services(
         placement=placement,
         creates=creates,
         groups=GroupCreate(creates, target_creates_per_node=create_target_concurrency_per_node),
-        images=ImageResolution(
-            image_manager=image_manager, registry_url=registry_url,
-            registry_worker_url=registry_worker_url, disk_monitor=registry_disk_monitor,
-            fleet=fleet, image_roots=getattr(dependency_resolver, "image_roots", None),
-        ),
+        images=images,
         drains=OperatorDrains(store, routing_store),
         queued_creates=QueuedCreates(routing_store),
         migrations=SandboxMigrations(
@@ -94,5 +97,14 @@ def build_services(
             registry_refs=registry_refs,
             fleet=fleet,
             placement=placement,
+        ),
+        builds=ImageBuilds(
+            routing_store=routing_store,
+            fleet=fleet,
+            registry_refs=registry_refs,
+            images=images,
+            image_manager=image_manager,
+            metrics_store=metrics_store,
+            telemetry=telemetry,
         ),
     )

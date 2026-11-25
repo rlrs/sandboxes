@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timezone
 from http import HTTPStatus
 import hashlib
@@ -12,7 +12,6 @@ import math
 from pathlib import Path
 import sqlite3
 from threading import RLock, Thread
-import time
 from typing import Any, Callable
 from urllib import error, request
 from urllib.parse import parse_qs, quote, urlparse
@@ -46,7 +45,6 @@ from .worker_receipts import (
 )
 
 from .admission import FairCapacity
-from .build_admission import build_admission_capacity
 from .build_context_store import (
     BuildContextBlobStore,
     BuildContextHttpHandler,
@@ -56,18 +54,11 @@ from .deployment import service_health
 # Patch node transport via node_rpc; its pools, limits and opener are not imported here.
 from .gateway import node_rpc
 from .gateway.auth import is_sdk_api_request, token_matches
-from .gateway.builds import (
-    builder_owns_active_build,
-    image_build_response_is_terminal,
-    is_builder_heartbeat,
-    merge_refreshed_builder_heartbeat,
-    normalize_build_spec,
-    rank_image_cache_candidates,
-)
+from .gateway.build_service import BuildDispatch
 from .gateway.create import (
     SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, is_duplicate_sandbox_response, node_create_rejection_reason,
 )
-from .gateway.fleet import heartbeat_has_image, node_metadata, requested_image_cache_keys
+from .gateway.fleet import heartbeat_has_image, node_metadata
 from .gateway.groups import GROUP_PATH, group_id_from_path, parse_group_request
 from .gateway.heartbeats import PULL_TIMEOUT_SECONDS
 from .gateway.operator import CREATES_CANCEL_PATH, CREATES_PATH, drain_job_id_from_path
@@ -101,7 +92,6 @@ from .gateway.request_parsing import (
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.services import GatewayServices, build_services
 from .gateway.state import GatewayRuntimeState
-from .host_locks import HOST_LOCKS
 from .http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
     HighBacklogThreadingHTTPServer,
@@ -110,20 +100,16 @@ from .http_server import (
     traced_http_request,
 )
 from .http_contract import UPLOAD_ACTIONS, SandboxHttpRoute, match_sandbox_http_route
-from .gateway.base_regeneration import BaseRegenerating, BaseReleased
 from .images import (
     DockerImageRuntime,
     ImageManager,
     ImageRecord,
     ImageStore,
-    image_id_from_tag,
     uploaded_build_context_reference,
 )
 from .managed_registry import (
     RegistryUsageStore,
-    canonical_image_digest_ref,
     manifest_digest_from_image_ref,
-    normalize_manifest_digest,
     registry_repository_tag_from_image_ref,
 )
 from .metrics import (
@@ -157,7 +143,6 @@ from .exec_routing import (ExecRoutingService, ExecRouteUnavailable,
     heartbeat_proves_route_absent as _heartbeat_proves_route_absent)
 from .exec_session_routes import EXEC_SESSION_PREFIX_HEADER, ExecSessionRoutes
 from .registry import (
-    heartbeat_from_dict,
     heartbeat_to_dict,
 )
 from .routing import (
@@ -172,15 +157,9 @@ from .routing import (
     SandboxRouteConflictError,
     is_portable_parked_route,
 )
-from .consolidation import consolidation_rank
 from .sandbox import SandboxSpec, sandbox_spec_fingerprint, sandbox_specs_match
 
 
-_BUILDER_DISPATCH_GUARD = RLock()
-_BUILDER_DISPATCH_COUNTS: dict[str, int] = {}
-_BUILDER_DISPATCH_INFLIGHT: dict[str, int] = {}
-_IMAGE_PULL_LOCKS_GUARD = RLock()
-_IMAGE_PULL_LOCKS: dict[tuple[str, str], RLock] = {}
 DEFAULT_MAX_CONCURRENT_SANDBOX_CREATES = 0
 DEFAULT_MAX_GATEWAY_HTTP_REQUEST_THREADS = 2048
 SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS = 2
@@ -273,18 +252,6 @@ class SandboxShapeUnschedulableError(ValueError):
         super().__init__("sandbox resources exceed the schedulable node shape")
         self.requested = requested
         self.maximum = maximum
-
-
-class ImageBuildLookupUnavailableError(RuntimeError):
-    """A failed status observation cannot establish that a build is absent."""
-
-    def __init__(self, upstream_status: int = HTTPStatus.SERVICE_UNAVAILABLE) -> None:
-        super().__init__("image build status is temporarily unavailable")
-        self.status = (
-            upstream_status
-            if upstream_status in {408, 429, 500, 502, 503, 504}
-            else HTTPStatus.BAD_GATEWAY
-        )
 
 
 class CreateImagePullTasks:
@@ -1314,266 +1281,39 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         self._write_json({"builds": self._image_build_records_across_nodes()})
 
     def _get_image_build(self, build_key: str) -> None:
-        if self.sandbox_builds is not None and build_key.startswith("sandbox:"):
-            build = self.sandbox_builds.record(build_key)
-            if build is None:
-                self._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-            else:
-                self._write_json({"build": build})
-            return
-        try:
-            builds = self._image_build_records_for_key(build_key)
-        except ImageBuildLookupUnavailableError as exc:
-            self._write_json(
-                {"error": str(exc), "error_code": "image_build_status_unavailable",
-                 "retryable": True},
-                status=exc.status,
-                headers={"Retry-After": "2", "X-UCloud-Sandbox-Retryable": "true"},
-            )
-            return
-        matches = [
-            build
-            for build in builds
-            if build.get("build_id") == build_key or build.get("image_id") == build_key
-        ]
-        if not matches:
-            self._write_json(
-                {"error": "image build not found"},
-                status=HTTPStatus.NOT_FOUND,
-            )
-            return
-        selected = sorted(
-            matches,
-            key=lambda item: (
-                str(item.get("created_at") or ""),
-                str(item.get("build_id") or ""),
-            ),
-        )[-1]
-        selected_image_id = str(selected.get("image_id") or "")
-        if selected_image_id and _image_build_response_terminal({"build": selected}):
-            self.routing_store.clear_pending_image_build(selected_image_id)
-        self._record_successful_build_image(selected)
-        self._write_json({"build": selected})
+        self.services.builds.get_build(
+            self,
+            build_key,
+            records_for_key=self._image_build_records_for_key,
+            record_successful_image=self._record_successful_build_image,
+        )
 
     def _cancel_image_build(self, build_key: str) -> None:
-        """POST /v1/images/builds/<id>:cancel (docs/api.md): a spool build
-        through the spool, a builder's build on the builder that owns it."""
-        def unavailable(error: str) -> None:
-            self._write_json(
-                {"error": error, "error_code": "image_build_cancel_unavailable", "retryable": True},
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-                headers={"Retry-After": "2", "X-UCloud-Sandbox-Retryable": "true"},
-            )
-
-        statuses = {"cancelled": HTTPStatus.OK, "stopping": HTTPStatus.ACCEPTED,
-                    "finished": HTTPStatus.CONFLICT}
-        if build_key.startswith("sandbox:"):
-            outcome, build = (self.sandbox_builds.cancel(build_key) if self.sandbox_builds is not None
-                              else (None, None))
-            if outcome is None:
-                self._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-                return
-            payload = {"build": build}
-            if outcome == "finished":
-                payload["error"] = "image build already finished"
-            self._write_json(payload, status=statuses[outcome])
-            return
-        try:
-            builds = self._image_build_records_for_key(build_key)
-        except ImageBuildLookupUnavailableError as exc:
-            unavailable(str(exc))
-            return
-        build = next((item for item in builds if item.get("build_id") == build_key), None)
-        if build is None:
-            self._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-            return
-        owner = next((heartbeat for heartbeat in self.services.fleet.ready_heartbeats()
-                      if "image-build" in heartbeat.capabilities
-                      and heartbeat.node_id == build.get("location")), None)
-        if owner is None:
-            unavailable("the builder that owns this build is not ready")
-            return
-        try:
-            response = self._proxy_request(
-                owner.node_url or "",
-                "/v1/images/builds/" + quote(build_key, safe="") + ":cancel",
-                method="POST",
-                timeout_seconds=IMAGE_BUILD_CANCEL_PROXY_TIMEOUT_SECONDS,
-            )
-            payload = response.json()
-        except (OSError, ValueError) as exc:
-            unavailable(f"the builder did not answer the cancellation: {exc}")
-            return
-        record = payload.get("build") if isinstance(payload, dict) else None
-        if response.status == HTTPStatus.NOT_FOUND:
-            self._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-            return
-        if response.status not in statuses.values() or not isinstance(record, dict):
-            unavailable(str((payload or {}).get("error") or f"the builder answered {response.status}"))
-            return
-        record = {**record, "location": owner.node_id, "node": node_metadata(owner)}
-        if _image_build_response_terminal({"build": record}):
-            self.routing_store.clear_pending_image_build(str(record.get("image_id") or ""))
-            self._record_successful_build_image(record)
-        answer: dict[str, Any] = {"build": record}
-        if response.status == HTTPStatus.CONFLICT:
-            answer["error"] = "image build already finished"
-        self._write_json(answer, status=response.status)
+        self.services.builds.cancel_build(
+            self,
+            build_key,
+            records_for_key=self._image_build_records_for_key,
+            record_successful_image=self._record_successful_build_image,
+        )
 
     def _image_build_records_for_key(self, build_key: str) -> list[dict[str, Any]]:
-        """Read one build, using an incarnation-checked owner hint for exact IDs.
-
-        Image names deliberately search all builders: a later build can own the
-        same name elsewhere. Hints are disposable and never cache build state.
-        Only explicit 404 responses establish absence. A failed known-owner
-        probe is retried without fanning out to unrelated overloaded builders.
-        """
-        builders = [
-            h for h in self.services.fleet.ready_heartbeats() if "image-build" in h.capabilities
-        ]
-        owner = self.runtime_state.builds.get_owner(build_key)
-
-        def identity(heartbeat: NodeHeartbeat) -> tuple[str, str, str]:
-            return (heartbeat.job_id, heartbeat.node_id, heartbeat.node_epoch)
-
-        def fetch(heartbeat: NodeHeartbeat) -> dict[str, Any] | None:
-            response = self._proxy_request(
-                heartbeat.node_url or "",
-                "/v1/images/builds/" + quote(build_key, safe=""),
-                method="GET",
-                timeout_seconds=NODE_RECONCILE_PROXY_TIMEOUT_SECONDS,
-            )
-            if response.status == HTTPStatus.NOT_FOUND:
-                return None
-            if not 200 <= response.status < 300:
-                raise ImageBuildLookupUnavailableError(response.status)
-            raw = response.json().get("build")
-            if not isinstance(raw, dict) or build_key not in (
-                raw.get("build_id"), raw.get("image_id")
-            ):
-                raise ImageBuildLookupUnavailableError(HTTPStatus.BAD_GATEWAY)
-            build = dict(raw)
-            build.update(location=heartbeat.node_id, node=node_metadata(heartbeat))
-            if raw.get("build_id") == build_key:
-                self.runtime_state.builds.record_owner(build_key, identity(heartbeat))
-            return build
-
-        if owner is not None and not any(
-            identity(heartbeat)[:2] == owner[:2] for heartbeat in builders
-        ):
-            # A missing/stale heartbeat does not prove the owner's build gone.
-            # A new incarnation of the same node may still recover its record.
-            raise ImageBuildLookupUnavailableError()
-
-        tried = None
-        for heartbeat in builders:
-            if identity(heartbeat) == owner:
-                tried = identity(heartbeat)
-                build = fetch(heartbeat)
-                if build is not None and build.get("build_id") == build_key:
-                    return [build]
-                break
-        builds: list[dict[str, Any]] = []
-        failure = None
-        for heartbeat in builders:
-            if identity(heartbeat) == tried:
-                continue
-            try:
-                build = fetch(heartbeat)
-            except ImageBuildLookupUnavailableError as exc:
-                failure = failure or exc
-                continue
-            if build is not None:
-                builds.append(build)
-                if build.get("build_id") == build_key:
-                    return [build]
-        if failure is not None:
-            # Partial image-name results cannot identify the latest build;
-            # partial exact-ID discovery cannot establish a negative result.
-            raise failure
-        return builds
+        return self.services.builds.records_for_key(self, build_key)
 
     def _image_build_records_across_nodes(self) -> list[dict[str, Any]]:
-        builds: list[dict[str, Any]] = []
-        for heartbeat in self.services.fleet.ready_heartbeats():
-            if "image-build" not in heartbeat.capabilities:
-                continue
-            response = self._proxy_request(
-                heartbeat.node_url or "",
-                "/v1/images/builds",
-                method="GET",
-                timeout_seconds=NODE_RECONCILE_PROXY_TIMEOUT_SECONDS,
-            )
-            if response.status >= 400:
-                continue
-            raw_builds = response.json().get("builds")
-            if not isinstance(raw_builds, list):
-                continue
-            for record in raw_builds:
-                if isinstance(record, dict):
-                    enriched = dict(record)
-                    enriched["location"] = heartbeat.node_id
-                    enriched["node"] = node_metadata(heartbeat)
-                    self._record_successful_build_image(enriched)
-                    builds.append(enriched)
-        return builds
+        return self.services.builds.records_across_nodes(
+            self,
+            record_successful_image=self._record_successful_build_image,
+        )
 
     def _record_terminal_build_metrics(self, build: dict[str, Any]) -> None:
-        """Retain observed terminal timings after an ephemeral builder exits."""
-        if build.get("status") not in {"succeeded", "failed"} or not build.get("build_id"):
-            return
-        history = getattr(self, "build_history", None)
-        if history is not None:
-            try:
-                history.record(build)
-            except (OSError, sqlite3.Error, ValueError):
-                # Retry on a subsequent observation even if metrics already
-                # accepted this result. Never fail a successful client poll.
-                pass
-        store = getattr(self, "metrics_store", None)
-        if store is None:
-            return
-        key = (str(build["build_id"]), str(build.get("updated_at", "")))
-        timings = build.get("timings") or {}
-        if not isinstance(timings, dict):
-            return
-        summary = {name: build.get(name, "") for name in (
-            "build_id", "image_id", "status", "created_at", "started_at", "finished_at", "location")}
-        summary["timings"] = {
-            "total_ms": timings.get("total_ms"),
-            **{name: timings[name] for name in ("preparation_ms", "queue_wait_ms", "end_to_end_ms")
-               if type(timings.get(name)) in {int, float}},
-            **{name: {k: v for k, v in (timings.get(name) or {}).items()
-                      if type(v) in {int, float}}
-               for name in ("phases", "environment") if isinstance(timings.get(name), dict)},
-        }
-        try:
-            self.runtime_state.builds.record_metric_once(
-                key, lambda: store.append("image_build_completed", summary)
-            )
-        except (OSError, sqlite3.Error, ValueError):
-            # Observability must not turn a successful build into a retry.
-            return
+        self.services.builds.record_terminal_metrics(self, build)
 
     def _record_successful_build_image(self, build: dict[str, Any]) -> None:
-        self._record_terminal_build_metrics(build)
-        if build.get("status") != "succeeded":
-            return
-        raw_image = build.get("image")
-        if not isinstance(raw_image, dict) or not image_record_available_to_sandboxes(
-            raw_image
-        ):
-            return
-        raw_image = self.services.images.record_with_digest(raw_image)
-        build["image"] = raw_image
-        try:
-            changed = self.image_manager.store.upsert_if_changed(
-                ImageRecord.from_dict(raw_image)
-            )
-        except ValueError:
-            return
-        if changed:
-            self.services.images.invalidate_inventory()
+        self.services.builds.record_successful_image(
+            self,
+            build,
+            record_terminal_metrics=self._record_terminal_build_metrics,
+        )
 
     @contextmanager
     def _startup_request_admission(self, *, creating: bool = False, weight: int = 1):
@@ -2451,320 +2191,33 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             return
         self._write_build_dispatch(self._dispatch_image_build(raw))
 
-    def _write_build_dispatch(self, result: "_BuildDispatch") -> None:
+    def _write_build_dispatch(self, result: BuildDispatch) -> None:
         if result.response is not None:
             self._send_proxied_response(result.response)
         else:
             self._write_json(result.payload, status=result.status, headers=result.headers)
 
-    def _dispatch_image_build(self, raw: dict[str, Any]) -> "_BuildDispatch":
-        """Submit one build through the gateway's path (prepared foundations,
-        regenerated bases, builder selection): /v1/images/build and image recipes."""
-        reserved_job_id = ""
-        try:
-            pressure = self.services.images.disk_refusal()
-            if pressure is not None:
-                return _BuildDispatch(
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    registry_disk_pressure_payload(pressure, action="image builds"),
-                    {"Retry-After": str(REGISTRY_DISK_RETRY_AFTER_SECONDS), "X-UCloud-Sandbox-Retryable": "true"},
-                )
-            context_reference = uploaded_build_context_reference(
-                raw, self.build_context_store
-            )
-            if context_reference is not None:
-                # Keep it recent while this build is copied to a builder.
-                self.build_context_store.touch(context_reference[0])
-            refs = self.services.registry_refs
-            raw, spec, push = normalize_build_spec(
-                raw,
-                registry_url=refs.registry_url,
-                registry_worker_url=refs.registry_worker_url,
-            )
-            prepared_resolution = None
-            prepared_catalog = getattr(self, "prepared_image_catalog", None)
-            if prepared_catalog is not None:
-                from .prepared_images import resolve_build
-                raw, prepared_resolution = resolve_build(
-                    prepared_catalog, self.build_context_store, raw, spec,
-                    protect=lambda reference: self.services.registry_refs.ensure_image_lease(
-                        reference, registry_operation_lease_owner("prepared-build", {
-                            "id": spec.id, "context": raw["context_archive_digest"],
-                        }), touch=True,
-                    ),
-                )
-                context_reference = uploaded_build_context_reference(raw, self.build_context_store)
-            regeneration = getattr(self, "base_regeneration", None)
-            if regeneration is not None and raw.get("context_archive_digest"):
-                from .gateway.base_regeneration import context_dockerfile
-
-                def texts():  # Lazy: no context is read until an image has a receipt.
-                    yield context_dockerfile(self.build_context_store, raw["context_archive_digest"], spec.dockerfile)
-                    yield from spec.build_args.values()
-                contexts, copies = regeneration.contexts(texts())
-                for copy in copies:  # Kept, and touched for the age rule, while the build runs.
-                    self.services.registry_refs.ensure_image_lease(copy, registry_operation_lease_owner(
-                        "regenerated-base", {"id": spec.id, "context": raw["context_archive_digest"]}), touch=True)
-                if contexts:
-                    raw["base_contexts"] = contexts
-            body = json.dumps(raw, separators=(",", ":")).encode("utf-8")
-            with _builder_image_dispatch_lock(spec.id):
-                with self.telemetry.span(
-                    "gateway.image_build",
-                    attributes={
-                        "image.id": spec.id,
-                        "container.image.name": spec.tag,
-                        "image.push": push,
-                    },
-                ) as root:
-                    with self.telemetry.span(
-                        "gateway.image_build_select_builder",
-                    ) as span:
-                        heartbeat = self._select_builder_node(image_id=spec.id, reserve=True)
-                        reserved_job_id = heartbeat.job_id if heartbeat else ""
-                        span.set_attribute(
-                            "selected_node_id", heartbeat.node_id if heartbeat else ""
-                        )
-                        span.set_attribute(
-                            "selected_job_id", heartbeat.job_id if heartbeat else ""
-                        )
-                    if heartbeat is None:
-                        self.routing_store.upsert_pending_image_build(spec.id, spec.tag)
-                        pending_builds = self.routing_store.pending_image_build_count()
-                        root.status = "error"
-                        root.set_attribute("outcome", "queued_no_builder")
-                        root.set_attribute("pending_image_builds", pending_builds)
-                        return _BuildDispatch(
-                            HTTPStatus.SERVICE_UNAVAILABLE,
-                            {
-                                "error": "no ready builder execution slot is available",
-                                "error_code": "builder_not_ready",
-                                "retryable": True,
-                                "pending_image_builds": pending_builds,
-                            },
-                            {"Retry-After": "2", "X-UCloud-Sandbox-Retryable": "true"},
-                        )
-                    with self.telemetry.span(
-                        "gateway.image_build_enqueue",
-                        attributes={"node.id": heartbeat.node_id},
-                    ):
-                        self.routing_store.upsert_pending_image_build(spec.id, spec.tag)
-                    with self.telemetry.span(
-                        "gateway.image_build_context_sync",
-                        attributes={"node.id": heartbeat.node_id},
-                    ) as span:
-                        context_response = self._ensure_node_build_context(
-                            heartbeat.node_url or "", context_reference
-                        )
-                        span.set_attribute("status_code", int(context_response.status))
-                        context_payload = context_response.json()
-                        if "deduplicated" in context_payload:
-                            span.set_attribute(
-                                "deduplicated",
-                                bool(context_payload["deduplicated"]),
-                            )
-                    if not 200 <= context_response.status < 300:
-                        root.status = "error"
-                        root.set_attribute("outcome", "context_proxy_failed")
-                        root.set_attribute("status_code", int(context_response.status))
-                        return _BuildDispatch(context_response.status, response=context_response)
-                    self.services.registry_refs.protect_build_target(
-                        spec,
-                        push=push,
-                    )
-                    with self.telemetry.span(
-                        "gateway.image_build_proxy_builder",
-                        attributes={"node.id": heartbeat.node_id},
-                    ) as span:
-                        response = self._proxy_request(
-                            heartbeat.node_url or "",
-                            "/v1/images/build",
-                            method="POST",
-                            body=body,
-                            timeout_seconds=IMAGE_BUILD_PROXY_TIMEOUT_SECONDS,
-                        )
-                        span.set_attribute("status_code", int(response.status))
-                        response_payload = response.json()
-                        if prepared_resolution and 200 <= response.status < 300:
-                            response_payload["prepared"] = prepared_resolution
-                            response.body = json.dumps(response_payload).encode("utf-8")
-                        raw_image = response_payload.get("image")
-                        if isinstance(
-                            raw_image, dict
-                        ) and image_record_available_to_sandboxes(raw_image):
-                            raw_image = self.services.images.record_with_digest(raw_image)
-                            response_payload["image"] = raw_image
-                            raw_build = response_payload.get("build")
-                            if isinstance(raw_build, dict):
-                                raw_build["image"] = raw_image
-                            response.body = json.dumps(response_payload).encode("utf-8")
-                        node_timings = response_payload.get("timings")
-                        if isinstance(node_timings, dict):
-                            span.add_event("node.timings", node_timings)
-                    if isinstance(response_payload.get("build"), dict):
-                        self._record_terminal_build_metrics(response_payload["build"])
-                    if image_build_response_is_terminal(response.status, response_payload):
-                        self.routing_store.clear_pending_image_build(spec.id)
-                    if 200 <= response.status < 300:
-                        raw_image = response_payload.get("image")
-                        if isinstance(
-                            raw_image, dict
-                        ) and image_record_available_to_sandboxes(raw_image):
-                            try:
-                                self.image_manager.store.upsert(
-                                    ImageRecord.from_dict(raw_image)
-                                )
-                            except ValueError:
-                                pass
-                            self.services.images.invalidate_inventory()
-                    if 200 <= response.status < 300:
-                        root.set_attribute("outcome", "builder_completed")
-                        root.set_attribute("node_id", heartbeat.node_id)
-                    else:
-                        root.status = "error"
-                        root.set_attribute("outcome", "builder_failed")
-                        root.set_attribute("status_code", int(response.status))
-                    return _BuildDispatch(response.status, response=response)
-        except BaseReleased as exc:
-            return _BuildDispatch(HTTPStatus.CONFLICT, {"error": str(exc), "error_code": "base_released"})
-        except (json.JSONDecodeError, ValueError) as exc:
-            return _BuildDispatch(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        except RegistryImageReferenceUnavailable:
-            return _BuildDispatch(HTTPStatus.SERVICE_UNAVAILABLE,
-                                  {"error": "registry image-use state is unavailable", "retryable": True},
-                                  {"Retry-After": "2"})
-        except BaseRegenerating as exc:
-            return _BuildDispatch(HTTPStatus.SERVICE_UNAVAILABLE,
-                                  {"error": str(exc), "error_code": "base_regenerating", "retryable": True},
-                                  {"Retry-After": "30", "X-UCloud-Sandbox-Retryable": "true"})
-        except RuntimeError as exc:
-            return _BuildDispatch(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-
-        finally:
-            if reserved_job_id:
-                with _BUILDER_DISPATCH_GUARD:
-                    _BUILDER_DISPATCH_INFLIGHT[reserved_job_id] -= 1
+    def _dispatch_image_build(self, raw: dict[str, Any]) -> BuildDispatch:
+        return self.services.builds.dispatch_build(
+            self,
+            raw,
+            select_builder=self._select_builder_node,
+            ensure_context=self._ensure_node_build_context,
+            record_terminal_metrics=self._record_terminal_build_metrics,
+        )
 
     def _ensure_node_build_context(
         self,
         node_url: str,
         reference: tuple[str, int],
     ) -> ProxiedResponse:
-        digest, size = reference
-        path = f"/v1/image-contexts/{quote(digest, safe=':')}"
-        # A small context is re-sent rather than probed: the builder's
-        # least-recently-used store could evict a probed context before the
-        # build starts (older builders do not refresh it on probe), while an
-        # identical upload only refreshes it.
-        if size > _BUILD_CONTEXT_PROBE_MIN_BYTES:
-            probe = self._proxy_request(node_url, path, method="GET")
-            if 200 <= probe.status < 300:
-                payload = probe.json()
-                if payload.get("digest") == digest and payload.get("size") == size:
-                    return probe
-            elif probe.status != HTTPStatus.NOT_FOUND:
-                return probe
-
-        try:
-            with self.build_context_store.open(digest) as archive:
-                return self._proxy_request(
-                    node_url,
-                    path,
-                    method="PUT",
-                    body=archive,
-                    extra_headers={
-                        "Content-Type": "application/gzip",
-                        "Content-Length": str(size),
-                    },
-                    timeout_seconds=IMAGE_BUILD_PROXY_TIMEOUT_SECONDS,
-                )
-        except FileNotFoundError:
-            return ProxiedResponse(
-                HTTPStatus.BAD_REQUEST,
-                {"Content-Type": "application/json"},
-                json.dumps(
-                    {"error": f"build context {digest!r} has not been uploaded"}
-                ).encode("utf-8"),
-            )
+        return self.services.builds.ensure_node_build_context(self, node_url, reference)
 
     def _route_image_pull(self) -> None:
-        try:
-            body = self._read_raw_body(max_bytes=self.max_json_body_bytes)
-            raw = json.loads(body.decode("utf-8")) if body else None
-            if not isinstance(raw, dict):
-                raise ValueError("image pull payload must be a JSON object")
-            unsupported = sorted(
-                set(raw)
-                - {
-                    "count",
-                    "cpus",
-                    "disk_mb",
-                    "id",
-                    "image",
-                    "memory_mb",
-                    "sandbox_nodes_only",
-                }
-            )
-            if unsupported:
-                raise ValueError(
-                    "unsupported image pull fields: " + ", ".join(unsupported)
-                )
-            image = str(raw.get("image") or "")
-            if not image.strip():
-                raise ValueError("image is required.")
-            count = strict_positive_integer(raw.get("count", 1), "count")
-            resources = prepared_resources_from_payload(raw)
-            sandbox_nodes_only = raw.get("sandbox_nodes_only", True)
-            if not isinstance(sandbox_nodes_only, bool):
-                raise ValueError("sandbox_nodes_only must be a boolean.")
-            if count <= 0:
-                raise ValueError("count must be positive.")
-        except (json.JSONDecodeError, ValueError) as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-
-        image, image_error = self._resolve_request_image_reference(image)
-        if image_error is not None:
-            self._write_image_resolution_error(image_error)
-            return
-
-        self.services.registry_refs.ensure_image_lease(
-            image,
-            registry_operation_lease_owner(
-                "image-pull",
-                {
-                    "image": image,
-                    "image_id": str(raw.get("id") or "").strip(),
-                    "count": count,
-                    "resources": resources.to_dict(),
-                    "sandbox_nodes_only": sandbox_nodes_only,
-                },
-            ),
-            touch=True,
+        self.services.builds.route_image_pull(
+            self,
+            warm_image=self._warm_image_on_ready_nodes,
         )
-        result = self._warm_image_on_ready_nodes(
-            image,
-            count=count,
-            resources=resources,
-            sandbox_nodes_only=sandbox_nodes_only,
-            image_id=str(raw.get("id") or "").strip(),
-        )
-        if result["ready"] <= 0:
-            error_message = (
-                "image pull failed on ready image-cache nodes"
-                if result["failed"]
-                else "no ready image-cache node is available"
-            )
-            self._write_json(
-                {
-                    "error": error_message,
-                    "image": image,
-                    "result": result,
-                },
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-            )
-            return
-        self._write_json(result, status=HTTPStatus.OK)
 
     def _route_sandbox_request(self, sandbox_id: str, path: str) -> None:
         action = match_sandbox_http_route(self.command, path)
@@ -4086,10 +3539,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         resources: ResourceQuantity,
         sandbox_nodes_only: bool,
     ) -> list[NodeHeartbeat]:
-        routes = list(self.routing_store.sandbox_routes_readonly())
-        return rank_image_cache_candidates(
-            self.services.fleet.ready_heartbeats(),
-            routes,
+        return self.services.builds.image_cache_candidates(
+            self,
             resources=resources,
             sandbox_nodes_only=sandbox_nodes_only,
         )
@@ -4097,69 +3548,9 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     def _select_builder_node(
         self, *, image_id: str = "", reserve: bool = False,
     ) -> NodeHeartbeat | None:
-        candidates = [
-            heartbeat
-            for heartbeat in self.services.fleet.ready_heartbeats()
-            if is_builder_heartbeat(heartbeat)
-        ]
-        if not candidates:
-            return None
-        with _BUILDER_DISPATCH_GUARD:
-            live_ids = {h.job_id for h in candidates}
-            for job_id in list(_BUILDER_DISPATCH_COUNTS):
-                if job_id not in live_ids and not _BUILDER_DISPATCH_INFLIGHT.get(job_id):
-                    _BUILDER_DISPATCH_COUNTS.pop(job_id, None)
-                    _BUILDER_DISPATCH_INFLIGHT.pop(job_id, None)
-            baseline = {
-                h.job_id: _BUILDER_DISPATCH_COUNTS.get(h.job_id, 0)
-                - _BUILDER_DISPATCH_INFLIGHT.get(h.job_id, 0)
-                for h in candidates
-            }
-        # A retry must reach the active build's owner even when that node is
-        # busier than its peers. Probe before balancing new work so node-local
-        # build deduplication and conflicting-spec checks still apply.
-        if image_id:
-            for heartbeat in candidates:
-                response = self._proxy_request(
-                    heartbeat.node_url or "",
-                    f"/v1/images/builds/{quote(image_id, safe='')}",
-                    method="GET",
-                    timeout_seconds=NODE_RECONCILE_PROXY_TIMEOUT_SECONDS,
-                )
-                if response.status == HTTPStatus.NOT_FOUND:
-                    continue
-                if response.status != HTTPStatus.OK:
-                    return None
-                build = response.json().get("build")
-                if not isinstance(build, dict) or build.get("status") not in {
-                    "running",
-                    "succeeded",
-                    "failed",
-                }:
-                    return None
-                if builder_owns_active_build(build):
-                    return _reserve_builder_candidate(
-                        [heartbeat], baseline, reserve=reserve, allow_full=True,
-                    )
-        refreshed = []
-        for heartbeat in candidates:
-            response = self._proxy_request(
-                heartbeat.node_url or "",
-                "/v1/heartbeat",
-                method="GET",
-                timeout_seconds=NODE_RECONCILE_PROXY_TIMEOUT_SECONDS,
-            )
-            raw = response.json().get("heartbeat")
-            if response.status != HTTPStatus.OK or not isinstance(raw, dict):
-                continue
-            try:
-                current = heartbeat_from_dict(raw)
-            except (ValueError, TypeError):
-                continue
-            merged = merge_refreshed_builder_heartbeat(heartbeat, current)
-            if merged is not None:
-                refreshed.append(merged)
-        return _reserve_builder_candidate(refreshed, baseline, reserve=reserve)
+        return self.services.builds.select_builder_node(
+            self, image_id=image_id, reserve=reserve
+        )
 
     def _nodes_with_image(
         self,
@@ -4170,40 +3561,14 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         use_heartbeat_cache: bool = True,
         probe_uncached: bool = True,
     ) -> set[str]:
-        if not image.strip() and not image_id.strip():
-            return set()
-        node_ids = (
-            self.services.fleet.nodes_with_cached_image(image, heartbeats, image_id=image_id)
-            if use_heartbeat_cache else set()
+        return self.services.builds.nodes_with_image(
+            self,
+            image,
+            heartbeats,
+            image_id=image_id,
+            use_heartbeat_cache=use_heartbeat_cache,
+            probe_uncached=probe_uncached,
         )
-        uncached = [
-            heartbeat for heartbeat in heartbeats
-            if not (use_heartbeat_cache and heartbeat.cached_images_known)
-        ]
-        if not probe_uncached or not uncached:
-            return node_ids
-        # Only workers whose heartbeat cache is unknown cost a node RPC.
-        image_keys = requested_image_cache_keys(
-            image, image_id, require_digest=self.services.registry_refs.requires_digest_identity(image),
-        )
-        for heartbeat in uncached:
-            response = self._proxy_request(
-                heartbeat.node_url or "",
-                "/v1/images",
-                method="GET",
-            )
-            if response.status >= 400:
-                continue
-            raw_images = response.json().get("images")
-            if not isinstance(raw_images, list):
-                continue
-            for record in raw_images:
-                if not isinstance(record, dict):
-                    continue
-                if image_keys.intersection(_image_record_cache_keys(record)):
-                    node_ids.add(heartbeat.node_id)
-                    break
-        return node_ids
 
     def _node_has_image(
         self,
@@ -4213,20 +3578,13 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         image_id: str = "",
         use_heartbeat_cache: bool = True,
     ) -> bool:
-        if not image.strip() and not image_id.strip():
-            return False
-        image_keys = requested_image_cache_keys(
+        return self.services.builds.node_has_image(
+            self,
+            heartbeat,
             image,
-            image_id,
-            require_digest=self.services.registry_refs.requires_digest_identity(image),
-        )
-        if use_heartbeat_cache and heartbeat.cached_images_known:
-            return bool(image_keys.intersection(heartbeat.cached_images))
-        return heartbeat.node_id in self._nodes_with_image(
-            image,
-            [heartbeat],
             image_id=image_id,
             use_heartbeat_cache=use_heartbeat_cache,
+            nodes_with_image=self._nodes_with_image,
         )
 
     def _ensure_image_for_create(
@@ -4268,13 +3626,14 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         image: str,
         environment_root: str | None = None,
     ) -> ProxiedResponse | None:
-        node_url = heartbeat.node_url or ""
-        if not image.strip() or self._node_has_image(heartbeat, image):
-            return None
-        with _image_pull_lock(node_url, image):
-            if self._node_has_image(heartbeat, image, use_heartbeat_cache=False):
-                return None
-            return self._pull_image_on_node(heartbeat, image, environment_root=environment_root)
+        return self.services.builds.ensure_image_on_node(
+            self,
+            heartbeat,
+            image,
+            environment_root,
+            node_has_image=self._node_has_image,
+            pull_image=self._pull_image_on_node,
+        )
 
     def _warm_image_on_ready_nodes(
         self,
@@ -4285,61 +3644,16 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         sandbox_nodes_only: bool,
         image_id: str = "",
     ) -> dict[str, Any]:
-        image = image.strip()
-        image_id = image_id.strip()
-        requested = max(1, count)
-        candidates = self._image_cache_candidates(
+        return self.services.builds.warm_image_on_ready_nodes(
+            self,
+            image,
+            count=count,
             resources=resources,
             sandbox_nodes_only=sandbox_nodes_only,
+            image_id=image_id,
+            node_has_image=self._node_has_image,
+            pull_image=self._pull_image_on_node,
         )
-        cache_hits: list[dict[str, Any]] = []
-        pulled: list[dict[str, Any]] = []
-        failed: list[dict[str, Any]] = []
-        selected_image: dict[str, Any] | None = None
-        for heartbeat in candidates:
-            if len(cache_hits) + len(pulled) >= requested:
-                break
-            if self._node_has_image(heartbeat, image, image_id=image_id):
-                hit = {
-                    "node": node_metadata(heartbeat),
-                    "image": {
-                        "id": image_id or image_id_from_tag(image),
-                        "tag": image,
-                    },
-                }
-                cache_hits.append(hit)
-                selected_image = selected_image or hit["image"]
-                continue
-            response = self._pull_image_on_node(heartbeat, image, image_id=image_id)
-            payload = response.json()
-            raw_image = payload.get("image")
-            image_record = (
-                dict(raw_image)
-                if isinstance(raw_image, dict)
-                else {"id": image_id or image_id_from_tag(image), "tag": image}
-            )
-            item = {
-                "node": node_metadata(heartbeat),
-                "status": int(response.status),
-                "image": image_record,
-            }
-            if 200 <= response.status < 300:
-                pulled.append(item)
-                selected_image = selected_image or image_record
-            else:
-                item["error"] = payload.get("error") or payload
-                failed.append(item)
-        ready = len(cache_hits) + len(pulled)
-        return {
-            "image": selected_image
-            or {"id": image_id or image_id_from_tag(image), "tag": image},
-            "image_ref": image,
-            "requested": requested,
-            "ready": ready,
-            "cache_hits": cache_hits,
-            "pulled": pulled,
-            "failed": failed,
-        }
 
     def _pull_image_on_node(
         self,
@@ -4349,34 +3663,14 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         image_id: str = "",
         environment_root: str | None = None,
     ) -> ProxiedResponse:
-        payload: dict[str, Any] = {"image": image}
-        if image_id:
-            payload["id"] = image_id
-        # Chunk store M2: the worker attaches the root a create pins, else a
-        # mapped image's dispatched one; a released image may have no manifest
-        # (plan §5.4). Older workers ignore the field.
-        environment_root = environment_root or self._dispatched_root(image)
-        if environment_root:
-            payload["environment_root"] = environment_root
-        response: ProxiedResponse | None = None
-        for attempt in range(IMAGE_PULL_RETRY_ATTEMPTS):
-            response = self._proxy_request(
-                heartbeat.node_url or "",
-                "/v1/images/pull",
-                method="POST",
-                body=json.dumps(payload).encode("utf-8"),
-                timeout_seconds=IMAGE_PULL_PROXY_TIMEOUT_SECONDS,
-            )
-            if not _retryable_image_pull_response(response):
-                if 200 <= response.status < 300:
-                    self.services.images.invalidate_inventory()
-                return response
-            if attempt + 1 < IMAGE_PULL_RETRY_ATTEMPTS:
-                time.sleep(IMAGE_PULL_RETRY_BASE_DELAY_SECONDS * (2**attempt))
-        assert response is not None
-        if 200 <= response.status < 300:
-            self.services.images.invalidate_inventory()
-        return response
+        return self.services.builds.pull_image_on_node(
+            self,
+            heartbeat,
+            image,
+            image_id=image_id,
+            environment_root=environment_root,
+            dispatched_root=self._dispatched_root,
+        )
 
     def _dispatched_root(self, image: str) -> str | None:
         if not self.dispatch_environment_roots:
@@ -5065,70 +4359,6 @@ def _route_only_sandbox_record(
 
 
 
-def _reserve_builder_candidate(
-    candidates: list[NodeHeartbeat], baseline: dict[str, int], *, reserve: bool,
-    allow_full: bool = False,
-) -> NodeHeartbeat | None:
-    # Account for dispatches committed since the live-load sample began, even
-    # if their HTTP response already returned. A stale simultaneous sample
-    # must not make every request choose the same previously idle builder.
-    with _BUILDER_DISPATCH_GUARD:
-        def load(heartbeat: NodeHeartbeat):
-            additions = (
-                _BUILDER_DISPATCH_COUNTS.get(heartbeat.job_id, 0)
-                - baseline.get(heartbeat.job_id, 0)
-                if reserve else 0
-            )
-            return heartbeat.active_image_builds + max(0, additions)
-
-        eligible = [heartbeat for heartbeat in candidates
-                    if allow_full or load(heartbeat) < build_admission_capacity(heartbeat.labels)]
-        if not eligible:
-            return None
-
-        def rank(heartbeat: NodeHeartbeat):
-            # Pipeline admission includes solves waiting for publication; it
-            # is a hard safety ceiling, not a throughput target. Consolidate
-            # a trickle up to two builds, then use idle peers before queuing
-            # more output behind the two publication workers. Once every
-            # peer has work, prefer the least loaded. Dispatch reservations
-            # count here as well, so a simultaneous burst cannot defeat spreading.
-            active = load(heartbeat)
-            saturated = active >= 2
-            return (
-                int(saturated),
-                active if saturated else -active,
-                consolidation_rank(heartbeat),
-                -heartbeat.physical_disk_free_mb,
-                heartbeat.node_id,
-            )
-        selected = min(eligible, key=rank)
-        if reserve:
-            job_id = selected.job_id
-            _BUILDER_DISPATCH_COUNTS[job_id] = _BUILDER_DISPATCH_COUNTS.get(job_id, 0) + 1
-            _BUILDER_DISPATCH_INFLIGHT[job_id] = _BUILDER_DISPATCH_INFLIGHT.get(job_id, 0) + 1
-        return selected
-
-
-def _builder_image_dispatch_lock(image_id: str):
-    """Serialize one image submission across every gateway process on the host.
-
-    The running-build probe, builder choice and dispatch must be one step, or
-    two processes both see "not running" and push the same managed tag.
-    """
-    return HOST_LOCKS.hold("image-dispatch", image_id.strip())
-
-
-def _image_pull_lock(node_url: str, image: str) -> RLock:
-    key = (node_url.rstrip("/"), image)
-    with _IMAGE_PULL_LOCKS_GUARD:
-        lock = _IMAGE_PULL_LOCKS.get(key)
-        if lock is None:
-            lock = RLock()
-            _IMAGE_PULL_LOCKS[key] = lock
-        return lock
-
-
 def _worker_delete(node_token: str, telemetry: Telemetry):
     """The fenced worker DELETE a gateway issues on its own, outside a request."""
 
@@ -5150,39 +4380,6 @@ def _worker_delete(node_token: str, telemetry: Telemetry):
     return delete
 
 
-def _image_record_cache_keys(record: dict[str, Any]) -> set[str]:
-    tag = str(record.get("tag") or "")
-    image_id = str(record.get("id") or "")
-    digest = normalize_manifest_digest(str(record.get("manifest_digest") or ""))
-    digest_ref = canonical_image_digest_ref(tag, digest)
-    keys = {item for item in (tag, image_id, digest_ref) if item}
-    return keys
-
-
-def _retryable_image_pull_response(response: ProxiedResponse) -> bool:
-    if response.status != HTTPStatus.SERVICE_UNAVAILABLE:
-        return False
-    payload = response.json()
-    return bool(
-        payload.get("retryable") is True
-        and payload.get("error_code") == "image_pull_failed"
-    )
-
-
-@dataclass(frozen=True)
-class _BuildDispatch:
-    """One build dispatch's answer: a proxied builder response, or a JSON one."""
-    status: int
-    payload: dict[str, Any] | None = None
-    headers: dict[str, str] | None = None
-    response: ProxiedResponse | None = None
-
-
-def _image_build_response_terminal(payload: dict[str, Any]) -> bool:
-    build = payload.get("build")
-    if not isinstance(build, dict):
-        return "image" in payload
-    return str(build.get("status") or "").lower() in {"succeeded", "failed"}
 
 
 def lifecycle_node_payload(generation: int, action: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -5212,4 +4409,3 @@ def _lifecycle_proxy_error(response: ProxiedResponse) -> str:
         detail = response.body[:500].decode("utf-8", errors="replace").strip()
     prefix = f"HTTP {int(response.status)}"
     return f"{prefix}: {detail}" if detail else prefix
-

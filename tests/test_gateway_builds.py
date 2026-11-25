@@ -7,12 +7,19 @@ import unittest
 
 from sandboxes.build_admission import BUILD_ADMISSION_CAPACITY_LABEL
 from sandboxes.gateway.builds import (
+    build_terminal_metrics_summary,
     builder_owns_active_build,
+    image_build_payload_is_terminal,
     image_build_response_is_terminal,
+    image_record_cache_keys,
     is_builder_heartbeat,
     merge_refreshed_builder_heartbeat,
     normalize_build_spec,
+    parse_image_pull_request,
     rank_image_cache_candidates,
+    retryable_image_pull_payload,
+    select_builder_candidate,
+    select_latest_build_record,
 )
 from sandboxes.models import NodeHeartbeat, ResourceQuantity
 
@@ -136,6 +143,86 @@ class GatewayBuildsCoreTests(unittest.TestCase):
             sandbox_nodes_only=False,
         )
         self.assertEqual([h.node_id for h in ranked], ["s-big", "s-small", "b-cache"])
+
+    def test_select_builder_candidate_consolidates_up_to_two_then_spreads(self) -> None:
+        b_idle = _hb("b-idle", active_image_builds=0, labels={BUILD_ADMISSION_CAPACITY_LABEL: "4"})
+        b_one = _hb("b-one", active_image_builds=1, labels={BUILD_ADMISSION_CAPACITY_LABEL: "4"})
+        b_two = _hb("b-two", active_image_builds=2, labels={BUILD_ADMISSION_CAPACITY_LABEL: "4"})
+        b_full = _hb("b-full", active_image_builds=4, labels={BUILD_ADMISSION_CAPACITY_LABEL: "4"})
+
+        # Consolidates onto builder with 1 active build before waking idle peer.
+        chosen = select_builder_candidate(
+            [b_idle, b_one, b_two, b_full],
+            effective_load=lambda h: h.active_image_builds,
+        )
+        assert chosen is not None
+        self.assertEqual(chosen.node_id, "b-one")
+
+        # Once active peers are saturated (>= 2), prefers idle peer over saturated peer.
+        chosen_spread = select_builder_candidate(
+            [b_idle, b_two, b_full],
+            effective_load=lambda h: h.active_image_builds,
+        )
+        assert chosen_spread is not None
+        self.assertEqual(chosen_spread.node_id, "b-idle")
+
+        # Full builders are excluded unless allow_full=True.
+        self.assertIsNone(
+            select_builder_candidate([b_full], effective_load=lambda h: h.active_image_builds)
+        )
+        forced = select_builder_candidate(
+            [b_full], effective_load=lambda h: h.active_image_builds, allow_full=True
+        )
+        assert forced is not None
+        self.assertEqual(forced.node_id, "b-full")
+
+    def test_parse_image_pull_request_and_build_summary_helpers(self) -> None:
+        image, count, resources, sandbox_only, image_id = parse_image_pull_request(
+            {"image": "repo/app:v1", "count": 2, "cpus": 2, "memory_mb": 2048, "id": " app "}
+        )
+        self.assertEqual((image, count, sandbox_only, image_id), ("repo/app:v1", 2, True, "app"))
+        self.assertEqual(resources.vcpu, 2.0)
+        with self.assertRaises(ValueError):
+            parse_image_pull_request({"image": "repo/app:v1", "bogus": 1})
+
+        latest = select_latest_build_record(
+            [
+                {"build_id": "b1", "image_id": "img", "created_at": "2026-10-18T00:00:00Z"},
+                {"build_id": "b2", "image_id": "img", "created_at": "2026-10-18T00:01:00Z"},
+            ],
+            "img",
+        )
+        assert latest is not None
+        self.assertEqual(latest["build_id"], "b2")
+        self.assertTrue(image_build_payload_is_terminal({"build": {"status": "succeeded"}}))
+        self.assertFalse(image_build_payload_is_terminal({"build": {"status": "running"}}))
+
+        parsed = build_terminal_metrics_summary(
+            {
+                "build_id": "b2",
+                "image_id": "img",
+                "status": "succeeded",
+                "updated_at": "2026-10-18T00:02:00Z",
+                "timings": {
+                    "total_ms": 1200,
+                    "queue_wait_ms": 50,
+                    "phases": {"solve": 900, "bad": "ignored"},
+                },
+            }
+        )
+        assert parsed is not None
+        key, summary = parsed
+        self.assertEqual(key, ("b2", "2026-10-18T00:02:00Z"))
+        self.assertEqual(summary["timings"]["phases"], {"solve": 900})
+
+        self.assertTrue(
+            retryable_image_pull_payload(
+                503, {"retryable": True, "error_code": "image_pull_failed"}
+            )
+        )
+        self.assertFalse(retryable_image_pull_payload(500, {"retryable": True}))
+        keys = image_record_cache_keys({"id": "img", "tag": "reg/img:v1"})
+        self.assertEqual(keys, {"img", "reg/img:v1"})
 
 
 if __name__ == "__main__":
