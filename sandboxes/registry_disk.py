@@ -89,9 +89,9 @@ class RegistryDiskUsage:
 
 
 def registry_disk_paths(config: DeploymentConfig) -> tuple[str, ...]:
-    """Candidate paths on the registry volume; empty for non-filesystem stores."""
+    """Candidate paths on the registry volume; empty when disabled or non-filesystem."""
 
-    if config.registry_store.kind != "filesystem":
+    if not config.registry_disk_guard_enabled or config.registry_store.kind != "filesystem":
         return ()
     # The data directory is root-only (0750); the unprivileged gateway can
     # still statvfs it, but fall back to the mount point if lookup fails.

@@ -7,11 +7,9 @@ under [Open decisions](#open-decisions).
 
 ## Node daemon (`ucloud-noded`)
 
-- **File writes and archive uploads in noded.** Still served by the Python agent; the
-  largest setup cost left at 512 rollouts (`node_agent.py`, `runtime/noded/src/exec_front.rs`).
 - **Park, wake, migration, commit, reconcile and heartbeats in noded**, then delete the
   Python agent (`direct_service.py`, `direct_warden.py`, `hibernation.py`, `node_agent.py`,
-  `heartbeat_sender.py`).
+  `heartbeat_sender.py`). (File I/O, archive uploads, and environment inspection now run in `ucloud-noded`.)
 - **Create-path tails.** `runsc_create`, storage prepare (`mkfs.xfs` per create) and
   registry commit set node-side create p95 (`runtime/noded/src/`: `create.rs`, `storage.rs`, `registry/`).
 - **CPU QoS for background work** (`cpu.idle`/`cpu.weight` for prefetch, publication, offload, cache fill).
@@ -83,8 +81,8 @@ under [Open decisions](#open-decisions).
 
 ### Decided (2026-11-27)
 
-- **Single memory mode:** standardize on swappable RAM-backed (`direct_ram_memory_backing`) and delete file-active and `direct_reflink_memory_restore`.
+- **Single memory mode:** standardize on swappable RAM-backed (`direct_ram_memory_backing`) and delete file-active (`direct_reflink_memory_restore` is removed).
 - **No legacy OCI pulls on sandbox workers:** workers attach immutable chunk-store environments only; Docker/OCI pulls stay on builders.
 - **Turn on `sandbox.direct_node_rust_admission`** once its two benchmark gates pass, then delete the Python admission ledger.
 - **Retire relay-driven park and wake** (`guest_relay_url` + node-local model waits replace it).
-- **Registry disk guard on shared drives:** disable `statvfs` percentage refusal on shared drives (or replace with a registry-only byte bound).
+- **Registry disk guard on shared drives:** `registry_disk_guard_enabled: false` disables `statvfs` percentage refusal on shared drives.

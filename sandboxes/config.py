@@ -26,6 +26,7 @@ DEFAULT_REGISTRY_ALIAS = "ucloud-sandbox-registry"
 DEFAULT_INSTALL_ROOT = "/work/ucloud-sandboxes"
 DEFAULT_DIRECT_RUNSC_COMMIT = "0" * 40
 _REGISTRY_GUARD_DEFAULTS = {
+    "registry_disk_guard_enabled": True,
     "registry_disk_cleanup_percent": 70.0,
     "registry_disk_target_percent": 60.0,
     "registry_disk_refuse_percent": 90.0,
@@ -619,6 +620,9 @@ class DeploymentConfig:
     # threshold the registry-pressure unit prunes, evicts least-recently-used
     # managed images down to the target, and garbage collects; at the refuse
     # threshold the gateway stops accepting image builds and imports.
+    # Set false on shared filesystems where whole-volume statvfs percentages do
+    # not reflect registry usage.
+    registry_disk_guard_enabled: bool = True
     registry_disk_cleanup_percent: float = 70.0
     registry_disk_target_percent: float = 60.0
     registry_disk_refuse_percent: float = 90.0
@@ -839,6 +843,10 @@ class DeploymentConfig:
             policy=policy,
             sandbox=sandbox,
             builder=builder,
+            registry_disk_guard_enabled=_require_bool(
+                "registry_disk_guard_enabled",
+                raw["registry_disk_guard_enabled"],
+            ),
             registry_disk_cleanup_percent=_require_float(
                 "registry_disk_cleanup_percent",
                 raw["registry_disk_cleanup_percent"],
@@ -1063,6 +1071,7 @@ class DeploymentConfig:
             "registry_port": self.registry_port,
             "registry_retention_days": self.registry_retention_days,
             "registry_keep_per_repository": self.registry_keep_per_repository,
+            **({"registry_disk_guard_enabled": False} if not self.registry_disk_guard_enabled else {}),
             "registry_disk_cleanup_percent": self.registry_disk_cleanup_percent,
             "registry_disk_target_percent": self.registry_disk_target_percent,
             "registry_disk_refuse_percent": self.registry_disk_refuse_percent,
@@ -1230,6 +1239,12 @@ def _require_absolute_path(label: str, value: object) -> str:
     if not Path(path).is_absolute() or path == "/":
         raise ValueError(f"{label} must be an absolute non-root path")
     return path
+
+
+def _require_bool(label: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a boolean")
+    return value
 
 
 def _require_int(
