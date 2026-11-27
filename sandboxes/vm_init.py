@@ -250,7 +250,6 @@ class VmInitOptions:
     direct_max_concurrent_startups: int = 8
     direct_idle_park_seconds: float = 0.0
     direct_ram_memory_backing: bool = False
-    direct_reflink_memory_restore: bool = False
     direct_pause_tier_zswap: bool = False
     direct_node_rust_admission: bool = False
     direct_workspace_initial_grant_mb: int = 0
@@ -635,8 +634,6 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         )
         if options.direct_ram_memory_backing:
             split_memory_flags += " --application-memory-root ${UCLOUD_APPLICATION_MEMORY_ROOT}"
-        if options.direct_reflink_memory_restore:
-            split_memory_flags += " --reflink-memory-restore"
         if options.direct_workspace_initial_grant_mb:
             split_memory_flags += (
                 f" --workspace-initial-grant-mb {options.direct_workspace_initial_grant_mb}"
@@ -957,7 +954,6 @@ UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET={shlex.quote(storage_native_service_socket)
 UCLOUD_STORAGE_NATIVE_ROOT={shlex.quote(storage_native_root)}
 UCLOUD_STORAGE_NATIVE_MOUNT_ROOT=$UCLOUD_STORAGE_NATIVE_ROOT/mounts
 UCLOUD_DIRECT_RAM_MEMORY_BACKING={int(options.direct_ram_memory_backing)}
-UCLOUD_DIRECT_REFLINK_MEMORY_RESTORE={int(options.direct_reflink_memory_restore)}
 UCLOUD_DIRECT_PAUSE_TIER_ZSWAP={int(options.direct_pause_tier_zswap)}
 UCLOUD_APPLICATION_MEMORY_ROOT=/run/ucloud-sandboxes/application-memory
 UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES={int(options.total_resources.memory_mb) * 1024**2}
@@ -2358,15 +2354,12 @@ def _validate_core_vm_init_options(options: VmInitOptions) -> None:
     validate_store_options(options)
     for name in (
         "direct_ram_memory_backing",
-        "direct_reflink_memory_restore",
         "direct_pause_tier_zswap",
         "direct_node_rust_admission",
     ):
         if not isinstance(getattr(options, name), bool):
             raise ValueError(f"{name} must be a boolean")
-    if options.role != "sandbox" and (
-        options.direct_ram_memory_backing or options.direct_reflink_memory_restore
-    ):
+    if options.role != "sandbox" and options.direct_ram_memory_backing:
         raise ValueError("split memory backing is only supported by sandbox workers")
     grant = options.direct_workspace_initial_grant_mb
     if isinstance(grant, bool) or not isinstance(grant, int) or (grant and grant < 512):

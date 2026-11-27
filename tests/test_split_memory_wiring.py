@@ -1,6 +1,5 @@
 """Configuration and node accounting for split memory backing and its RAM and reflink options."""
 from contextlib import redirect_stdout
-from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -23,44 +22,13 @@ TEST_TIER = "contract"
 
 
 class SplitMemoryWiringTests(unittest.TestCase):
-    def test_provider_bootstrap_uses_one_reflink_option_contract(self):
-        from tests.test_policy import node
-        base = DeploymentConfig.default(scope_id="test")
-        base = replace(base, sandbox=replace(
-            base.sandbox, direct_ram_memory_backing=True, direct_reflink_memory_restore=True,
-        ))
-        for provider in ("ucloud", "hetzner"):
-            config = replace(base, provider=replace(base.provider, kind=provider))
-            with self.subTest(provider=provider), patch.object(
-                cli, "read_bearer_token_source", return_value="test-token"
-            ):
-                for role in ("sandbox", "builder"):
-                    options = cli.vm_init_options_for_job(
-                        config, node("worker").job, role,
-                        package_spec="/tmp/package.tar.gz", package_sha256="a" * 64,
-                    )
-                    self.assertEqual(options.direct_reflink_memory_restore, role == "sandbox")
-                    self.assertEqual(cli.vm_init_options_to_dict(options)["directReflinkMemoryRestore"], role == "sandbox")
-                    script = render_vm_init_script(options)
-                    self.assertEqual(" --reflink-memory-restore" in script, role == "sandbox")
-
-    def test_reflink_restore_is_explicit(self):
+    def test_reflink_restore_flag_is_retired_false_only(self):
         raw = DeploymentConfig.default(scope_id="test").to_dict()
-        raw["sandbox"].pop("direct_reflink_memory_restore")
-        self.assertFalse(DeploymentConfig.from_dict(raw).sandbox.direct_reflink_memory_restore)
-        raw["sandbox"]["direct_reflink_memory_restore"] = True
-        for ram in (False, True):
-            raw["sandbox"]["direct_ram_memory_backing"] = ram
-            self.assertTrue(DeploymentConfig.from_dict(raw).sandbox.direct_reflink_memory_restore)
-            script = render_vm_init_script(vm_fixtures.VmInitTests._options(
-                direct_ram_memory_backing=ram, direct_reflink_memory_restore=True,
-            ))
-            self.assertIn(" --reflink-memory-restore", script)
-            self.assertIn("UCLOUD_DIRECT_REFLINK_MEMORY_RESTORE=1", script)
-            self.assertEqual(" --application-memory-root ${UCLOUD_APPLICATION_MEMORY_ROOT}" in script, ram)
-            syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
-            self.assertEqual(syntax.returncode, 0, syntax.stderr)
-        for value in (1, "true", None):
+        self.assertNotIn("direct_reflink_memory_restore", raw["sandbox"])
+        # Legacy deployment files that still set false load cleanly.
+        raw["sandbox"]["direct_reflink_memory_restore"] = False
+        DeploymentConfig.from_dict(raw)
+        for value in (True, 1, "true", None):
             raw["sandbox"]["direct_reflink_memory_restore"] = value
             with self.subTest(value=value), self.assertRaises(ValueError):
                 DeploymentConfig.from_dict(raw)
@@ -106,7 +74,6 @@ class SplitMemoryWiringTests(unittest.TestCase):
             "--runsc-commit", "a" * 40, "--node-control-bearer-token-file", "/tmp/token",
             "--memory-backing-hard-capacity-bytes", "123456",
             "--application-memory-root", "/run/test-memory",
-            "--reflink-memory-restore",
             "--checkpoint-registry-url", "http://registry:5000",
             "--checkpoint-registry-repository", "snapshots/memory-checkpoints",
         ])
@@ -118,7 +85,6 @@ class SplitMemoryWiringTests(unittest.TestCase):
              patch.object(cli, "telemetry_from_args", return_value=Mock()), \
              redirect_stdout(StringIO()):
             self.assertEqual(cli.cmd_serve_direct_node_agent(args), 0)
-        self.assertTrue(build.call_args.kwargs["reflink_memory_restore"])
         self.assertEqual(build.call_args.kwargs["application_memory_root"], Path("/run/test-memory"))
         self.assertEqual(build.call_args.kwargs["memory_backing_hard_capacity_bytes"], 123456)
         self.assertEqual(build.call_args.kwargs["checkpoint_registry_url"], "http://registry:5000")
@@ -174,7 +140,6 @@ class SplitMemoryWiringTests(unittest.TestCase):
                 metrics=lambda: {"memory_backing_hard_reserved_bytes": memory_reserved[0]},
                 hard_capacity_bytes=100 * mib,
             )
-            warden.config.reflink_memory_restore = True
             server = direct_fixtures.build_direct_node_agent_server(
                 "127.0.0.1", 0, service=service, image_file=root / "images",
                 job_id="job", node_id="node", total_resources=ResourceQuantity(),
@@ -182,7 +147,7 @@ class SplitMemoryWiringTests(unittest.TestCase):
             )
             try:
                 self.assertIn("sandbox-checkpoint-v3", server.RequestHandlerClass.capabilities)
-                self.assertIn("sandbox-memory-reflink-restore-v1", server.RequestHandlerClass.capabilities)
+                self.assertNotIn("sandbox-memory-reflink-restore-v1", server.RequestHandlerClass.capabilities)
                 first = server.RequestHandlerClass.runtime_metrics_provider()
                 memory_reserved[0] = 40 * mib
                 overlap_reserved[0] = 0

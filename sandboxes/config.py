@@ -267,6 +267,7 @@ RETIRED_NODED_FLAGS = (
     "direct_node_rust_pause", "direct_pause_tier", "direct_local_model_waits",
     "direct_split_memory_backing",
 )
+RETIRED_FALSE_FLAGS = ("direct_reflink_memory_restore",)
 
 
 @dataclass(frozen=True)
@@ -301,7 +302,6 @@ class SandboxPoolConfig:
     direct_max_concurrent_restores: int = 8
     direct_idle_park_seconds: float = 0.0
     direct_ram_memory_backing: bool = False
-    direct_reflink_memory_restore: bool = False
     # zswap ahead of the pause tier's swap: only for measured compressible heaps.
     direct_pause_tier_zswap: bool = False
     # Node admission moves to noded (docs/architecture.md); step 3c.0
@@ -332,7 +332,7 @@ class SandboxPoolConfig:
         # Optional extension of schema 5; existing deployment files remain valid.
         if isinstance(raw, dict):
             raw = {"network_relays": {}, "direct_ram_memory_backing": False,
-                   "direct_reflink_memory_restore": False, "direct_pause_tier_zswap": False,
+                   "direct_pause_tier_zswap": False,
                    "direct_node_rust_admission": False,
                    "direct_workspace_initial_grant_mb": cls.direct_workspace_initial_grant_mb,
                    "storage_native_max_concurrent_prepares": 0,
@@ -341,6 +341,9 @@ class SandboxPoolConfig:
                 if raw.pop(name, True) is not True:
                     raise ValueError(f"sandbox.{name} is retired and must be true or absent: "
                                      "the agent and noded always run it")
+            for name in RETIRED_FALSE_FLAGS:
+                if raw.pop(name, False) is not False:
+                    raise ValueError(f"sandbox.{name} is retired and must be false or absent")
         values = _exact_dataclass_values("sandbox", raw, cls())
         values["direct_network_allow_tcp"] = _string_tuple(
             "sandbox.direct_network_allow_tcp",
@@ -397,7 +400,7 @@ class SandboxPoolConfig:
             )
         if result.swap_gb < 1:
             raise ValueError("the pause tier requires sandbox.swap_gb")
-        for name in ("direct_ram_memory_backing", "direct_reflink_memory_restore",
+        for name in ("direct_ram_memory_backing",
                      "direct_pause_tier_zswap", "direct_node_rust_admission"):
             if not isinstance(getattr(result, name), bool):
                 raise ValueError(f"sandbox.{name} must be a boolean")

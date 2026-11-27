@@ -930,8 +930,6 @@ class DirectSandboxProvisioner:
             self.warden.memory_backing.delete(registration.memory_reference,
                 sandbox_id=registration.sandbox_id,
                 sandbox_generation=registration.sandbox_generation)
-            if registration.has_direct_sandbox and getattr(self.warden, "memory_capacity", None) is not None:
-                self.warden.release_deleted_memory_capacity(registration.to_direct_sandbox())
 
     def _require_storage_record(
         self,

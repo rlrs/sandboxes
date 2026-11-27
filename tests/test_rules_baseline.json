@@ -289,10 +289,6 @@
   "private": 10,
   "sleep": 4
  },
- "test_hybrid_memory_admission.py": {
-  "private": 2,
-  "test_import": 1
- },
  "test_image_build_admission.py": {
   "clock": 4,
   "private": 22,
@@ -393,8 +389,6 @@
   "test_import": 2
  },
  "test_memory_backing_mode.py": {
-  "private": 7,
-  "private_patch": 1,
   "test_import": 1
  },
  "test_memory_filesystem.py": {
@@ -407,10 +401,6 @@
   "test_import": 1
  },
  "test_memory_reclamation.py": {
-  "test_import": 1
- },
- "test_memory_retention_batch.py": {
-  "private": 7,
   "test_import": 1
  },
  "test_metrics.py": {
@@ -529,11 +519,6 @@
  "test_reflink_overlap_capacity.py": {
   "test_import": 1
  },
- "test_reflink_retention.py": {
-  "private": 4,
-  "private_patch": 1,
-  "test_import": 2
- },
  "test_registry_blob_mount.py": {
   "private_patch": 7,
   "test_import": 1
@@ -578,10 +563,6 @@
  },
  "test_repack_node_bundle.py": {
   "private": 3,
-  "test_import": 1
- },
- "test_retired_memory_maintenance.py": {
-  "private": 1,
   "test_import": 1
  },
  "test_routing.py": {
@@ -654,8 +635,8 @@
   "test_import": 2
  },
  "test_split_memory_wiring.py": {
-  "private": 4,
-  "test_import": 4
+  "private": 3,
+  "test_import": 3
  },
  "test_split_snapshot_routing.py": {
   "private": 2,

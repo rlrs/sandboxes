@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from .checkpoint_components import MemoryBackingRef, WorkspaceCaptureRef
-from .memory_backing import MemoryBackingStore, RetainedCheckpointRef
+from .memory_backing import MemoryBackingStore
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -319,7 +319,6 @@ class DirectRunscWardenConfig:
     journal_root: Path
     runtime_fingerprint: HibernationRuntimeFingerprint
     application_memory_root: Path | None = None
-    reflink_memory_restore: bool = False
     proc_root: Path = Path("/proc")
     network: str = "none"
     command_timeout_seconds: float = 60.0
@@ -448,10 +447,6 @@ class DirectRunscWarden:
         self.storage = storage
         self.memory_backing = memory_backing
         self.memory_capacity = memory_capacity
-        if config.reflink_memory_restore and (memory_backing is None or memory_capacity is None):
-            raise ValueError("reflink memory restore requires quota-owned split backing and capacity ledger")
-        if memory_backing is not None:
-            memory_backing.configure_reflink_restore(config.reflink_memory_restore)
         self.rootfs_lifecycle = rootfs_lifecycle
         self.telemetry = telemetry or Telemetry.disabled("direct-runsc-warden")
         self.journals = HibernationJournalStore(config.journal_root)
@@ -790,7 +785,6 @@ class DirectRunscWarden:
                 self._best_effort_delete(sandbox)
             parked = journal.initialize_parked(published)
             self._persist_parked_manifest(sandbox, published)
-            self._prepare_restore_memory(sandbox)
             return parked
 
     def park(
@@ -904,7 +898,6 @@ class DirectRunscWarden:
                         operation_id=operation_id,
                         expected_revision=pending.revision,
                     )
-                    self._prepare_restore_memory(sandbox)
                 self._settle_capture_space(sandbox, reserved)
                 return parked
             except Exception:
@@ -916,28 +909,6 @@ class DirectRunscWarden:
                 raise
             finally:
                 handle.close()
-
-    def prepare_restore_memory(self, sandbox: DirectSandbox) -> None:
-        """Select parked placement before service admission quotes its cost.
-
-        This does not launch a candidate or grant execution authority. Repeating
-        it after import/recovery is safe; a live owner can never change roots.
-        """
-        if not self.config.reflink_memory_restore:
-            return
-        with self._locked(sandbox):
-            self._require_state(sandbox, HibernationState.PARKED)
-            self._prepare_restore_memory(sandbox)
-
-    def _prepare_restore_memory(self, sandbox: DirectSandbox) -> None:
-        if not self.config.reflink_memory_restore:
-            return
-        if sandbox.memory is None or self.memory_backing is None:
-            raise DirectWardenError("reflink restore requires an owned memory allocation")
-        self.memory_backing.prepare_file_restore(
-            sandbox.memory, sandbox_id=sandbox.sandbox_id,
-            sandbox_generation=sandbox.sandbox_generation,
-        )
 
     def resume(
         self,
@@ -988,12 +959,6 @@ class DirectRunscWarden:
                 if before_restore is not None:
                     before_restore()
                 timings["join_network_prepare"] = (time.monotonic() - preparation_phase) * 1000
-                preparation_phase = time.monotonic()
-                self._prepare_restore_memory(sandbox)
-                timings["prepare_memory"] = (time.monotonic() - preparation_phase) * 1000
-                preparation_phase = time.monotonic()
-                self._retain_restore_source(sandbox, manifest)
-                timings["retain_source"] = (time.monotonic() - preparation_phase) * 1000
             except Exception:
                 self._rollback_parked_storage_mount(
                     sandbox,
@@ -1186,7 +1151,6 @@ class DirectRunscWarden:
                     sandbox,
                     operation_seed=f"reconcile:{parked.revision}",
                 )
-                self._prepare_restore_memory(sandbox)
                 return parked
 
             if result.action == HibernationRecoveryAction.RESUME_OR_RETRY_HIBERNATE:
@@ -1235,7 +1199,6 @@ class DirectRunscWarden:
                     sandbox,
                     operation_seed=f"reconcile:{record.revision}",
                 )
-                self._prepare_restore_memory(sandbox)
             return record
 
     def _quarantine_storage_error(
@@ -1557,7 +1520,6 @@ class DirectRunscWarden:
                 expected_revision=current.revision,
                 candidate_reaped=True,
             )
-            self._prepare_restore_memory(sandbox)
             return parked
         finally:
             if opened_candidate and candidate is not None:
@@ -1593,153 +1555,12 @@ class DirectRunscWarden:
         sandbox: DirectSandbox,
         manifest: HibernationManifest,
     ) -> None:
-        if self.config.reflink_memory_restore:
-            # RUNNING is durable. The overlap claim retains both immutable
-            # files and physical capacity until existing maintenance finishes.
-            # Even unlink/fsync can take seconds under storage pressure.
-            return
         with self.telemetry.span("sandbox.restore.artifact_unlink"):
             self.artifacts.delete_published(
                 manifest,
                 allow_consumed_main_memory=True,
             )
-        if not self.config.reflink_memory_restore:
-            self._release_retired_memory_capacity(sandbox)
         self._queue_idle_memory(sandbox)
-
-    def _retain_restore_source(
-        self, sandbox: DirectSandbox, manifest: HibernationManifest,
-    ) -> None:
-        if not self.config.reflink_memory_restore:
-            return
-        if self.memory_capacity is None or self.memory_backing is None or sandbox.memory is None:
-            raise DirectWardenError("reflink restore capacity ownership is unavailable")
-        source = self.artifacts.generation_path(
-            sandbox_id=sandbox.sandbox_id,
-            sandbox_generation=sandbox.sandbox_generation,
-            hibernation_generation=manifest.hibernation_generation,
-        ) / _APPLICATION_MEMORY
-        info = source.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-            raise DirectWardenError("restore source is not an owned regular file")
-        # XFS enforces project quotas in filesystem blocks. Charge that exact
-        # rounded allocation, never the sparse logical heap length.
-        allocated = max(4096, ((info.st_blocks * 512 + 4095) // 4096) * 4096)
-        self.memory_capacity.reserve_reflink_overlap(
-            sandbox.sandbox_id, sandbox.sandbox_generation,
-            manifest.hibernation_generation, allocated,
-            manifest_sha256=manifest.metadata_sha256,
-        )
-        self.memory_backing.retain_checkpoint(
-            sandbox.memory, sandbox_id=sandbox.sandbox_id,
-            sandbox_generation=sandbox.sandbox_generation,
-            hibernation_generation=manifest.hibernation_generation,
-            manifest_sha256=manifest.metadata_sha256, allocated_bytes=allocated,
-        )
-
-    def _release_retired_memory_capacity(self, sandbox: DirectSandbox) -> None:
-        if self.memory_capacity is None or sandbox.memory is None:
-            return
-        if self.memory_backing is None:
-            raise DirectWardenError("split memory allocator is unavailable")
-        for claim in self.memory_capacity.list_reflink_overlaps(
-            sandbox.sandbox_id, sandbox.sandbox_generation,
-        ):
-            if self.memory_backing.release_retained_checkpoint(
-                sandbox.memory,
-                hibernation_generation=claim.hibernation_generation,
-                manifest_sha256=claim.manifest_sha256,
-            ):
-                self.memory_capacity.release_reflink_overlap(
-                    sandbox.sandbox_id, sandbox.sandbox_generation,
-                    claim.hibernation_generation,
-                    manifest_sha256=claim.manifest_sha256,
-                )
-
-    def release_deleted_memory_capacity(self, sandbox: DirectSandbox) -> None:
-        """Finish capacity cleanup after the allocator's successful deletion."""
-        with self._locked(sandbox):
-            if self._journal(sandbox).load() is not None:
-                raise DirectWardenError("memory deletion still has lifecycle authority")
-            if sandbox.memory is not None and self.memory_backing is not None:
-                if os.path.lexists(self.memory_backing.root / sandbox.memory.allocation_id):
-                    raise DirectWardenError("memory allocation still exists")
-                self._release_retired_memory_capacity(sandbox)
-
-    def reconcile_retired_memory_capacity(self) -> int:
-        """Use durable overlap claims as the existing maintenance worklist."""
-        if not self.config.reflink_memory_restore:
-            return 0
-        if self.memory_capacity is None or self.memory_backing is None:
-            raise DirectWardenError("reflink restore capacity ownership is unavailable")
-        claims = self.memory_capacity.list_reflink_overlaps()
-        checkpoints = {}
-        registrations = {}
-        for claim in claims:
-            owner = (claim.sandbox_id, claim.sandbox_generation)
-            if owner not in registrations:
-                registrations[owner] = self.memory_capacity.get(claim.sandbox_id)
-            registration = registrations[owner]
-            if (registration is None or registration.sandbox_generation != claim.sandbox_generation
-                    or registration.memory_reference is None):
-                raise DirectWardenError("retained checkpoint has no matching registry owner")
-            self._retire_restored_generation(registration, claim)
-            checkpoint = RetainedCheckpointRef(registration.memory_reference,
-                                               claim.hibernation_generation, claim.manifest_sha256)
-            checkpoints[checkpoint] = claim
-
-        def release_claim(checkpoint):
-            claim = checkpoints[checkpoint]
-            self.memory_capacity.release_reflink_overlap(
-                claim.sandbox_id, claim.sandbox_generation, claim.hibernation_generation,
-                manifest_sha256=claim.manifest_sha256,
-            )
-
-        if not checkpoints:
-            return 0
-        with self.telemetry.span("sandbox.memory.retire_physical",
-                                 attributes={"memory.retirement.candidates": len(checkpoints)}) as span:
-            released = self.memory_backing.release_retained_checkpoints(
-                checkpoints, release_claim=release_claim)
-            span.set_attribute("memory.retirement.released", released)
-            return released
-
-    def _retire_restored_generation(self, registration, claim) -> None:
-        """Pin one allocation, prove its cutoff, then unlink outside lifecycle."""
-        if registration.phase != "owned":
-            return  # The ordinary deletion owner removes its entire allocation.
-        sandbox = registration.to_direct_sandbox()
-        with self.memory_backing.read_lease(
-            registration.memory_reference, sandbox_id=claim.sandbox_id,
-            sandbox_generation=claim.sandbox_generation,
-        ):
-            with self._locked(sandbox):
-                # The allocation lease prevents deletion/reimport while this
-                # exact immutable generation is touched. It does not block a
-                # later capture or retain the Warden lock during disk I/O.
-                current = self.memory_capacity.get(claim.sandbox_id)
-                if current != registration:
-                    return
-                record = self._journal(sandbox).load()
-                if record is None or not (
-                    record.hibernation_generation > claim.hibernation_generation
-                    or (record.hibernation_generation == claim.hibernation_generation
-                        and record.state == HibernationState.RUNNING
-                        and record.authority == HibernationAuthority.LIVE)
-                ):
-                    return  # Current PARKED/RESTORING source remains authoritative.
-            with self.telemetry.span("sandbox.restore.artifact_unlink", attributes={
-                "sandbox.id": claim.sandbox_id,
-                "sandbox.generation": claim.sandbox_generation,
-                "hibernation.generation": claim.hibernation_generation,
-                "memory.retirement.background": True,
-            }):
-                self.artifacts.delete_retired_generation(
-                    sandbox_id=claim.sandbox_id,
-                    sandbox_generation=claim.sandbox_generation,
-                    hibernation_generation=claim.hibernation_generation,
-                    manifest_sha256=claim.manifest_sha256,
-                )
 
     def _cleanup_running_restore_artifacts(
         self,
@@ -1747,10 +1568,6 @@ class DirectRunscWarden:
         record: HibernationRecord,
     ) -> None:
         """Finish ancillary cleanup after a crash past RUNNING commit."""
-        if self.config.reflink_memory_restore:
-            # Claims survive restart and are the same maintenance worklist.
-            # Inspect/exec/reconcile must never join background artifact I/O.
-            return
         for item in self.artifacts.inventory_incarnation(
             sandbox_id=sandbox.sandbox_id,
             sandbox_generation=sandbox.sandbox_generation,
@@ -1780,10 +1597,6 @@ class DirectRunscWarden:
                     manifest,
                     allow_consumed_main_memory=True,
                 )
-        # Artifact removal may have committed before a process crash, leaving
-        # only the capacity/project journals to finish. Inventory alone misses it.
-        if not self.config.reflink_memory_restore:
-            self._release_retired_memory_capacity(sandbox)
 
     def _manifest(
         self,
@@ -2135,8 +1948,6 @@ class DirectRunscWarden:
                 if ram
                 else ()
             ),
-            *(("--application-memory-reflink-restore=true",)
-              if self.config.reflink_memory_restore and not ram else ()),
             "--allow-connected-on-save=true",
         )
 
@@ -2728,7 +2539,6 @@ class DirectRunscWarden:
     def _demonstrated_memory(self, sandbox: DirectSandbox) -> bool:
         return bool(
             self.config.application_memory_root is not None
-            and not self.config.reflink_memory_restore
             and sandbox.memory is not None
             and self.memory_backing is not None
             and self.disk_capacity is not None

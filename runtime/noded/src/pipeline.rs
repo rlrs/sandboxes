@@ -57,7 +57,6 @@ pub struct CreateConfig {
     pub split_memory_backing: bool,
     pub memory_backing_hard_capacity_bytes: u64,
     pub application_memory_root: Option<PathBuf>,
-    pub reflink_memory_restore: bool,
     pub workspace_initial_grant_mb: u64,
     pub demonstrated_memory: bool,
     pub init_binary: PathBuf,

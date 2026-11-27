@@ -74,7 +74,6 @@ pub struct WardenConfig {
     pub memory_root: PathBuf,
     pub application_memory_root: Option<PathBuf>,
     pub network: String,
-    pub reflink_memory_restore: bool,
     pub proc_root: PathBuf,
     pub command_timeout: Duration,
     pub stop_timeout: Duration,
@@ -131,8 +130,6 @@ impl Warden {
                      format!("--application-memory-file-dir={}", root.display())]);
         if mode == MemoryMode::Ram {
             argv.push("--application-memory-ram-backing=true".into());
-        } else if self.config.reflink_memory_restore {
-            argv.push("--application-memory-reflink-restore=true".into());
         }
         argv.push("--allow-connected-on-save=true".into());
         Ok(argv)

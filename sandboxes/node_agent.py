@@ -36,7 +36,6 @@ from .capabilities import (
     MANAGED_PRIMARY_CAPABILITY,
     STORAGE_NATIVE_CAPABILITY,
     SPLIT_CHECKPOINT_CAPABILITY,
-    REFLINK_MEMORY_RESTORE_CAPABILITY,
     HOST_EROFS_CAPABILITY,
     ENVIRONMENT_ROOT_CAPABILITY,
     ENVIRONMENT_RAFS_CAPABILITY,
@@ -2346,8 +2345,6 @@ def build_direct_node_agent_server(
     if (getattr(service.warden, "memory_backing", None) is not None
             and getattr(service.provisioner, "checkpoint_store", None) is not None):
         direct_capabilities.append(SPLIT_CHECKPOINT_CAPABILITY)
-        if getattr(service.warden.config, "reflink_memory_restore", False):
-            direct_capabilities.append(REFLINK_MEMORY_RESTORE_CAPABILITY)
     fingerprint = getattr(getattr(service.warden, "config", None), "runtime_fingerprint", None)
     if fingerprint is not None:
         direct_capabilities.append(RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX + fingerprint.node_compatibility_sha256)

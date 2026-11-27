@@ -9,7 +9,6 @@ import stat
 
 
 GVISOR_COMMIT = "50e1502a95d36ad2faf2c7ef33b8bf21fe975293"
-REFLINK_RESTORE_PATCH_SHA256 = "17933cd7990ac28c0b9bdb8add8330f242fdd3dcf61621c2a7d3905c984f6619"
 GVISOR_SIDECARS = (
     "checkpointgofer",
     "gvisor-sentry-prewarmer",
@@ -128,17 +127,3 @@ def require_ram_backing_runtime(runsc: Path, commit: str) -> None:
         raise ValueError(
             "RAM application memory requires the qualified sparse-capture runtime"
         )
-
-
-def require_reflink_restore_runtime(runsc: Path, commit: str) -> None:
-    """File-backed reflink restores require the full pinned capture ABI."""
-    require_ram_backing_runtime(runsc, commit)
-    manifest = json.loads((runsc.parent / "build-manifest.json").read_text())
-    if not any(
-        entry == {
-            "name": "20260817/0007-ucloud-reflink-application-memory.patch",
-            "sha256": REFLINK_RESTORE_PATCH_SHA256,
-        }
-        for entry in manifest.get("patches", [])
-    ):
-        raise ValueError("reflink memory restore requires the qualified reflink runtime")

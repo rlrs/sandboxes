@@ -369,10 +369,6 @@ def build_parser() -> argparse.ArgumentParser:
     direct_node_agent.add_argument("--application-memory-root", type=Path,
                                    help="Qualified nodewide noswap tmpfs for active application memory.")
     direct_node_agent.add_argument(
-        "--reflink-memory-restore", action="store_true",
-        help="Use the qualified file-backed reflink restore capability with split checkpoints.",
-    )
-    direct_node_agent.add_argument(
         "--workspace-initial-grant-mb", type=int, default=0,
         help="Format split workspaces at this size and grow them online toward disk_mb (0: full size).",
     )
@@ -1348,7 +1344,6 @@ def cmd_serve_direct_node_agent(args: argparse.Namespace) -> int:
         max_concurrent_startups=args.max_concurrent_startups,
         idle_park_seconds=float(args.idle_park_seconds),
         storage_native_socket=args.storage_native_socket.absolute(),
-        reflink_memory_restore=args.reflink_memory_restore,
         workspace_initial_grant_mb=args.workspace_initial_grant_mb,
         application_memory_root=(args.application_memory_root.absolute()
                                  if args.application_memory_root is not None else None),
@@ -4337,9 +4332,6 @@ def vm_init_options_for_job(
         direct_ram_memory_backing=(
             role == "sandbox" and config.sandbox.direct_ram_memory_backing
         ),
-        direct_reflink_memory_restore=(
-            role == "sandbox" and config.sandbox.direct_reflink_memory_restore
-        ),
         direct_pause_tier_zswap=role == "sandbox" and config.sandbox.direct_pause_tier_zswap,
         direct_node_rust_admission=role == "sandbox" and config.sandbox.direct_node_rust_admission,
         direct_workspace_initial_grant_mb=(
@@ -4394,7 +4386,6 @@ def vm_init_options_to_dict(options: VmInitOptions) -> dict[str, Any]:
         "directNetworkAllowTcp": list(options.direct_network_allow_tcp),
         "networkRelays": dict(options.network_relays or {}),
         "directRamMemoryBacking": options.direct_ram_memory_backing,
-        "directReflinkMemoryRestore": options.direct_reflink_memory_restore,
         "directPauseTierZswap": options.direct_pause_tier_zswap,
         "directNodeRustAdmission": options.direct_node_rust_admission,
         "directWorkspaceInitialGrantMb": options.direct_workspace_initial_grant_mb,

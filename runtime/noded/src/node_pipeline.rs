@@ -212,7 +212,6 @@ impl NodePipeline {
             memory_root: config.volume_mount_root.clone(),
             application_memory_root: config.application_memory_root.clone(),
             network: config.network.clone(),
-            reflink_memory_restore: config.reflink_memory_restore,
             proc_root: PathBuf::from("/proc"),
             command_timeout: Duration::from_secs(60),
             stop_timeout: Duration::from_secs(30),
