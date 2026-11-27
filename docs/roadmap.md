@@ -79,8 +79,12 @@ under [Open decisions](#open-decisions).
 
 ## Open decisions
 
-- **Turn on `sandbox.direct_node_rust_admission`** once the two gates pass.
-- **Retire relay-driven park and wake** once every trainer sets `guest_relay_url`.
-- **Registry disk guard on a shared drive:** replace `statvfs` percentages with a byte bound, or turn it off.
-- **One memory mode:** pick one of split, RAM or reflink-restore backing and delete the rest.
-- **A second store node:** removes the ~1.5 h cache-refill window after a loss, at a monthly cost.
+- **Second store node (deferred):** removes the ~1.5 h cache-refill window after a loss, at a monthly cost; revisit only if that refill window violates training SLOs.
+
+### Decided (2026-11-27)
+
+- **Single memory mode:** standardize on swappable RAM-backed (`direct_ram_memory_backing`) and delete file-active and `direct_reflink_memory_restore`.
+- **No legacy OCI pulls on sandbox workers:** workers attach immutable chunk-store environments only; Docker/OCI pulls stay on builders.
+- **Turn on `sandbox.direct_node_rust_admission`** once its two benchmark gates pass, then delete the Python admission ledger.
+- **Retire relay-driven park and wake** (`guest_relay_url` + node-local model waits replace it).
+- **Registry disk guard on shared drives:** disable `statvfs` percentage refusal on shared drives (or replace with a registry-only byte bound).
