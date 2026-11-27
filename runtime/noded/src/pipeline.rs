@@ -34,6 +34,14 @@ pub struct EnvironmentConfig {
     pub rafs: bool,
 }
 
+fn default_max_file_body_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+
+fn default_admission_wait_seconds() -> f64 {
+    30.0
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateConfig {
     pub state_root: PathBuf,
@@ -68,6 +76,9 @@ pub struct CreateConfig {
     /// The agent's pause-tier settings (phase 3a); the policy reads them.
     pub pause: Map<String, Value>,
     pub admission: AdmissionConfig,
+    /// Maximum file/archive upload or download body size in bytes.
+    #[serde(default = "default_max_file_body_bytes")]
+    pub max_file_body_bytes: u64,
     /// The agent's digest of this configuration (`config_sha256`).
     pub config_sha256: String,
 }
@@ -125,6 +136,8 @@ pub struct ExecConfig {
     pub active_capacity_configured: bool,
     pub memory_floor_mib: u64,
     pub sessions: ExecSessionLimits,
+    #[serde(default = "default_admission_wait_seconds")]
+    pub admission_wait_seconds: f64,
 }
 
 impl CreateConfig {

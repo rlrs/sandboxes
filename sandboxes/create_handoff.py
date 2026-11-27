@@ -253,7 +253,8 @@ def admission_config(service: Any, *, rust_admission_enabled: bool) -> dict[str,
 
 
 def create_config(service: Any, *, node_epoch: str, exec_sessions: Any = None,
-                  rust_admission_enabled: bool = False) -> dict[str, Any]:
+                  rust_admission_enabled: bool = False,
+                  max_file_body_bytes: int | None = None) -> dict[str, Any]:
     """The agent's effective create configuration, read from the assembled node.
 
     Python stays the single source of truth for flags and assembly checks;
@@ -337,4 +338,5 @@ def create_config(service: Any, *, node_epoch: str, exec_sessions: Any = None,
         },
         "pause": pause_config(service),
         "admission": admission_config(service, rust_admission_enabled=rust_admission_enabled),
+        "max_file_body_bytes": (256 * 1024 * 1024 if max_file_body_bytes is None else int(max_file_body_bytes)),
     }

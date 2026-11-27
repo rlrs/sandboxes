@@ -666,7 +666,8 @@ class NodeAgentHandler(BuildContextHttpHandler):
         if cached is None:
             config = create_config(self.manager.service, node_epoch=self.node_epoch,
                                    exec_sessions=self.exec_manager,
-                                   rust_admission_enabled=self.noded_link is not None)
+                                   rust_admission_enabled=self.noded_link is not None,
+                                   max_file_body_bytes=self.max_file_body_bytes)
             digest = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             cached = type(self)._create_config_cache = dict(config, config_sha256=digest)
         return cached

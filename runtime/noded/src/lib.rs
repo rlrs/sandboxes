@@ -13,9 +13,11 @@
 pub mod admission;
 pub mod agent_rpc;
 pub mod create;
+pub mod environment;
 pub mod exec;
 pub mod exec_fence;
 pub mod exec_front;
+pub mod files_front;
 pub mod fsutil;
 pub mod internal;
 pub mod journal;
@@ -31,6 +33,7 @@ pub mod pyjson;
 pub mod registry;
 pub mod runsc;
 pub mod storage;
+pub mod upload_archive;
 pub mod warden;
 pub mod timings;
 pub mod guest;
@@ -207,6 +210,7 @@ impl Upstream {
 pub struct Fronts {
     pub create: Option<Arc<create::CreateFront>>,
     pub exec: Option<Arc<exec_front::ExecFront>>,
+    pub files: Option<Arc<files_front::FilesFront>>,
     pub jobs: Option<Arc<jobs::JobFront>>,
     /// The node, once the agent's configuration loaded it.
     pub node: Option<Arc<std::sync::OnceLock<Arc<node_pipeline::NodePipeline>>>>,
@@ -263,6 +267,7 @@ pub fn start_fronts(upstream: &std::path::Path, token: &str, admission: bool) ->
     Ok(Fronts {
         create: Some(Arc::new(create::CreateFront::new(agent, pipeline, token))),
         exec: Some(exec_front::ExecFront::new(node.clone(), token)),
+        files: Some(files_front::FilesFront::new(node.clone(), token)),
         jobs: Some(jobs),
         node: Some(node),
         internal,
@@ -330,6 +335,12 @@ pub async fn serve_with(listener: TcpListener, config: Config, fronts: Fronts, s
                 }
                 request.headers_mut().remove(agent_rpc::SESSION_HEADER);
                 if let Some(front) = fronts.jobs.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => upstream.forward(request).await,
+                    };
+                }
+                if let Some(front) = fronts.files.as_ref().filter(|front| front.intercepts(&request)) {
                     return match front.handle(request).await {
                         exec_front::Outcome::Response(response) => Ok(response),
                         exec_front::Outcome::Forward(request) => upstream.forward(request).await,
