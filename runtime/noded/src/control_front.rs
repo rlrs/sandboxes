@@ -34,6 +34,7 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 #[derive(Debug)]
 pub enum ListOutcome {
     Sandboxes(Vec<Value>),
+    Single { sandboxes: Vec<Value>, node_epoch: String, activity_epoch: i64 },
     Forward(&'static str),
 }
 
@@ -54,13 +55,31 @@ pub trait ControlNode: Send + Sync {
     fn delete_sandbox(&self, sandbox_id: &str, generation: i64) -> BoxFuture<DeleteOutcome>;
 }
 
+#[derive(Clone)]
+struct StandaloneControl {
+    heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
+    lifecycle: Arc<crate::node_lifecycle::NodeLifecycle>,
+}
+
 pub struct NodeControl {
     node: Arc<OnceLock<Arc<NodePipeline>>>,
+    standalone: Option<StandaloneControl>,
 }
 
 impl NodeControl {
     pub fn new(node: Arc<OnceLock<Arc<NodePipeline>>>) -> Self {
-        NodeControl { node }
+        NodeControl { node, standalone: None }
+    }
+
+    pub fn standalone(
+        node: Arc<OnceLock<Arc<NodePipeline>>>,
+        heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
+        lifecycle: Arc<crate::node_lifecycle::NodeLifecycle>,
+    ) -> Self {
+        NodeControl {
+            node,
+            standalone: Some(StandaloneControl { heartbeat, lifecycle }),
+        }
     }
 }
 
@@ -85,10 +104,12 @@ impl ControlNode for NodeControl {
 
     fn list_sandboxes(&self) -> BoxFuture<ListOutcome> {
         let cell = self.node.clone();
+        let standalone = self.standalone.clone();
         Box::pin(async move {
             let Some(node) = cell.get().cloned() else {
                 return ListOutcome::Forward("node not ready");
             };
+            let is_standalone = standalone.is_some();
             tokio::task::spawn_blocking(move || {
                 let Ok(snapshot) = node.registry().snapshot() else {
                     return ListOutcome::Forward("registry unreadable");
@@ -103,15 +124,28 @@ impl ControlNode for NodeControl {
                 let mut out = Vec::with_capacity(active.len());
                 for reg in active {
                     if is_expired_at(reg, now) {
-                        // Let Python run its non-blocking expired cleanup loop until B6.
-                        return ListOutcome::Forward("expired sandbox needs cleanup");
+                        if !is_standalone {
+                            // Let Python run its non-blocking expired cleanup loop until standalone.
+                            return ListOutcome::Forward("expired sandbox needs cleanup");
+                        }
+                        continue;
                     }
                     let state = registration_state(&node, reg);
-                    if state == "parked" {
-                        // Parked records attach Python's cached published snapshot until B5.
+                    if state == "parked" && !is_standalone {
+                        // Parked records attach Python's cached published snapshot in proxy mode.
                         return ListOutcome::Forward("parked sandbox snapshot cache");
                     }
-                    out.push(sandbox_record_json(reg, &state));
+                    let mut record = sandbox_record_json(reg, &state);
+                    if state == "parked" {
+                        if let Some(st) = &standalone {
+                            if let Some(pub_snap) = st.lifecycle.published_snapshot(reg.sandbox_id(), reg.sandbox_generation) {
+                                if let Some(obj) = record.as_object_mut() {
+                                    obj.insert("published_snapshot".into(), pub_snap);
+                                }
+                            }
+                        }
+                    }
+                    out.push(record);
                 }
                 ListOutcome::Sandboxes(out)
             })
@@ -120,58 +154,98 @@ impl ControlNode for NodeControl {
         })
     }
 
-    fn get_sandbox(&self, _sandbox_id: &str) -> BoxFuture<ListOutcome> {
-        // `?sandbox_id=<id>` returns `activity_epoch` in the heartbeat clock
-        // domain (`advance_lifecycle_activity_revision`), which stays with the
-        // agent until heartbeats move to noded in Wave B6.
-        Box::pin(async { ListOutcome::Forward("recovery confirmation uses heartbeat clock") })
+    fn get_sandbox(&self, sandbox_id: &str) -> BoxFuture<ListOutcome> {
+        let Some(st) = self.standalone.clone() else {
+            return Box::pin(async { ListOutcome::Forward("recovery confirmation uses heartbeat clock") });
+        };
+        let cell = self.node.clone();
+        let id = sandbox_id.to_string();
+        Box::pin(async move {
+            let Some(node) = cell.get().cloned() else {
+                return ListOutcome::Forward("node not ready");
+            };
+            let node_epoch = st.heartbeat.config().node_epoch.clone();
+            let activity_epoch = st.heartbeat.advance_activity_epoch();
+            let sandboxes = tokio::task::spawn_blocking(move || {
+                let Ok(Some(reg)) = node.registry().get(&id) else {
+                    return Vec::new();
+                };
+                if reg.phase == Phase::Deleting {
+                    return Vec::new();
+                }
+                let state = registration_state(&node, &reg);
+                let mut record = sandbox_record_json(&reg, &state);
+                if state == "parked" {
+                    if let Some(pub_snap) = st.lifecycle.published_snapshot(reg.sandbox_id(), reg.sandbox_generation) {
+                        if let Some(obj) = record.as_object_mut() {
+                            obj.insert("published_snapshot".into(), pub_snap);
+                        }
+                    }
+                }
+                vec![record]
+            })
+            .await
+            .unwrap_or_default();
+            ListOutcome::Single {
+                sandboxes,
+                node_epoch,
+                activity_epoch,
+            }
+        })
     }
 
     fn delete_sandbox(&self, sandbox_id: &str, generation: i64) -> BoxFuture<DeleteOutcome> {
         let cell = self.node.clone();
+        let standalone = self.standalone.clone();
         let id = sandbox_id.to_string();
         Box::pin(async move {
             let Some(node) = cell.get().cloned() else {
                 return DeleteOutcome::Forward("node not ready");
             };
-            // Only intercept DELETE live when noded owns the admission ledger
-            // (`--rust-admission`), so Python's LocalAdmission never drifts.
-            if node.admission().is_none() {
+            // In proxy mode only intercept DELETE live when noded owns the admission ledger.
+            if standalone.is_none() && node.admission().is_none() {
                 return DeleteOutcome::Forward("python owns admission ledger");
             }
-            let check_node = node.clone();
-            let check_id = id.clone();
-            let preflight = tokio::task::spawn_blocking(move || {
-                let reg = check_node.registry().get(&check_id).ok().flatten();
-                match reg {
-                    None => Ok(None),
-                    Some(reg) => {
-                        if reg.sandbox_generation != generation {
-                            return Err("delete generation does not own direct sandbox");
+            if standalone.is_none() {
+                let check_node = node.clone();
+                let check_id = id.clone();
+                let preflight = tokio::task::spawn_blocking(move || {
+                    let reg = check_node.registry().get(&check_id).ok().flatten();
+                    match reg {
+                        None => Ok(None),
+                        Some(reg) => {
+                            if reg.sandbox_generation != generation {
+                                return Err("delete generation does not own direct sandbox");
+                            }
+                            let state = registration_state(&check_node, &reg);
+                            if state == "parked" {
+                                return Ok(Some(true));
+                            }
+                            Ok(Some(false))
                         }
-                        let state = registration_state(&check_node, &reg);
-                        if state == "parked" {
-                            // Parked sandboxes may have an active Python publication thread.
-                            return Ok(Some(true));
-                        }
-                        Ok(Some(false))
                     }
+                })
+                .await;
+                match preflight {
+                    Ok(Err(msg)) => return DeleteOutcome::Conflict(msg.into()),
+                    Ok(Ok(Some(true))) => return DeleteOutcome::Forward("parked sandbox publication"),
+                    Err(_) => return DeleteOutcome::Forward("preflight worker failed"),
+                    Ok(Ok(None)) | Ok(Ok(Some(false))) => {}
                 }
-            })
-            .await;
-            match preflight {
-                Ok(Err(msg)) => return DeleteOutcome::Conflict(msg.into()),
-                Ok(Ok(Some(true))) => return DeleteOutcome::Forward("parked sandbox publication"),
-                Err(_) => return DeleteOutcome::Forward("preflight worker failed"),
-                Ok(Ok(None)) | Ok(Ok(Some(false))) => {}
             }
-            match node.delete_sandbox(&id, generation).await {
-                Ok(deleted) => DeleteOutcome::Deleted(deleted),
+            let res = match node.delete_sandbox(&id, generation).await {
+                Ok(deleted) => {
+                    if let Some(st) = &standalone {
+                        st.heartbeat.advance_activity_epoch();
+                    }
+                    DeleteOutcome::Deleted(deleted)
+                }
                 Err(DeleteError::Conflict(msg)) => DeleteOutcome::Conflict(msg),
                 Err(DeleteError::Busy(msg)) => DeleteOutcome::Busy(msg),
                 Err(DeleteError::Invalid(msg)) => DeleteOutcome::Invalid(msg),
                 Err(DeleteError::Failed(msg)) => DeleteOutcome::Failed(msg),
-            }
+            };
+            res
         })
     }
 }
@@ -314,6 +388,15 @@ impl ControlFront {
         Self::with_node(Arc::new(NodeControl::new(node)), token)
     }
 
+    pub fn standalone(
+        node: Arc<OnceLock<Arc<NodePipeline>>>,
+        heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
+        lifecycle: Arc<crate::node_lifecycle::NodeLifecycle>,
+        token: &str,
+    ) -> Arc<Self> {
+        Self::with_node(Arc::new(NodeControl::standalone(node, heartbeat, lifecycle)), token)
+    }
+
     pub fn with_node(node: Arc<dyn ControlNode>, token: &str) -> Arc<Self> {
         Arc::new(ControlFront {
             node,
@@ -354,6 +437,19 @@ impl ControlFront {
                     ListOutcome::Sandboxes(sandboxes) => {
                         Outcome::Response(json_response(StatusCode::OK, json!({"sandboxes": sandboxes}), &[]))
                     }
+                    ListOutcome::Single {
+                        sandboxes,
+                        node_epoch,
+                        activity_epoch,
+                    } => Outcome::Response(json_response(
+                        StatusCode::OK,
+                        json!({
+                            "sandboxes": sandboxes,
+                            "node_epoch": node_epoch,
+                            "activity_epoch": activity_epoch,
+                        }),
+                        &[],
+                    )),
                     ListOutcome::Forward(_) => Outcome::Forward(request),
                 }
             }

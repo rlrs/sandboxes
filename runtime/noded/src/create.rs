@@ -167,9 +167,15 @@ pub enum Outcome {
     Forward(Request<Body>),
 }
 
+pub struct StandaloneCreate {
+    pub node: Arc<crate::node_pipeline::NodePipeline>,
+    pub heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
+}
+
 pub struct CreateFront {
-    agent: Arc<AgentClient>,
+    agent: Option<Arc<AgentClient>>,
     pipeline: Arc<dyn Pipeline>,
+    standalone: Option<StandaloneCreate>,
     token: Bytes,
 }
 
@@ -239,7 +245,28 @@ fn parse_operation(raw: &Value) -> Option<(u64, String, String)> {
 
 impl CreateFront {
     pub fn new(agent: Arc<AgentClient>, pipeline: Arc<dyn Pipeline>, token: &str) -> Self {
-        CreateFront { agent, pipeline, token: Bytes::copy_from_slice(token.as_bytes()) }
+        CreateFront {
+            agent: Some(agent),
+            pipeline,
+            standalone: None,
+            token: Bytes::copy_from_slice(token.as_bytes()),
+        }
+    }
+
+    /// Standalone Rust create front: admits, runs, and finishes creates
+    /// completely in-process with zero Python RPCs.
+    pub fn standalone(
+        node: Arc<crate::node_pipeline::NodePipeline>,
+        heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
+        token: &str,
+    ) -> Arc<Self> {
+        let pipeline: Arc<dyn Pipeline> = node.clone();
+        Arc::new(CreateFront {
+            agent: None,
+            pipeline,
+            standalone: Some(StandaloneCreate { node, heartbeat }),
+            token: Bytes::copy_from_slice(token.as_bytes()),
+        })
     }
 
     /// Whether to read this request ourselves: an authorized create with a
@@ -271,6 +298,11 @@ impl CreateFront {
             }
         };
         let read_request_ms = started.elapsed().as_millis() as u64;
+        if let Some(ctx) = &self.standalone {
+            return Outcome::Response(
+                self.handle_standalone(ctx, bytes, &parts.headers, read_request_ms, started).await,
+            );
+        }
         let forward = |bytes: Bytes| Outcome::Forward(Request::from_parts(parts.clone(), full(bytes)));
         let parse_started = Instant::now();
         let Ok(Value::Object(mut raw)) = serde_json::from_slice::<Value>(&bytes) else { return forward(bytes) };
@@ -329,10 +361,11 @@ impl CreateFront {
                 Err(refusal) => return Some(refused(refusal)),
             }
         }
+        let agent = self.agent.as_ref().expect("proxy mode requires agent");
         // The agent's two requests, whole: its own phases (slot, capacity,
         // lock) are inside admit; the rest is the RPC and the agent's GIL.
         let admit_started = timings.start();
-        let reply = match self.agent.call(Method::POST, "/internal/v1/creates/admit", Some(&admit)).await {
+        let reply = match agent.call(Method::POST, "/internal/v1/creates/admit", Some(&admit)).await {
             Ok(reply) => reply,
             // Nothing reached the agent: it can still create this itself.
             Err(RpcError::Unavailable(_)) => return None,
@@ -399,10 +432,11 @@ impl CreateFront {
     /// Finish is the only way the agent learns the outcome, so it is retried
     /// while the agent is unreachable or out of request threads.
     async fn finish(&self, token: &str, body: &Value) -> Result<Reply, RpcError> {
+        let agent = self.agent.as_ref().expect("proxy mode requires agent");
         let path = format!("/internal/v1/creates/{token}/finish");
         let mut delay = Duration::from_millis(50);
         for _ in 0..40 {
-            match self.agent.call(Method::POST, &path, Some(body)).await {
+            match agent.call(Method::POST, &path, Some(body)).await {
                 Err(RpcError::Unavailable(_)) => {}
                 Ok(reply) if reply.status == StatusCode::SERVICE_UNAVAILABLE
                     && reply.json().ok().and_then(|body| body.get("error_code").cloned())
@@ -418,6 +452,162 @@ impl CreateFront {
     fn error(&self, error: CreateError) -> Response<Body> {
         let (status, body) = error.response();
         json_response(status, Bytes::from(body.to_string()), &HeaderMap::new())
+    }
+
+    /// Standalone Rust create path: validates spec, admits via in-process
+    /// `AdmissionService`, runs `NodePipeline::create`, and returns the exact
+    /// node API response envelope without any Python agent RPCs.
+    async fn handle_standalone(
+        &self,
+        ctx: &StandaloneCreate,
+        bytes: Bytes,
+        headers: &HeaderMap,
+        read_request_ms: u64,
+        started: Instant,
+    ) -> Response<Body> {
+        let parse_started = Instant::now();
+        let Ok(Value::Object(mut raw)) = serde_json::from_slice::<Value>(&bytes) else {
+            return self.error(CreateError::Invalid("sandbox payload must be a JSON object".into()));
+        };
+        let Some((generation, operation_id, spec_hash)) =
+            raw.remove("_ucloud_operation").as_ref().and_then(parse_operation)
+        else {
+            return self.error(CreateError::Invalid("sandbox create requires a valid _ucloud_operation".into()));
+        };
+        let spec_value = Value::Object(raw.clone());
+        let spec = match crate::registry::SandboxSpec::from_dict(&spec_value) {
+            Ok(spec) => spec,
+            Err(msg) => return self.error(CreateError::Invalid(msg)),
+        };
+        if spec.sha256() != spec_hash {
+            return self.error(CreateError::Invalid("create operation spec_hash does not match spec".into()));
+        }
+        let sandbox_id = spec.id().to_string();
+        let wait = headers
+            .get(ADMISSION_WAIT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_admission_wait);
+        let shape = admission_shape(&raw).unwrap_or((Shape { vcpu: 0.0, memory_mb: 0, disk_mb: 0 }, false));
+        let parse_spec_ms = parse_started.elapsed().as_millis() as u64;
+
+        let manager_started = Instant::now();
+        let mut timings = Timings::default();
+
+        // Acquire in-process admission claim (held past response assembly: I18).
+        let mut _claim: Option<NodedClaim> = None;
+        if let Some(service) = ctx.node.admission().cloned() {
+            let owner = (sandbox_id.clone(), generation);
+            match service.startup(&Holder::Noded, &owner, shape.0.clone(), shape.1, wait).await {
+                Ok(grant) => {
+                    timings.add_ms("startup_admission", grant.startup_admission_ms as u64);
+                    timings.add_ms("active_capacity", grant.active_capacity_ms as u64);
+                    _claim = Some(NodedClaim { service, token: grant.token });
+                }
+                Err(refusal) => return refused(refusal),
+            }
+        }
+
+        // Fence concurrent transitions on this sandbox_id.
+        let locks_dir = ctx.node.config().exec.warden_locks_dir.clone();
+        let sid_fence = sandbox_id.clone();
+        let _fence = match tokio::task::spawn_blocking(move || {
+            crate::exec_fence::ExecFence::new(locks_dir).acquire_transition(&sid_fence)
+        })
+        .await
+        {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(e)) => return self.error(CreateError::Unavailable(format!("create fence failed: {e}"))),
+            Err(e) => return self.error(CreateError::Unavailable(format!("create fence worker failed: {e}"))),
+        };
+
+        let split = ctx.node.config().split_memory_backing;
+        let initial_claim = if split {
+            let disk_mb = spec.disk_mb().unwrap_or(0);
+            let grant = ctx.node.config().workspace_initial_grant_mb as i64;
+            let workspace_mb = if grant > 0 && disk_mb > 0 { grant.min(disk_mb) } else { disk_mb };
+            let memory_mb = spec.memory_mb().unwrap_or(0);
+            Some(json!({"workspace_mb": workspace_mb, "memory_mb": memory_mb}))
+        } else {
+            None
+        };
+        let admitted = Admitted {
+            token: String::new(),
+            sandbox_id: sandbox_id.clone(),
+            generation,
+            operation_id,
+            spec_hash,
+            spec: spec.to_dict().clone(),
+            requested_resources: json!({
+                "vcpu": shape.0.vcpu,
+                "memory_mb": shape.0.memory_mb,
+                "disk_mb": spec.disk_mb().unwrap_or(0),
+            }),
+            initial_claim,
+            split,
+            config_sha256: ctx.node.config().config_sha256.clone(),
+        };
+
+        let runtime_started = match ctx.node.create(&admitted, &mut timings).await {
+            Ok(started_flag) => started_flag,
+            Err(CreateError::Capacity(message)) => {
+                let body = json!({
+                    "error": message,
+                    "error_code": "node_active_admission_deferred",
+                    "retryable": true,
+                });
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                hdrs.insert("x-ucloud-sandbox-retryable", HeaderValue::from_static("true"));
+                return json_response(StatusCode::SERVICE_UNAVAILABLE, Bytes::from(body.to_string()), &hdrs);
+            }
+            Err(err) => return self.error(err),
+        };
+
+        let reg_store = ctx.node.registry().clone();
+        let sid_q = sandbox_id.clone();
+        let reg = match tokio::task::spawn_blocking(move || reg_store.get(&sid_q)).await {
+            Ok(Ok(Some(reg))) => reg,
+            Ok(Ok(None)) => return self.error(CreateError::Unavailable("created sandbox registration disappeared".into())),
+            Ok(Err(e)) => return self.error(CreateError::Unavailable(e.to_string())),
+            Err(e) => return self.error(CreateError::Unavailable(format!("registry worker failed: {e}"))),
+        };
+        let state = ctx
+            .node
+            .warden()
+            .journal()
+            .load(&sandbox_id, generation)
+            .ok()
+            .flatten()
+            .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| "running".to_string());
+        let mut record = crate::sandbox_record::sandbox_record_json(&reg, &state);
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert("node_epoch".into(), json!(ctx.heartbeat.config().node_epoch));
+            obj.insert("activity_epoch".into(), json!(ctx.heartbeat.advance_activity_epoch()));
+        }
+        let status = if runtime_started { StatusCode::CREATED } else { StatusCode::OK };
+        let manager_ms = manager_started.elapsed().as_millis() as u64;
+        let mut phases = Map::new();
+        for (name, value) in timings.phases() {
+            phases.insert(name.clone(), Value::from(*value));
+        }
+        let response_body = json!({
+            "sandbox": record,
+            "timings": {
+                "total_ms": started.elapsed().as_millis() as u64,
+                "phases": {
+                    "read_request_ms": read_request_ms,
+                    "parse_spec_ms": parse_spec_ms,
+                    "manager_create_ms": manager_ms,
+                },
+                "manager": {
+                    "idempotent": status == StatusCode::OK,
+                    "total_ms": manager_ms,
+                    "phases": phases,
+                },
+            },
+        });
+        json_response(status, Bytes::from(response_body.to_string()), &HeaderMap::new())
     }
 
     /// `{"sandbox": <the agent's record, verbatim>, "timings": {...}}`.

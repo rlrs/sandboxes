@@ -127,24 +127,45 @@ pub struct NodePipeline {
     pause: Arc<PauseTier>,
     /// The pause policy and local waits, while the daemon owns the pause tier.
     pause_runtime: crate::pause_runtime::PauseRuntime,
-    /// The node's own admission (`--rust-admission`, step 3c.2).
+    /// The node's own admission (`--rust-admission`, step 3c.2; mandatory in standalone).
     admission: Option<Arc<AdmissionService>>,
     config: CreateConfig,
-    agent: Arc<AgentClient>,
+    agent: Option<Arc<AgentClient>>,
+    resolver: Option<Arc<crate::image::EnvironmentResolver>>,
     registry: Arc<Registry>,
     memory: Option<Arc<MemoryBackingStore>>,
     storage: StorageClient,
     network: Option<Arc<NetworkManager>>,
-    images: ImageStore,
+    images: Arc<ImageStore>,
     overlays: OverlayManager,
     oci: OciBuilder,
     warden: Arc<Warden>,
 }
 
 impl NodePipeline {
-    /// Open everything the node's configuration names. The daemon becomes the
-    /// registry owner here; the agent writes as a foreign process.
+    /// Open everything the node's configuration names behind a Python agent.
     pub fn open(config: CreateConfig, agent: Arc<AgentClient>) -> Result<NodePipeline, String> {
+        Self::open_inner(config, Some(agent), None, None, None)
+    }
+
+    /// Open the full sandbox worker pipeline in standalone Rust mode (no Python agent).
+    pub fn open_standalone(
+        mut config: CreateConfig,
+        resolver: Option<Arc<crate::image::EnvironmentResolver>>,
+        escalator: Option<Arc<dyn crate::pause_policy::Escalator>>,
+        wake_hook: Option<crate::pause_runtime::WakeHook>,
+    ) -> Result<NodePipeline, String> {
+        config.admission.rust_admission_enabled = true;
+        Self::open_inner(config, None, resolver, escalator, wake_hook)
+    }
+
+    fn open_inner(
+        config: CreateConfig,
+        agent: Option<Arc<AgentClient>>,
+        resolver: Option<Arc<crate::image::EnvironmentResolver>>,
+        escalator: Option<Arc<dyn crate::pause_policy::Escalator>>,
+        wake_hook: Option<crate::pause_runtime::WakeHook>,
+    ) -> Result<NodePipeline, String> {
         let environment = config.environment.clone().ok_or("no environment image store")?;
         let hard_capacity_mb = if config.split_memory_backing {
             (config.memory_backing_hard_capacity_bytes / MIB as u64) as i64
@@ -256,15 +277,19 @@ impl NodePipeline {
                 Some((AdmissionService::open(service_config, drain.admission_open, sources)?, observations))
             }
         };
+        let session = agent
+            .as_ref()
+            .map(|a| a.session().to_string())
+            .unwrap_or_else(|| "standalone".to_string());
         // Phase 3b: with --rust-admission and the agent's say-so (the
         // `admission` block), sample managed sandboxes and publish them.
         let pause_runtime = crate::pause_runtime::PauseRuntime::start(crate::pause_runtime::PauseInputs {
             resident_sampling: config.admission.rust_admission_enabled,
             admission: admission.as_ref().map(|(service, _)| service.clone()),
-            session: agent.session().to_string(),
-            agent: Some(agent.clone()),
-            escalator: None,
-            wake_hook: None,
+            session,
+            agent: agent.clone(),
+            escalator,
+            wake_hook,
             tier: pause.clone(),
             registry: registry.clone(),
             state_root: config.state_root.clone(),
@@ -276,7 +301,12 @@ impl NodePipeline {
             if let Some(sampler) = pause_runtime.sampler() {
                 observations.set_sampler(sampler);
             }
-            service.start_recovery(Some(Arc::new(AgentSocketProbe(agent.socket().to_path_buf()))));
+            if let Some(agent_client) = &agent {
+                service.start_recovery(Some(Arc::new(AgentSocketProbe(agent_client.socket().to_path_buf()))));
+            } else {
+                // Standalone Rust mode: no Python agent to wait on; end recovery immediately.
+                service.hello("standalone", Vec::new());
+            }
             service
         });
         // Last, once nothing can fail: a failed open is retried, and a pool
@@ -293,10 +323,11 @@ impl NodePipeline {
             storage: StorageClient::new(&config.storage_native_socket),
             config,
             agent,
+            resolver,
             registry,
             memory,
             network,
-            images,
+            images: Arc::new(images),
             overlays,
             oci,
             warden: Arc::new(warden),
@@ -331,7 +362,7 @@ impl NodePipeline {
         self.network.as_ref()
     }
 
-    pub fn images(&self) -> &ImageStore {
+    pub fn images(&self) -> &Arc<ImageStore> {
         &self.images
     }
 
@@ -590,10 +621,22 @@ impl NodePipeline {
             Err(ImageError::NotMaterialized(_) | ImageError::MutableReference(_)) => {}
             Err(error) => return Err(error.into()),
         }
+        // Standalone mode: materialize directly via pure-Rust EnvironmentResolver + ImageStore.
+        if let Some(resolver) = &self.resolver {
+            let started = timings.start();
+            let resolution = self.images.materialize(resolver, image, root).await?;
+            timings.add("image_materialize", started);
+            let started = timings.start();
+            let lease = self.images.lease_resolved(image, root, &resolution).await?;
+            timings.add("image_lease", started);
+            return Ok(lease);
+        }
+        let Some(agent) = &self.agent else {
+            return Err(unavailable("image materialization requires an environment resolver"));
+        };
         let started = timings.start();
         let request = json!({"image": image, "environment_root": root});
-        let reply = self
-            .agent
+        let reply = agent
             // A cold materialization pulls the image: the gateway's create budget.
             .call_within(Duration::from_secs(600), Method::POST, "/internal/v1/images/materialize", Some(&request))
             .await
