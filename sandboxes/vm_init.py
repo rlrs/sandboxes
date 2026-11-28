@@ -252,6 +252,7 @@ class VmInitOptions:
     direct_ram_memory_backing: bool = False
     direct_pause_tier_zswap: bool = False
     direct_node_rust_admission: bool = False
+    direct_node_standalone_rust: bool = False
     direct_workspace_initial_grant_mb: int = 0
     environment_registry_url: str = ""
     environment_repository: str = ""
@@ -705,7 +706,94 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         node_service_after = "network-online.target docker.service"
         node_service_requires = "docker.service"
 
-    if options.role == "sandbox":
+    if options.role == "sandbox" and options.direct_node_standalone_rust:
+        from .standalone_noded_config import DEFAULT_STANDALONE_NODED_CONFIG_PATH
+
+        host = options.node_agent_host
+        listen = f"[{host}]:{options.node_agent_port}" if ":" in host else f"{host}:{options.node_agent_port}"
+        env_backend_socket = ""
+        env_trusted_keys = ""
+        if options.environment_registry_url:
+            env_backend_socket = "/run/ucloud-sandboxes/environment-io/backend.sock"
+            env_trusted_keys = "/etc/ucloud-sandboxes/environment-trusted-keys.json"
+        standalone_cfg_cmd = (
+            "env PYTHONPATH=\"$UCLOUD_AGENT_RUNTIME_DIR/site-packages\" /usr/bin/python3 -m sandboxes.standalone_noded_config"
+            f" --output {shlex.quote(DEFAULT_STANDALONE_NODED_CONFIG_PATH)}"
+            " --job-id \"${UCLOUD_JOB_ID}\""
+            " --node-id \"${UCLOUD_NODE_ID}\""
+            " --node-url \"${UCLOUD_NODE_URL}\""
+            " --deployment-id \"${UCLOUD_DEPLOYMENT_ID}\""
+            " --agent-version \"${UCLOUD_AGENT_VERSION}\""
+            " --init-version \"${UCLOUD_INIT_VERSION}\""
+            " --state-root \"${UCLOUD_STATE_DIR}/direct-runtime\""
+            " --image-cache-root \"${UCLOUD_DIRECT_IMAGE_CACHE_ROOT}\""
+            " --volume-mount-root \"${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}\""
+            " --storage-native-socket \"${UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET}\""
+            " --runsc \"${UCLOUD_DIRECT_RUNSC}\""
+            " --init-binary \"${UCLOUD_DIRECT_INIT_BINARY}\""
+            " --managed-init-binary \"${UCLOUD_MANAGED_INIT}\""
+            " --network \"${UCLOUD_DIRECT_NETWORK}\""
+            " --total-vcpu \"${UCLOUD_TOTAL_VCPU}\""
+            " --total-memory-mb \"${UCLOUD_TOTAL_MEMORY_MB}\""
+            " --total-disk-mb \"${UCLOUD_DIRECT_WRITABLE_DISK_MB}\""
+            " --memory-backing-hard-capacity-bytes \"${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}\""
+            + (" --application-memory-root \"${UCLOUD_APPLICATION_MEMORY_ROOT}\"" if options.direct_ram_memory_backing else "")
+            + (f" --workspace-initial-grant-mb {options.direct_workspace_initial_grant_mb}" if options.direct_workspace_initial_grant_mb else "")
+            + " --max-concurrent-startups \"${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}\""
+            " --max-concurrent-restores \"${UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES}\""
+            " --max-concurrent-image-pulls \"${UCLOUD_MAX_CONCURRENT_IMAGE_PULLS}\""
+            " --idle-park-seconds \"${UCLOUD_DIRECT_IDLE_PARK_SECONDS}\""
+            + direct_network_allow_flags
+            + (
+                f" --environment-registry-url {shlex.quote(options.environment_registry_url)}"
+                f" --environment-registry-repository {shlex.quote(options.environment_repository)}"
+                f" --environment-backend-socket {shlex.quote(env_backend_socket)}"
+                f" --trusted-keys-file {shlex.quote(env_trusted_keys)}"
+                if options.environment_registry_url
+                else ""
+            )
+            + (" --environment-rafs" if options.environment_chunk_nydusd else "")
+            + " --checkpoint-registry-url \"${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}\""
+            " --checkpoint-registry-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
+            f"{heartbeat_flags}"
+        )
+        noded_requires = "ucloud-storage-native.service"
+        noded_after = "network-online.target ucloud-storage-native.service"
+        if options.environment_registry_url:
+            noded_requires += " ucloud-environment-io.service"
+            noded_after += " ucloud-environment-io.service"
+        noded_setup = f"""echo "Writing standalone Rust ucloud-noded configuration and systemd service"
+$SUDO {standalone_cfg_cmd}
+$SUDO tee {shlex.quote(noded_service)} >/dev/null <<'NODED_SERVICE'
+[Unit]
+Description=UCloud sandbox node daemon (standalone Rust ucloud-noded)
+Wants=network-online.target {noded_requires}
+After={noded_after}
+Requires={noded_requires}
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart={DEFAULT_NODED} --listen {listen} --standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH} --node-control-token-file {shlex.quote(options.node_control_bearer_token_file)}
+LimitNOFILE=65536
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+NODED_SERVICE
+if [ -e {shlex.quote(node_service)} ]; then
+  $SUDO systemctl disable --now ucloud-sandbox-node.service || true
+  $SUDO rm -f {shlex.quote(node_service)}
+fi
+"""
+        noded_start = (
+            "$SUDO systemctl reset-failed ucloud-sandbox-noded.service || true\n"
+            "$SUDO systemctl enable ucloud-sandbox-noded.service\n"
+            "$SUDO systemctl restart ucloud-sandbox-noded.service\n"
+        )
+    elif options.role == "sandbox":
         node_service_wants += " ucloud-sandbox-noded.service"
         node_service_after += " ucloud-sandbox-noded.service"
         host = options.node_agent_host
@@ -2078,6 +2166,48 @@ def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
     buildkit_service_environment = ctx.buildkit_service_environment
     memory_filesystem_prestart = ctx.memory_filesystem_prestart
     storage_runtime_root = ctx.storage_runtime_root
+    standalone_rust = ctx.options.role == "sandbox" and ctx.options.direct_node_standalone_rust
+    node_unit_block = (
+        ""
+        if standalone_rust
+        else f"""echo "Writing node-agent systemd service"
+$SUDO tee {shlex.quote(node_service)} >/dev/null <<NODE_SERVICE
+[Unit]
+Description=UCloud sandbox node agent
+Wants={node_service_wants}
+After={node_service_after}
+Requires={node_service_requires}
+
+[Service]
+Type=simple
+User={node_service_user}
+Group={node_service_group}
+{node_service_supplementary_groups}
+EnvironmentFile={env_file}
+{chunk_store_environment}
+{buildkit_service_environment}
+WorkingDirectory={work_dir}
+{node_service_exec_start_pre}
+ExecStart={direct_agent_command}
+LimitNOFILE=65536
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+NODE_SERVICE
+"""
+    )
+    node_start_block = (
+        ""
+        if standalone_rust
+        else (
+            "$SUDO systemctl reset-failed ucloud-sandbox-node.service || true\n"
+            "$SUDO systemctl enable ucloud-sandbox-node.service\n"
+            "$SUDO systemctl restart ucloud-sandbox-node.service\n"
+        )
+    )
+    health_failed_unit = "ucloud-sandbox-noded.service" if standalone_rust else "ucloud-sandbox-node.service"
     return f"""
 {buildkit_setup}
 
@@ -2256,36 +2386,9 @@ WantedBy=multi-user.target
 STORAGE_SERVICE
 fi
 
-{noded_setup}echo "Writing node-agent systemd service"
-$SUDO tee {shlex.quote(node_service)} >/dev/null <<NODE_SERVICE
-[Unit]
-Description=UCloud sandbox node agent
-Wants={node_service_wants}
-After={node_service_after}
-Requires={node_service_requires}
-
-[Service]
-Type=simple
-User={node_service_user}
-Group={node_service_group}
-{node_service_supplementary_groups}
-EnvironmentFile={env_file}
-{chunk_store_environment}
-{buildkit_service_environment}
-WorkingDirectory={work_dir}
-{node_service_exec_start_pre}
-ExecStart={direct_agent_command}
-LimitNOFILE=65536
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-NODE_SERVICE
-
+{noded_setup}{node_unit_block}
 $SUDO systemctl daemon-reload
 {environment_start}
-$SUDO systemctl reset-failed ucloud-sandbox-node.service || true
 if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   $SUDO systemctl reset-failed ucloud-storage-native-backend.service ucloud-storage-native.service || true
   $SUDO systemctl enable ucloud-storage-native-backend.service
@@ -2293,9 +2396,7 @@ if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   $SUDO systemctl restart ucloud-storage-native-backend.service
   $SUDO systemctl restart ucloud-storage-native.service
 fi
-{noded_start}$SUDO systemctl enable ucloud-sandbox-node.service
-$SUDO systemctl restart ucloud-sandbox-node.service
-NODE_AGENT_READY=0
+{noded_start}{node_start_block}NODE_AGENT_READY=0
 for _ in $(seq 1 100); do
   if curl -fsS "http://127.0.0.1:${{UCLOUD_NODE_AGENT_PORT}}/healthz" >/dev/null; then
     NODE_AGENT_READY=1
@@ -2304,7 +2405,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 if [ "$NODE_AGENT_READY" -ne 1 ]; then
-  $SUDO systemctl status ucloud-sandbox-node.service --no-pager -l || true
+  $SUDO systemctl status {health_failed_unit} --no-pager -l || true
   echo "Node agent did not become healthy after service start" >&2
   exit 1
 fi
@@ -2356,6 +2457,7 @@ def _validate_core_vm_init_options(options: VmInitOptions) -> None:
         "direct_ram_memory_backing",
         "direct_pause_tier_zswap",
         "direct_node_rust_admission",
+        "direct_node_standalone_rust",
     ):
         if not isinstance(getattr(options, name), bool):
             raise ValueError(f"{name} must be a boolean")

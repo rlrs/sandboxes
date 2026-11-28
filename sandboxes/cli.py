@@ -1224,8 +1224,8 @@ def _exit_when_orphaned():
 
 
 def cmd_serve_builder_agent(args: argparse.Namespace) -> int:
+    from .builder_agent import build_builder_node_agent_server
     from .environment_config import environment_publisher_from_args
-    from .node_agent import build_builder_node_agent_server
 
     job_id = args.job_id or detect_job_id()
     if not job_id:
@@ -4334,6 +4334,7 @@ def vm_init_options_for_job(
         ),
         direct_pause_tier_zswap=role == "sandbox" and config.sandbox.direct_pause_tier_zswap,
         direct_node_rust_admission=role == "sandbox" and config.sandbox.direct_node_rust_admission,
+        direct_node_standalone_rust=role == "sandbox" and config.sandbox.direct_node_standalone_rust,
         direct_workspace_initial_grant_mb=(
             config.sandbox.direct_workspace_initial_grant_mb if role == "sandbox" else 0
         ),
@@ -4388,6 +4389,7 @@ def vm_init_options_to_dict(options: VmInitOptions) -> dict[str, Any]:
         "directRamMemoryBacking": options.direct_ram_memory_backing,
         "directPauseTierZswap": options.direct_pause_tier_zswap,
         "directNodeRustAdmission": options.direct_node_rust_admission,
+        "directNodeStandaloneRust": options.direct_node_standalone_rust,
         "directWorkspaceInitialGrantMb": options.direct_workspace_initial_grant_mb,
         "storageNativeRegistryUrl": options.storage_native_registry_url,
         "storageNativeRepository": options.storage_native_repository,

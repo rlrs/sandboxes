@@ -7,9 +7,14 @@ under [Open decisions](#open-decisions).
 
 ## Node daemon (`ucloud-noded`)
 
-- **Park, wake, migration, commit, reconcile and heartbeats in noded**, then delete the
-  Python agent (`direct_service.py`, `direct_warden.py`, `hibernation.py`, `node_agent.py`,
-  `heartbeat_sender.py`). (File I/O, archive uploads, and environment inspection now run in `ucloud-noded`.)
+- **Flip `sandbox.direct_node_standalone_rust` to default on**, then delete the legacy
+  Python sandbox node daemon (`node_agent.py` direct path, `direct_service.py`,
+  `direct_warden.py`, `hibernation.py`, `heartbeat_sender.py`, `transition_admission.py`).
+  Standalone Rust `ucloud-noded --standalone-config` now implements all sandbox worker routes
+  (create, exec, jobs, files/archive/environment, list/delete, images/pull with pure-Rust
+  Ed25519 verification, RAM-only park/wake, snapshot publication, migration, commit-export,
+  `/healthz`, `/v1/heartbeat`, `/v1/drain`, heartbeat pusher, and boot-time/TTL reconciler),
+  and the builder-only HTTP server is split into `sandboxes/builder_agent.py`.
 - **Create-path tails.** `runsc_create`, storage prepare (`mkfs.xfs` per create) and
   registry commit set node-side create p95 (`runtime/noded/src/`: `create.rs`, `storage.rs`, `registry/`).
 - **CPU QoS for background work** (`cpu.idle`/`cpu.weight` for prefetch, publication, offload, cache fill).

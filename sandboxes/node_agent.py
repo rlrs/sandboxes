@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 
 from .admission import ADMISSION_WAIT_HEADER, CREATE_ADMISSION_WAIT, parse_admission_wait
 from .agent import build_heartbeat
+from .builder_agent import build_builder_node_agent_server as build_builder_node_agent_server
 from .build_context_store import (
     BuildContextBlobStore,
     BuildContextHttpHandler,
@@ -61,7 +62,6 @@ from .http_server import (
 )
 from .http_contract import UPLOAD_ACTIONS, match_sandbox_http_route
 from .images import (
-    DEFAULT_MAX_ACTIVE_IMAGE_BUILDS,
     DockerImageRuntime,
     ImageBuildCapacityError,
     ImageBuildConflictError,
@@ -91,7 +91,7 @@ from .node_commit import CommitExports
 from .admission_backend import NodedAdmission
 from .noded_client import NodedClient, NodedLink, noded_socket_path
 from .pause_handoff import MANAGED_GROWTH_CALLS, parse_escalation, parse_growth_events, parse_managed_growth_call
-from .node_runtime import BuilderNodeRuntime, DirectNodeRuntime, NodeStateStore
+from .node_runtime import DirectNodeRuntime
 from .registry import heartbeat_to_dict
 from .runtime_metrics import (
     SingleFlightRuntimeMetricsSampler,
@@ -2093,110 +2093,6 @@ class NodeAgentHTTPServer(HighBacklogThreadingHTTPServer):
     def server_close(self) -> None:
         self.stop_heartbeats()
         super().server_close()
-
-
-def build_builder_node_agent_server(
-    host: str,
-    port: int,
-    *,
-    state_file: Path,
-    image_file: Path,
-    job_id: str,
-    node_id: str,
-    node_url: str | None = None,
-    agent_version: str = "",
-    deployment_id: str,
-    init_version: str = "",
-    total_resources: ResourceQuantity | None = None,
-    image_runtime: DockerImageRuntime,
-    node_control_bearer_token: str,
-    runtime_metrics_provider: Callable[[], NodeRuntimeMetrics | None] | None = None,
-    max_json_body_bytes: int = DEFAULT_MAX_JSON_BODY_BYTES,
-    max_file_body_bytes: int = DEFAULT_MAX_FILE_BODY_BYTES,
-    max_active_image_builds: int = DEFAULT_MAX_ACTIVE_IMAGE_BUILDS,
-    max_finishing_image_builds: int = 0,
-    build_execution_timeout_seconds: float = 1800.0,
-    max_concurrent_image_pulls: int = 8,
-    physical_disk_path: Path | None = None,
-    build_context_store_dir: Path | None = None,
-    node_epoch: str | None = None,
-    telemetry: Telemetry | None = None,
-    environment_publisher: Callable[[Any], str] | None = None,
-    heartbeat: HeartbeatSenderConfig | None = None,
-) -> NodeAgentHTTPServer:
-    token = node_control_bearer_token.strip()
-    if not token:
-        raise ValueError("node control bearer token cannot be empty")
-    if not deployment_id.strip():
-        raise ValueError("deployment_id cannot be empty")
-    if (
-        max_json_body_bytes < 1
-        or max_file_body_bytes < 1
-        or max_active_image_builds < 1
-        or max_concurrent_image_pulls < 1
-    ):
-        raise ValueError("node-agent request and build limits must be positive")
-    if type(max_finishing_image_builds) is not int or not 0 <= max_finishing_image_builds <= 2:
-        raise ValueError("max finishing image builds must be between 0 and 2")
-    resources = total_resources or ResourceQuantity()
-    if not resources.is_valid:
-        raise ValueError("total_resources cannot contain negative or non-finite values")
-
-    resolved_telemetry = telemetry or Telemetry.disabled("ucloud-sandbox-builder")
-    runtime = BuilderNodeRuntime(NodeStateStore(state_file))
-    image_manager = ImageManager(
-        ImageStore(image_file),
-        image_runtime,
-        max_active_builds=max_active_image_builds,
-        max_finishing_builds=max_finishing_image_builds,
-        build_execution_timeout_seconds=build_execution_timeout_seconds,
-        queue_builds=True,
-        # Atomically admit only execution capacity, including preparations.
-        # Excess demand stays at the gateway so another builder can take it;
-        # stale load samples from different gateway processes cannot queue it
-        # behind slow work here. The queue still handles brief cleanup handoff.
-        max_queued_builds=0,
-        max_concurrent_pulls=max_concurrent_image_pulls,
-        telemetry=resolved_telemetry,
-        environment_publisher=environment_publisher,
-    )
-    context_store = BuildContextBlobStore(
-        build_context_store_dir or image_file.parent / f"{image_file.stem}-contexts",
-        max_blob_bytes=max_file_body_bytes,
-        max_total_bytes=DEFAULT_MAX_BUILD_CONTEXT_STORE_BYTES,
-        max_entries=DEFAULT_MAX_BUILD_CONTEXT_ENTRIES,
-        max_age_seconds=DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS,
-    )
-
-    class BuilderHandler(NodeAgentHandler):
-        pass
-
-    BuilderHandler.manager = runtime
-    BuilderHandler.exec_manager = None
-    BuilderHandler.image_manager = image_manager
-    BuilderHandler.build_context_store = context_store
-    BuilderHandler.job_id = job_id
-    BuilderHandler.node_id = node_id
-    BuilderHandler.node_url = node_url
-    BuilderHandler.agent_version = agent_version
-    BuilderHandler.deployment_id = deployment_id
-    BuilderHandler.init_version = init_version
-    BuilderHandler.total_resources = resources
-    BuilderHandler.capabilities = ("image-cache", "image-build", REQUEST_BODY_KEEPALIVE_CAPABILITY)
-    BuilderHandler.image_builds_enabled = True
-    BuilderHandler.sandboxes_enabled = False
-    BuilderHandler.node_epoch = _resolve_node_epoch(node_epoch)
-    BuilderHandler.physical_disk_path = physical_disk_path or image_file.parent
-    BuilderHandler.node_control_bearer_token = token
-    BuilderHandler.max_json_body_bytes = max_json_body_bytes
-    BuilderHandler.max_file_body_bytes = max_file_body_bytes
-    BuilderHandler.runtime_metrics_provider = staticmethod(
-        _host_runtime_metrics_sampler(runtime_metrics_provider)
-    )
-    BuilderHandler.telemetry = resolved_telemetry
-    server = NodeAgentHTTPServer((host, port), BuilderHandler)
-    server.attach_heartbeats(heartbeat)
-    return server
 
 
 def build_direct_node_agent_server(
