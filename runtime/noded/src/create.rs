@@ -520,12 +520,17 @@ impl CreateFront {
             Err(e) => return self.error(CreateError::Unavailable(format!("create fence worker failed: {e}"))),
         };
 
-        let split = ctx.node.config().split_memory_backing;
-        let initial_claim = if split {
-            let disk_mb = spec.disk_mb().unwrap_or(0);
-            let grant = ctx.node.config().workspace_initial_grant_mb as i64;
+        // Matches sandboxes/direct_provisioner.py::create_layout + sandboxes/disk_claims.py::initial_claim.
+        let split = ctx.node.config().split_memory_backing && spec.parkable();
+        let grant = ctx.node.config().workspace_initial_grant_mb as i64;
+        let demonstrated = ctx.node.config().demonstrated_memory;
+        let claim_enabled = grant > 0 || demonstrated;
+        let disk_mb = spec.disk_mb().unwrap_or(0);
+        let requested_disk_mb = spec.requested_disk_mb().unwrap_or(disk_mb);
+        let initial_claim = if split && claim_enabled {
             let workspace_mb = if grant > 0 && disk_mb > 0 { grant.min(disk_mb) } else { disk_mb };
-            let memory_mb = spec.memory_mb().unwrap_or(0);
+            let memory_ceiling_mb = requested_disk_mb.saturating_sub(disk_mb);
+            let memory_mb = if demonstrated { 64 } else { memory_ceiling_mb };
             Some(json!({"workspace_mb": workspace_mb, "memory_mb": memory_mb}))
         } else {
             None
@@ -540,7 +545,7 @@ impl CreateFront {
             requested_resources: json!({
                 "vcpu": shape.0.vcpu,
                 "memory_mb": shape.0.memory_mb,
-                "disk_mb": spec.disk_mb().unwrap_or(0),
+                "disk_mb": requested_disk_mb,
             }),
             initial_claim,
             split,
