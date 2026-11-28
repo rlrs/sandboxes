@@ -302,7 +302,7 @@ class SandboxPoolConfig:
     direct_disk_headroom_mb: int = 16 * 1024
     direct_max_concurrent_restores: int = 8
     direct_idle_park_seconds: float = 0.0
-    direct_ram_memory_backing: bool = False
+    direct_ram_memory_backing: bool = True
     # zswap ahead of the pause tier's swap: only for measured compressible heaps.
     direct_pause_tier_zswap: bool = False
     # Node admission moves to noded (docs/architecture.md); step 3c.0
@@ -332,7 +332,7 @@ class SandboxPoolConfig:
     def from_dict(cls, raw: object) -> "SandboxPoolConfig":
         # Optional extension of schema 5; existing deployment files remain valid.
         if isinstance(raw, dict):
-            raw = {"network_relays": {}, "direct_ram_memory_backing": False,
+            raw = {"network_relays": {}, "direct_ram_memory_backing": True,
                    "direct_pause_tier_zswap": False,
                    "direct_node_rust_admission": False,
                    "direct_workspace_initial_grant_mb": cls.direct_workspace_initial_grant_mb,

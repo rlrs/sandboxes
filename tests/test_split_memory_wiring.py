@@ -38,6 +38,8 @@ class SplitMemoryWiringTests(unittest.TestCase):
     def test_ram_backing_survives_bootstrap_restart(self):
         raw = DeploymentConfig.default(scope_id="test").to_dict()
         raw["sandbox"].pop("direct_ram_memory_backing")
+        self.assertTrue(DeploymentConfig.from_dict(raw).sandbox.direct_ram_memory_backing)
+        raw["sandbox"]["direct_ram_memory_backing"] = False
         self.assertFalse(DeploymentConfig.from_dict(raw).sandbox.direct_ram_memory_backing)
         raw["sandbox"]["direct_ram_memory_backing"] = True
         self.assertTrue(DeploymentConfig.from_dict(raw).sandbox.direct_ram_memory_backing)
