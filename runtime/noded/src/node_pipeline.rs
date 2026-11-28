@@ -261,7 +261,10 @@ impl NodePipeline {
         let pause_runtime = crate::pause_runtime::PauseRuntime::start(crate::pause_runtime::PauseInputs {
             resident_sampling: config.admission.rust_admission_enabled,
             admission: admission.as_ref().map(|(service, _)| service.clone()),
-            agent: agent.clone(),
+            session: agent.session().to_string(),
+            agent: Some(agent.clone()),
+            escalator: None,
+            wake_hook: None,
             tier: pause.clone(),
             registry: registry.clone(),
             state_root: config.state_root.clone(),
@@ -310,6 +313,51 @@ impl NodePipeline {
 
     pub fn warden(&self) -> &Arc<Warden> {
         &self.warden
+    }
+
+    pub fn storage(&self) -> &StorageClient {
+        &self.storage
+    }
+
+    pub fn overlays(&self) -> &OverlayManager {
+        &self.overlays
+    }
+
+    pub fn memory(&self) -> Option<&Arc<MemoryBackingStore>> {
+        self.memory.as_ref()
+    }
+
+    pub fn network(&self) -> Option<&Arc<NetworkManager>> {
+        self.network.as_ref()
+    }
+
+    pub fn images(&self) -> &ImageStore {
+        &self.images
+    }
+
+    pub async fn ensure_network_for(&self, sandbox_id: &str, generation: u64) -> Result<Option<PathBuf>, String> {
+        let Some(network) = self.network.clone() else {
+            return Ok(None);
+        };
+        let sid = sandbox_id.to_string();
+        let lease = tokio::task::spawn_blocking(move || network.ensure_direct(&sid, generation))
+            .await
+            .map_err(|e| format!("network worker failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+        Ok(Some(lease.namespace_path))
+    }
+
+    pub fn memory_mode_for(&self, registration: &Registration) -> MemoryMode {
+        let recorded = self
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.active_mode(registration.sandbox_id(), registration.sandbox_generation as u64));
+        match recorded {
+            Some(ActiveMode::Ram) => MemoryMode::Ram,
+            Some(ActiveMode::File) => MemoryMode::File,
+            None if self.config.application_memory_root.is_some() => MemoryMode::Ram,
+            None => MemoryMode::File,
+        }
     }
 
     /// Stop the daemon's loops (the pause tier, the network pool) before the process exits.

@@ -114,6 +114,123 @@ impl Warden {
         &self.journal
     }
 
+    pub fn config(&self) -> &WardenConfig {
+        &self.config
+    }
+
+    /// Open a verified pidfd fence against an owned sentry.
+    pub async fn open_sentry_fence(&self, sandbox: &Sandbox, pid: u32, ticks: u64) -> Result<PidFd, WardenError> {
+        let (this, sb) = (self.clone(), sandbox.clone());
+        blocking(move || {
+            runsc::sentry_identity(&this.owner(&sb), pid, Some(ticks))?;
+            let handle = PidFd::open(&this.config.proc_root, pid, ticks)?;
+            runsc::sentry_identity(&this.owner(&sb), pid, Some(ticks))?;
+            Ok(handle)
+        })
+        .await
+    }
+
+    /// Run `runsc checkpoint --hibernate --image-path=<image_path> <container_id>`.
+    pub async fn checkpoint(
+        &self,
+        sandbox: &Sandbox,
+        mode: MemoryMode,
+        image_path: &Path,
+        timeout: Duration,
+    ) -> Result<(), WardenError> {
+        let mut argv = self.common(mode)?;
+        argv.extend([
+            "checkpoint".into(),
+            "--hibernate".into(),
+            format!("--image-path={}", image_path.display()),
+            sandbox.container_id.clone(),
+        ]);
+        runsc::checked(&argv, timeout).await?;
+        Ok(())
+    }
+
+    /// Run `runsc restore --detach --background --start-paused --image-path=... --bundle=... <cid>`,
+    /// verify the paused sentry identity, and return `(pid, ticks)`.
+    pub async fn restore_paused(
+        &self,
+        sandbox: &Sandbox,
+        mode: MemoryMode,
+        image_path: &Path,
+        timeout: Duration,
+    ) -> Result<(u32, u64), WardenError> {
+        let mut argv = self.common(mode)?;
+        argv.extend([
+            "restore".into(),
+            "--detach".into(),
+            "--background".into(),
+            "--start-paused".into(),
+            format!("--image-path={}", image_path.display()),
+            format!("--bundle={}", sandbox.bundle.display()),
+            sandbox.container_id.clone(),
+        ]);
+        runsc::checked(&argv, timeout).await?;
+        let mut state_argv = self.prefix();
+        state_argv.extend(["state".into(), sandbox.container_id.clone()]);
+        let res = runsc::checked(&state_argv, self.config.command_timeout).await?;
+        let (pid, status) = runsc::parse_state(&res.stdout)?;
+        if status != "paused" {
+            return Err(fail(format!("runsc restore candidate was not paused: {status}")));
+        }
+        let (this, sb) = (self.clone(), sandbox.clone());
+        let ticks = blocking(move || {
+            runsc::sentry_identity(&this.owner(&sb), pid, None)
+                .map_err(|_| fail("cannot read restored sentry process identity"))
+        })
+        .await?;
+        Ok((pid, ticks))
+    }
+
+    /// Resume a paused container and run `/bin/true` readiness exec.
+    pub async fn resume_and_verify(
+        &self,
+        sandbox: &Sandbox,
+        expected_pid: u32,
+        expected_ticks: u64,
+    ) -> Result<(), WardenError> {
+        let mut resume_argv = self.prefix();
+        resume_argv.extend(["resume".into(), sandbox.container_id.clone()]);
+        runsc::checked(&resume_argv, self.config.command_timeout).await?;
+
+        let mut state_argv = self.prefix();
+        state_argv.extend(["state".into(), sandbox.container_id.clone()]);
+        let res = runsc::checked(&state_argv, self.config.command_timeout).await?;
+        let (pid, status) = runsc::parse_state(&res.stdout)?;
+        if pid != expected_pid || status != "running" {
+            return Err(fail(format!("runtime did not become running (pid={pid}, status={status})")));
+        }
+        let (this, sb) = (self.clone(), sandbox.clone());
+        blocking(move || {
+            runsc::sentry_identity(&this.owner(&sb), pid, Some(expected_ticks))
+                .map_err(|_| fail("runtime identity changed while resuming"))?;
+            Ok(())
+        })
+        .await?;
+
+        let mut exec_argv = self.prefix();
+        exec_argv.extend(["exec".into(), sandbox.container_id.clone(), "/bin/true".into()]);
+        runsc::checked(&exec_argv, self.config.command_timeout).await?;
+        Ok(())
+    }
+
+    /// Export the container's rootfs upper layer via `runsc tar rootfs-upper --file=<dest> <cid>`.
+    pub async fn tar_rootfs_upper(&self, sandbox: &Sandbox, dest: &Path) -> Result<u64, WardenError> {
+        let mut argv = self.prefix();
+        argv.extend([
+            "tar".into(),
+            "rootfs-upper".into(),
+            format!("--file={}", dest.display()),
+            sandbox.container_id.clone(),
+        ]);
+        runsc::checked(&argv, Duration::from_secs(600)).await?;
+        let meta = std::fs::metadata(dest)?;
+        Ok(meta.len())
+    }
+
     fn prefix(&self) -> Vec<String> {
         vec![self.config.runsc.display().to_string(), format!("--root={}", self.config.runtime_root.display())]
     }

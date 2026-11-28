@@ -386,6 +386,81 @@ impl OverlayManager {
         Ok(())
     }
 
+    /// `park_sandbox`: detach the nested overlay mount and delete scratch `work/`.
+    pub async fn park_sandbox(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        bundle: &Path,
+        workspace_volume_id: &str,
+    ) -> Result<(), RootfsError> {
+        if !safe_id(sandbox_id) || generation < 1 {
+            return Err(RootfsError::Invalid("sandbox incarnation is invalid".into()));
+        }
+        let expected_bundle = self.bundle(sandbox_id, generation);
+        if bundle != expected_bundle {
+            return Err(warden("registered sandbox bundle escaped overlay root"));
+        }
+        if expected_bundle.exists() {
+            self.unmount_if_mounted(&expected_bundle.join("rootfs")).await?;
+        }
+        let work = self.writable_root.join(workspace_volume_id).join("work");
+        if work.exists() {
+            rmtree(&work)?;
+        }
+        Ok(())
+    }
+
+    /// `resume_sandbox`: remount `<bundle>/rootfs` from the mounted lower image
+    /// and the resumed writable volume's `upper`/`work`.
+    pub async fn resume_sandbox(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        bundle: &Path,
+        workspace_volume_id: &str,
+        lower_rootfs: &Path,
+    ) -> Result<(), RootfsError> {
+        if !safe_id(sandbox_id) || generation < 1 {
+            return Err(RootfsError::Invalid("sandbox incarnation is invalid".into()));
+        }
+        let expected_bundle = self.bundle(sandbox_id, generation);
+        if bundle != expected_bundle {
+            return Err(warden("registered sandbox bundle escaped overlay root"));
+        }
+        let merged = expected_bundle.join("rootfs");
+        if mount_present(&merged, &self.probe).await? {
+            return Ok(());
+        }
+        let writable = self.writable_root.join(workspace_volume_id);
+        let upper = writable.join("upper");
+        let work = writable.join("work");
+        if work.exists() {
+            rmtree(&work)?;
+        }
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&work)?;
+        let options = format!(
+            "lowerdir={},upperdir={},workdir={},index=off,metacopy=off",
+            lower_rootfs.display(),
+            upper.display(),
+            work.display(),
+        );
+        let argv = vec![
+            self.mount_binary.to_string_lossy().into_owned(),
+            "-t".into(),
+            "overlay".into(),
+            "overlay".into(),
+            "-o".into(),
+            options,
+            merged.to_string_lossy().into_owned(),
+        ];
+        let result = self.command(argv).await?;
+        if result.returncode != 0 {
+            return Err(warden(format!("overlay resume mount failed: {}", output(&result))));
+        }
+        Ok(())
+    }
+
     /// `prepare`: mount `<bundle>/rootfs` as an overlay of the image lower and
     /// the writable root's `upper`/`work`, then write `config.json` (indent 2)
     /// and `.ucloud-overlay.json` and fsync the bundle. Split creates pass the

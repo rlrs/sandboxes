@@ -168,6 +168,84 @@ impl StorageClient {
         }
         record(self.call("DeleteVolume", fields, trace_context).await?)
     }
+
+    /// `PrepareCapture`: flush/sync the mounted workspace before sealing.
+    pub async fn prepare_capture(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_revision: i64,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert("expected_revision".into(), json!(expected_revision));
+        record(self.call("PrepareCapture", fields, trace_context).await?)
+    }
+
+    /// `SealAndRelease`: unmount workspace ublk device and seal its local snapshot.
+    pub async fn seal_and_release(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_revision: i64,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert("expected_revision".into(), json!(expected_revision));
+        record(self.call("SealAndRelease", fields, trace_context).await?)
+    }
+
+    /// `MountForResume`: attach and mount a parked workspace volume for resume.
+    pub async fn mount_for_resume(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        record(self.call("MountForResume", fields, trace_context).await?)
+    }
+
+    /// `PublishSnapshot`: push sealed workspace layers to the snapshot store.
+    pub async fn publish_snapshot(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        record(self.call("PublishSnapshot", fields, trace_context).await?)
+    }
+
+    /// `ImportSnapshot`: stage a published workspace snapshot on this destination node.
+    pub async fn import_snapshot(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        snapshot: Value,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert("snapshot".into(), snapshot);
+        record(self.call("ImportSnapshot", fields, trace_context).await?)
+    }
+
+    /// `DiscardResume`: detach a mounted resume workspace if restore rolls back.
+    pub async fn discard_resume(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        record(self.call("DiscardResume", fields, trace_context).await?)
+    }
 }
 
 fn owner_fields(owner: &VolumeOwner) -> Map<String, Value> {

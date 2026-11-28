@@ -932,6 +932,10 @@ impl SandboxSpec {
         }
         Ok(())
     }
+
+    pub fn environment_root(&self) -> Option<&str> {
+        self.environment_root.as_deref()
+    }
 }
 
 /// `str.strip()`: Python's whitespace also includes U+001C..U+001F.

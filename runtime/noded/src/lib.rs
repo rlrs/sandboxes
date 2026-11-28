@@ -12,6 +12,7 @@
 
 pub mod admission;
 pub mod agent_rpc;
+pub mod commit_export;
 pub mod control_front;
 pub mod create;
 pub mod ed25519;
@@ -25,9 +26,11 @@ pub mod heartbeat;
 pub mod images_front;
 pub mod internal;
 pub mod journal;
+pub mod lifecycle_front;
 pub mod local_wait;
 pub mod memory_backing;
 pub mod network;
+pub mod node_lifecycle;
 pub mod pause;
 pub mod pause_runtime;
 pub mod pause_policy;
@@ -222,6 +225,7 @@ pub struct Fronts {
     pub heartbeat: Option<Arc<heartbeat::HeartbeatFront>>,
     pub images: Option<Arc<images_front::ImagesFront>>,
     pub jobs: Option<Arc<jobs::JobFront>>,
+    pub lifecycle: Option<Arc<lifecycle_front::LifecycleFront>>,
     /// The node, once the agent's configuration loaded it.
     pub node: Option<Arc<std::sync::OnceLock<Arc<node_pipeline::NodePipeline>>>>,
     /// The agent's routes on the internal socket (`--rust-admission`).
@@ -282,6 +286,7 @@ pub fn start_fronts(upstream: &std::path::Path, token: &str, admission: bool) ->
         heartbeat: None,
         images: None,
         jobs: Some(jobs),
+        lifecycle: None,
         node: Some(node),
         internal,
     })
@@ -360,6 +365,12 @@ pub async fn serve_with(listener: TcpListener, config: Config, fronts: Fronts, s
                     };
                 }
                 if let Some(front) = fronts.control.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => upstream.forward(request).await,
+                    };
+                }
+                if let Some(front) = fronts.lifecycle.as_ref().filter(|front| front.intercepts(&request)) {
                     return match front.handle(request).await {
                         exec_front::Outcome::Response(response) => Ok(response),
                         exec_front::Outcome::Forward(request) => upstream.forward(request).await,

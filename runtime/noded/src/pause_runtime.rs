@@ -48,7 +48,8 @@ impl Escalator for AgentEscalator {
 
 /// Growth events go to the agent in batches, off the pause and thaw paths.
 struct AgentEvents {
-    agent: Arc<AgentClient>,
+    agent: Option<Arc<AgentClient>>,
+    wake_hook: Option<Arc<dyn Fn(String, u64, String) -> crate::local_wait::BoxFuture<Result<(), String>> + Send + Sync>>,
     growth: mpsc::UnboundedSender<GrowthEvent>,
     /// Weak: the policy holds local waits (through `answered`), which hold these events.
     policy: Arc<OnceLock<Weak<PausePolicyHandle>>>,
@@ -60,7 +61,12 @@ impl LocalWaitEvents for AgentEvents {
     }
 
     fn wake(&self, sandbox_id: String, generation: u64, operation_id: String) -> crate::local_wait::BoxFuture<Result<(), String>> {
-        let agent = self.agent.clone();
+        if let Some(hook) = &self.wake_hook {
+            return hook(sandbox_id, generation, operation_id);
+        }
+        let Some(agent) = self.agent.clone() else {
+            return Box::pin(async { Err("no wake backend configured".into()) });
+        };
         Box::pin(async move {
             let body = json!({"generation": generation, "operation_id": operation_id});
             let path = format!("/v1/sandboxes/{sandbox_id}/wake");
@@ -108,8 +114,14 @@ pub struct PauseRuntime {
     waits: Mutex<Option<Arc<LocalWaits>>>,
 }
 
+pub type WakeHook =
+    Arc<dyn Fn(String, u64, String) -> crate::local_wait::BoxFuture<Result<(), String>> + Send + Sync>;
+
 pub struct PauseInputs {
-    pub agent: Arc<AgentClient>,
+    pub agent: Option<Arc<AgentClient>>,
+    pub session: String,
+    pub escalator: Option<Arc<dyn Escalator>>,
+    pub wake_hook: Option<WakeHook>,
     pub tier: Arc<PauseTier>,
     pub registry: Arc<Registry>,
     pub state_root: PathBuf,
@@ -126,13 +138,34 @@ pub struct PauseInputs {
     pub admission: Option<Arc<AdmissionService>>,
 }
 
+struct NoopEscalator;
+
+impl Escalator for NoopEscalator {
+    fn escalate(&self, _sandbox: &Sandbox) -> BoxFuture<Result<Escalated, String>> {
+        Box::pin(async { Err("no park escalator configured".into()) })
+    }
+}
+
 impl PauseRuntime {
     /// Start inside the tokio runtime. Local waits fail closed: without them
     /// the policy still runs and nothing pauses on model calls.
     pub fn start(inputs: PauseInputs) -> PauseRuntime {
-        let PauseInputs { agent, tier, registry, state_root, warden_locks_dir, cgroup_root, settings, resident_sampling, admission } = inputs;
+        let PauseInputs {
+            agent,
+            session,
+            escalator,
+            wake_hook,
+            tier,
+            registry,
+            state_root,
+            warden_locks_dir,
+            cgroup_root,
+            settings,
+            resident_sampling,
+            admission,
+        } = inputs;
         let idle = settings.get("idle_park_seconds").and_then(Value::as_f64).unwrap_or(0.0);
-        let mut config = PolicyConfig::new(state_root.clone(), agent.session().to_string(), idle, tier.config());
+        let mut config = PolicyConfig::new(state_root.clone(), session, idle, tier.config());
         config.resident_sampling = resident_sampling;
         let demand = admission.as_ref().map(|service| {
             let inventory = registry.clone();
@@ -142,12 +175,17 @@ impl PauseRuntime {
                 admission_open: Box::new(move || Inventory::admission_open(&*inventory).unwrap_or(false)),
             }) as Arc<dyn DemandSource>
         });
+        let escalator: Arc<dyn Escalator> = match (escalator, agent.as_ref()) {
+            (Some(custom), _) => custom,
+            (None, Some(agent)) => Arc::new(AgentEscalator { agent: agent.clone() }),
+            (None, None) => Arc::new(NoopEscalator),
+        };
         let policy = Arc::new(PausePolicy::start(
             config,
             tier.clone(),
             PauseFence::new(&warden_locks_dir),
             registry.clone(),
-            Arc::new(AgentEscalator { agent: agent.clone() }),
+            escalator,
             demand,
         ));
         if let Some(service) = &admission {
@@ -174,13 +212,18 @@ impl PauseRuntime {
                 cgroup_root.clone(),
             ));
             let (growth, queue) = mpsc::unbounded_channel();
-            match &admission {
-                Some(service) => tokio::spawn(apply_local_growth(service.clone(), queue)),
-                None => tokio::spawn(send_growth(agent.clone(), queue)),
+            match (&admission, &agent) {
+                (Some(service), _) => {
+                    tokio::spawn(apply_local_growth(service.clone(), queue));
+                }
+                (None, Some(agent)) => {
+                    tokio::spawn(send_growth(agent.clone(), queue));
+                }
+                (None, None) => {}
             };
             let cell = Arc::new(OnceLock::new());
             let _ = cell.set(Arc::downgrade(&policy));
-            let events = Arc::new(AgentEvents { agent: agent.clone(), growth, policy: cell });
+            let events = Arc::new(AgentEvents { agent: agent.clone(), wake_hook, growth, policy: cell });
             match LocalWaits::start(LocalWaitConfig::new(relays, candidates), (*tier).clone(), WaitFence::new(&warden_locks_dir), events) {
                 Ok(waits) => Some(Arc::new(waits)),
                 Err(error) => {

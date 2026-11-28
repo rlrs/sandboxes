@@ -154,6 +154,296 @@ impl JournalStore {
         Ok(record)
     }
 
+    fn mutate(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        update: impl FnOnce(Map<String, Value>) -> Result<Map<String, Value>, JournalError>,
+    ) -> Result<Map<String, Value>, JournalError> {
+        let (path, lock_path) = self.paths(sandbox_id, generation)?;
+        ensure_private_dir(&self.root)?;
+        let _lock = FileLock::acquire(&lock_path, true)?;
+        let Some(existing) = load_record(&path)? else {
+            return Err(JournalError::Conflict("hibernation journal does not exist".into()));
+        };
+        let next = update(existing)?;
+        let mut bytes = canonical_json(&Value::Object(next.clone()));
+        bytes.push(b'\n');
+        atomic_write(&path, &bytes)?;
+        Ok(next)
+    }
+
+    /// `begin_hibernate`: running (live) -> hibernating (live), bumping hibernation_generation.
+    pub fn begin_hibernate(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        operation_id: &str,
+        expected_revision: i64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        if !is_safe_id(operation_id) {
+            return Err(JournalError::Invalid("invalid operation id".into()));
+        }
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let op_kind = rec.get("operation_kind").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if op_kind == "hibernate"
+                && op_id == operation_id
+                && matches!(state, "hibernating" | "parked" | "recovery_required")
+            {
+                return Ok(rec);
+            }
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            let auth = rec.get("authority").and_then(Value::as_str).unwrap_or("");
+            if state != "running" || auth != "live" {
+                return Err(JournalError::Conflict("sandbox is not running".into()));
+            }
+            let next_hib = rec.get("hibernation_generation").and_then(Value::as_u64).unwrap_or(0) + 1;
+            rec.insert("state".into(), json!("hibernating"));
+            rec.insert("operation_kind".into(), json!("hibernate"));
+            rec.insert("operation_id".into(), json!(operation_id));
+            rec.insert("hibernation_generation".into(), json!(next_hib));
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
+    /// `mark_sentry_reaped`: hibernating (live) -> hibernating (pending).
+    pub fn mark_sentry_reaped(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        operation_id: &str,
+        expected_revision: i64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let auth = rec.get("authority").and_then(Value::as_str).unwrap_or("");
+            let op_kind = rec.get("operation_kind").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if op_kind != "hibernate" || op_id != operation_id {
+                return Err(JournalError::Conflict("hibernation operation mismatch".into()));
+            }
+            if state == "hibernating" && auth == "pending" {
+                return Ok(rec);
+            }
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            if state != "hibernating" || auth != "live" {
+                return Err(JournalError::Conflict("sentry can only be reaped from live hibernating state".into()));
+            }
+            rec.insert("authority".into(), json!("pending"));
+            rec.insert("sentry_pid".into(), Value::Null);
+            rec.insert("sentry_start_time_ticks".into(), Value::Null);
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
+    /// `commit_parked`: hibernating (pending) -> parked (parked).
+    pub fn commit_parked(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        manifest_sha256: &str,
+        operation_id: &str,
+        expected_revision: i64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        if !is_digest(manifest_sha256) {
+            return Err(JournalError::Invalid("invalid manifest sha256".into()));
+        }
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let auth = rec.get("authority").and_then(Value::as_str).unwrap_or("");
+            let op_kind = rec.get("operation_kind").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if op_kind != "hibernate" || op_id != operation_id {
+                return Err(JournalError::Conflict("hibernation operation mismatch".into()));
+            }
+            if state == "parked" && rec.get("manifest_sha256").and_then(Value::as_str) == Some(manifest_sha256) {
+                return Ok(rec);
+            }
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            if state != "hibernating" || auth != "pending" {
+                return Err(JournalError::Conflict("park can only commit after the sentry is reaped".into()));
+            }
+            rec.insert("state".into(), json!("parked"));
+            rec.insert("authority".into(), json!("parked"));
+            rec.insert("manifest_sha256".into(), json!(manifest_sha256));
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
+    /// `begin_restore`: parked (parked) -> restoring (parked).
+    pub fn begin_restore(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        operation_id: &str,
+        expected_revision: i64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        if !is_safe_id(operation_id) {
+            return Err(JournalError::Invalid("invalid operation id".into()));
+        }
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let op_kind = rec.get("operation_kind").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if op_kind == "restore"
+                && op_id == operation_id
+                && matches!(state, "restoring" | "running" | "recovery_required")
+            {
+                return Ok(rec);
+            }
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            let auth = rec.get("authority").and_then(Value::as_str).unwrap_or("");
+            if state != "parked" || auth != "parked" {
+                return Err(JournalError::Conflict("sandbox is not parked".into()));
+            }
+            rec.insert("state".into(), json!("restoring"));
+            rec.insert("operation_kind".into(), json!("restore"));
+            rec.insert("operation_id".into(), json!(operation_id));
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
+    /// `mark_candidate`: restoring (parked) -> restoring (candidate).
+    pub fn mark_candidate(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        operation_id: &str,
+        expected_revision: i64,
+        candidate_pid: u64,
+        candidate_ticks: u64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if state != "restoring" || op_id != operation_id {
+                return Err(JournalError::Conflict("sandbox is not restoring".into()));
+            }
+            rec.insert("authority".into(), json!("candidate"));
+            rec.insert("candidate_pid".into(), json!(candidate_pid));
+            rec.insert("candidate_start_time_ticks".into(), json!(candidate_ticks));
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
+    /// `commit_running`: restoring (candidate) -> running (live).
+    pub fn commit_running(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        operation_id: &str,
+        expected_revision: i64,
+        sentry_pid: u64,
+        sentry_start_time_ticks: u64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let auth = rec.get("authority").and_then(Value::as_str).unwrap_or("");
+            let op_kind = rec.get("operation_kind").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if op_kind != "restore" || op_id != operation_id {
+                return Err(JournalError::Conflict("restore operation mismatch".into()));
+            }
+            if state == "running"
+                && rec.get("sentry_pid").and_then(Value::as_u64) == Some(sentry_pid)
+                && rec.get("sentry_start_time_ticks").and_then(Value::as_u64) == Some(sentry_start_time_ticks)
+            {
+                return Ok(rec);
+            }
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            if state != "restoring" || auth != "candidate" {
+                return Err(JournalError::Conflict("running can only commit from a verified restore candidate".into()));
+            }
+            rec.insert("state".into(), json!("running"));
+            rec.insert("authority".into(), json!("live"));
+            rec.insert("sentry_pid".into(), json!(sentry_pid));
+            rec.insert("sentry_start_time_ticks".into(), json!(sentry_start_time_ticks));
+            rec.insert("candidate_pid".into(), Value::Null);
+            rec.insert("candidate_start_time_ticks".into(), Value::Null);
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
+    /// `rollback_hibernate`: hibernating (live) -> running (live) when checkpoint failed before COMPLETE.
+    pub fn rollback_hibernate(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        operation_id: &str,
+        expected_revision: i64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if state != "hibernating" || op_id != operation_id {
+                return Err(JournalError::Conflict("cannot rollback non-hibernating journal".into()));
+            }
+            rec.insert("state".into(), json!("running"));
+            rec.insert("authority".into(), json!("live"));
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
+    /// `quarantine`: move a broken journal to `recovery_required`.
+    pub fn quarantine(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        reason: &str,
+        expected_revision: i64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            rec.insert("state".into(), json!("recovery_required"));
+            rec.insert("recovery_reason".into(), json!(reason));
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
     /// Remove a confirmed-dead sandbox's journal, fenced by `expected_revision`.
     pub fn remove(&self, sandbox_id: &str, generation: u64, expected_revision: i64) -> Result<(), JournalError> {
         let (path, lock_path) = self.paths(sandbox_id, generation)?;
@@ -177,6 +467,12 @@ impl JournalStore {
         let _ = std::fs::remove_file(&lock_path);
         Ok(())
     }
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64)
 }
 
 fn load_record(path: &Path) -> Result<Option<Map<String, Value>>, JournalError> {
