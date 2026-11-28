@@ -14,12 +14,14 @@ pub mod admission;
 pub mod agent_rpc;
 pub mod control_front;
 pub mod create;
+pub mod ed25519;
 pub mod environment;
 pub mod exec;
 pub mod exec_fence;
 pub mod exec_front;
 pub mod files_front;
 pub mod fsutil;
+pub mod images_front;
 pub mod internal;
 pub mod journal;
 pub mod local_wait;
@@ -32,6 +34,7 @@ pub mod node_pipeline;
 pub mod pipeline;
 pub mod pyjson;
 pub mod registry;
+pub mod registry_client;
 pub mod runsc;
 pub mod sandbox_record;
 pub mod storage;
@@ -214,6 +217,7 @@ pub struct Fronts {
     pub create: Option<Arc<create::CreateFront>>,
     pub exec: Option<Arc<exec_front::ExecFront>>,
     pub files: Option<Arc<files_front::FilesFront>>,
+    pub images: Option<Arc<images_front::ImagesFront>>,
     pub jobs: Option<Arc<jobs::JobFront>>,
     /// The node, once the agent's configuration loaded it.
     pub node: Option<Arc<std::sync::OnceLock<Arc<node_pipeline::NodePipeline>>>>,
@@ -272,6 +276,7 @@ pub fn start_fronts(upstream: &std::path::Path, token: &str, admission: bool) ->
         create: Some(Arc::new(create::CreateFront::new(agent, pipeline, token))),
         exec: Some(exec_front::ExecFront::new(node.clone(), token)),
         files: Some(files_front::FilesFront::new(node.clone(), token)),
+        images: None,
         jobs: Some(jobs),
         node: Some(node),
         internal,
@@ -338,6 +343,12 @@ pub async fn serve_with(listener: TcpListener, config: Config, fronts: Fronts, s
                     return Ok(not_found());
                 }
                 request.headers_mut().remove(agent_rpc::SESSION_HEADER);
+                if let Some(front) = fronts.images.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => upstream.forward(request).await,
+                    };
+                }
                 if let Some(front) = fronts.control.as_ref().filter(|front| front.intercepts(&request)) {
                     return match front.handle(request).await {
                         exec_front::Outcome::Response(response) => Ok(response),

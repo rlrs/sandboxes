@@ -55,7 +55,10 @@ pub const MAX_RPC_BYTES: usize = 64 * 1024;
 pub const BACKEND_TIMEOUT: Duration = Duration::from_secs(120);
 const OCI_IMAGE: &str = "application/vnd.oci.image.manifest.v1+json";
 const ENVIRONMENT_MEDIA_TYPE: &str = "application/vnd.ucloud.environment.v1+json";
+const ENVIRONMENT_ANNOTATION: &str = "org.ucloud.immutable-environment.v1";
+const ENVIRONMENT_DOMAIN: &[u8] = b"ucloud.immutable-environment.v1\0";
 const ENVIRONMENT_SCHEMA: &str = "ucloud-immutable-environment-v1";
+const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 /// A receipt holds one signed environment (its image config at most 16 MiB).
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024 * 1024;
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -769,5 +772,340 @@ impl ImageStore {
             }
         }
         result
+    }
+
+    /// Cold-path materialization in Rust: resolve and Ed25519-authenticate the
+    /// environment from the private registry, attach components via the
+    /// backend, mount `<images>/<hex>/rootfs`, write `environment.json`, and
+    /// remember the resolution for subsequent warm leases.
+    pub async fn materialize(
+        &self,
+        resolver: &EnvironmentResolver,
+        image_ref: &str,
+        environment_root: Option<&str>,
+    ) -> Result<Value, ImageError> {
+        let receipt = resolver.resolve(image_ref, environment_root).await?;
+        let resolution = Resolution::from_receipt(&receipt)?;
+        let image_id = resolution.image_id();
+        let hex = image_id[7..].to_string();
+        let target = self.images.join(&hex);
+        let rootfs = target.join("rootfs");
+
+        let _exclusive = Flock::acquire(self.lock_path(&image_id), true).await?;
+        ensure_private_dir(&target)?;
+        let receipt_bytes = json_canonical(&receipt);
+        crate::fsutil::atomic_write(&target.join("environment.json"), receipt_bytes.as_bytes())?;
+        self.mount_or_compose(&resolution.manifest, &rootfs).await?;
+        if Self::check_reference(image_ref, environment_root).is_ok() {
+            self.remember(environment_root, resolution);
+        }
+        Ok(receipt)
+    }
+
+    async fn mount_or_compose(&self, manifest: &EnvironmentManifest, rootfs: &Path) -> Result<(), ImageError> {
+        let components = manifest.components();
+        let unique: BTreeSet<&String> = components.iter().collect();
+        let result = async {
+            let mut leases = Vec::with_capacity(unique.len());
+            for digest in &unique {
+                leases.push(Flock::acquire(self.lock_path(digest), false).await?);
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(rootfs) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
+                _ => {}
+            }
+            if mount_present(rootfs, &self.probe).await? {
+                for digest in &components {
+                    self.backend.ensure(digest).await?;
+                }
+                drop(leases);
+                return Ok(());
+            }
+            let mut lowers = Vec::with_capacity(components.len());
+            for digest in &components {
+                let path = self.backend.ensure(digest).await?;
+                let text = path.to_string_lossy();
+                if text.contains([':', ',', '\n']) {
+                    return Err(invalid("invalid component mount path"));
+                }
+                lowers.push(path);
+            }
+            if lowers.len() == 1 {
+                let argv = vec![
+                    "mount".to_string(),
+                    "--bind".to_string(),
+                    lowers[0].to_string_lossy().into_owned(),
+                    rootfs.to_string_lossy().into_owned(),
+                ];
+                let out = crate::runsc::run(&argv, MOUNT_TIMEOUT)
+                    .await
+                    .map_err(|e| ImageError::Mount(e.to_string()))?;
+                if out.returncode != 0 {
+                    return Err(ImageError::Mount(format!(
+                        "immutable environment mount failed: {}",
+                        if out.stderr.is_empty() { out.stdout } else { out.stderr }
+                    )));
+                }
+            } else {
+                let parent = lowers[0]
+                    .parent()
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(|| invalid("environment components must share one mount directory"))?;
+                if lowers.iter().any(|p| p.parent() != Some(parent)) {
+                    return Err(invalid("environment components must share one mount directory"));
+                }
+                let names: Vec<String> = lowers
+                    .iter()
+                    .rev()
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                let argv = vec![
+                    "env".to_string(),
+                    "-C".to_string(),
+                    parent.to_string_lossy().into_owned(),
+                    "LIBMOUNT_FORCE_MOUNT2=always".to_string(),
+                    "mount".to_string(),
+                    "-t".to_string(),
+                    "overlay".to_string(),
+                    "overlay".to_string(),
+                    "-o".to_string(),
+                    format!("ro,lowerdir={}", names.join(":")),
+                    rootfs.to_string_lossy().into_owned(),
+                ];
+                let out = crate::runsc::run(&argv, MOUNT_TIMEOUT)
+                    .await
+                    .map_err(|e| ImageError::Mount(e.to_string()))?;
+                if out.returncode != 0 {
+                    return Err(ImageError::Mount(format!(
+                        "immutable environment mount failed: {}",
+                        if out.stderr.is_empty() { out.stdout } else { out.stderr }
+                    )));
+                }
+            }
+            drop(leases);
+            Ok(())
+        }
+        .await;
+        if let Err(ImageError::DeviceCapacity(_)) = &result {
+            for digest in &unique {
+                let released = async {
+                    let _exclusive = Flock::acquire(self.lock_path(digest), true).await?;
+                    self.backend.drop_component(digest).await
+                }
+                .await;
+                if let Err(error) = released {
+                    eprintln!("ucloud-noded: could not release component after device exhaustion: {digest}: {error}");
+                }
+            }
+        }
+        result
+    }
+}
+
+/// Pure-Rust signed environment resolver (`sandboxes/environment_artifact.py`).
+#[derive(Clone, Debug)]
+pub struct EnvironmentResolver {
+    client: crate::registry_client::RegistryHttpClient,
+    repository: String,
+    trusted_keys: HashMap<String, [u8; 32]>,
+}
+
+/// Parse `(host, repository, reference)` from an OCI image ref like
+/// `registry:5000/repo/name:tag` or `registry:5000/repo/name@sha256:...`.
+pub fn parse_image_ref(image_ref: &str) -> Option<(String, String, String)> {
+    let trimmed = image_ref.trim();
+    let (host, rest) = trimmed.split_once('/')?;
+    if host.is_empty() || rest.is_empty() || !(host.contains('.') || host.contains(':') || host == "localhost") {
+        return None;
+    }
+    if let Some((repo, digest)) = rest.split_once('@') {
+        if repo.is_empty() || !is_digest(digest) {
+            return None;
+        }
+        return Some((host.to_string(), repo.to_string(), digest.to_string()));
+    }
+    let last_slash = rest.rfind('/').map_or(0, |i| i + 1);
+    if let Some(colon) = rest[last_slash..].find(':') {
+        let split = last_slash + colon;
+        let repo = &rest[..split];
+        let tag = &rest[split + 1..];
+        if repo.is_empty() || tag.is_empty() {
+            return None;
+        }
+        return Some((host.to_string(), repo.to_string(), tag.to_string()));
+    }
+    Some((host.to_string(), rest.to_string(), "latest".to_string()))
+}
+
+/// Verify an `ImmutableEnvironment` JSON object against `trusted_keys`.
+pub fn authenticate_environment(env: &Value, trusted_keys: &HashMap<String, [u8; 32]>) -> Result<(), ImageError> {
+    let Some(obj) = env.as_object() else {
+        return Err(invalid("invalid immutable environment metadata"));
+    };
+    if obj.get("schema").and_then(Value::as_str) != Some(ENVIRONMENT_SCHEMA) {
+        return Err(invalid("invalid immutable environment metadata"));
+    }
+    let source_image = obj.get("source_image").ok_or_else(|| invalid("missing source_image"))?;
+    require_digest(source_image)?;
+    let producer_key = obj.get("producer_key").ok_or_else(|| invalid("missing producer_key"))?;
+    let key_id = require_digest(producer_key)?;
+    let Some(raw_key) = trusted_keys.get(&key_id) else {
+        return Err(invalid("environment producer is not trusted"));
+    };
+    if crate::ed25519::content_digest(raw_key) != key_id {
+        return Err(invalid("environment producer is not trusted"));
+    }
+    let sig_b64 = obj
+        .get("signature")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("environment signature is missing"))?;
+    let sig_bytes = crate::ed25519::decode_base64_strict(sig_b64)
+        .map_err(|_| invalid("environment composition signature did not verify"))?;
+    let sig: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| invalid("environment composition signature did not verify"))?;
+    // Validate manifest & image_config shapes before accepting.
+    let manifest_val = obj.get("environment").ok_or_else(|| invalid("missing environment"))?;
+    let manifest = EnvironmentManifest::from_value(manifest_val)?;
+    if manifest.toolkits.len() > 32 {
+        return Err(invalid("environment component count exceeds mount bound"));
+    }
+    let image_config = obj.get("image_config").ok_or_else(|| invalid("missing image_config"))?;
+    ImageConfig::from_inspection(image_config)?;
+
+    let unsigned = json!({
+        "schema": ENVIRONMENT_SCHEMA,
+        "source_image": source_image,
+        "environment": manifest.to_value(),
+        "image_config": image_config,
+        "producer_key": key_id,
+    });
+    let canonical = json_canonical(&unsigned);
+    let mut message = Vec::with_capacity(ENVIRONMENT_DOMAIN.len() + canonical.len());
+    message.extend_from_slice(ENVIRONMENT_DOMAIN);
+    message.extend_from_slice(canonical.as_bytes());
+    if !crate::ed25519::verify(raw_key, &message, &sig) {
+        return Err(invalid("environment composition signature did not verify"));
+    }
+    Ok(())
+}
+
+impl EnvironmentResolver {
+    pub fn new(
+        registry_url: &str,
+        repository: impl Into<String>,
+        trusted_keys: HashMap<String, [u8; 32]>,
+    ) -> Result<Self, ImageError> {
+        let client = crate::registry_client::RegistryHttpClient::new(registry_url)
+            .map_err(|e| ImageError::Invalid(e.to_string()))?;
+        Ok(EnvironmentResolver { client, repository: repository.into(), trusted_keys })
+    }
+
+    pub async fn load_environment(&self, digest: &str) -> Result<Value, ImageError> {
+        if !is_digest(digest) {
+            return Err(invalid("immutable environment requires a SHA256 digest"));
+        }
+        let (doc, _) = self
+            .client
+            .manifest_document(&self.repository, digest)
+            .await
+            .map_err(|e| ImageError::Backend(e.to_string()))?;
+        let actual_digest = format!("sha256:{}", sha256_hex(json_canonical(&doc).as_bytes()));
+        if actual_digest != digest {
+            return Err(invalid("environment root content identity mismatch"));
+        }
+        let config = doc.get("config").and_then(Value::as_object);
+        let valid = doc.get("schemaVersion").and_then(Value::as_i64) == Some(2)
+            && doc.get("mediaType").and_then(Value::as_str) == Some(OCI_IMAGE)
+            && doc.get("layers").and_then(Value::as_array).is_some_and(|l| l.is_empty())
+            && config.is_some_and(|c| c.get("mediaType").and_then(Value::as_str) == Some(ENVIRONMENT_MEDIA_TYPE));
+        if !valid {
+            return Err(invalid("invalid immutable environment root"));
+        }
+        let config = config.unwrap();
+        let size = config
+            .get("size")
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0 && s as usize <= MAX_INDEX_BYTES)
+            .ok_or_else(|| invalid("invalid immutable environment root"))?;
+        let blob_digest = require_digest(config.get("digest").unwrap_or(&Value::Null))?;
+        let data = self
+            .client
+            .blob_bytes(&self.repository, &blob_digest, size as usize)
+            .await
+            .map_err(|e| ImageError::Backend(e.to_string()))?;
+        if data.len() as u64 != size || format!("sha256:{}", sha256_hex(&data)) != blob_digest {
+            return Err(invalid("environment root metadata identity mismatch"));
+        }
+        let env: Value = serde_json::from_slice(&data).map_err(|e| invalid(format!("invalid environment JSON: {e}")))?;
+        authenticate_environment(&env, &self.trusted_keys)?;
+        Ok(env)
+    }
+
+    /// Resolve `image_ref` (and optional dispatched `environment_root`) into a
+    /// verified receipt JSON `{"root", "source", "environment"}`.
+    pub async fn resolve(&self, image_ref: &str, environment_root: Option<&str>) -> Result<Value, ImageError> {
+        let Some((host, repo, reference)) = parse_image_ref(image_ref) else {
+            return Err(invalid("immutable environment requires the configured managed image registry"));
+        };
+        if host != self.client.netloc() {
+            return Err(invalid("immutable environment requires the configured managed image registry"));
+        }
+        let (root, env) = if let Some(root) = environment_root {
+            if !is_digest(root) {
+                return Err(invalid("immutable environment requires a SHA256 digest"));
+            }
+            let env = self.load_environment(root).await?;
+            match self.client.manifest_document(&repo, &reference).await {
+                Ok((doc, _)) => {
+                    if is_digest(&reference) {
+                        let actual = format!("sha256:{}", sha256_hex(json_canonical(&doc).as_bytes()));
+                        if actual != reference {
+                            return Err(invalid("source image identity mismatch"));
+                        }
+                    }
+                    let cfg_digest = doc.get("config").and_then(|c| c.get("digest")).and_then(Value::as_str);
+                    if cfg_digest != env.get("source_image").and_then(Value::as_str) {
+                        return Err(invalid("dispatched environment belongs to another OCI image"));
+                    }
+                }
+                Err(crate::registry_client::RegistryHttpError::NotFound(_)) => {
+                    // Released image: its signed root stands alone.
+                }
+                Err(e) => return Err(ImageError::Backend(e.to_string())),
+            }
+            (root.to_string(), env)
+        } else {
+            let (doc, _) = self
+                .client
+                .manifest_document(&repo, &reference)
+                .await
+                .map_err(|e| ImageError::Backend(e.to_string()))?;
+            let root = doc
+                .get("annotations")
+                .and_then(|a| a.get(ENVIRONMENT_ANNOTATION))
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("image has no immutable environment annotation"))?;
+            if !is_digest(root) {
+                return Err(invalid("immutable environment requires a SHA256 digest"));
+            }
+            if is_digest(&reference) {
+                let actual = format!("sha256:{}", sha256_hex(json_canonical(&doc).as_bytes()));
+                if actual != reference {
+                    return Err(invalid("annotated source image identity mismatch"));
+                }
+            }
+            let env = self.load_environment(root).await?;
+            let cfg_digest = doc.get("config").and_then(|c| c.get("digest")).and_then(Value::as_str);
+            if cfg_digest != env.get("source_image").and_then(Value::as_str) {
+                return Err(invalid("signed environment belongs to another OCI image"));
+            }
+            (root.to_string(), env)
+        };
+        Ok(json!({
+            "root": root,
+            "source": image_ref,
+            "environment": env,
+        }))
     }
 }
