@@ -216,7 +216,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
             ),
         )
 
-    def _check_authorized(self) -> bool:
+    def _check_node_control_authorized(self) -> bool:
         expected = self.node_control_bearer_token
         authorization = self.headers.get("Authorization") or ""
         supplied = authorization[7:] if authorization.startswith("Bearer ") else ""
@@ -231,7 +231,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
 
     @traced_http_request
     def do_HEAD(self) -> None:
-        if not self._check_authorized():
+        if not self._check_node_control_authorized():
             return
         parsed = urlparse(self.path)
         digest = build_context_digest_from_path(parsed.path)
@@ -258,7 +258,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
         if parsed.path == "/healthz":
             self._write_json(service_health("node-agent"))
             return
-        if not self._check_authorized():
+        if not self._check_node_control_authorized():
             return
         if parsed.path == "/v1/heartbeat":
             self._write_json({"heartbeat": heartbeat_to_dict(self.node_heartbeat())})
@@ -307,7 +307,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
 
     @traced_http_request
     def do_PUT(self) -> None:
-        if not self._check_authorized():
+        if not self._check_node_control_authorized():
             return
         parsed = urlparse(self.path)
         digest = build_context_digest_from_path(parsed.path)
@@ -318,7 +318,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
 
     @traced_http_request
     def do_POST(self) -> None:
-        if not self._check_authorized():
+        if not self._check_node_control_authorized():
             return
         parsed = urlparse(self.path)
         if parsed.path == "/v1/drain":
@@ -338,7 +338,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
 
     @traced_http_request
     def do_DELETE(self) -> None:
-        if not self._check_authorized():
+        if not self._check_node_control_authorized():
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
