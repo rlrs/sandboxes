@@ -102,6 +102,10 @@ fn forwarded(reason: &'static str) {
 
 impl ExecFront {
     pub fn new(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str) -> Arc<Self> {
+        Self::with_limits(node, token, ExecLimits::default())
+    }
+
+    pub fn with_limits(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str, limits: ExecLimits) -> Arc<Self> {
         let hook: crate::exec::ActivityHook = Arc::new(|_, guard| {
             if let Some(lease) = guard.downcast_ref::<ActivityLease>() {
                 lease.touch();
@@ -109,7 +113,7 @@ impl ExecFront {
         });
         Arc::new(ExecFront {
             node,
-            manager: ExecManager::new(ExecLimits::default(), Some(hook)),
+            manager: ExecManager::new(limits, Some(hook)),
             token: Bytes::copy_from_slice(token.as_bytes()),
         })
     }
@@ -120,11 +124,11 @@ impl ExecFront {
     }
 
     /// The node, when it serves execs: the session limits are the ones this
-    /// build implements.
+    /// manager is configured with.
     fn node(&self) -> Option<&Arc<NodePipeline>> {
         let node = self.node.get()?;
         let exec = &node.config().exec;
-        let limits = ExecLimits::default();
+        let limits = self.manager.limits();
         let same = exec.sessions.max_sessions == limits.max_sessions
             && exec.sessions.max_events_per_session == limits.max_events_per_session;
         same.then_some(node)

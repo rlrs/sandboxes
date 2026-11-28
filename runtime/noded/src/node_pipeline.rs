@@ -560,7 +560,7 @@ impl NodePipeline {
         }
 
         // 4. Split memory backing teardown.
-        if let Some((alloc_id, quota_bytes)) = reg.memory_reference() {
+        if let Some((alloc_id, quota_bytes)) = reg.memory_reference().filter(|(_, q)| *q > 0) {
             let memory = self
                 .memory
                 .clone()

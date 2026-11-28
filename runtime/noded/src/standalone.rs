@@ -221,10 +221,20 @@ pub fn start_standalone(config: StandaloneConfig, token: &str) -> Result<Standal
         JobLimits::default(),
     );
 
+    let sess = &config.create.exec.sessions;
+    let exec_limits = crate::exec::ExecLimits {
+        max_sessions: sess.max_sessions.max(1),
+        max_events_per_session: sess.max_events_per_session.max(1),
+        completed_retention: Duration::from_secs_f64(sess.completed_retention_seconds.max(1.0)),
+        delivered_grace: Duration::from_secs_f64(sess.delivered_grace_seconds.max(0.1)),
+        output_idle_timeout: Duration::from_secs_f64(sess.output_idle_timeout_seconds.max(1.0)),
+        ..crate::exec::ExecLimits::default()
+    };
+
     let fronts = Fronts {
         control: Some(ControlFront::standalone(node_cell.clone(), heartbeat.clone(), lifecycle.clone(), token)),
         create: Some(CreateFront::standalone(node.clone(), heartbeat.clone(), token)),
-        exec: Some(ExecFront::new(node_cell.clone(), token)),
+        exec: Some(ExecFront::with_limits(node_cell.clone(), token, exec_limits)),
         files: Some(FilesFront::new(node_cell.clone(), token)),
         heartbeat: Some(heartbeat.clone()),
         images: images_front,
