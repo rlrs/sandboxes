@@ -171,8 +171,8 @@ pub fn sample_memory_backing(root: Option<&Path>, proc_root: &Path) -> Option<Va
         return Some(unknown());
     };
     let dev = meta.dev();
-    let major = libc::major(dev);
-    let minor = libc::minor(dev);
+    let major = (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0x0000_0fff)) as u32;
+    let minor = (((dev >> 12) & 0xffff_ff00) | (dev & 0x0000_00ff)) as u32;
     let device = format!("{major}:{minor}");
     if !verify_tmpfs_mount(proc_root, root, mnt_id, &device) {
         return Some(unknown());
