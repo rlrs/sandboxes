@@ -445,7 +445,10 @@ impl Warden {
         let authority = record.get("authority").and_then(Value::as_str).unwrap_or("");
         let revision = record.get("revision").and_then(Value::as_i64).unwrap_or(0);
         let reaped_capture = state == "hibernating" && authority == "pending";
-        if reaped_capture {
+        let aborted_restore = state == "restoring"
+            && authority == "artifact"
+            && record.get("candidate_pid").and_then(Value::as_u64).is_none();
+        if reaped_capture || aborted_restore {
             if record.get("sentry_pid").and_then(Value::as_u64).is_some()
                 || record.get("candidate_pid").and_then(Value::as_u64).is_some()
             {

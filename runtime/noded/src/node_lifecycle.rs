@@ -160,7 +160,10 @@ impl NodeLifecycle {
 
         let state = current.get("state").and_then(Value::as_str).unwrap_or("");
         if state == "parked" {
-            let mut body = json!({"sandbox": sandbox_record_json(&reg, "parked")});
+            let mut body = json!({
+                "sandbox": sandbox_record_json(&reg, "parked"),
+                "node_epoch": node.config().node_epoch,
+            });
             if let Some(epoch) = self.advance_activity_epoch() {
                 body["activity_epoch"] = json!(epoch);
             }
@@ -327,7 +330,10 @@ impl NodeLifecycle {
                 .await;
         }
 
-        let mut body = json!({"sandbox": sandbox_record_json(&reg, "parked")});
+        let mut body = json!({
+            "sandbox": sandbox_record_json(&reg, "parked"),
+            "node_epoch": node.config().node_epoch,
+        });
         if let Some(epoch) = self.advance_activity_epoch() {
             body["activity_epoch"] = json!(epoch);
         }
@@ -374,7 +380,10 @@ impl NodeLifecycle {
 
         let state = current.get("state").and_then(Value::as_str).unwrap_or("");
         if state == "running" {
-            let mut body = json!({"sandbox": sandbox_record_json(&reg, "running")});
+            let mut body = json!({
+                "sandbox": sandbox_record_json(&reg, "running"),
+                "node_epoch": node.config().node_epoch,
+            });
             if let Some(epoch) = self.advance_activity_epoch() {
                 body["activity_epoch"] = json!(epoch);
             }
@@ -423,6 +432,27 @@ impl NodeLifecycle {
             return Err(unavailable(err));
         }
 
+        // Remove stale gVisor filestore left in the merged rootfs from the parked
+        // capture before invoking `runsc restore` (DirectWarden._remove_captured_filestore).
+        let filestore_path = sandbox
+            .bundle
+            .join("rootfs")
+            .join(format!(".gvisor.filestore.{}", sandbox.container_id));
+        let filestore_remove = tokio::task::spawn_blocking(move || remove_captured_filestore(&filestore_path))
+            .await
+            .map_err(|e| unavailable(format!("filestore cleanup worker failed: {e}")))?;
+        if let Err(err) = filestore_remove {
+            let _ = node
+                .overlays()
+                .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
+                .await;
+            let _ = node
+                .storage()
+                .discard_resume(&owner, &format!("{operation_id}:rollback"), Map::new())
+                .await;
+            return Err(unavailable(err));
+        }
+
         let journal = warden.journal().clone();
         let sid = sandbox_id.to_string();
         let op = operation_id.to_string();
@@ -433,10 +463,25 @@ impl NodeLifecycle {
         let restore_rev = restoring.get("revision").and_then(Value::as_i64).unwrap_or(revision + 1);
 
         let mode = node.memory_mode_for(&reg);
-        let (pid, ticks) = warden
-            .restore_paused(&sandbox, mode, &gen_dir, CAPTURE_TIMEOUT)
-            .await
-            .map_err(|e| unavailable(format!("restore failed: {e}")))?;
+        let (pid, ticks) = match warden.restore_paused(&sandbox, mode, &gen_dir, CAPTURE_TIMEOUT).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = warden.delete_runtime(&sandbox, true).await;
+                let _ = node
+                    .overlays()
+                    .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
+                    .await;
+                let _ = node
+                    .storage()
+                    .discard_resume(&owner, &format!("{operation_id}:rollback"), Map::new())
+                    .await;
+                let journal = warden.journal().clone();
+                let sid = sandbox_id.to_string();
+                let op = operation_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || journal.rollback_restore(&sid, gen_u64, &op, restore_rev)).await;
+                return Err(unavailable(format!("restore failed: {err}")));
+            }
+        };
 
         let journal = warden.journal().clone();
         let sid = sandbox_id.to_string();
@@ -449,10 +494,22 @@ impl NodeLifecycle {
         .map_err(|e| unavailable(e.to_string()))?;
         let cand_rev = candidate.get("revision").and_then(Value::as_i64).unwrap_or(restore_rev + 1);
 
-        warden
-            .resume_and_verify(&sandbox, pid, ticks)
-            .await
-            .map_err(|e| unavailable(format!("resume verification failed: {e}")))?;
+        if let Err(err) = warden.resume_and_verify(&sandbox, pid, ticks).await {
+            let _ = warden.delete_runtime(&sandbox, true).await;
+            let _ = node
+                .overlays()
+                .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
+                .await;
+            let _ = node
+                .storage()
+                .discard_resume(&owner, &format!("{operation_id}:rollback"), Map::new())
+                .await;
+            let journal = warden.journal().clone();
+            let sid = sandbox_id.to_string();
+            let op = operation_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || journal.rollback_restore(&sid, gen_u64, &op, cand_rev)).await;
+            return Err(unavailable(format!("resume verification failed: {err}")));
+        }
 
         let journal = warden.journal().clone();
         let sid = sandbox_id.to_string();
@@ -476,7 +533,10 @@ impl NodeLifecycle {
                 .await;
         }
 
-        let mut body = json!({"sandbox": sandbox_record_json(&reg, "running")});
+        let mut body = json!({
+            "sandbox": sandbox_record_json(&reg, "running"),
+            "node_epoch": node.config().node_epoch,
+        });
         if let Some(epoch) = self.advance_activity_epoch() {
             body["activity_epoch"] = json!(epoch);
         }
@@ -604,6 +664,7 @@ impl LifecycleNode for NodeLifecycle {
                 .insert((sid.clone(), generation), snapshot_val.clone());
             Ok(json!({
                 "sandbox": sandbox_record_json(&reg, "parked"),
+                "node_epoch": node.config().node_epoch,
                 "snapshot_manifest_digest": digest,
                 "published": snapshot_val,
             }))
@@ -826,6 +887,23 @@ impl Escalator for InProcessEscalator {
             }
         })
     }
+}
+
+fn remove_captured_filestore(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not stat captured filestore: {e}")),
+    };
+    if !meta.file_type().is_file() || meta.uid() != crate::fsutil::euid() {
+        return Err("captured runtime filestore is not an owned regular file".into());
+    }
+    std::fs::remove_file(path).map_err(|e| format!("could not unlink captured filestore: {e}"))?;
+    if let Some(parent) = path.parent() {
+        crate::fsutil::fsync_dir(parent).map_err(|e| format!("could not fsync rootfs after filestore unlink: {e}"))?;
+    }
+    Ok(())
 }
 
 fn unavailable(message: impl Into<String>) -> LifecycleError {

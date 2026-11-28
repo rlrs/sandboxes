@@ -423,6 +423,34 @@ impl JournalStore {
         })
     }
 
+    /// `rollback_restore`: restoring -> parked (artifact) when restore failed before RUNNING committed.
+    pub fn rollback_restore(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        operation_id: &str,
+        expected_revision: i64,
+    ) -> Result<Map<String, Value>, JournalError> {
+        self.mutate(sandbox_id, generation, |mut rec| {
+            let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            if rev != expected_revision {
+                return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
+            }
+            let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
+            let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
+            if state != "restoring" || op_id != operation_id {
+                return Err(JournalError::Conflict("cannot rollback non-restoring journal".into()));
+            }
+            rec.insert("state".into(), json!("parked"));
+            rec.insert("authority".into(), json!("artifact"));
+            rec.insert("candidate_pid".into(), Value::Null);
+            rec.insert("candidate_start_time_ticks".into(), Value::Null);
+            rec.insert("revision".into(), json!(rev + 1));
+            rec.insert("updated_ns".into(), json!(now_ns()));
+            Ok(rec)
+        })
+    }
+
     /// `quarantine`: move a broken journal to `recovery_required`.
     pub fn quarantine(
         &self,
