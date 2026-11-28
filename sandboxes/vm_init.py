@@ -707,15 +707,13 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         node_service_requires = "docker.service"
 
     if options.role == "sandbox" and options.direct_node_standalone_rust:
+        from .environment_bootstrap import SOCKET as ENV_SOCKET, TRUST_FILE as ENV_TRUST_FILE
         from .standalone_noded_config import DEFAULT_STANDALONE_NODED_CONFIG_PATH
 
         host = options.node_agent_host
         listen = f"[{host}]:{options.node_agent_port}" if ":" in host else f"{host}:{options.node_agent_port}"
-        env_backend_socket = ""
-        env_trusted_keys = ""
-        if options.environment_registry_url:
-            env_backend_socket = "/run/ucloud-sandboxes/environment-io/backend.sock"
-            env_trusted_keys = "/etc/ucloud-sandboxes/environment-trusted-keys.json"
+        env_backend_socket = ENV_SOCKET if options.environment_registry_url else ""
+        env_trusted_keys = ENV_TRUST_FILE if options.environment_registry_url else ""
         standalone_cfg_cmd = (
             "env PYTHONPATH=\"$UCLOUD_AGENT_RUNTIME_DIR/site-packages\" /usr/bin/python3 -m sandboxes.standalone_noded_config"
             f" --output {shlex.quote(DEFAULT_STANDALONE_NODED_CONFIG_PATH)}"
@@ -730,6 +728,7 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
             " --volume-mount-root \"${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}\""
             " --storage-native-socket \"${UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET}\""
             " --runsc \"${UCLOUD_DIRECT_RUNSC}\""
+            " --runsc-commit \"${UCLOUD_DIRECT_RUNSC_COMMIT}\""
             " --init-binary \"${UCLOUD_DIRECT_INIT_BINARY}\""
             " --managed-init-binary \"${UCLOUD_MANAGED_INIT}\""
             " --network \"${UCLOUD_DIRECT_NETWORK}\""
@@ -752,7 +751,7 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
                 if options.environment_registry_url
                 else ""
             )
-            + (" --environment-rafs" if options.environment_chunk_nydusd else "")
+            + (" --environment-rafs" if options.environment_chunk_store_url else "")
             + " --checkpoint-registry-url \"${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}\""
             " --checkpoint-registry-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
             f"{heartbeat_flags}"

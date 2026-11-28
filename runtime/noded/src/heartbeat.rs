@@ -577,7 +577,13 @@ pub async fn post_heartbeat(url: &str, bearer_token: &str, heartbeat: &Value) ->
         .map_err(|_| "heartbeat POST timed out".to_string())?
         .map_err(|e| e.to_string())?;
     let status = resp.status();
-    let _ = resp.into_body().collect().await;
+    let resp_bytes = resp.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+    if !status.is_success() {
+        eprintln!(
+            "ucloud-noded: heartbeat push to {url} answered {status}: {}",
+            String::from_utf8_lossy(&resp_bytes)
+        );
+    }
     Ok(status)
 }
 

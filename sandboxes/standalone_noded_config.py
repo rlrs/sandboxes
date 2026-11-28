@@ -32,12 +32,14 @@ from .capabilities import (
     RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX,
     RUNTIME_CPU_CAPABILITY_PREFIX,
     SPLIT_CHECKPOINT_CAPABILITY,
+    STATIC_FILE_MANAGEMENT_CAPABILITY,
     STORAGE_NATIVE_CAPABILITY,
     STORAGE_NATIVE_DETACH_CAPABILITY,
     STORAGE_NATIVE_MIGRATION_CAPABILITY,
 )
 from .direct_network import DirectNetworkTcpEgress
 from .pause_tier import PREFETCH_MAX_BYTES
+from .relay_network import parse_network_relays
 
 DEFAULT_STANDALONE_NODED_CONFIG_PATH = "/etc/ucloud-sandboxes/noded-standalone.json"
 _GROWTH_OBSERVATION_MAX_AGE_SECONDS = 30.0
@@ -65,6 +67,7 @@ def build_standalone_noded_config(
     volume_mount_root: str,
     storage_native_socket: str,
     runsc: str,
+    runsc_commit: str = "",
     init_binary: str,
     managed_init_binary: str,
     network: str,
@@ -79,6 +82,7 @@ def build_standalone_noded_config(
     max_concurrent_image_pulls: int = 8,
     idle_park_seconds: float = 0.0,
     direct_network_allow_tcp: tuple[str, ...] = (),
+    network_relays: dict[str, str] | None = None,
     environment_registry_url: str = "",
     environment_registry_repository: str = "",
     environment_backend_socket: str = "",
@@ -99,14 +103,57 @@ def build_standalone_noded_config(
     bundle_root = str(state_path / "bundles")
     journal_root = str(state_path / "journals")
     resolved_epoch = (node_epoch or "").strip() or _host_boot_epoch()
-    resolved_compat = runtime_compatibility_sha256 or hashlib.sha256(
-        f"{runsc}:{agent_version}".encode("utf-8")
-    ).hexdigest()
+
+    resolved_compat = runtime_compatibility_sha256
+    resolved_cpu = cpu_features_sha256
+    if not resolved_compat and runsc_commit and Path(runsc).is_file():
+        import os
+
+        from .direct_runtime import _cpu_features_sha256, _sha256_file
+        from .gvisor_distribution import boot_config_sha256
+        from .hibernation import HibernationRuntimeFingerprint
+
+        runsc_path = Path(runsc)
+        fp = HibernationRuntimeFingerprint(
+            runsc_sha256=_sha256_file(runsc_path),
+            runsc_commit=runsc_commit,
+            platform="systrap",
+            architecture=os.uname().machine,
+            page_size=os.sysconf("SC_PAGE_SIZE"),
+            cpu_features_sha256=_cpu_features_sha256(),
+            boot_config_sha256=boot_config_sha256(
+                runsc_path,
+                runsc_commit,
+                network=network,
+                ram_backing=bool(application_memory_root),
+            ),
+            rootfs_sha256="0" * 64,
+        )
+        resolved_compat = fp.node_compatibility_sha256
+        resolved_cpu = resolved_cpu or fp.cpu_features_sha256
+    if not resolved_compat:
+        resolved_compat = hashlib.sha256(f"{runsc}:{agent_version}".encode("utf-8")).hexdigest()
 
     allow_tcp_entries = []
     for raw_ep in direct_network_allow_tcp:
         parsed = DirectNetworkTcpEgress.parse(raw_ep)
-        allow_tcp_entries.append({"ip": parsed.ip, "port": parsed.port})
+        if not parsed.is_dynamic:
+            allow_tcp_entries.append({"ip": parsed.address, "port": parsed.port})
+
+    parsed_relays = parse_network_relays(network_relays or {})
+    relay_hosts = {
+        f"{name}.relay.internal": relay.virtual_ip
+        for name, relay in sorted(parsed_relays.items())
+    }
+    local_wait_endpoints = []
+    for relay in parsed_relays.values():
+        try:
+            import ipaddress
+
+            ipaddress.IPv4Address(relay.host)
+        except ValueError:
+            continue
+        local_wait_endpoints.append({"ip": relay.host, "port": relay.port})
 
     environment_cfg: dict[str, Any] | None = None
     if environment_registry_url and environment_backend_socket:
@@ -127,7 +174,9 @@ def build_standalone_noded_config(
         RELAY_WAKE_FENCE_CAPABILITY,
         ARCHIVE_UPLOAD_CAPABILITY,
         "direct-runsc-v1",
+        *(relay.capability for relay in parsed_relays.values()),
         MANAGED_PRIMARY_CAPABILITY,
+        STATIC_FILE_MANAGEMENT_CAPABILITY,
         STORAGE_NATIVE_CAPABILITY,
         STORAGE_NATIVE_DETACH_CAPABILITY,
         STORAGE_NATIVE_MIGRATION_CAPABILITY,
@@ -136,8 +185,8 @@ def build_standalone_noded_config(
         capabilities.append(SPLIT_CHECKPOINT_CAPABILITY)
     if resolved_compat:
         capabilities.append(RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX + resolved_compat)
-    if cpu_features_sha256:
-        capabilities.append(RUNTIME_CPU_CAPABILITY_PREFIX + cpu_features_sha256)
+    if resolved_cpu:
+        capabilities.append(RUNTIME_CPU_CAPABILITY_PREFIX + resolved_cpu)
     if environment_cfg is not None:
         capabilities.extend((HOST_EROFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY))
         if environment_rafs:
@@ -159,8 +208,8 @@ def build_standalone_noded_config(
         "network_pool_size": 0 if network == "none" else 16,
         "direct_network_allow_tcp": allow_tcp_entries,
         "dns_named_egress": False,
-        "relays_configured": False,
-        "relay_hosts": {},
+        "relays_configured": bool(parsed_relays),
+        "relay_hosts": relay_hosts,
         "split_memory_backing": memory_backing_hard_capacity_bytes > 0,
         "memory_backing_hard_capacity_bytes": int(memory_backing_hard_capacity_bytes),
         "application_memory_root": application_memory_root or None,
@@ -189,6 +238,10 @@ def build_standalone_noded_config(
         },
         "pause": {
             "idle_park_seconds": float(idle_park_seconds),
+            "local_waits": {
+                "enabled": bool(local_wait_endpoints),
+                "endpoints": local_wait_endpoints,
+            },
         },
         "admission": {
             "rust_admission_enabled": True,
@@ -259,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--volume-mount-root", required=True)
     parser.add_argument("--storage-native-socket", required=True)
     parser.add_argument("--runsc", required=True)
+    parser.add_argument("--runsc-commit", default="")
     parser.add_argument("--init-binary", required=True)
     parser.add_argument("--managed-init-binary", required=True)
     parser.add_argument("--network", default="none")
@@ -273,6 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-concurrent-image-pulls", type=int, default=8)
     parser.add_argument("--idle-park-seconds", type=float, default=0.0)
     parser.add_argument("--direct-network-allow-tcp", action="append", default=[])
+    parser.add_argument("--network-relays-json", default="")
     parser.add_argument("--environment-registry-url", default="")
     parser.add_argument("--environment-registry-repository", default="")
     parser.add_argument("--environment-backend-socket", default="")
@@ -296,6 +351,10 @@ def main(argv: list[str] | None = None) -> int:
             k, v = entry.split("=", 1)
             labels[k] = v
 
+    relays: dict[str, str] | None = None
+    if args.network_relays_json:
+        relays = json.loads(args.network_relays_json)
+
     payload = build_standalone_noded_config(
         job_id=args.job_id,
         node_id=args.node_id,
@@ -308,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         volume_mount_root=args.volume_mount_root,
         storage_native_socket=args.storage_native_socket,
         runsc=args.runsc,
+        runsc_commit=args.runsc_commit,
         init_binary=args.init_binary,
         managed_init_binary=args.managed_init_binary,
         network=args.network,
@@ -322,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
         max_concurrent_image_pulls=args.max_concurrent_image_pulls,
         idle_park_seconds=args.idle_park_seconds,
         direct_network_allow_tcp=tuple(args.direct_network_allow_tcp),
+        network_relays=relays,
         environment_registry_url=args.environment_registry_url,
         environment_registry_repository=args.environment_registry_repository,
         environment_backend_socket=args.environment_backend_socket,

@@ -248,33 +248,79 @@ pub fn sample_node_runtime_metrics(
     let (io_psi_some, io_psi_full) = read_proc_pressure(proc_root, "io");
     let (load1, load5, load15) = read_loadavg(proc_root);
 
-    json!({
-        "collected_at": format_utc_timestamp(now_utc_ns()),
-        "cpu_percent": cpu_percent,
-        "cpu_vcpu": cpu_vcpu,
-        "cpu_count": cpu_count,
-        "memory_total_mb": memory_total_mb,
-        "memory_used_mb": memory_used_mb,
-        "memory_available_mb": memory_available_mb,
-        "memory_percent": memory_percent,
-        "memory_working_set_mb": memory_working_set_mb,
-        "swap_total_mb": swap_total_mb,
-        "swap_used_mb": swap_used_mb,
-        "swap_free_mb": swap_free_mb,
-        "memory_psi_some_avg10": mem_psi_some,
-        "memory_psi_full_avg10": mem_psi_full,
-        "io_psi_some_avg10": io_psi_some,
-        "io_psi_full_avg10": io_psi_full,
-        "load_average_1m": load1,
-        "load_average_5m": load5,
-        "load_average_15m": load15,
-        "image_pull_active_operations": pull_metrics.active_operations,
-        "image_pull_waiting_operations": pull_metrics.waiting_operations,
-        "image_pull_max_concurrent_operations": pull_metrics.max_concurrent_operations,
-        "memory_backing": sample_memory_backing(memory_backing_root, proc_root),
-        "resident_wait": resident_wait,
-        "cpu_check_ms": cpu_check_ms(),
-    })
+    let mut map = Map::new();
+    map.insert("collected_at".into(), json!(format_utc_timestamp(now_utc_ns())));
+    map.insert("cpu_percent".into(), json!(cpu_percent));
+    map.insert("cpu_vcpu".into(), json!(cpu_vcpu));
+    map.insert("cpu_count".into(), json!(cpu_count));
+    map.insert("memory_total_mb".into(), json!(memory_total_mb));
+    map.insert("memory_used_mb".into(), json!(memory_used_mb));
+    map.insert("memory_available_mb".into(), json!(memory_available_mb));
+    map.insert("memory_percent".into(), json!(memory_percent));
+    map.insert("memory_working_set_mb".into(), json!(memory_working_set_mb));
+    map.insert("swap_total_mb".into(), json!(swap_total_mb));
+    map.insert("swap_used_mb".into(), json!(swap_used_mb));
+    map.insert("swap_free_mb".into(), json!(swap_free_mb));
+    map.insert("memory_psi_some_avg10".into(), json!(mem_psi_some));
+    map.insert("memory_psi_full_avg10".into(), json!(mem_psi_full));
+    map.insert("io_psi_some_avg10".into(), json!(io_psi_some));
+    map.insert("io_psi_full_avg10".into(), json!(io_psi_full));
+    map.insert("load_average_1m".into(), json!(load1));
+    map.insert("load_average_5m".into(), json!(load5));
+    map.insert("load_average_15m".into(), json!(load15));
+    map.insert("image_pull_active_operations".into(), json!(pull_metrics.active_operations));
+    map.insert("image_pull_waiting_operations".into(), json!(pull_metrics.waiting_operations));
+    map.insert("image_pull_max_concurrent_operations".into(), json!(pull_metrics.max_concurrent_operations));
+    map.insert("image_materialization_active_operations".into(), json!(0));
+    map.insert("image_materialization_waiting_operations".into(), json!(0));
+    map.insert("image_materialization_max_concurrent_operations".into(), json!(0));
+    for key in [
+        "storage_hard_capacity_mb",
+        "storage_hard_reserved_mb",
+        "storage_cache_mb",
+        "storage_active_operations",
+        "storage_waiting_operations",
+        "storage_max_concurrent_operations",
+        "storage_publication_active",
+        "storage_publication_waiting",
+        "storage_publication_limit",
+        "storage_publication_queue_wait_ms_total",
+        "storage_publication_queue_wait_ms_max",
+        "storage_publication_duration_ms_total",
+        "storage_publication_duration_ms_max",
+        "storage_snapshot_publications",
+        "storage_snapshot_compactions",
+        "storage_snapshot_uploaded_bytes",
+        "storage_published_volumes",
+        "storage_error_volumes",
+        "storage_device_pool_low_watermark",
+        "storage_device_pool_high_watermark",
+        "storage_device_pool_idle_devices",
+        "storage_ublk_active_devices",
+        "storage_ublk_live_devices",
+        "storage_ublk_max_devices",
+        "storage_device_pool_acquires",
+        "storage_device_pool_reused_acquires",
+        "storage_device_pool_new_acquires",
+        "storage_device_pool_releases",
+        "storage_device_pool_discards",
+        "storage_workspace_grant_mb",
+        "storage_memory_idle_claim_mb",
+        "storage_workspace_growths",
+        "storage_workspace_growth_refusals",
+    ] {
+        map.insert(key.into(), json!(0));
+    }
+    map.insert("storage_device_pool_enabled".into(), json!(false));
+    map.insert("resource_evidence".into(), Value::Null);
+    map.insert("environment_io".into(), Value::Null);
+    map.insert(
+        "memory_backing".into(),
+        sample_memory_backing(memory_backing_root, proc_root).unwrap_or(Value::Null),
+    );
+    map.insert("resident_wait".into(), json!(resident_wait));
+    map.insert("cpu_check_ms".into(), json!(cpu_check_ms()));
+    Value::Object(map)
 }
 
 #[cfg(test)]
