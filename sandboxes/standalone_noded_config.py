@@ -109,8 +109,7 @@ def build_standalone_noded_config(
     if not resolved_compat and runsc_commit and Path(runsc).is_file():
         import os
 
-        from .direct_runtime import _cpu_features_sha256, _sha256_file
-        from .gvisor_distribution import boot_config_sha256
+        from .direct_runtime import _cpu_features_sha256, _sha256_file, boot_config_sha256
         from .hibernation import HibernationRuntimeFingerprint
 
         runsc_path = Path(runsc)
