@@ -312,6 +312,84 @@ impl Warden {
         Ok(())
     }
 
+    /// Port of `DirectRunscWarden.delete`: fence the sandbox under its warden
+    /// flock, terminate any verified live/candidate sentry, remove runsc state,
+    /// remove the pause marker, and delete the hibernation journal.
+    pub async fn delete(&self, sandbox: &Sandbox) -> Result<(), WardenError> {
+        let _lock = self.lock(sandbox).await?;
+        let journal = self.journal();
+        let Some(record) = journal.load(&sandbox.sandbox_id, sandbox.generation)? else {
+            let _ = std::fs::remove_file(
+                self.config.runtime_root.join("warden-parked").join(format!("{}.sandbox-{}.json", sandbox.sandbox_id, sandbox.generation)),
+            );
+            return Ok(());
+        };
+        let state = record.get("state").and_then(Value::as_str).unwrap_or("");
+        let authority = record.get("authority").and_then(Value::as_str).unwrap_or("");
+        let revision = record.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        let reaped_capture = state == "hibernating" && authority == "pending";
+        if reaped_capture {
+            if record.get("sentry_pid").and_then(Value::as_u64).is_some()
+                || record.get("candidate_pid").and_then(Value::as_u64).is_some()
+            {
+                return Err(fail("reaped capture still has a runtime identity"));
+            }
+            self.delete_runtime(sandbox, false).await?;
+        } else if !matches!(state, "running" | "parked" | "recovery_required") {
+            return Err(fail("sandbox transition must be reconciled before deletion"));
+        }
+        if matches!(authority, "live" | "candidate") {
+            let (pid, ticks) = if authority == "live" {
+                (
+                    record.get("sentry_pid").and_then(Value::as_u64),
+                    record.get("sentry_start_time_ticks").and_then(Value::as_u64),
+                )
+            } else {
+                (
+                    record.get("candidate_pid").and_then(Value::as_u64),
+                    record.get("candidate_start_time_ticks").and_then(Value::as_u64),
+                )
+            };
+            let (Some(pid), Some(ticks)) = (pid, ticks) else {
+                return Err(fail("live delete authority lacks a process identity"));
+            };
+            let proc_root = self.config.proc_root.clone();
+            let stop_timeout = self.config.stop_timeout;
+            let owner_runsc = self.config.runsc.clone();
+            let owner_root = self.config.runtime_root.clone();
+            let owner_bundle = sandbox.bundle.clone();
+            let owner_cid = sandbox.container_id.clone();
+            blocking(move || {
+                let owner = SentryOwner {
+                    proc_root: &proc_root,
+                    runsc: &owner_runsc,
+                    runtime_root: &owner_root,
+                    bundle: &owner_bundle,
+                    container_id: &owner_cid,
+                };
+                if runsc::owned_sentry_ticks(&owner, pid as u32, Some(ticks)).is_ok() {
+                    if let Ok(handle) = PidFd::open(&proc_root, pid as u32, ticks) {
+                        handle.terminate(stop_timeout)?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        self.delete_runtime(sandbox, true).await?;
+        let pause_marker = self
+            .config
+            .runtime_root
+            .join("warden-paused")
+            .join(format!("{}.sandbox-{}", sandbox.sandbox_id, sandbox.generation));
+        let _ = std::fs::remove_file(&pause_marker);
+        journal.remove(&sandbox.sandbox_id, sandbox.generation, revision)?;
+        let _ = std::fs::remove_file(
+            self.config.runtime_root.join("warden-parked").join(format!("{}.sandbox-{}.json", sandbox.sandbox_id, sandbox.generation)),
+        );
+        Ok(())
+    }
+
     async fn runtime_absent(&self, sandbox: &Sandbox) -> bool {
         let mut argv = self.prefix();
         argv.extend(["list".into(), "--format=json".into()]);

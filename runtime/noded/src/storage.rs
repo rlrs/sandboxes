@@ -148,6 +148,26 @@ impl StorageClient {
         fields.insert("volume_id".into(), json!(volume_id));
         record(self.call("GetVolume", fields, trace_context).await?)
     }
+
+    /// `DeleteVolume`: tear down the workspace volume and release its quota.
+    pub async fn delete_volume(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_accounting_id: Option<i64>,
+        expected_virtual_size: Option<u64>,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        if let Some(accounting_id) = expected_accounting_id {
+            fields.insert("expected_accounting_id".into(), json!(accounting_id));
+        }
+        if let Some(virtual_size) = expected_virtual_size {
+            fields.insert("expected_virtual_size".into(), json!(virtual_size));
+        }
+        record(self.call("DeleteVolume", fields, trace_context).await?)
+    }
 }
 
 fn owner_fields(owner: &VolumeOwner) -> Map<String, Value> {

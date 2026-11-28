@@ -186,6 +186,10 @@ pub trait MemoryQuota: Send + Sync {
     /// Assign the project, set its limits, then [`MemoryQuota::validate_project`].
     fn provision(&self, path: &Path, project_id: i64, limit_bytes: i64) -> Result<()>;
     fn validate_project(&self, path: &Path, project_id: i64) -> Result<()>;
+    /// Release a project quota limit after its backing directory is removed.
+    fn release(&self, _root: &Path, _project_id: i64) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// How [`XfsMemoryQuota::provision`] reaches the kernel.
@@ -540,6 +544,34 @@ impl MemoryQuota for XfsMemoryQuota {
         let (flags, actual) = fsxattr(&directory)?;
         if i64::from(actual) != project_id || flags & FS_XFLAG_PROJINHERIT == 0 {
             return fail("memory directory lost project-quota ownership");
+        }
+        Ok(())
+    }
+
+    fn release(&self, _root: &Path, project_id: i64) -> Result<()> {
+        let fs_root = self
+            .filesystem_root
+            .as_ref()
+            .ok_or_else(|| MemoryBackingError::Backing("memory backing mountpoint is unavailable".into()))?;
+        let source = findmnt("SOURCE", fs_root)?;
+        if source.starts_with("/dev/loop") {
+            let output = Command::new("fstrim").arg(fs_root).output()?;
+            if !output.status.success() {
+                return Err(MemoryBackingError::Backing(format!(
+                    "fstrim failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+        }
+        let output = Command::new("xfs_quota")
+            .args(["-x", "-c", &format!("limit -p bsoft=0 bhard=0 {project_id}")])
+            .arg(fs_root)
+            .output()?;
+        if !output.status.success() {
+            return Err(MemoryBackingError::Backing(format!(
+                "xfs_quota release failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
         }
         Ok(())
     }
@@ -1323,6 +1355,121 @@ impl MemoryBackingStore {
         let path = active_root.join(&reference.allocation_id);
         mkdir(&path, false)?;
         private_directory(&path)
+    }
+
+    fn forget_mode(&self, sandbox_id: &str, generation: u64) {
+        lock(&self.active_modes).remove(&(sandbox_id.to_string(), generation));
+    }
+
+    /// Exclusive non-blocking allocation flock (`_allocation_lock(..., exclusive=True)`).
+    /// Returns `MemoryBackingError::Busy` while a publication reader holds a shared lock.
+    fn try_exclusive_allocation_lock(&self, reference: &MemoryBackingRef) -> Result<File> {
+        let path = self.lease_root.join(&reference.allocation_id);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)?;
+        // SAFETY: valid file descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Err(MemoryBackingError::Busy(
+                    "memory allocation is pinned by an active checkpoint publication".into(),
+                ));
+            }
+            return Err(error.into());
+        }
+        Ok(file)
+    }
+
+    /// Port of `MemoryBackingStore.delete`: called only after the lifecycle
+    /// owner has fenced every runtime for this incarnation.
+    pub fn delete(&self, reference: &MemoryBackingRef, sandbox_id: &str, sandbox_generation: u64) -> Result<()> {
+        let _mutation = self.mutation_lock(reference)?;
+        let row = {
+            let conn = lock(&self.reader);
+            self.check_journal_identity()?;
+            select_allocation(&conn, &reference.allocation_id)?
+        };
+        let path = self.root.join(&reference.allocation_id);
+        let Some(row) = row else {
+            if fs::symlink_metadata(&path).is_ok() {
+                return fail("unregistered memory allocation path exists");
+            }
+            return Ok(());
+        };
+        if !row.owned_by(sandbox_id, sandbox_generation, reference.quota_bytes) {
+            return fail("memory deletion identity conflicts");
+        }
+        if row.state_is("deleted") {
+            self.forget_mode(sandbox_id, sandbox_generation);
+            return Ok(());
+        }
+        let probe = MemoryBackingLease {
+            reference: reference.clone(),
+            sandbox_id: sandbox_id.to_string(),
+            sandbox_generation,
+            project_id: row.project_id,
+            path: path.clone(),
+            active_mode: ActiveMode::File,
+        };
+        if !row.state_is("deleting") {
+            if row.state_is("preparing") {
+                if fs::symlink_metadata(&path).is_ok() {
+                    private_directory(&path)?;
+                    let marker = path.join(MARKER);
+                    if fs::symlink_metadata(&marker).is_ok() {
+                        if !marker_matches(&marker, &probe)? {
+                            return fail("memory allocation marker conflicts");
+                        }
+                    } else if fs::read_dir(&path)?.next().is_some() {
+                        return fail("unmarked memory allocation is not empty");
+                    }
+                }
+            } else {
+                self.validate(reference, sandbox_id, sandbox_generation, row.project_id, row.active_mode.as_deref())?;
+            }
+            self.writer.write(
+                || self.check_journal_identity(),
+                |conn| {
+                    conn.execute(
+                        "UPDATE allocations SET state='deleting' WHERE allocation_id=?",
+                        [&reference.allocation_id],
+                    )?;
+                    Ok(())
+                },
+            )?;
+        }
+        let _alloc_lock = self.try_exclusive_allocation_lock(reference)?;
+        if path.exists() {
+            private_directory(&path)?;
+            fs::remove_dir_all(&path)?;
+            fsync_dir(&self.root)?;
+        }
+        if let Some(active_root) = &self.active_root {
+            let active = active_root.join(&reference.allocation_id);
+            if active.exists() {
+                private_directory(&active)?;
+                fs::remove_dir_all(&active)?;
+            }
+        }
+        self.quota.release(&self.root, row.project_id)?;
+        self.writer.write(
+            || self.check_journal_identity(),
+            |conn| {
+                conn.execute(
+                    "UPDATE allocations SET state='deleted' WHERE allocation_id=? AND state='deleting'",
+                    [&reference.allocation_id],
+                )?;
+                Ok(())
+            },
+        )?;
+        self.forget_mode(sandbox_id, sandbox_generation);
+        Ok(())
     }
 }
 

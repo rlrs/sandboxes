@@ -106,6 +106,14 @@ fn unavailable(message: impl Into<String>) -> CreateError {
     CreateError::Unavailable(message.into())
 }
 
+#[derive(Debug)]
+pub enum DeleteError {
+    Invalid(String),
+    Conflict(String),
+    Busy(String),
+    Failed(String),
+}
+
 /// Run blocking work (SQLite, flocks, netlink) off the reactor.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, CreateError> + Send + 'static,
@@ -320,6 +328,192 @@ impl NodePipeline {
     /// The node's own admission, when it runs one (step 3c.2).
     pub fn admission(&self) -> Option<&Arc<AdmissionService>> {
         self.admission.as_ref()
+    }
+
+    /// Port of `DirectSandboxService.delete` + `DirectSandboxProvisioner.delete`:
+    /// acquire the exclusive transition fence, transition to `deleting`, tear
+    /// down warden/overlay/network/storage/memory, commit deleted, cancel
+    /// admission, and discard the fence files.
+    pub async fn delete_sandbox(&self, sandbox_id: &str, generation: i64) -> Result<Option<Value>, DeleteError> {
+        if generation <= 0 {
+            return Err(DeleteError::Invalid("delete generation must be positive".into()));
+        }
+        let reg_store = self.registry.clone();
+        let sid = sandbox_id.to_string();
+        let initial = tokio::task::spawn_blocking(move || reg_store.get(&sid))
+            .await
+            .map_err(|e| DeleteError::Failed(format!("delete worker failed: {e}")))?
+            .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        let Some(initial) = initial else {
+            return Ok(None);
+        };
+        if initial.sandbox_generation != generation {
+            return Err(DeleteError::Conflict("delete generation does not own direct sandbox".into()));
+        }
+
+        // Snapshot pre-delete record for the response body.
+        let pre_state = if initial.phase == Phase::Owned {
+            let warden = self.warden.clone();
+            let sid = sandbox_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                warden
+                    .journal()
+                    .load(&sid, generation as u64)
+                    .ok()
+                    .flatten()
+                    .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_else(|| "unavailable".to_string())
+            })
+            .await
+            .unwrap_or_else(|_| "unavailable".to_string())
+        } else {
+            initial.phase.as_str().to_string()
+        };
+        let deleted_record = crate::sandbox_record::sandbox_record_json(&initial, &pre_state);
+
+        // Acquire exclusive T fence (tolerates running execs holding A).
+        let locks_dir = self.config.exec.warden_locks_dir.clone();
+        let sid = sandbox_id.to_string();
+        let transition_guard = tokio::task::spawn_blocking(move || {
+            crate::exec_fence::ExecFence::new(locks_dir).acquire_transition(&sid)
+        })
+        .await
+        .map_err(|e| DeleteError::Failed(format!("fence worker failed: {e}")))?
+        .map_err(|e| DeleteError::Failed(format!("cannot acquire delete fence: {e}")))?;
+
+        // Re-read under fence and enter `deleting` phase if not already there.
+        let reg_store = self.registry.clone();
+        let sid = sandbox_id.to_string();
+        let deleting = tokio::task::spawn_blocking(move || {
+            let Some(reg) = reg_store.get(&sid).map_err(|e| DeleteError::Failed(e.to_string()))? else {
+                return Ok(None);
+            };
+            if reg.sandbox_generation != generation {
+                return Err(DeleteError::Conflict("delete generation does not own direct sandbox".into()));
+            }
+            if reg.phase != Phase::Deleting {
+                if !reg.migration_id.is_empty() && reg.phase != Phase::Owned {
+                    return Err(DeleteError::Failed(
+                        "migration registration requires its fenced deletion path".into(),
+                    ));
+                }
+                let updated = reg_store
+                    .begin_delete(&sid, reg.revision, Some(generation))
+                    .map_err(|e| DeleteError::Failed(e.to_string()))?;
+                if updated.phase != Phase::Deleting {
+                    return Err(DeleteError::Failed("direct sandbox could not enter deletion".into()));
+                }
+                return Ok(Some(updated));
+            }
+            Ok(Some(reg))
+        })
+        .await
+        .map_err(|e| DeleteError::Failed(format!("delete registry worker failed: {e}")))??;
+
+        let Some(reg) = deleting else {
+            transition_guard.discard();
+            return Ok(None);
+        };
+
+        // 1. Warden + overlay teardown.
+        if reg.has_direct_sandbox() {
+            let sandbox = Sandbox {
+                sandbox_id: reg.sandbox_id().to_string(),
+                generation: generation as u64,
+                container_id: reg.container_id.clone(),
+                bundle: PathBuf::from(&reg.bundle),
+                memory_directory: reg.memory_directory.clone(),
+                spec_sha256: reg.spec_sha256(),
+            };
+            self.warden
+                .delete(&sandbox)
+                .await
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+            self.overlays
+                .release_sandbox(sandbox_id, generation as u64, &sandbox.bundle, &reg.workspace_volume_id())
+                .await
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        } else {
+            self.overlays
+                .discard_unregistered(sandbox_id, generation as u64, &reg.workspace_directory)
+                .await
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        }
+
+        // 2. Network teardown.
+        if let Some(network) = self.network.clone() {
+            let sid = sandbox_id.to_string();
+            tokio::task::spawn_blocking(move || network.release(&sid, generation as u64))
+                .await
+                .map_err(|e| DeleteError::Failed(format!("network release worker failed: {e}")))?
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        }
+
+        // 3. Storage volume teardown.
+        let volume_id = reg.workspace_volume_id();
+        let owner = VolumeOwner {
+            sandbox_id: sandbox_id.to_string(),
+            sandbox_generation: generation as u64,
+            volume_id: volume_id.clone(),
+        };
+        match self.storage.get_volume(&volume_id, Map::new()).await {
+            Ok(vol_record) => {
+                let accounting_id = vol_record
+                    .get("accounting_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| DeleteError::Failed("storage volume record lacks accounting_id".into()))?;
+                let mut delete_op_id = format!("quota-delete:{accounting_id}");
+                if !reg.migration_id.is_empty() {
+                    delete_op_id.push(':');
+                    delete_op_id.push_str(&reg.migration_id);
+                }
+                let expected_virtual = reg.spec.disk_mb().map(|mb| (mb as u64) * (MIB as u64));
+                self.storage
+                    .delete_volume(&owner, &delete_op_id, reg.quota_project_id, expected_virtual, Map::new())
+                    .await
+                    .map_err(|e| DeleteError::Failed(e.to_string()))?;
+            }
+            Err(StorageError::Conflict(_)) if reg.quota_project_id.is_none() => {}
+            Err(StorageError::Conflict(_)) => {
+                return Err(DeleteError::Failed("storage-native quota owner is absent".into()));
+            }
+            Err(e) => return Err(DeleteError::Failed(e.to_string())),
+        }
+
+        // 4. Split memory backing teardown.
+        if let Some((alloc_id, quota_bytes)) = reg.memory_reference() {
+            let memory = self
+                .memory
+                .clone()
+                .ok_or_else(|| DeleteError::Failed("split memory allocator is unavailable".into()))?;
+            let reference = MemoryBackingRef::new(alloc_id, quota_bytes as u64)
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+            let sid = sandbox_id.to_string();
+            let result = tokio::task::spawn_blocking(move || memory.delete(&reference, &sid, generation as u64))
+                .await
+                .map_err(|e| DeleteError::Failed(format!("memory delete worker failed: {e}")))?;
+            match result {
+                Ok(()) => {}
+                Err(MemoryBackingError::Busy(msg)) => return Err(DeleteError::Busy(msg)),
+                Err(e) => return Err(DeleteError::Failed(e.to_string())),
+            }
+        }
+
+        // 5. Commit durable deletion in registry.
+        let reg_store = self.registry.clone();
+        let sid = sandbox_id.to_string();
+        let rev = reg.revision;
+        tokio::task::spawn_blocking(move || reg_store.commit_deleted(&sid, generation, rev))
+            .await
+            .map_err(|e| DeleteError::Failed(format!("commit deleted worker failed: {e}")))?
+            .map_err(|e| DeleteError::Failed(e.to_string()))?;
+
+        // 6. Release admission ledger claims and discard exec fence files.
+        if let Some(admission) = &self.admission {
+            admission.cancel(&(sandbox_id.to_string(), generation as u64));
+        }
+        transition_guard.discard();
+        Ok(Some(deleted_record))
     }
 
     /// S2.2: a warm lease from the store's receipts, else the agent mounts

@@ -300,6 +300,42 @@ impl NetworkManager {
         Ok(lease)
     }
 
+    /// Port of `DirectNetworkManager.release`: clean up the incarnation's
+    /// kernel veth/netns and remove its slot from `network-slots.json`.
+    pub fn release(&self, sandbox_id: &str, generation: u64) -> Result<(), NetworkError> {
+        let key = key(sandbox_id, generation)?;
+        let _incarnation = Self::locked(&self.lease_lock_path(&key))?;
+        let (raw_slot, lease) = {
+            let _state_lock = Self::locked(&self.lock_path)?;
+            let state = self.load()?;
+            let Some(raw) = state.get("leases").and_then(Value::as_object).and_then(|m| m.get(&key)).and_then(Value::as_u64) else {
+                return Ok(());
+            };
+            let slot = u32::try_from(raw).map_err(|_| NetworkError::Network("network lease slot out of range".into()))?;
+            (raw, self.lease(sandbox_id, generation, slot)?)
+        };
+        self.cleanup_kernel_lease(&lease);
+        let _state_lock = Self::locked(&self.lock_path)?;
+        let mut state = self.load()?;
+        let current = state.get("leases").and_then(Value::as_object).and_then(|m| m.get(&key)).and_then(Value::as_u64);
+        if current != Some(raw_slot) {
+            return Err(NetworkError::Network("network lease changed during cleanup".into()));
+        }
+        if let Some(policies) = state.get_mut("policies").and_then(Value::as_object_mut) {
+            if policies.contains_key(&key) {
+                if self.kernel.interface_present(&lease.host_interface) {
+                    return Err(NetworkError::Network("cannot release relay policy while interface exists".into()));
+                }
+                policies.remove(&key);
+            }
+        }
+        if let Some(leases) = state.get_mut("leases").and_then(Value::as_object_mut) {
+            leases.remove(&key);
+        }
+        self.store(&state, false)?;
+        Ok(())
+    }
+
     /// Reconcile host rules unless one started after this request arrived.
     fn ensure_host_rules_since(&self, requested_at: Instant) -> Result<(), NetworkError> {
         let mut observed = self.host_rules.lock().expect("not poisoned");

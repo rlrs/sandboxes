@@ -357,6 +357,35 @@ impl OverlayManager {
         Ok(())
     }
 
+    /// `release_sandbox`: unmount `<bundle>/rootfs` and delete the bundle
+    /// (and the writable directory when not pre-created by storage-native).
+    pub async fn release_sandbox(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        bundle: &Path,
+        workspace_volume_id: &str,
+    ) -> Result<(), RootfsError> {
+        if !safe_id(sandbox_id) || generation < 1 {
+            return Err(RootfsError::Invalid("sandbox incarnation is invalid".into()));
+        }
+        let expected_bundle = self.bundle(sandbox_id, generation);
+        if bundle != expected_bundle {
+            return Err(warden("registered sandbox bundle escaped overlay root"));
+        }
+        if expected_bundle.exists() {
+            self.unmount_if_mounted(&expected_bundle.join("rootfs")).await?;
+            rmtree(&expected_bundle)?;
+        }
+        if !self.require_precreated_writable && !workspace_volume_id.is_empty() {
+            let writable = self.writable_root.join(workspace_volume_id);
+            if writable.exists() {
+                rmtree(&writable)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `prepare`: mount `<bundle>/rootfs` as an overlay of the image lower and
     /// the writable root's `upper`/`work`, then write `config.json` (indent 2)
     /// and `.ucloud-overlay.json` and fsync the bundle. Split creates pass the

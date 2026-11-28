@@ -12,6 +12,7 @@
 
 pub mod admission;
 pub mod agent_rpc;
+pub mod control_front;
 pub mod create;
 pub mod environment;
 pub mod exec;
@@ -32,6 +33,7 @@ pub mod pipeline;
 pub mod pyjson;
 pub mod registry;
 pub mod runsc;
+pub mod sandbox_record;
 pub mod storage;
 pub mod upload_archive;
 pub mod warden;
@@ -208,6 +210,7 @@ impl Upstream {
 /// The daemon's own routes, each optional.
 #[derive(Clone, Default)]
 pub struct Fronts {
+    pub control: Option<Arc<control_front::ControlFront>>,
     pub create: Option<Arc<create::CreateFront>>,
     pub exec: Option<Arc<exec_front::ExecFront>>,
     pub files: Option<Arc<files_front::FilesFront>>,
@@ -265,6 +268,7 @@ pub fn start_fronts(upstream: &std::path::Path, token: &str, admission: bool) ->
         None
     };
     Ok(Fronts {
+        control: Some(control_front::ControlFront::new(node.clone(), token)),
         create: Some(Arc::new(create::CreateFront::new(agent, pipeline, token))),
         exec: Some(exec_front::ExecFront::new(node.clone(), token)),
         files: Some(files_front::FilesFront::new(node.clone(), token)),
@@ -334,6 +338,12 @@ pub async fn serve_with(listener: TcpListener, config: Config, fronts: Fronts, s
                     return Ok(not_found());
                 }
                 request.headers_mut().remove(agent_rpc::SESSION_HEADER);
+                if let Some(front) = fronts.control.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => upstream.forward(request).await,
+                    };
+                }
                 if let Some(front) = fronts.jobs.as_ref().filter(|front| front.intercepts(&request)) {
                     return match front.handle(request).await {
                         exec_front::Outcome::Response(response) => Ok(response),

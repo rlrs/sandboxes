@@ -685,6 +685,26 @@ impl SandboxSpec {
         &self.id
     }
 
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    pub fn labels(&self) -> &BTreeMap<String, String> {
+        &self.labels
+    }
+
+    pub fn ttl_seconds(&self) -> Option<i64> {
+        self.ttl_seconds
+    }
+
+    pub fn ssh_info(&self) -> Option<(&str, i64, &str)> {
+        if self.ssh.enabled {
+            self.ssh.host_port.map(|port| (self.ssh.host.as_str(), port, self.ssh.user.as_str()))
+        } else {
+            None
+        }
+    }
+
     pub fn memory_mb(&self) -> Option<i64> {
         self.memory_mb
     }

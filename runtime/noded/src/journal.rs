@@ -153,6 +153,30 @@ impl JournalStore {
         let Value::Object(record) = record else { unreachable!() };
         Ok(record)
     }
+
+    /// Remove a confirmed-dead sandbox's journal, fenced by `expected_revision`.
+    pub fn remove(&self, sandbox_id: &str, generation: u64, expected_revision: i64) -> Result<(), JournalError> {
+        let (path, lock_path) = self.paths(sandbox_id, generation)?;
+        if !self.root.exists() {
+            return Ok(());
+        }
+        let _lock = FileLock::acquire(&lock_path, true)?;
+        let Some(existing) = load_record(&path)? else {
+            return Ok(());
+        };
+        let revision = existing.get("revision").and_then(Value::as_i64);
+        if revision != Some(expected_revision) {
+            return Err(JournalError::Conflict("hibernation journal revision mismatch during removal".into()));
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        crate::fsutil::fsync_dir(&self.root)?;
+        let _ = std::fs::remove_file(&lock_path);
+        Ok(())
+    }
 }
 
 fn load_record(path: &Path) -> Result<Option<Map<String, Value>>, JournalError> {
