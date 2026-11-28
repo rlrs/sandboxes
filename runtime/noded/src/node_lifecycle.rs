@@ -286,17 +286,21 @@ impl NodeLifecycle {
             .await
             .map_err(|e| unavailable(e.to_string()))?;
 
-        // Detach overlay and seal workspace volume.
+        // Detach overlay, commit workspace capture, and release the volume.
         node.overlays()
             .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
             .await
             .map_err(|e| unavailable(e.to_string()))?;
         if reg.memory_reference().is_some() {
             node.storage()
-                .seal_and_release(&owner, &format!("{operation_id}:workspace-seal"), storage_rev, Map::new())
+                .commit_capture(&owner, &format!("{operation_id}:workspace-commit"), storage_rev, Map::new())
                 .await
                 .map_err(|e| unavailable(e.to_string()))?;
         }
+        node.storage()
+            .ensure_released(&owner, &format!("{operation_id}:storage-release"), Map::new())
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
 
         // Commit parked in journal.
         let journal = warden.journal().clone();
@@ -389,15 +393,13 @@ impl NodeLifecycle {
             sandbox_id: sandbox_id.to_string(),
             sandbox_generation: gen_u64,
         };
-        if reg.memory_reference().is_some() {
-            node.storage()
-                .mount_for_resume(&owner, &format!("{operation_id}:storage-mount"), Map::new())
-                .await
-                .map_err(|e| LifecycleError::RestoreBusy {
-                    message: e.to_string(),
-                    sandbox: Some(sandbox_record_json(&reg, "parked")),
-                })?;
-        }
+        node.storage()
+            .ensure_mounted(&owner, &format!("{operation_id}:storage-mount"), Map::new())
+            .await
+            .map_err(|e| LifecycleError::RestoreBusy {
+                message: e.to_string(),
+                sandbox: Some(sandbox_record_json(&reg, "parked")),
+            })?;
         let lower_rootfs = node
             .images()
             .lease(reg.spec.image(), reg.spec.environment_root())
@@ -541,7 +543,7 @@ impl LifecycleNode for NodeLifecycle {
             };
             let published = node
                 .storage()
-                .publish_snapshot(&owner, &format!("publish:{sid}:{generation}"), Map::new())
+                .ensure_published(&owner, &format!("publish:{sid}:{generation}"), None, Map::new())
                 .await
                 .map_err(|e| LifecycleError::SnapshotPublicationPending(e.to_string()))?;
             let snapshot_val = Value::Object(published);
@@ -587,7 +589,7 @@ impl LifecycleNode for NodeLifecycle {
             };
             let published = node
                 .storage()
-                .publish_snapshot(&owner, &format!("publish-parked:{create_op}"), Map::new())
+                .ensure_published(&owner, &format!("publish-parked:{create_op}"), None, Map::new())
                 .await
                 .map_err(|e| LifecycleError::SnapshotPublicationPending(e.to_string()))?;
             let digest = published
@@ -690,7 +692,7 @@ impl LifecycleNode for NodeLifecycle {
             };
             let published = node
                 .storage()
-                .publish_snapshot(&owner, &format!("migration-prepare:{mid}"), Map::new())
+                .ensure_published(&owner, &format!("migration-prepare:{mid}"), None, Map::new())
                 .await
                 .map_err(|e| unavailable(e.to_string()))?;
             let snapshot_val = Value::Object(published);
@@ -747,7 +749,7 @@ impl LifecycleNode for NodeLifecycle {
             };
             let imported = node
                 .storage()
-                .import_snapshot(&owner, &format!("migration-import:{mid}"), snapshot, Map::new())
+                .prepare_import(&owner, &format!("migration-import:{mid}"), snapshot, None, Map::new())
                 .await
                 .map_err(|e| unavailable(e.to_string()))?;
             Ok(json!({

@@ -221,12 +221,17 @@ fn verify_tmpfs_mount(proc_root: &Path, root: &Path, mnt_id: &str, device: &str)
 }
 
 /// Build the `NodeRuntimeMetrics` JSON object matching `sandboxes/models.py`.
+#[allow(clippy::too_many_arguments)]
 pub fn sample_node_runtime_metrics(
     proc_root: &Path,
     memory_backing_root: Option<&Path>,
     cpu_sampler: &CpuDeltaSampler,
     pull_metrics: &PullMetrics,
     resident_wait: Option<Value>,
+    storage_metrics: Option<&Map<String, Value>>,
+    extra_hard_reserved_bytes: u64,
+    workspace_grant_mb: u64,
+    demonstrated_memory: bool,
 ) -> Value {
     let cpu_count = std::thread::available_parallelism().map_or(1, usize::from);
     let cpu_percent = cpu_sampler.sample(proc_root);
@@ -274,44 +279,63 @@ pub fn sample_node_runtime_metrics(
     map.insert("image_materialization_active_operations".into(), json!(0));
     map.insert("image_materialization_waiting_operations".into(), json!(0));
     map.insert("image_materialization_max_concurrent_operations".into(), json!(0));
-    for key in [
-        "storage_hard_capacity_mb",
-        "storage_hard_reserved_mb",
-        "storage_cache_mb",
-        "storage_active_operations",
-        "storage_waiting_operations",
-        "storage_max_concurrent_operations",
-        "storage_publication_active",
-        "storage_publication_waiting",
-        "storage_publication_limit",
-        "storage_publication_queue_wait_ms_total",
-        "storage_publication_queue_wait_ms_max",
-        "storage_publication_duration_ms_total",
-        "storage_publication_duration_ms_max",
-        "storage_snapshot_publications",
-        "storage_snapshot_compactions",
-        "storage_snapshot_uploaded_bytes",
-        "storage_published_volumes",
-        "storage_error_volumes",
-        "storage_device_pool_low_watermark",
-        "storage_device_pool_high_watermark",
-        "storage_device_pool_idle_devices",
-        "storage_ublk_active_devices",
-        "storage_ublk_live_devices",
-        "storage_ublk_max_devices",
-        "storage_device_pool_acquires",
-        "storage_device_pool_reused_acquires",
-        "storage_device_pool_new_acquires",
-        "storage_device_pool_releases",
-        "storage_device_pool_discards",
-        "storage_workspace_grant_mb",
-        "storage_memory_idle_claim_mb",
-        "storage_workspace_growths",
-        "storage_workspace_growth_refusals",
-    ] {
-        map.insert(key.into(), json!(0));
-    }
-    map.insert("storage_device_pool_enabled".into(), json!(false));
+
+    let mib: u64 = 1024 * 1024;
+    let raw_u64 = |key: &str| -> u64 {
+        storage_metrics
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64)))
+            .unwrap_or(0)
+    };
+    let raw_bool = |key: &str| -> bool {
+        storage_metrics
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let hard_capacity_mb = raw_u64("hard_capacity_bytes") / mib;
+    let hard_reserved_bytes = raw_u64("hard_reserved_bytes").saturating_add(extra_hard_reserved_bytes);
+    let hard_reserved_mb = if hard_reserved_bytes == 0 {
+        0
+    } else {
+        hard_reserved_bytes.saturating_add(mib - 1) / mib
+    };
+    map.insert("storage_hard_capacity_mb".into(), json!(hard_capacity_mb));
+    map.insert("storage_hard_reserved_mb".into(), json!(hard_reserved_mb));
+    map.insert("storage_cache_mb".into(), json!(raw_u64("cache_bytes") / mib));
+    map.insert("storage_active_operations".into(), json!(raw_u64("active_operations")));
+    map.insert("storage_waiting_operations".into(), json!(raw_u64("waiting_operations")));
+    map.insert("storage_max_concurrent_operations".into(), json!(raw_u64("max_concurrent_operations")));
+    map.insert("storage_publication_active".into(), json!(raw_u64("snapshot_publication_active")));
+    map.insert("storage_publication_waiting".into(), json!(raw_u64("snapshot_publication_waiting")));
+    map.insert("storage_publication_limit".into(), json!(raw_u64("snapshot_publication_limit")));
+    map.insert("storage_publication_queue_wait_ms_total".into(), json!(raw_u64("snapshot_publication_queue_wait_ms_total")));
+    map.insert("storage_publication_queue_wait_ms_max".into(), json!(raw_u64("snapshot_publication_queue_wait_ms_max")));
+    map.insert("storage_publication_duration_ms_total".into(), json!(raw_u64("snapshot_publication_duration_ms_total")));
+    map.insert("storage_publication_duration_ms_max".into(), json!(raw_u64("snapshot_publication_duration_ms_max")));
+    map.insert("storage_snapshot_publications".into(), json!(raw_u64("snapshot_publications")));
+    map.insert("storage_snapshot_compactions".into(), json!(raw_u64("snapshot_compactions")));
+    map.insert("storage_snapshot_uploaded_bytes".into(), json!(raw_u64("snapshot_uploaded_bytes")));
+    map.insert("storage_published_volumes".into(), json!(raw_u64("published_volumes")));
+    map.insert("storage_error_volumes".into(), json!(raw_u64("error_volumes")));
+    map.insert("storage_device_pool_enabled".into(), json!(raw_bool("device_pool_enabled")));
+    map.insert("storage_device_pool_low_watermark".into(), json!(raw_u64("device_pool_low_watermark")));
+    map.insert("storage_device_pool_high_watermark".into(), json!(raw_u64("device_pool_high_watermark")));
+    map.insert("storage_device_pool_idle_devices".into(), json!(raw_u64("device_pool_idle_devices")));
+    map.insert("storage_ublk_active_devices".into(), json!(raw_u64("ublk_active_devices")));
+    map.insert("storage_ublk_live_devices".into(), json!(raw_u64("ublk_live_devices")));
+    map.insert("storage_ublk_max_devices".into(), json!(raw_u64("ublk_max_devices")));
+    map.insert("storage_device_pool_acquires".into(), json!(raw_u64("device_pool_acquires")));
+    map.insert("storage_device_pool_reused_acquires".into(), json!(raw_u64("device_pool_reused_acquires")));
+    map.insert("storage_device_pool_new_acquires".into(), json!(raw_u64("device_pool_new_acquires")));
+    map.insert("storage_device_pool_releases".into(), json!(raw_u64("device_pool_releases")));
+    map.insert("storage_device_pool_discards".into(), json!(raw_u64("device_pool_discards")));
+    // Matches sandboxes/disk_claims.py::DiskClaimPolicy.advertised (IDLE_MEMORY_CLAIM_MB = 64).
+    let idle_claim_mb: u64 = if demonstrated_memory { 64 } else { 0 };
+    map.insert("storage_workspace_grant_mb".into(), json!(workspace_grant_mb));
+    map.insert("storage_memory_idle_claim_mb".into(), json!(idle_claim_mb));
+    map.insert("storage_workspace_growths".into(), json!(0));
+    map.insert("storage_workspace_growth_refusals".into(), json!(0));
     map.insert("resource_evidence".into(), Value::Null);
     map.insert("environment_io".into(), Value::Null);
     map.insert(
@@ -330,10 +354,33 @@ mod tests {
     #[test]
     fn samples_real_linux_proc_metrics() {
         let sampler = CpuDeltaSampler::new();
-        let metrics = sample_node_runtime_metrics(Path::new("/proc"), None, &sampler, &PullMetrics::default(), None);
+        let mut storage = Map::new();
+        storage.insert("hard_capacity_bytes".into(), json!(512u64 * 1024 * 1024 * 1024));
+        storage.insert("hard_reserved_bytes".into(), json!(1024u64 * 1024 + 1));
+        storage.insert("device_pool_enabled".into(), json!(true));
+        storage.insert("device_pool_idle_devices".into(), json!(64));
+        storage.insert("max_concurrent_operations".into(), json!(32));
+        let metrics = sample_node_runtime_metrics(
+            Path::new("/proc"),
+            None,
+            &sampler,
+            &PullMetrics::default(),
+            None,
+            Some(&storage),
+            1024 * 1024,
+            512,
+            true,
+        );
         assert!(metrics["cpu_count"].as_u64().unwrap() >= 1);
         assert!(metrics["memory_total_mb"].as_u64().unwrap() > 0);
         assert!(metrics["cpu_check_ms"].as_u64().unwrap() >= 1);
+        assert_eq!(metrics["storage_hard_capacity_mb"], 512 * 1024);
+        assert_eq!(metrics["storage_hard_reserved_mb"], 3);
+        assert_eq!(metrics["storage_device_pool_enabled"], true);
+        assert_eq!(metrics["storage_device_pool_idle_devices"], 64);
+        assert_eq!(metrics["storage_max_concurrent_operations"], 32);
+        assert_eq!(metrics["storage_workspace_grant_mb"], 512);
+        assert_eq!(metrics["storage_memory_idle_claim_mb"], 64);
         let (total, _free) = physical_disk_usage_mb(Path::new("/tmp"));
         assert!(total > 0);
     }

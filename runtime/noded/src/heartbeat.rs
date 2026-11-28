@@ -159,7 +159,7 @@ impl HeartbeatFront {
                 if !self.authorized(&request) {
                     return Outcome::Response(unauthorized());
                 }
-                let hb = self.sample_heartbeat_json();
+                let hb = self.sample_heartbeat_json().await;
                 Outcome::Response(json_response(StatusCode::OK, json!({"heartbeat": hb})))
             }
             (&Method::POST, "/v1/drain") => {
@@ -368,73 +368,126 @@ impl HeartbeatFront {
     }
 
     /// Assemble the full `NodeHeartbeat` JSON matching `sandboxes/registry.py::heartbeat_to_dict`.
-    pub fn sample_heartbeat_json(&self) -> Value {
-        let _guard = self.drain_guard.lock().expect("not poisoned");
-        let drain_state = self.load_drain();
-        let drain_snap = self.drain_snapshot_locked(drain_state);
+    pub async fn sample_heartbeat_json(&self) -> Value {
+        let (drain_snap, inventory, used_disk_mb, mem_root, workspace_grant_mb, demonstrated_memory, extra_reserved) = {
+            let _guard = self.drain_guard.lock().expect("not poisoned");
+            let drain_state = self.load_drain();
+            let drain_snap = self.drain_snapshot_locked(drain_state);
 
-        let mut inventory = Vec::new();
-        let mut used_disk_mb = 0i64;
-        if let Some(node) = self.node.get() {
-            if let Ok(snap) = node.registry().snapshot() {
-                let claims = node.registry().disk_claims_mb().unwrap_or_default();
-                for reg in snap.records.iter().filter(|r| r.phase != Phase::Deleting) {
-                    let state = if reg.phase == Phase::Owned {
-                        node.warden()
-                            .journal()
-                            .load(reg.sandbox_id(), reg.sandbox_generation as u64)
-                            .ok()
-                            .flatten()
-                            .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
-                            .unwrap_or_else(|| "unavailable".to_string())
-                    } else {
-                        reg.phase.as_str().to_string()
-                    };
-                    let key = (reg.sandbox_id().to_string(), reg.sandbox_generation);
-                    let disk_mb = claims
-                        .get(&key)
-                        .copied()
-                        .or(reg.quota_total_mb)
-                        .or_else(|| reg.spec.disk_mb())
-                        .unwrap_or(0);
-                    if state == "running" || state == "parked" {
-                        used_disk_mb += disk_mb;
+            let mut inventory = Vec::new();
+            let mut used_disk_mb = 0i64;
+            let mut extra_reserved: u64 = 0;
+            if let Some(node) = self.node.get() {
+                if let Some(mem) = node.memory() {
+                    if let Ok(bytes) = mem.hard_reserved_bytes() {
+                        extra_reserved = extra_reserved.saturating_add(bytes);
                     }
-                    let req_vcpu = reg.spec.to_dict().get("cpus").and_then(Value::as_f64).unwrap_or(0.0);
-                    let req_mem = reg.spec.memory_mb().unwrap_or(0);
-                    let req_disk = reg.spec.requested_disk_mb().unwrap_or(disk_mb);
-                    inventory.push(json!({
-                        "sandbox_id": reg.sandbox_id(),
-                        "generation": reg.sandbox_generation,
-                        "operation_id": reg.operation_id,
-                        "spec_hash": reg.spec_sha256(),
-                        "state": state,
-                        "resources": {"vcpu": req_vcpu, "memory_mb": req_mem, "disk_mb": req_disk},
-                        "storage_schema": "",
-                        "snapshot_manifest_digest": "",
-                        "snapshot_repository": "",
-                        "snapshot_tag": "",
-                        "storage_snapshot": {},
-                        "storage_dependency": null,
-                        "memory_observation": null,
-                        "managed_process": null,
-                    }));
+                }
+                if let Ok(overlap) = node.registry().reflink_overlap_bytes() {
+                    extra_reserved = extra_reserved.saturating_add(overlap.max(0) as u64);
+                }
+                if let Ok(snap) = node.registry().snapshot() {
+                    let claims = node.registry().disk_claims_mb().unwrap_or_default();
+                    for reg in snap.records.iter().filter(|r| r.phase != Phase::Deleting) {
+                        let state = if reg.phase == Phase::Owned {
+                            node.warden()
+                                .journal()
+                                .load(reg.sandbox_id(), reg.sandbox_generation as u64)
+                                .ok()
+                                .flatten()
+                                .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
+                                .unwrap_or_else(|| "unavailable".to_string())
+                        } else {
+                            reg.phase.as_str().to_string()
+                        };
+                        let key = (reg.sandbox_id().to_string(), reg.sandbox_generation);
+                        let disk_mb = claims
+                            .get(&key)
+                            .copied()
+                            .or(reg.quota_total_mb)
+                            .or_else(|| reg.spec.disk_mb())
+                            .unwrap_or(0);
+                        if state == "running" || state == "parked" {
+                            used_disk_mb += disk_mb;
+                        }
+                        let req_vcpu = reg.spec.to_dict().get("cpus").and_then(Value::as_f64).unwrap_or(0.0);
+                        let req_mem = reg.spec.memory_mb().unwrap_or(0);
+                        let req_disk = reg.spec.requested_disk_mb().unwrap_or(disk_mb);
+                        inventory.push(json!({
+                            "sandbox_id": reg.sandbox_id(),
+                            "generation": reg.sandbox_generation,
+                            "operation_id": reg.operation_id,
+                            "spec_hash": reg.spec_sha256(),
+                            "state": state,
+                            "resources": {"vcpu": req_vcpu, "memory_mb": req_mem, "disk_mb": req_disk},
+                            "storage_schema": "",
+                            "snapshot_manifest_digest": "",
+                            "snapshot_repository": "",
+                            "snapshot_tag": "",
+                            "storage_snapshot": {},
+                            "storage_dependency": null,
+                            "memory_observation": null,
+                            "managed_process": null,
+                        }));
+                    }
                 }
             }
-        }
+            let mem_root = self
+                .node
+                .get()
+                .and_then(|n| n.config().application_memory_root.clone());
+            let workspace_grant_mb = self
+                .node
+                .get()
+                .map_or(0, |n| n.config().workspace_initial_grant_mb.max(0) as u64);
+            let demonstrated_memory = self
+                .node
+                .get()
+                .is_some_and(|n| n.config().demonstrated_memory);
+            (
+                drain_snap,
+                inventory,
+                used_disk_mb,
+                mem_root,
+                workspace_grant_mb,
+                demonstrated_memory,
+                extra_reserved,
+            )
+        };
+
+        let storage_metrics = if let Some(node) = self.node.get() {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                node.storage().get_metrics(serde_json::Map::new()),
+            )
+            .await
+            {
+                Ok(Ok(metrics)) => Some(metrics),
+                Ok(Err(err)) => {
+                    eprintln!("ucloud-noded: storage-native GetMetrics failed: {err}");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("ucloud-noded: storage-native GetMetrics timed out");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let (phys_total_mb, phys_free_mb) = physical_disk_usage_mb(&self.config.physical_disk_path);
-        let mem_root = self
-            .node
-            .get()
-            .and_then(|n| n.config().application_memory_root.as_deref());
         let pull_metrics = (self.pull_metrics_fn)();
         let runtime_metrics = sample_node_runtime_metrics(
             std::path::Path::new("/proc"),
-            mem_root,
+            mem_root.as_deref(),
             &self.cpu_sampler,
             &pull_metrics,
             None,
+            storage_metrics.as_ref(),
+            extra_reserved,
+            workspace_grant_mb,
+            demonstrated_memory,
         );
         let cached_images = self
             .catalog
@@ -505,7 +558,7 @@ impl HeartbeatPusher {
         let handle = tokio::spawn(async move {
             let mut failures: u32 = 0;
             loop {
-                let payload = front.sample_heartbeat_json();
+                let payload = front.sample_heartbeat_json().await;
                 let delay = match post_heartbeat(&url, &bearer, &payload).await {
                     Ok(status) if status.is_success() => {
                         failures = 0;

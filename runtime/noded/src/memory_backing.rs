@@ -1088,6 +1088,18 @@ impl MemoryBackingStore {
         self.writer.commits.load(Ordering::SeqCst)
     }
 
+    /// Total hard-reserved memory-backing bytes across all non-deleted allocations
+    /// (`sandboxes/memory_backing.py::MemoryBackingStore.metrics`).
+    pub fn hard_reserved_bytes(&self) -> Result<u64> {
+        let conn = lock(&self.reader);
+        let reserved: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(limit_bytes), 0) FROM allocations WHERE state != 'deleted'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(reserved.max(0) as u64)
+    }
+
     fn parse_mode(ram_configured: bool, mode: Option<&str>) -> Result<ActiveMode> {
         match mode {
             Some("ram") if ram_configured => Ok(ActiveMode::Ram),
