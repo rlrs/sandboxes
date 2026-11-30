@@ -5,13 +5,75 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import ipaddress
+from pathlib import Path
+import re
 import subprocess
-from typing import Mapping, Sequence, TYPE_CHECKING
+from typing import Mapping, Sequence
 
 from .network_policy import RELAY_NAME, SandboxNetworkPolicy
 
-if TYPE_CHECKING:
-    from .direct_network import DirectNetworkLease
+NETWORK_CIDR = ipaddress.IPv4Network("100.96.0.0/16")
+
+
+class DirectNetworkError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class DirectNetworkLease:
+    sandbox_id: str
+    sandbox_generation: int
+    slot: int
+    namespace: str
+    namespace_path: Path
+    host_interface: str
+    host_ip: str
+    guest_ip: str
+
+
+@dataclass(frozen=True)
+class DirectNetworkTcpEgress:
+    address: str
+    port: int
+
+    @classmethod
+    def parse(cls, value: str) -> DirectNetworkTcpEgress:
+        raw_address, separator, raw_port = value.rpartition(":")
+        if not separator or not raw_address or not raw_port:
+            raise ValueError("direct network TCP egress must use the IPv4:port form")
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise ValueError("direct network TCP egress must use the HOST:port form") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError("direct network TCP egress port must be in 1..65535")
+        try:
+            address = str(ipaddress.IPv4Address(raw_address))
+        except ValueError:
+            address = raw_address.rstrip(".").lower()
+            if (
+                len(address) > 253
+                or not re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+                    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*",
+                    address,
+                )
+            ):
+                raise ValueError(
+                    "direct network TCP egress must use the IPv4-or-DNS:port form"
+                )
+        return cls(address=address, port=port)
+
+    def endpoint(self) -> str:
+        return f"{self.address}:{self.port}"
+
+    @property
+    def is_dynamic(self) -> bool:
+        try:
+            ipaddress.IPv4Address(self.address)
+        except ValueError:
+            return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -22,9 +84,6 @@ class NetworkRelay:
 
     @classmethod
     def parse(cls, name: str, endpoint: str) -> NetworkRelay:
-        # Import locally to keep the wire contract independent of host code.
-        from .direct_network import DirectNetworkTcpEgress
-
         if not isinstance(name, str) or not RELAY_NAME.fullmatch(name):
             raise ValueError("network relay names must match [a-z][a-z0-9-]{0,31}")
         if not isinstance(endpoint, str):
@@ -263,8 +322,6 @@ def apply_nft(script: str) -> None:
         timeout=15,
     )
     if result.returncode:
-        from .direct_network import DirectNetworkError
-
         raise DirectNetworkError(
             f"relay firewall transaction failed: {result.stderr.strip()}"
         )

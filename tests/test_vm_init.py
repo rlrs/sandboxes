@@ -545,7 +545,7 @@ else:
         )
         self.assertIn("UCLOUD_DIRECT_IDLE_PARK_SECONDS=60.0", script)
         self.assertIn(
-            "--idle-park-seconds ${UCLOUD_DIRECT_IDLE_PARK_SECONDS}",
+            '--idle-park-seconds "${UCLOUD_DIRECT_IDLE_PARK_SECONDS}"',
             script,
         )
 
@@ -775,20 +775,24 @@ else:
 
     def test_node_front_door_owns_the_port_and_the_agent_serves_its_socket(self) -> None:
         sandbox = render_vm_init_script(self._options())
-        self.assertIn("--unix-socket /run/ucloud-sandboxes/node-agent/agent.sock", sandbox)
+        self.assertIn("sandboxes.standalone_noded_config", sandbox)
+        self.assertNotIn("--unix-socket /run/ucloud-sandboxes/node-agent/agent.sock", sandbox)
         self.assertNotIn("--host ${UCLOUD_NODE_AGENT_HOST} --port", sandbox)
-        self.assertIn("ExecStart=/usr/local/libexec/ucloud-noded --listen 0.0.0.0:8090 "
-                      "--upstream-unix /run/ucloud-sandboxes/node-agent/agent.sock "
-                      "--node-control-token-file /run/ucloud/node-token\n", sandbox)
-        # The agent and noded take no switches for what they always do.
+        self.assertIn(
+            "ExecStart=/usr/local/libexec/ucloud-noded --listen 0.0.0.0:8090 "
+            "--standalone-config /etc/ucloud-sandboxes/noded-standalone.json "
+            "--node-control-token-file /run/ucloud/node-token\n",
+            sandbox,
+        )
+        # Standalone noded takes no switches for retired flags.
         for retired in ("--rust-", "--registry-foreign", "--pause-tier", "--local-model-waits",
                         "--split-memory-backing"):
             self.assertNotIn(retired, sandbox)
         self.assertIn("the sandbox bundle carries no ucloud-noded", sandbox)
         self.assertIn('"$UCLOUD_BUNDLED_NODED_SHA256" /usr/local/libexec/ucloud-noded | sha256sum --check', sandbox)
-        # The front door starts before the agent, whose health check goes through it.
-        self.assertLess(sandbox.index("systemctl restart ucloud-sandbox-noded.service"),
-                        sandbox.index("systemctl restart ucloud-sandbox-node.service"))
+        self.assertIn("systemctl disable --now ucloud-sandbox-node.service", sandbox)
+        self.assertIn("systemctl restart ucloud-sandbox-noded.service", sandbox)
+        self.assertNotIn("systemctl restart ucloud-sandbox-node.service", sandbox)
         builder = render_vm_init_script(self._options(role="builder"))
         self.assertIn("--host ${UCLOUD_NODE_AGENT_HOST} --port ${UCLOUD_NODE_AGENT_PORT}", builder)
         self.assertIn("systemctl disable --now ucloud-sandbox-noded.service", builder)

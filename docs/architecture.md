@@ -71,15 +71,9 @@ flowchart LR
 **Sandbox nodes**, set up at boot by
 [vm_init.py](../sandboxes/vm_init.py):
 
-- `ucloud-sandbox-noded`, the Rust daemon `ucloud-noded`
-  ([runtime/noded](../runtime/noded)), which owns the port, creates, execs
-  and the pause tier, and behind `sandbox.direct_node_standalone_rust`
-  runs standalone (`--standalone-config`) for every worker route without
-  `ucloud-sandbox-node` (see [below](#the-python-agent-and-ucloud-noded)).
-- `ucloud-sandbox-node`, the legacy Python node agent (omitted when
-  `sandbox.direct_node_standalone_rust` is enabled). When running alongside
-  `ucloud-noded`, its Warden handles the remaining lifecycle routes and
-  heartbeats.
+- `ucloud-sandbox-noded`, the standalone Rust daemon `ucloud-noded`
+  ([runtime/noded](../runtime/noded)), launched with `--standalone-config`
+  as the sole sandbox worker daemon (see [below](#ucloud-noded)).
 - `ucloud-storage-native`: writable volumes, memory backing, checkpoint
   publication.
 - `ucloud-environment-io`: serves immutable image roots from the chunk store.
@@ -296,36 +290,24 @@ of space mid-capture could lose it). RAM rather than disk then limits density.
 Under disk pressure the node publishes parked sandboxes and the gateway
 cold-offloads old published parks; after that, work is refused.
 
-### The Python agent and ucloud-noded
+### ucloud-noded
 
 The node side began as one Python process, and under create bursts the
 interpreter lock was the bound (doubling create slots changed nothing).
-`ucloud-noded` took over the node in slices, each behind the same HTTP
-contract and on-disk files. It owns the node's TCP port and proxies the rest
-to the agent's Unix socket; the node registry and the create pipeline
-(unsupported creates, such as relay egress, DNS-named egress and migration
-imports, go to the agent unchanged); execs on running sandboxes and
-managed-job reads, start and signal; and the pause tier: thaw-on-exec, idle
-pauses, paused reclaim, escalation decisions and node-local model waits. Two
-flags remain off by default: `sandbox.direct_node_rust_admission` moves the
-transition ledger, slots, growth forecasts and resident sampling into
-`ucloud-noded`, and `sandbox.direct_node_standalone_rust` launches
-`ucloud-noded --standalone-config` as the sole sandbox worker daemon — owning
-file I/O, archive upload, image pulls (with pure-Rust Ed25519 manifest
-verification), RAM-backed park/wake, snapshot publication, migration,
-commit-export, `/healthz`, `/v1/heartbeat` (including `storage-native` metrics),
-`/v1/drain`, heartbeat pushing, and boot-time/TTL reconciliation with no Python
-node agent process. The flags of the earlier slices are retired; deployment
-files may still name them, as true only.
-
-When `sandbox.direct_node_standalone_rust` is off, the Python agent still owns
-heartbeats, park/wake/migration/delete with their lifecycle locks, the drain
-row, and workspace growth. In that split mode the processes coordinate through
-the kernel and files, not a lock manager: per-sandbox flocks fence execs
-against parks, and admission claims are tokens bound to the agent's session, so
-a restart of either side cannot leak or double a grant. Managed-job state sits
-in a host-visible bind mount, so noded serves job status and logs without
-entering, thawing or locking the guest.
+`ucloud-noded` took over the node in slices behind the same HTTP contract and
+on-disk files, and now runs standalone (`ucloud-noded --standalone-config`) as
+the sole sandbox worker daemon — owning the TCP port, the node registry, create
+and delete pipelines, execs, managed-job status/logs/start/signal, file I/O and
+archive upload, image pulls (with pure-Rust Ed25519 manifest verification),
+pause tier (thaw-on-exec, idle pauses, paused reclaim, escalation decisions,
+node-local model waits), RAM-backed park/wake, snapshot publication, migration,
+commit-export, admission and workspace growth, `/healthz`, `/v1/heartbeat`
+(including `storage-native` metrics), `/v1/drain`, heartbeat pushing, and
+boot-time/TTL reconciliation with no Python node agent process. Managed-job
+state sits in a host-visible bind mount, so `ucloud-noded` serves job status
+and logs without entering, thawing or locking the guest. The flags of the
+migration slices (including `sandbox.direct_node_standalone_rust`) are retired;
+deployment files may still name them, as true only.
 
 ## Managed agents and the model relay
 

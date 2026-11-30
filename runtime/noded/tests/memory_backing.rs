@@ -14,7 +14,7 @@ use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 use ucloud_noded::memory_backing::{
     ActiveMode, MemoryBackingConfig, MemoryBackingError, MemoryBackingRef, MemoryBackingStore, MemoryQuota, QuotaBackend,
-    Result, XfsMemoryQuota, fsxattr, marker_bytes, FS_XFLAG_PROJINHERIT, MARKER,
+    Result, XfsMemoryQuota, fsxattr, FS_XFLAG_PROJINHERIT, MARKER,
 };
 
 struct TempDir(PathBuf);
@@ -117,15 +117,6 @@ impl Node {
 
     fn sql(&self) -> Connection {
         Connection::open(self.journal()).unwrap()
-    }
-
-    fn python_args(&self) -> Value {
-        json!({
-            "root": self.root(),
-            "journal": self.journal(),
-            "capacity": self.capacity,
-            "active": if self.ram { Some(self.ram_root()) } else { None },
-        })
     }
 }
 
@@ -448,57 +439,6 @@ fn real_findmnt_checks_reject_the_wrong_filesystems() {
 
 // ---- Against the Python agent's MemoryBackingStore on the same files. ----
 
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
-const PYTHON_PRELUDE: &str = r#"
-import json, sys
-from contextlib import closing
-from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
-from sandboxes.checkpoint_components import MemoryBackingRef
-from sandboxes.memory_backing import MemoryBackingStore
-
-class Quota:
-    def validate_root(self, root): pass
-    def provision(self, root, path, project_id, quota_bytes): pass
-    def validate_project(self, path, project_id): pass
-    def release(self, root, project_id): pass
-
-a = json.loads(sys.argv[1])
-
-def store():
-    with patch("sandboxes.memory_backing.subprocess.run",
-               return_value=SimpleNamespace(stdout="tmpfs rw,noswap\n")):
-        return MemoryBackingStore(Path(a["root"]), Path(a["journal"]),
-                                  hard_capacity_bytes=a["capacity"], quota=Quota(),
-                                  active_root=Path(a["active"]) if a["active"] else None)
-
-def lease(value):
-    return {"project_id": value.project_id, "path": str(value.path), "active_mode": value.active_mode}
-"#;
-
-/// Runs `body` after the prelude; it prints one JSON value. `None` (and the
-/// test passes vacuously) when the repo's virtualenv is absent.
-fn python(node: &Node, body: &str) -> Option<Value> {
-    let interpreter = repo().join(".venv/bin/python");
-    if !interpreter.exists() {
-        eprintln!("skipping: {} is absent", interpreter.display());
-        return None;
-    }
-    let output = Command::new(interpreter)
-        .current_dir(repo())
-        .arg("-c")
-        .arg(format!("{PYTHON_PRELUDE}\n{body}"))
-        .arg(node.python_args().to_string())
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "python failed: {}", String::from_utf8_lossy(&output.stderr));
-    Some(serde_json::from_slice(&output.stdout).unwrap())
-}
-
 /// Everything about the journal's shape that a reader depends on.
 fn schema(journal: &Path) -> Value {
     let conn = Connection::open(journal).unwrap();
@@ -525,20 +465,17 @@ fn schema(journal: &Path) -> Value {
 }
 
 #[test]
-fn a_fresh_journal_has_pythons_exact_schema() {
+fn a_fresh_journal_has_expected_schema() {
     let ours = Node::new(1 << 20, true);
-    let theirs = Node::new(1 << 20, true);
     drop(ours.open(&FakeQuota::default()).unwrap());
-    let Some(_) = python(&theirs, "store(); print('null')") else { return };
     let schema_ours = schema(&ours.journal());
-    assert_eq!(schema_ours, schema(&theirs.journal()));
     assert_eq!(schema_ours["user_version"], 3);
     assert_eq!(schema_ours["counter"], json!([600000]));
     assert_eq!(schema_ours["journal_mode"], "wal");
 }
 
 #[test]
-fn a_journal_from_before_version_3_is_refused_as_python_refuses_it() {
+fn a_journal_from_before_version_3_is_refused() {
     // Versions before 3 were migrated in place up to 0.10.0.
     const PRE_PLACEMENT: &str = "CREATE TABLE allocations (allocation_id TEXT PRIMARY KEY, sandbox_id TEXT NOT NULL, \
          generation INTEGER NOT NULL, project_id INTEGER UNIQUE NOT NULL, \
@@ -554,125 +491,6 @@ fn a_journal_from_before_version_3_is_refused_as_python_refuses_it() {
     let columns: i64 = node.sql().query_row("SELECT COUNT(*) FROM pragma_table_info('allocations')", [], |r| r.get(0)).unwrap();
     let version: i64 = node.sql().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
     assert_eq!((columns, version), (6, 0));
-    let Some(seen) = python(
-        &node,
-        "from sandboxes.memory_backing import MemoryBackingError\ntry:\n    store()\nexcept MemoryBackingError as error:\n    print(json.dumps(str(error)))",
-    ) else {
-        return;
-    };
-    assert_eq!(seen, json!(refusal));
-}
-
-#[test]
-fn python_and_rust_share_allocations_counter_and_capacity() {
-    let node = Node::new(16384, true);
-    let quota = FakeQuota { strict: true, ..FakeQuota::default() };
-    let store = node.open(&quota).unwrap();
-    let ours = store.prepare(&reference("sb-1", 8192), "sb-1", 1, Some(4096)).unwrap();
-
-    // Python reads and requires the allocation we made, and makes the next one.
-    let Some(seen) = python(
-        &node,
-        r#"
-s = store()
-r1 = MemoryBackingRef("sb-1.sandbox-1", 8192)
-required = s.require(r1, sandbox_id="sb-1", sandbox_generation=1)
-cached = s.active_mode("sb-1", 1)
-prepared = s.prepare(MemoryBackingRef("sb-2.sandbox-1", 8192), sandbox_id="sb-2", sandbox_generation=1, limit_bytes=8192)
-print(json.dumps({"required": lease(required), "cached": cached, "limit": s.limit_bytes(r1),
-                  "prepared": lease(prepared), "metrics": s.metrics()}))
-"#,
-    ) else {
-        return;
-    };
-    assert_eq!(seen["required"], json!({"project_id": 600000, "path": ours.path, "active_mode": "ram"}));
-    assert_eq!((seen["cached"].clone(), seen["limit"].clone()), (json!("ram"), json!(4096)));
-    assert_eq!(seen["prepared"]["project_id"], 600001);
-    assert_eq!(seen["metrics"], json!({"memory_backing_allocations": 2, "memory_backing_hard_reserved_bytes": 12288}));
-
-    // We require Python's allocation (its projid is real to us only by trust here).
-    let r2 = reference("sb-2", 8192);
-    assert_eq!(store.active_mode("sb-2", 1), None);
-    assert_eq!(message(store.require(&r2, "sb-2", 1)), "project changed");
-    let trusting = node.open(&FakeQuota::default()).unwrap();
-    let theirs = trusting.require(&r2, "sb-2", 1).unwrap();
-    assert_eq!((theirs.project_id, theirs.active_mode), (600001, ActiveMode::Ram));
-    assert_eq!(trusting.active_mode("sb-2", 1), Some(ActiveMode::Ram));
-    assert_eq!(fs::read(theirs.path.join(MARKER)).unwrap(), marker_bytes(&theirs));
-    // Python's capacity charge counts against ours: 4096 + 8192 + 4097 > 16384.
-    assert_eq!(message(store.prepare(&reference("sb-3", 8192), "sb-3", 1, Some(4097))), "memory backing hard capacity exhausted");
-
-    // Python deletes our allocation; our prepare reimports it with a new project.
-    python(
-        &node,
-        r#"
-store().delete(MemoryBackingRef("sb-1.sandbox-1", 8192), sandbox_id="sb-1", sandbox_generation=1)
-print("null")
-"#,
-    );
-    assert!(!ours.path.exists() && !node.ram_root().join("sb-1.sandbox-1").exists());
-    let again = store.prepare(&reference("sb-1", 8192), "sb-1", 1, Some(4096)).unwrap();
-    assert_eq!((again.project_id, again.active_mode), (600002, ActiveMode::Ram));
-    assert_eq!(counter(&node), 600003);
-}
-
-#[test]
-fn python_and_rust_group_commits_interleave_on_one_journal() {
-    // The agent's DurableSqliteBatch and our JournalWriter commit groups into
-    // the same file at once: SQLite's locks serialize them, and the shared
-    // counter and capacity stay exact.
-    let node = Node::new(1 << 30, false);
-    let store = Arc::new(node.open(&FakeQuota::default()).unwrap());
-    let ours = std::thread::spawn({
-        let store = store.clone();
-        move || {
-            let threads: Vec<_> = (0..16)
-                .map(|t| {
-                    let store = store.clone();
-                    std::thread::spawn(move || {
-                        for i in 0..4 {
-                            let id = format!("rs-{t}-{i}");
-                            store.prepare(&reference(&id, 4096), &id, 1, None).unwrap();
-                        }
-                    })
-                })
-                .collect();
-            threads.into_iter().for_each(|t| t.join().unwrap());
-        }
-    });
-    let theirs = python(
-        &node,
-        r#"
-from concurrent.futures import ThreadPoolExecutor
-s = store()
-def prepare(i):
-    return s.prepare(MemoryBackingRef(f"py-{i}.sandbox-1", 4096), sandbox_id=f"py-{i}", sandbox_generation=1).project_id
-with ThreadPoolExecutor(16) as pool:
-    projects = list(pool.map(prepare, range(64)))
-print(json.dumps({"projects": projects}))
-"#,
-    );
-    ours.join().unwrap();
-    let ready: i64 = node.sql().query_row("SELECT COUNT(*) FROM allocations WHERE state='ready'", [], |r| r.get(0)).unwrap();
-    let distinct: i64 = node.sql().query_row("SELECT COUNT(DISTINCT project_id) FROM allocations", [], |r| r.get(0)).unwrap();
-    let Some(theirs) = theirs else {
-        assert_eq!((ready, distinct, counter(&node)), (64, 64, 600064));
-        return;
-    };
-    assert_eq!(theirs["projects"].as_array().unwrap().len(), 64);
-    assert_eq!((ready, distinct, counter(&node)), (128, 128, 600128));
-    // Each side requires the other's allocations from the shared rows.
-    let trusting = node.open(&FakeQuota::default()).unwrap();
-    assert_eq!(trusting.require(&reference("py-7", 4096), "py-7", 1).unwrap().project_id, theirs["projects"][7].as_i64().unwrap());
-    let required = python(
-        &node,
-        r#"
-s = store()
-print(json.dumps([lease(s.require(MemoryBackingRef(f"rs-{t}-3.sandbox-1", 4096), sandbox_id=f"rs-{t}-3", sandbox_generation=1)) for t in range(16)]))
-"#,
-    )
-    .unwrap();
-    assert_eq!(required.as_array().unwrap().len(), 16);
 }
 
 // ---- A real XFS prjquota filesystem (root only). ----
@@ -788,15 +606,6 @@ fn syscalls_provision_exactly_what_xfs_quota_does() {
     // rounds up to its 4 KiB blocks (16 MiB + 1000 B → 16388 KiB).
     assert_eq!(xfs.limits(ours.project_id), (16388, 16388));
     assert_eq!(xfs.limits(theirs.project_id), xfs.limits(ours.project_id));
-
-    // The agent's own XfsMemoryQuota accepts the syscall-provisioned directory.
-    let interpreter = repo().join(".venv/bin/python");
-    if interpreter.exists() {
-        let check = "import sys; from pathlib import Path; from sandboxes.memory_backing import XfsMemoryQuota; \
-                     XfsMemoryQuota().validate_project(Path(sys.argv[1]), int(sys.argv[2])); print('ok')";
-        let output = run(Command::new(interpreter).current_dir(repo()).args(["-c", check]).arg(&ours.path).arg(ours.project_id.to_string()));
-        assert_eq!(output.trim(), "ok");
-    }
 
     // A second project, then enforcement: XFS fails a write past a project
     // limit with ENOSPC (EDQUOT is for user and group quotas).

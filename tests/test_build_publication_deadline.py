@@ -14,7 +14,7 @@ from sandboxes.build_deadline import (
 from sandboxes.environment_builder import FreshEnvironmentBuilder
 from sandboxes.image_rootfs import DockerOverlay2RootfsStore
 from sandboxes.managed_registry import RegistryClient, _read_response_bytes, _upload_blocks
-from sandboxes.direct_warden import DirectWardenError
+from sandboxes.image_rootfs import DirectWardenError
 from tests.test_image_rootfs import IMAGE_DIGEST, Overlay2Runner, image_store
 
 TEST_TIER = "contract"

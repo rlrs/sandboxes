@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import hashlib
@@ -11,7 +11,6 @@ from sandboxes.storage_native_migration import (
     StorageNativeMigrationStore,
     StorageNativeSandboxManifest,
 )
-from sandboxes.direct_registry import DirectSandboxRegistration
 from sandboxes.hibernation import (
     HibernationArtifactFile,
     HibernationArtifactStore,
@@ -21,12 +20,40 @@ from sandboxes.hibernation import (
     HibernationValidationError,
     LocalHibernationArtifactFile,
 )
-from sandboxes.sandbox import SandboxSecuritySpec, SandboxSpec
+from sandboxes.sandbox import SandboxSecuritySpec, SandboxSpec, sandbox_spec_fingerprint
 from sandboxes.storage_native_registry import (
     PublishedStorageLayer,
     StorageSnapshotPublication,
 )
 from tests.support import make_dirs
+
+
+@dataclass(frozen=True)
+class _FakeRegistration:
+    spec: SandboxSpec
+    sandbox_generation: int
+    operation_id: str
+    runtime_compatibility_sha256: str
+    phase: str
+    revision: int
+    created_ns: int
+    updated_ns: int
+    quota_project_id: int | None = None
+    quota_total_mb: int | None = None
+    quota_path: str = ""
+    image_id: str = ""
+    rootfs_sha256: str = ""
+    container_id: str = ""
+    bundle: str = ""
+    memory_directory: str = ""
+
+    @property
+    def sandbox_id(self) -> str:
+        return self.spec.id
+
+    @property
+    def spec_sha256(self) -> str:
+        return sandbox_spec_fingerprint(self.spec)
 
 TEST_TIER = "contract"
 
@@ -59,7 +86,7 @@ class StorageNativeMigrationTests(unittest.TestCase):
     def make_source(
         self,
         root: Path,
-    ) -> tuple[DirectSandboxRegistration, HibernationManifest, Path]:
+    ) -> tuple[_FakeRegistration, HibernationManifest, Path]:
         spec = self.spec()
         runtime = self.runtime()
         container_id = hashlib.sha256(b"sandbox:7").hexdigest()
@@ -100,16 +127,7 @@ class StorageNativeMigrationTests(unittest.TestCase):
             sandbox_generation=7,
             hibernation_generation=3,
             operation_id="park:test",
-            spec_sha256=DirectSandboxRegistration(
-                spec=spec,
-                sandbox_generation=7,
-                operation_id="create:7",
-                runtime_compatibility_sha256=runtime.node_compatibility_sha256,
-                phase="planned",
-                revision=1,
-                created_ns=time.time_ns(),
-                updated_ns=time.time_ns(),
-            ).spec_sha256,
+            spec_sha256=sandbox_spec_fingerprint(spec),
             container_id=container_id,
             created_ns=time.time_ns(),
             runtime=runtime,
@@ -117,7 +135,7 @@ class StorageNativeMigrationTests(unittest.TestCase):
             managed_process_sha256="a" * 64,
         )
         HibernationArtifactStore(root).publish_complete(manifest)
-        registration = DirectSandboxRegistration(
+        registration = _FakeRegistration(
             spec=spec,
             sandbox_generation=7,
             operation_id="create:7",

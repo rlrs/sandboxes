@@ -38,7 +38,6 @@ its own process (``node_process.py``) so a test can SIGKILL it mid-operation.
 
 from __future__ import annotations
 
-import atexit
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta

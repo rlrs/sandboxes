@@ -26,7 +26,7 @@ import shutil
 import threading
 from typing import Callable, Iterable, Iterator, Mapping, Sequence
 
-from sandboxes.direct_warden import DirectWardenError
+from sandboxes.image_rootfs import DirectWardenError
 from sandboxes.environment_manifest import DOCKER_OVERLAY2_ABI, EnvironmentManifest
 from sandboxes.image_rootfs import DockerImageConfig, MaterializedRootfs
 

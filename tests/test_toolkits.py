@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 from tests.harness import LocalFleet
 from tests.test_environment_artifact import MemoryRegistry
-from sandboxes.capabilities import ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY
 from sandboxes.environment_artifact import (CHUNK_BYTES, EnvironmentArtifactRegistry, content_digest,
                                                    load_environment, publish_environment, sign_component,
                                                    sign_rafs_component)

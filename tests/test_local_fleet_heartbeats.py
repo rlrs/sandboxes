@@ -14,6 +14,7 @@ from sandboxes.models import utc_now
 
 from tests.harness import LocalFleet
 from tests.harness import fleet as harness
+from tests.support import wait_until
 
 TEST_TIER = "contract"
 
@@ -33,14 +34,14 @@ class LocalFleetHeartbeatTests(unittest.TestCase):
             fleet.create("alpha")
             created = utc_now()
             job_id = fleet.route("alpha").job_id
-            deadline = time.monotonic() + 10
-            while True:
-                current = stored(fleet, job_id)
-                if (datetime.fromisoformat(current["received_at"]) > created
-                        and "alpha" in [item["sandbox_id"] for item in current["inventory"]]):
-                    break
-                self.assertLess(time.monotonic(), deadline, "no periodic heartbeat arrived")
-                time.sleep(0.05)
+            wait_until(
+                lambda: (
+                    datetime.fromisoformat(stored(fleet, job_id)["received_at"]) > created
+                    and "alpha" in [item["sandbox_id"] for item in stored(fleet, job_id)["inventory"]]
+                ),
+                timeout=10.0,
+                message="no periodic heartbeat arrived",
+            )
 
     def test_restarted_agent_announces_itself_and_its_predecessor_stops_sending(self):
         with LocalFleet() as fleet:

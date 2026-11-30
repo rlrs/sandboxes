@@ -18,13 +18,20 @@ from .commit_policy import (
     COMMIT_MAX_BYTES, CommitBuild, CommitExport, CommitExportRequest, CommitPolicy, CommitRefused,
     require_secret_digests,
 )
-from .direct_oci import DirectOciConfigBuilder
+
+
+def _platform_written_paths(spec) -> tuple[str, ...]:
+    if not (spec.ssh.enabled or spec.linux_host.enable_sshd):
+        return ()
+    user = spec.ssh.user or "root"
+    home = "/root" if user == "root" else f"/home/{user}"
+    return ("/etc/ssh/ssh_host_*", f"{home}/.ssh/authorized_keys*")
 
 
 def commit_policy(spec, *, include_paths=(), exclude=(), max_bytes=COMMIT_MAX_BYTES) -> CommitPolicy:
     """The caller's rules plus the paths the platform writes for ``spec``."""
     return CommitPolicy.of(include_paths=include_paths, exclude=exclude, max_bytes=max_bytes,
-                           identity=DirectOciConfigBuilder.platform_written_paths(spec))
+                           identity=_platform_written_paths(spec))
 
 
 def secret_digests(tokens) -> tuple[str, ...]:

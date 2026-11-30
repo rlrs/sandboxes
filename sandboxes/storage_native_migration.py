@@ -13,8 +13,7 @@ from typing import Any
 
 from .checkpoint_components import MemoryBackingRef, WorkspaceCaptureRef
 from .checkpoint_registry import CheckpointReference, MemoryArtifactPublication, OCI_INDEX, MAX_HEADER
-from .direct_network import NETWORK_CIDR
-from .direct_registry import DirectSandboxRegistration
+from .relay_network import NETWORK_CIDR
 from .hibernation import (
     HibernationArtifactFile,
     HibernationArtifactStore,
@@ -199,7 +198,7 @@ class StorageNativeSandboxManifest:
     @classmethod
     def from_local(
         cls,
-        registration: DirectSandboxRegistration,
+        registration: Any,
         manifest: HibernationManifest,
         *,
         source_guest_ip: str | None,

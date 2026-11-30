@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sandboxes.direct_warden import CommandResult, DirectWardenError, SubprocessCommandRunner
+from sandboxes.image_rootfs import CommandResult, DirectWardenError, SubprocessCommandRunner
 from sandboxes.image_rootfs import _mount_present
 from sandboxes.mount_status import _Statx, linux_mount_root
 

@@ -16,7 +16,6 @@ from tests.support import wait_until
 from sandboxes.environment_backend import (EnvironmentBackend, EnvironmentBackendClient, EnvironmentBackendServer,
                                           MountTable, mount_has_dependents)
 from sandboxes.environment_nbd import EnvironmentReadWorkers, ReadOnlyEnvironmentDevice, ReadOnlyNbdExport, REQUEST, REPLY, REQUEST_MAGIC, REPLY_MAGIC
-from sandboxes.environment_rootfs import EnvironmentRootfsStore
 from sandboxes.models import (ENVIRONMENT_IO_METRICS, RETIRED_ENVIRONMENT_IO_METRICS, NodeRuntimeMetrics,
                               retired_environment_io_metrics, utc_now)
 
@@ -176,14 +175,13 @@ class EnvironmentBackendTests(artifact_fixtures.EnvironmentArtifactTests):
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(lambda: (server.shutdown(), thread.join(), server.server_close()))
-        store = EnvironmentRootfsStore(self.root / "store", self.registry, EnvironmentBackendClient(endpoint),
-                                       block_devices=1)
+        client_rpc = EnvironmentBackendClient(endpoint)
         dropping = Thread(target=backend.drop, args=(self.digest,))
         dropping.start()
         self.addCleanup(dropping.join)
         self.addCleanup(release.set)
         self.assertTrue(unmounting.wait(10))  # The drop holds the attach guard inside unmount.
-        exported = store.io_metrics()
+        exported = client_rpc.metrics()
         self.assertEqual(exported, backend.metrics())
         # Prefetch is gone: its names report 0 and False for one release.
         self.assertEqual({name: exported[name] for name in RETIRED_ENVIRONMENT_IO_METRICS},
@@ -199,23 +197,6 @@ class EnvironmentBackendTests(artifact_fixtures.EnvironmentArtifactTests):
                 client.sendall(json.dumps(request).encode() + b"\n")
                 with client.makefile("rb") as reader:
                     self.assertIn("invalid", json.loads(reader.readline())["error"])
-
-        def rejected(*_args):
-            raise RuntimeError("invalid environment backend request")
-        # The backend outlives agent upgrades: an older one rejects the method,
-        # and a set with any other names is no evidence at all.
-        missing = {name: value for name, value in exported.items() if name != "metadata_hint_present"}
-        for reply in (rejected, lambda: exported | {"invented": 0}, lambda: missing):
-            store.backend = SimpleNamespace(metrics=reply)
-            self.assertIsNone(store.io_metrics())
-        # A stalled backend (accepted, never answered) costs a heartbeat
-        # nothing but its bounded wait.
-        stalled = socket.socket(socket.AF_UNIX)
-        self.addCleanup(stalled.close)
-        stalled.bind(str(self.root / "stalled.sock"))
-        stalled.listen()
-        store.backend = EnvironmentBackendClient(self.root / "stalled.sock")
-        self.assertIsNone(store.io_metrics())
 
     def test_a_device_cache_over_budget_detaches_the_least_recently_used_idle_components(self):
         # nydusd's shared filecache has no eviction of its own: cache_bytes bounds it.

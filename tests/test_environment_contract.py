@@ -1,11 +1,9 @@
-from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 from sandboxes.environment_contract import describe_environment
 from sandboxes.sandbox import SandboxSpec
-from sandboxes.direct_oci import DirectOciConfigBuilder
 from sandboxes.guest_identity import resolve_groups
 
 
@@ -67,18 +65,11 @@ class EnvironmentContractTests(unittest.TestCase):
         spec = self.spec(filesystem={"shm_mb": 1024, "workspace_storage": "image"})
         spec.validate()
         spec = SandboxSpec.from_dict(spec.to_dict())
-        mounts = DirectOciConfigBuilder._mounts(spec)
-        self.assertNotIn("/workspace", [m["destination"] for m in mounts])
-        shm = next(m for m in mounts if m["destination"] == "/dev/shm")
-        self.assertIn("size=1048576k", shm["options"])
+        self.assertEqual(spec.filesystem.shm_mb, 1024)
         for fs in ({"workspace_storage": "tmpfs"}, {"enforce_disk_quota": True}):
             spec = self.spec(filesystem=fs)
             self.assertTrue(spec.filesystem.workspace_is_tmpfs)
             self.assertTrue(describe_environment(spec)["warnings"])
-            self.assertIn(
-                "/workspace",
-                [m["destination"] for m in DirectOciConfigBuilder._mounts(spec)],
-            )
         with self.assertRaises(ValueError):
             self.spec(
                 filesystem={"enforce_disk_quota": True, "workspace_storage": "image"}
@@ -102,71 +93,15 @@ class EnvironmentContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_groups(root, ("build",))
 
-    def test_dns_configuration_creates_missing_etc_without_following_symlinks(self):
+    def test_dns_validation_rejects_invalid_addresses(self):
         spec = self.spec(dns_servers=["9.9.9.9"])
         spec.validate()
         self.assertEqual(
             SandboxSpec.from_dict(spec.to_dict()).dns_servers, ("9.9.9.9",)
         )
-        with TemporaryDirectory() as raw:
-            root = Path(raw).resolve()
-            builder = DirectOciConfigBuilder()
-            builder.prepare_network_files(root, spec=spec)
-            self.assertEqual(
-                (root / "etc/resolv.conf").read_text(),
-                "nameserver 9.9.9.9\noptions timeout:2 attempts:2\n",
-            )
-            (root / "etc/resolv.conf").unlink()
-            (root / "etc").rmdir()
-            (root / "etc").symlink_to("/etc")
-            with self.assertRaises(ValueError):
-                builder.prepare_network_files(root, spec=spec)
         for value in ("9.9.9.9\nnameserver 1.1.1.1", "example.com", "::1"):
             with self.assertRaises(ValueError):
                 self.spec(dns_servers=[value]).validate()
-
-    def test_static_helper_admission_rejects_old_artifacts(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        spec = self.spec(filesystem={"management_helper": "static"})
-        with self.assertRaises(ValueError):
-            DirectOciConfigBuilder().validate_management_helper(spec)
-        builder = DirectOciConfigBuilder(
-            managed_init_binary=Path("/trusted/node-helper")
-        )
-        with (
-            patch.object(DirectOciConfigBuilder, "_validate_init_binary"),
-            patch(
-                "sandboxes.direct_oci.subprocess.run",
-                return_value=SimpleNamespace(returncode=1),
-            ),
-        ):
-            with self.assertRaisesRegex(ValueError, "does not support"):
-                builder.validate_management_helper(spec)
-
-    def test_static_file_dispatch_never_uses_image_shell_tools(self):
-        from types import SimpleNamespace
-        from unittest.mock import Mock
-        from sandboxes.direct_service import DirectSandboxService
-
-        service = object.__new__(DirectSandboxService)
-        service.startup_admission = nullcontext
-        service._management_read_slots = Mock()
-        service.admission_wait_seconds = 1.0
-        spec = self.spec(filesystem={"management_helper": "static"})
-        service._require_registration = Mock(return_value=SimpleNamespace(spec=spec, sandbox_generation=1))
-        service.exec = Mock(return_value=SimpleNamespace(exit_code=0, stdout=b"data"))
-        self.assertEqual(service.read_file("probe", "/file ü", max_bytes=16), b"data")
-        self.assertEqual(
-            service.exec.call_args.args[1],
-            ("/.ucloud-job-init", "files", "read", "/file ü", "16"),
-        )
-        service.write_file("probe", "/file ü", b"data")
-        self.assertEqual(
-            service.exec.call_args.args[1],
-            ("/.ucloud-job-init", "files", "write", "/file ü", "4"),
-        )
 
     def test_omitted_job_cwd_requires_resolved_environment(self):
         from sandboxes.managed_process import ManagedProcessStart

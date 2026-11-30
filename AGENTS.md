@@ -4,9 +4,10 @@
 
 - `sandboxes/`: the Python package. CLI (`cli.py`); gateway
   (`control_plane.py`, `gateway/`); shared state on PostgreSQL (`shared_control/`,
-  `routing.py`); node agent (`node_agent.py`, `direct_*.py`); images and chunk store
+  `routing.py`); builder agent (`builder_agent.py`) and VM bootstrap (`vm_init.py`,
+  `standalone_noded_config.py`); images and chunk store
   (`environment_*.py`, `chunk_*.py`); model relay (`model_relay.py`); providers.
-- `runtime/noded/`: `ucloud-noded`, the Rust node daemon.
+- `runtime/noded/`: `ucloud-noded`, the standalone Rust sandbox node daemon.
 - `runtime/managed_process/`, `runtime/chunk_serve/`: Go components.
 - `runtime/gvisor/`, `runtime/storage_native/`, `runtime/nydusd/`: pinned upstream
   builds and patches. `runtime/toolkits/`: agent toolkits.

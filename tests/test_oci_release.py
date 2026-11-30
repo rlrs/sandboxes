@@ -9,7 +9,6 @@ import unittest
 from tests import test_environment_artifact as artifact_fixtures
 from tests.harness import LocalFleet
 from tests.harness.environments import FakeOciRegistry
-from sandboxes.capabilities import ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY
 from sandboxes.chunk_migrate import drop_staged, release_oci, release_originals
 from sandboxes.environment_artifact import publish_environment
 from sandboxes.environment_dependencies import EnvironmentDependencyResolver

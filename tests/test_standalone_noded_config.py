@@ -19,16 +19,15 @@ TEST_TIER = "unit"
 
 
 class StandaloneNodedConfigTest(unittest.TestCase):
-    def test_sandbox_pool_config_flag_defaults_false_and_roundtrips(self) -> None:
+    def test_sandbox_pool_config_flag_is_retired_true_only(self) -> None:
         base = asdict(SandboxPoolConfig())
         base["direct_network_allow_tcp"] = list(base["direct_network_allow_tcp"])
-        base.pop("direct_node_standalone_rust")
         default_cfg = SandboxPoolConfig.from_dict(base)
-        self.assertFalse(default_cfg.direct_node_standalone_rust)
         enabled = SandboxPoolConfig.from_dict({**base, "direct_node_standalone_rust": True})
-        self.assertTrue(enabled.direct_node_standalone_rust)
-        with self.assertRaises(ValueError):
-            SandboxPoolConfig.from_dict({**base, "direct_node_standalone_rust": "yes"})
+        self.assertEqual(default_cfg, enabled)
+        for bad in (False, "yes"):
+            with self.assertRaises(ValueError):
+                SandboxPoolConfig.from_dict({**base, "direct_node_standalone_rust": bad})
 
     def test_vm_init_renders_standalone_rust_noded_without_python_node_service(self) -> None:
         options = VmInitOptions(

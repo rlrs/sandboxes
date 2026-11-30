@@ -7,43 +7,30 @@ under [Open decisions](#open-decisions).
 
 ## Node daemon (`ucloud-noded`)
 
-- **Flip `sandbox.direct_node_standalone_rust` to default on**, then delete the legacy
-  Python sandbox node daemon (`node_agent.py` direct path, `direct_service.py`,
-  `direct_warden.py`, `hibernation.py`, `heartbeat_sender.py`, `transition_admission.py`).
-  Standalone Rust `ucloud-noded --standalone-config` now implements all sandbox worker routes
-  (create, exec, jobs, files/archive/environment, list/delete, images/pull with pure-Rust
-  Ed25519 verification, RAM-only park/wake, snapshot publication, migration, commit-export,
-  `/healthz`, `/v1/heartbeat`, `/v1/drain`, heartbeat pusher, and boot-time/TTL reconciler),
-  and the builder-only HTTP server is split into `sandboxes/builder_agent.py`.
 - **Create-path tails.** `runsc_create`, storage prepare (`mkfs.xfs` per create) and
   registry commit set node-side create p95 (`runtime/noded/src/`: `create.rs`, `storage.rs`, `registry/`).
 - **CPU QoS for background work** (`cpu.idle`/`cpu.weight` for prefetch, publication, offload, cache fill).
-- **IPv6 off on the agent's relay-egress veths** (`direct_network.py`).
+- **IPv6 off on relay-egress veths** (`runtime/noded/src/network.rs`).
 - **Drop the retired noded flag keys** (`direct_node_front_door`, `direct_node_rust_create/exec/pause`,
-  `direct_pause_tier`, `direct_local_model_waits`, `direct_split_memory_backing`) from
-  deployment files and their true-only check in `config.py`, once no rollback to 0.10.0 is possible.
+  `direct_pause_tier`, `direct_local_model_waits`, `direct_split_memory_backing`,
+  `direct_node_standalone_rust`) from deployment files and their true-only check in `config.py`,
+  once no rollback to 0.10.0 is possible.
 
 ## Admission
 
-- **Last two gates for Rust admission:** a mid-burst drain must not report ready early, and
-  growth admission at ~180 sandboxes/node must stay under 1 s (`scripts/bench/bench_rl_scale.py`,
-  `scripts/bench/live_relay_load_benchmark.py`, flag `sandbox.direct_node_rust_admission`).
-- **Delete the Python admission ledger** one release after the flag is on
-  (`transition_admission.py`, ledger/pool/growth code in `direct_service.py`, `DemandPublisher`,
-  `agent-demand.json`). `admission.py` stays for the gateway.
 - **Drop gateway wake admission** (`wake_admission.py`, `resource_admission.py`); the node admits.
 
 ## Writable state and memory
 
 - **Hibernate cost independent of bytes written** (gVisor patch 0008, external filestore);
-  today a park after large writes takes tens of seconds (`runtime/gvisor/`, `direct_warden.py`).
+  today a park after large writes takes tens of seconds (`runtime/gvisor/`, `runtime/noded/src/`).
 - **One writable backing:** node-local XFS project quotas and reflink instead of per-sandbox
   ublk, `mkfs.xfs` and the growth poller (`storage_native_*.py`, `runtime/storage_native/`).
 
 ## RL state primitives
 
 - **Commit, gateway half:** route, `image_commits` table, reconciler and SDK call on top of the
-  existing worker export (`node_commit.py`, `commit_steps.py`, builder `publish_commit`).
+  existing worker export (`runtime/noded/src/node_lifecycle.rs`, `commit_steps.py`, builder `publish_commit`).
 - **Fork and templates:** not started; open questions are partial forks and cross-deployment commits.
 - **Node-side hydration:** warm a worker's cache for a planned group before its creates land
   (`environment_backend.py`, new node route).

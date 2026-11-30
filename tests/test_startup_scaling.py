@@ -134,7 +134,7 @@ class StartupScalingTests(unittest.TestCase):
         script = render_vm_init_script(options)
         self.assertIn("UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS=3", script)
         self.assertIn(
-            "--max-concurrent-startups ${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}", script
+            '--max-concurrent-startups "${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}"', script
         )
         self.assertIn(
             "UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS=$UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS",

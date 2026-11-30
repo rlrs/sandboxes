@@ -1,21 +1,14 @@
 """Configuration and node accounting for split memory backing and its RAM and reflink options."""
-from contextlib import redirect_stdout
-from io import StringIO
+import json
 from pathlib import Path
 import subprocess
-import sqlite3
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
 
-from tests import test_direct_provisioner as direct_fixtures
 from tests import test_vm_init as vm_fixtures
 from tests.support import make_dirs
-from sandboxes import cli
+from sandboxes import standalone_noded_config
 from sandboxes.config import DeploymentConfig
-from sandboxes.direct_service import DirectSandboxService
-from sandboxes.models import NodeRuntimeMetrics, ResourceQuantity, utc_now
 from sandboxes.vm_init import render_vm_init_script
 
 TEST_TIER = "contract"
@@ -44,7 +37,7 @@ class SplitMemoryWiringTests(unittest.TestCase):
         raw["sandbox"]["direct_ram_memory_backing"] = True
         self.assertTrue(DeploymentConfig.from_dict(raw).sandbox.direct_ram_memory_backing)
         script = render_vm_init_script(vm_fixtures.VmInitTests._options(direct_ram_memory_backing=True))
-        self.assertIn(" --application-memory-root ${UCLOUD_APPLICATION_MEMORY_ROOT}", script)
+        self.assertIn(' --application-memory-root "${UCLOUD_APPLICATION_MEMORY_ROOT}"', script)
         self.assertIn("--ram-capacity-bytes", script)
         self.assertIn("UCLOUD_DIRECT_RAM_MEMORY_BACKING=1", script)
         syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
@@ -54,8 +47,8 @@ class SplitMemoryWiringTests(unittest.TestCase):
         options = vm_fixtures.VmInitTests._options
         split = render_vm_init_script(options())
         builder = render_vm_init_script(options(role="builder"))
-        self.assertIn(" --memory-backing-hard-capacity-bytes ${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}", split)
-        self.assertIn(" --checkpoint-registry-url ${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}", split)
+        self.assertIn(' --memory-backing-hard-capacity-bytes "${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}"', split)
+        self.assertIn(' --checkpoint-registry-url "${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}"', split)
         self.assertIn("${UCLOUD_STORAGE_NATIVE_REPOSITORY}", split)
         self.assertIn("-m sandboxes.memory_filesystem", split)
         self.assertIn("ExecStartPre=/usr/bin/env PYTHONPATH=", split)
@@ -69,29 +62,37 @@ class SplitMemoryWiringTests(unittest.TestCase):
             render_vm_init_script(options(role="builder", direct_ram_memory_backing=True))
 
     def test_cli_forwards_only_explicit_split_settings(self):
-        args = cli.build_parser().parse_args([
-            "serve-direct-node-agent", "--deployment-id", "test", "--job-id", "job", "--state-root", "/tmp/state",
-            "--image-file", "/tmp/images", "--volume-mount-root", "/tmp/mounts",
-            "--storage-native-socket", "/tmp/native.sock", "--runsc", "/tmp/runsc",
-            "--runsc-commit", "a" * 40, "--node-control-bearer-token-file", "/tmp/token",
-            "--memory-backing-hard-capacity-bytes", "123456",
-            "--application-memory-root", "/run/test-memory",
-            "--checkpoint-registry-url", "http://registry:5000",
-            "--checkpoint-registry-repository", "snapshots/memory-checkpoints",
-        ])
-        server = Mock(server_address=("127.0.0.1", 12345))
-        service = Mock()
-        with patch("sandboxes.direct_runtime.build_direct_runtime_service", return_value=service) as build, \
-             patch("sandboxes.node_agent.build_direct_node_agent_server", return_value=server), \
-             patch.object(cli, "read_required_token_file", return_value="secret"), \
-             patch.object(cli, "telemetry_from_args", return_value=Mock()), \
-             redirect_stdout(StringIO()):
-            self.assertEqual(cli.cmd_serve_direct_node_agent(args), 0)
-        self.assertEqual(build.call_args.kwargs["application_memory_root"], Path("/run/test-memory"))
-        self.assertEqual(build.call_args.kwargs["memory_backing_hard_capacity_bytes"], 123456)
-        self.assertEqual(build.call_args.kwargs["checkpoint_registry_url"], "http://registry:5000")
-        self.assertEqual(build.call_args.kwargs["checkpoint_registry_repository"], "snapshots/memory-checkpoints")
-        self.assertEqual(build.call_args.kwargs["environment_device_budget_percent"], 75)
+        with TemporaryDirectory() as raw:
+            out = Path(raw) / "noded-standalone.json"
+            rc = standalone_noded_config.main([
+                "--output", str(out),
+                "--deployment-id", "test",
+                "--job-id", "job",
+                "--node-id", "node-1",
+                "--node-url", "http://10.0.0.1:8090",
+                "--state-root", "/tmp/state",
+                "--image-cache-root", "/tmp/images",
+                "--volume-mount-root", "/tmp/mounts",
+                "--storage-native-socket", "/tmp/native.sock",
+                "--runsc", "/tmp/runsc",
+                "--runsc-commit", "a" * 40,
+                "--init-binary", "/tmp/init",
+                "--managed-init-binary", "/tmp/managed-init",
+                "--total-vcpu", "4",
+                "--total-memory-mb", "8192",
+                "--total-disk-mb", "32768",
+                "--memory-backing-hard-capacity-bytes", "123456",
+                "--application-memory-root", "/run/test-memory",
+                "--checkpoint-registry-url", "http://registry:5000",
+                "--checkpoint-registry-repository", "snapshots/memory-checkpoints",
+            ])
+            self.assertEqual(rc, 0)
+            cfg = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["create"]["application_memory_root"], "/run/test-memory")
+        self.assertEqual(cfg["create"]["memory_backing_hard_capacity_bytes"], 123456)
+        self.assertTrue(cfg["create"]["split_memory_backing"])
+        self.assertEqual(cfg["checkpoint_registry_url"], "http://registry:5000")
+        self.assertEqual(cfg["checkpoint_registry_repository"], "snapshots/memory-checkpoints")
 
     def test_imported_split_workspace_discards_only_inactive_overlay_scratch(self):
         from tests.test_image_rootfs import Overlay2Runner, image_store
@@ -124,44 +125,3 @@ class SplitMemoryWiringTests(unittest.TestCase):
             self.assertFalse(live.exists(), "a remount must discard captured stale work")
             self.assertEqual((workspace / "upper" / "data").read_text(), "keep")
             manager.release(lease)
-
-    def test_heartbeat_adds_reserved_bytes_once_and_never_adds_capacity(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            fixture = direct_fixtures.DirectProvisionerTests()
-            provisioner, _, storage, _, warden = fixture.make(root)
-            service = DirectSandboxService(provisioner, process_runner=direct_fixtures.FakeProcessRunner())
-            mib = 1024 ** 2
-            native_metrics = {"hard_capacity_bytes": 100 * mib, "hard_reserved_bytes": 20 * mib}
-            storage.get_metrics = lambda: native_metrics
-            provisioner.checkpoint_store = Mock()
-            memory_reserved = [30 * mib]
-            overlap_reserved = [2 * mib + 1]
-            provisioner.registry.reflink_overlap_bytes = lambda: overlap_reserved[0]
-            warden.memory_backing = SimpleNamespace(
-                metrics=lambda: {"memory_backing_hard_reserved_bytes": memory_reserved[0]},
-                hard_capacity_bytes=100 * mib,
-            )
-            server = direct_fixtures.build_direct_node_agent_server(
-                "127.0.0.1", 0, service=service, image_file=root / "images",
-                job_id="job", node_id="node", total_resources=ResourceQuantity(),
-                runtime_metrics_provider=lambda: NodeRuntimeMetrics(collected_at=utc_now()),
-            )
-            try:
-                self.assertIn("sandbox-checkpoint-v3", server.RequestHandlerClass.capabilities)
-                self.assertNotIn("sandbox-memory-reflink-restore-v1", server.RequestHandlerClass.capabilities)
-                first = server.RequestHandlerClass.runtime_metrics_provider()
-                memory_reserved[0] = 40 * mib
-                overlap_reserved[0] = 0
-                second = server.RequestHandlerClass.runtime_metrics_provider()
-                warden.memory_backing.metrics = Mock(side_effect=sqlite3.OperationalError("locked"))
-                unavailable = server.RequestHandlerClass.runtime_metrics_provider()
-            finally:
-                server.server_close()
-            self.assertEqual(first.storage_hard_reserved_mb, 53)
-            self.assertEqual(second.storage_hard_reserved_mb, 60)
-            self.assertEqual(second.storage_hard_capacity_mb, 100)
-            self.assertEqual(native_metrics["hard_reserved_bytes"], 20 * mib)
-            # Do not publish a partial/native-only reservation as the aggregate.
-            self.assertEqual(unavailable.storage_hard_capacity_mb, 0)
-            self.assertEqual(unavailable.storage_hard_reserved_mb, 0)
