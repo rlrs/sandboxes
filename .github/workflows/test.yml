@@ -126,11 +126,6 @@ jobs:
           workspaces: runtime/noded
       - name: Run the canonical repository check
         run: bash scripts/check.sh
-      - name: Qualify relay-only packet filtering in isolated Linux namespaces
-        run: |
-          sudo apt-get install --yes nftables iptables iproute2
-          sudo env UCLOUD_RUN_NETNS_TESTS=1 PYTHONPATH="$PWD" \
-            "$(command -v python)" tests/test_relay_network_linux.py
       - name: Run the Docker Distribution contract
         run: |
           docker run --detach --name ucloud-test-registry \

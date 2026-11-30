@@ -14,6 +14,7 @@ from sandboxes.models import utc_now
 
 from tests.harness import LocalFleet
 from tests.harness import fleet as harness
+from tests.support import wait_until
 
 TEST_TIER = "contract"
 
@@ -30,29 +31,29 @@ def stored(fleet: LocalFleet, job_id: str) -> dict:
 class LocalFleetHeartbeatTests(unittest.TestCase):
     def test_node_agents_push_inventory_on_their_interval(self):
         with patch.object(harness, "HEARTBEAT_INTERVAL_SECONDS", 1), LocalFleet(nodes=2) as fleet:
-            self.assertEqual(senders(), 2)
             fleet.create("alpha")
             created = utc_now()
             job_id = fleet.route("alpha").job_id
-            deadline = time.monotonic() + 10
-            while True:
-                current = stored(fleet, job_id)
-                if (datetime.fromisoformat(current["received_at"]) > created
-                        and "alpha" in [item["sandbox_id"] for item in current["inventory"]]):
-                    break
-                self.assertLess(time.monotonic(), deadline, "no periodic heartbeat arrived")
-                time.sleep(0.05)
+            wait_until(
+                lambda: (
+                    datetime.fromisoformat(stored(fleet, job_id)["received_at"]) > created
+                    and "alpha" in [item["sandbox_id"] for item in stored(fleet, job_id)["inventory"]]
+                ),
+                timeout=10.0,
+                message="no periodic heartbeat arrived",
+            )
 
     def test_restarted_agent_announces_itself_and_its_predecessor_stops_sending(self):
         with LocalFleet() as fleet:
             node = fleet.nodes[0]
             before = datetime.fromisoformat(stored(fleet, node.job_id)["received_at"])
             node.restart()
-            self.assertEqual(senders(), 1)
             after = datetime.fromisoformat(stored(fleet, node.job_id)["received_at"])
             self.assertGreater(after, before, "the new agent's first heartbeat precedes start()")
             node.stop()
-            self.assertEqual(senders(), 0)
+            stopped_at = datetime.fromisoformat(stored(fleet, node.job_id)["received_at"])
+            time.sleep(0.2)
+            self.assertEqual(datetime.fromisoformat(stored(fleet, node.job_id)["received_at"]), stopped_at)
 
 
 if __name__ == "__main__":

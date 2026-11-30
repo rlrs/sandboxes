@@ -16,7 +16,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from .deployment import DEFAULT_INIT_VERSION, package_version
-from .direct_network import DirectNetworkTcpEgress
+from .relay_network import DirectNetworkTcpEgress
 from .models import ResourceQuantity
 from .environment_config import (DEFAULT_DEVICE_BUDGET_PERCENT, NYDUSD_FEATURES, NYDUSD_INSTALL_PATH,
                                  PINNED_NYDUS_COMMIT)
@@ -252,7 +252,7 @@ class VmInitOptions:
     direct_ram_memory_backing: bool = False
     direct_pause_tier_zswap: bool = False
     direct_node_rust_admission: bool = False
-    direct_node_standalone_rust: bool = False
+    direct_node_standalone_rust: bool = True
     direct_workspace_initial_grant_mb: int = 0
     environment_registry_url: str = ""
     environment_repository: str = ""
@@ -628,57 +628,14 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
                     options.network_relays, sort_keys=True, separators=(",", ":")
                 )
             )
-        split_memory_flags = (
-            " --memory-backing-hard-capacity-bytes ${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}"
-            " --checkpoint-registry-url ${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}"
-            " --checkpoint-registry-repository ${UCLOUD_STORAGE_NATIVE_REPOSITORY}"
-        )
-        if options.direct_ram_memory_backing:
-            split_memory_flags += " --application-memory-root ${UCLOUD_APPLICATION_MEMORY_ROOT}"
-        if options.direct_workspace_initial_grant_mb:
-            split_memory_flags += (
-                f" --workspace-initial-grant-mb {options.direct_workspace_initial_grant_mb}"
-            )
-        direct_agent_command = (
-            f"{agent_bin} serve-direct-node-agent"
-            " --job-id ${UCLOUD_JOB_ID}"
-            " --node-id ${UCLOUD_NODE_ID}"
-            " --node-url ${UCLOUD_NODE_URL}"
-            + f" --unix-socket {NODE_AGENT_SOCKET}"
-            + (" --rust-admission" if options.direct_node_rust_admission else "")
-            + f"{deployment_flag}{version_flags}"
-            " --state-root ${UCLOUD_STATE_DIR}/direct-runtime"
-            " --image-cache-root ${UCLOUD_DIRECT_IMAGE_CACHE_ROOT}"
-            " --image-file ${UCLOUD_STATE_DIR}/images.sqlite"
-            " --volume-mount-root ${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}"
-            " --runsc ${UCLOUD_DIRECT_RUNSC}"
-            " --runsc-commit ${UCLOUD_DIRECT_RUNSC_COMMIT}"
-            " --network ${UCLOUD_DIRECT_NETWORK}"
-            f"{direct_network_allow_flags}{split_memory_flags}"
-            " --init-binary ${UCLOUD_DIRECT_INIT_BINARY}"
-            " --managed-init-binary ${UCLOUD_MANAGED_INIT}"
-            " --storage-native-socket ${UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET}"
-            " --max-concurrent-restores ${UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES}"
-            " --max-concurrent-startups ${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}"
-            " --max-concurrent-image-pulls ${UCLOUD_MAX_CONCURRENT_IMAGE_PULLS}"
-            " --idle-park-seconds ${UCLOUD_DIRECT_IDLE_PARK_SECONDS}"
-            " --total-vcpu ${UCLOUD_TOTAL_VCPU}"
-            " --total-memory-mb ${UCLOUD_TOTAL_MEMORY_MB}"
-            " --total-disk-mb ${UCLOUD_DIRECT_WRITABLE_DISK_MB}"
-            f"{node_control_auth_flag}{heartbeat_flags}"
-            f"{telemetry_args}"
-        )
+        direct_agent_command = ""
         node_service_user = "root"
         node_service_group = "root"
         node_service_supplementary_groups = ""
         node_service_exec_start_pre = ""
-        node_service_wants = (
-            "network-online.target docker.service ucloud-storage-native.service"
-        )
-        node_service_after = (
-            "network-online.target docker.service ucloud-storage-native.service"
-        )
-        node_service_requires = "docker.service ucloud-storage-native.service"
+        node_service_wants = ""
+        node_service_after = ""
+        node_service_requires = ""
     else:
         writable_disk_mb = int(options.total_resources.disk_mb)
         direct_agent_command = (
@@ -706,7 +663,7 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         node_service_after = "network-online.target docker.service"
         node_service_requires = "docker.service"
 
-    if options.role == "sandbox" and options.direct_node_standalone_rust:
+    if options.role == "sandbox":
         from .environment_bootstrap import SOCKET as ENV_SOCKET, TRUST_FILE as ENV_TRUST_FILE
         from .standalone_noded_config import DEFAULT_STANDALONE_NODED_CONFIG_PATH
 
@@ -792,41 +749,6 @@ fi
             "$SUDO systemctl enable ucloud-sandbox-noded.service\n"
             "$SUDO systemctl restart ucloud-sandbox-noded.service\n"
         )
-    elif options.role == "sandbox":
-        node_service_wants += " ucloud-sandbox-noded.service"
-        node_service_after += " ucloud-sandbox-noded.service"
-        host = options.node_agent_host
-        listen = f"[{host}]:{options.node_agent_port}" if ":" in host else f"{host}:{options.node_agent_port}"
-        # The daemon reads the same token to call the agent's internal endpoints
-        # (the create handoff, escalations, growth events and the configuration).
-        rust_flags = " --node-control-token-file " + shlex.quote(options.node_control_bearer_token_file)
-        if options.direct_node_rust_admission:
-            # The agent's way in: <state_root>/noded/noded.sock (noded_client.py).
-            internal_socket = PurePosixPath(state_dir) / "direct-runtime" / "noded" / "noded.sock"
-            rust_flags += " --rust-admission --internal-unix " + shlex.quote(str(internal_socket))
-        noded_setup = f"""echo "Writing node front door systemd service"
-$SUDO tee {shlex.quote(noded_service)} >/dev/null <<'NODED_SERVICE'
-[Unit]
-Description=UCloud sandbox node front door (ucloud-noded)
-Wants=network-online.target
-After=network-online.target
-Before=ucloud-sandbox-node.service
-
-[Service]
-Type=simple
-User=root
-Group=root
-ExecStart={DEFAULT_NODED} --listen {listen} --upstream-unix {NODE_AGENT_SOCKET}{rust_flags}
-LimitNOFILE=65536
-Restart=always
-RestartSec=1
-
-[Install]
-WantedBy=multi-user.target
-NODED_SERVICE
-"""
-        noded_start = ("$SUDO systemctl enable ucloud-sandbox-noded.service\n"
-                       "$SUDO systemctl restart ucloud-sandbox-noded.service\n")
     else:
         noded_setup = f"""if [ -e {shlex.quote(noded_service)} ]; then
   $SUDO systemctl disable --now ucloud-sandbox-noded.service || true
@@ -2165,7 +2087,7 @@ def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
     buildkit_service_environment = ctx.buildkit_service_environment
     memory_filesystem_prestart = ctx.memory_filesystem_prestart
     storage_runtime_root = ctx.storage_runtime_root
-    standalone_rust = ctx.options.role == "sandbox" and ctx.options.direct_node_standalone_rust
+    standalone_rust = ctx.options.role == "sandbox"
     node_unit_block = (
         ""
         if standalone_rust

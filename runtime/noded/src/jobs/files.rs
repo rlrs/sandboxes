@@ -246,7 +246,12 @@ impl JobState {
                 Some(value) => value.as_str().map(str::to_string).ok_or_else(|| invalid(key)),
             }
         };
-        let flag = |key: &str| required(key)?.as_bool().ok_or_else(|| invalid(key));
+        let flag = |key: &str| -> Result<bool, String> {
+            match raw.get(key) {
+                None => Ok(false),
+                Some(value) => value.as_bool().ok_or_else(|| invalid(key)),
+            }
+        };
         if required("version")?.as_u64() != Some(PROTOCOL_VERSION) {
             return Err("managed process state.json has an unsupported version".into());
         }
@@ -266,8 +271,8 @@ impl JobState {
                 Some(value) => Some(value.as_i64().ok_or_else(|| invalid("exit_code"))?),
             },
             signal: unsigned("signal", Some(0))?,
-            stdout_bytes: unsigned("stdout_bytes", None)?,
-            stderr_bytes: unsigned("stderr_bytes", None)?,
+            stdout_bytes: unsigned("stdout_bytes", Some(0))?,
+            stderr_bytes: unsigned("stderr_bytes", Some(0))?,
             stdout_truncated: flag("stdout_truncated")?,
             stderr_truncated: flag("stderr_truncated")?,
             sequence: unsigned("sequence", None)?,
@@ -480,7 +485,7 @@ mod tests {
             (r#""started_at":"2026-10-11T20:00:00.12345678Z""#, r#""started_at":"yesterday""#),
             (r#""started_at":"2026-10-11T20:00:00.12345678Z""#, r#""started_at":"2026-10-11T20:00:00.1234567890Z""#),
             (r#""sequence":2"#, r#""sequence":2,"extra":1"#),
-            (r#","stdout_bytes":0"#, ""),
+            (r#","sequence":2"#, ""),
         ] {
             let text = GO_RUNNING.replace(from, to);
             assert_ne!(text, GO_RUNNING, "{to}");

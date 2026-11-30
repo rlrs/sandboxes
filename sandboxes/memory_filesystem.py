@@ -17,11 +17,38 @@ import subprocess
 import tempfile
 import uuid
 
-from .memory_backing import XfsMemoryQuota
-
-
 class MemoryFilesystemError(RuntimeError):
     pass
+
+
+class XfsMemoryQuota:
+    """Validate that a memory-backing mountpoint is an XFS project-quota filesystem."""
+
+    def validate_root(self, root: Path) -> None:
+        result = subprocess.run(
+            ["findmnt", "-n", "-o", "FSTYPE,OPTIONS", "--target", str(root)],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.split()
+        if (
+            len(result) != 2
+            or result[0] != "xfs"
+            or not ({"prjquota", "pquota"} & set(result[1].split(",")))
+        ):
+            raise MemoryFilesystemError(
+                "memory backing requires an XFS project-quota filesystem"
+            )
+        filesystem_root = Path(
+            subprocess.run(
+                ["findmnt", "-n", "-o", "TARGET", "--target", str(root)],
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+        )
+        if not filesystem_root.is_absolute():
+            raise MemoryFilesystemError("memory backing mountpoint is invalid")
 
 
 def _run(*argv: str) -> str:

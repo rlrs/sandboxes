@@ -57,32 +57,6 @@ class EnvironmentBootstrapTests(unittest.TestCase):
             self.assertEqual(seen, [(True, root / "environment-build/scratch", "registry:5000/owned/toolkit:1",
                                      ("opt/ucloud/toolkits/kit",))])
 
-    def test_node_advertises_actual_runtime_restore_identity_and_selected_adapter(self):
-        from tests import test_direct_provisioner as fixtures
-        from sandboxes.capabilities import HOST_EROFS_CAPABILITY, RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX
-        from sandboxes.direct_service import DirectSandboxService
-        from sandboxes.environment_manifest import HOST_EROFS_ABI
-        from sandboxes.models import ResourceQuantity
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            provisioner, _, _, _, warden = fixtures.DirectProvisionerTests().make(root)
-            provisioner.overlays.image_store.backend_abi = HOST_EROFS_ABI
-            provisioner.overlays.image_store.io_metrics = lambda: {"hits": 3}
-            service = DirectSandboxService(provisioner, process_runner=fixtures.FakeProcessRunner())
-            server = fixtures.build_direct_node_agent_server("127.0.0.1", 0, service=service,
-                image_file=root / "images", job_id="job", node_id="node", total_resources=ResourceQuantity())
-            try:
-                caps = server.RequestHandlerClass.capabilities
-                self.assertIn(HOST_EROFS_CAPABILITY, caps)
-                self.assertIn(RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX + warden.config.runtime_fingerprint.node_compatibility_sha256, caps)
-                metrics = server.RequestHandlerClass.runtime_metrics_provider
-                self.assertEqual(metrics().environment_io, {"hits": 3})
-                # Read before, and independent of, the storage daemon's metrics.
-                with patch.object(service.warden.storage, "get_metrics", side_effect=OSError("storage down")):
-                    self.assertEqual(metrics().environment_io, {"hits": 3})
-            finally:
-                server.server_close()
-
     def test_config_stays_disabled_until_explicitly_selected_and_roundtrips(self):
         config = DeploymentConfig.default()
         self.assertNotIn("immutable_environments", config.to_dict())
@@ -136,8 +110,6 @@ class EnvironmentBootstrapTests(unittest.TestCase):
                     self.assertNotIn("--shared-traces", script)
                     self.assertEqual("--attach-concurrency 4" in script, attach == 4)  # Absent at the default.
                     self.assertEqual(options.environment_device_budget_percent, budget)
-                    self.assertEqual("--environment-device-budget-percent" in script, budget != 75)
-                    self.assertEqual("--environment-device-budget-percent 60" in script, budget == 60)
 
     def test_the_backend_command_still_accepts_units_rendered_by_0_10_0(self):
         from sandboxes import cli
@@ -196,8 +168,9 @@ class EnvironmentBootstrapTests(unittest.TestCase):
             node = render_vm_init_script(vm_fixtures.VmInitTests._options(
                 **common, **chunk, environment_chunk_store_url="http://10.42.0.200:5091"))
             self.assertIn("--chunk-concurrent-misses 32 --chunk-store-url http://10.42.0.200:5091", node)
-            # The node agent advertises RAFS (M2 dispatch) only with a store node behind it.
-            self.assertIn(" --environment-backend-socket /run/ucloud-environment/io.sock --environment-rafs", node)
+            # The node daemon advertises RAFS (M2 dispatch) only with a store node behind it.
+            self.assertIn(" --environment-backend-socket /run/ucloud-environment/io.sock ", node)
+            self.assertIn(" --environment-rafs", node)
             self.assertNotIn("--environment-rafs", reader)
             nydusd = {"environment_chunk_nydusd": "/usr/local/libexec/nydusd", "environment_chunk_nydusd_sha256": "9" * 64}
             self.assertIn("--chunk-store-url http://10.42.0.200:5091 --nydusd /usr/local/libexec/nydusd --nydusd-sha256 "

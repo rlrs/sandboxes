@@ -440,7 +440,7 @@ impl OverlayManager {
         }
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&work)?;
         let options = format!(
-            "lowerdir={},upperdir={},workdir={},index=off,metacopy=off",
+            "lowerdir={},upperdir={},workdir={}",
             lower_rootfs.display(),
             upper.display(),
             work.display(),

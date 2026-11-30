@@ -8,7 +8,15 @@ from sandboxes.runtime_process import (
     RuntimeProcessIdentityError,
     owned_runtime_process_ticks,
 )
-from tests.test_direct_warden import write_process
+
+
+def write_process(proc: Path, pid: int, start_ticks: int, state: str = "S") -> None:
+    process = proc / str(pid)
+    process.mkdir(parents=True, exist_ok=True)
+    fields = ["0"] * 22
+    fields[0] = state
+    fields[19] = str(start_ticks)
+    (process / "stat").write_text(f"{pid} (runsc) {' '.join(fields)}\n", encoding="ascii")
 
 
 class RuntimeProcessIdentityTests(unittest.TestCase):

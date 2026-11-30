@@ -25,7 +25,7 @@ from sandboxes.agent import HeartbeatPostResult, build_heartbeat, fetch_node_age
 from sandboxes.heartbeat_sender import HeartbeatSenderConfig, NodeHeartbeatSender
 from sandboxes.images import DockerImageRuntime
 from sandboxes.models import NodeRuntimeMetrics, ResourceQuantity, utc_now
-from sandboxes.node_agent import build_builder_node_agent_server
+from sandboxes.builder_agent import build_builder_node_agent_server
 from sandboxes.registry import heartbeat_to_dict
 from sandboxes.vm_init import render_vm_init_script
 
@@ -414,19 +414,35 @@ class NodeHeartbeatDeploymentTests(unittest.TestCase):
                 self.assertNotIn("agent-heartbeat", script)
                 self.assertNotIn("OnUnitActiveSec", script)
                 self.assertNotIn("enable --now ucloud-sandbox-heartbeat", script)
-                unit = script.split("<<NODE_SERVICE\n", 1)[1].split("\nNODE_SERVICE", 1)[0]
-                [exec_start] = [line for line in unit.splitlines() if line.startswith("ExecStart=")]
-                # Expand as bash does when it writes the unit, then parse with the CLI.
                 token = Path(raw) / "heartbeat-token"
                 token.write_text(TOKEN, encoding="utf-8")
                 values = {"UCLOUD_HEARTBEAT_URL": "http://gateway:8080/v1/nodes/heartbeat",
                           "UCLOUD_HEARTBEAT_BEARER_TOKEN_FILE": str(token),
                           "UCLOUD_DIRECT_NETWORK": "sandbox"}
-                expanded = re.sub(r"\$\{(\w+)\}", lambda m: values.get(m.group(1), "1"), exec_start)
-                argv = shlex.split(expanded.removeprefix("ExecStart="))[1:]
-                config = cli.heartbeat_sender_config_from_args(cli.build_parser().parse_args(argv))
-                self.assertEqual((config.url, config.bearer_token, config.interval_seconds, config.labels),
-                                 (values["UCLOUD_HEARTBEAT_URL"], TOKEN, 7, labels))
+                if role == "sandbox":
+                    from sandboxes import standalone_noded_config
+                    [cfg_line] = [line for line in script.splitlines() if "sandboxes.standalone_noded_config" in line]
+                    expanded = re.sub(r"\$\{(\w+)\}", lambda m: values.get(m.group(1), "1"), cfg_line)
+                    tokens = shlex.split(expanded)
+                    idx = tokens.index("sandboxes.standalone_noded_config")
+                    argv = tokens[idx + 1:]
+                    out_path = Path(raw) / "noded-standalone.json"
+                    argv[argv.index("--output") + 1] = str(out_path)
+                    self.assertEqual(standalone_noded_config.main(argv), 0)
+                    hb = json.loads(out_path.read_text(encoding="utf-8"))["heartbeat"]
+                    self.assertEqual(
+                        (hb["push_url"], hb["push_bearer_token"], hb["push_interval_secs"], hb["labels"]),
+                        (values["UCLOUD_HEARTBEAT_URL"], TOKEN, 7.0, labels),
+                    )
+                else:
+                    unit = script.split("<<NODE_SERVICE\n", 1)[1].split("\nNODE_SERVICE", 1)[0]
+                    [exec_start] = [line for line in unit.splitlines() if line.startswith("ExecStart=")]
+                    # Expand as bash does when it writes the unit, then parse with the CLI.
+                    expanded = re.sub(r"\$\{(\w+)\}", lambda m: values.get(m.group(1), "1"), exec_start)
+                    argv = shlex.split(expanded.removeprefix("ExecStart="))[1:]
+                    config = cli.heartbeat_sender_config_from_args(cli.build_parser().parse_args(argv))
+                    self.assertEqual((config.url, config.bearer_token, config.interval_seconds, config.labels),
+                                     (values["UCLOUD_HEARTBEAT_URL"], TOKEN, 7, labels))
 
 
 if __name__ == "__main__":

@@ -15,8 +15,7 @@ from sandboxes.commit_policy import (
     CommitBuild, CommitExport, CommitExportRequest, CommitPolicy, CommitRefused, FilterResult, filter_upper,
     staging_repository,
 )
-from sandboxes.commit_steps import commit_build, commit_policy as policy_for, export_step, secret_digests
-from sandboxes.direct_oci import DirectOciConfigBuilder
+from sandboxes.commit_steps import _platform_written_paths, commit_build, commit_policy as policy_for, export_step, secret_digests
 from sandboxes.environment_prepare import MAX_REQUEST_BYTES
 
 TOKEN = "0123456789abcdef0123456789abcdef"
@@ -164,7 +163,7 @@ class ResidueRuleTests(unittest.TestCase):
         self.assertEqual(sorted(name for name, member in listing.items() if member.isreg()), [
             "etc/ssh/sshd_config", "home/agent/.ssh/known_hosts", "root/.cache/other", "var/cache/apt/archives/partial/b.deb",
             "workspace/build2"])
-        self.assertEqual(DirectOciConfigBuilder.platform_written_paths(replace_spec(spec, enabled=False)), ())
+        self.assertEqual(_platform_written_paths(replace_spec(spec, enabled=False)), ())
 
     def test_sandbox_builds_keep_build_residue_and_agent_policies_are_unchanged(self):
         members = [ROOT, directory("./root"), directory("./root/.cache"), directory("./root/.cache/pip"),

@@ -159,7 +159,6 @@ from .providers.ucloud.api import (
 )
 from .vm_init import (
     DEFAULT_MAX_CONCURRENT_IMAGE_PULLS,
-    DEFAULT_MANAGED_INIT,
     DEFAULT_STORAGE_NATIVE_MAX_UBLK_DEVICES,
     VmInitOptions,
     render_vm_init_script,
@@ -252,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inspect_job.set_defaults(func=cmd_inspect_job)
 
-    from .environment_config import DEFAULT_DEVICE_BUDGET_PERCENT, add_environment_registry_args
+    from .environment_config import add_environment_registry_args
 
     environment_key = subparsers.add_parser("provision-environment-key", help="Provision or recover an owned immutable image producer key.")
     environment_key.add_argument("--directory", type=Path, required=True)
@@ -324,135 +323,6 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--check-placement-enabled", action="store_true", help=argparse.SUPPRESS)
     add_environment_registry_args(serve)
     serve.set_defaults(func=cmd_serve_control_plane)
-
-    direct_node_agent = subparsers.add_parser(
-        "serve-direct-node-agent",
-        help="Run the direct-runsc sandbox node daemon.",
-    )
-    direct_node_agent.add_argument("--deployment-id", required=True)
-    direct_node_agent.add_argument("--host", default="127.0.0.1")
-    direct_node_agent.add_argument("--port", type=int, default=8090)
-    direct_node_agent.add_argument(
-        "--unix-socket", type=Path,
-        help="serve on this Unix socket behind runtime/noded, which owns the port, the registry, "
-             "creates, execs and the pause tier (without it, serve --host/--port alone, for tests)",
-    )
-    direct_node_agent.add_argument(
-        "--rust-admission", action="store_true",
-        help="node admission moves to runtime/noded; for now, say hello on its internal socket "
-             "and read its resident samples instead of sampling",
-    )
-    direct_node_agent.add_argument("--job-id")
-    direct_node_agent.add_argument("--node-id")
-    direct_node_agent.add_argument("--node-url")
-    add_node_version_args(direct_node_agent)
-    add_resource_args(direct_node_agent)
-    direct_node_agent.add_argument("--state-root", type=Path, required=True)
-    direct_node_agent.add_argument(
-        "--image-cache-root",
-        type=Path,
-        help=(
-            "Node-local directory for disposable materialized image rootfses. "
-            "Defaults to <state-root>/image-cache."
-        ),
-    )
-    direct_node_agent.add_argument("--image-file", type=Path, required=True)
-    direct_node_agent.add_argument("--volume-mount-root", type=Path, required=True)
-    direct_node_agent.add_argument(
-        "--storage-native-socket",
-        type=Path,
-        required=True,
-        help="Root-only storage-native node service socket.",
-    )
-    direct_node_agent.add_argument("--memory-backing-hard-capacity-bytes", type=int, required=True,
-                                   help="The XFS project-quota memory backing's physical disk budget.")
-    direct_node_agent.add_argument("--application-memory-root", type=Path,
-                                   help="Qualified nodewide noswap tmpfs for active application memory.")
-    direct_node_agent.add_argument(
-        "--workspace-initial-grant-mb", type=int, default=0,
-        help="Format split workspaces at this size and grow them online toward disk_mb (0: full size).",
-    )
-    direct_node_agent.add_argument("--checkpoint-registry-url", default="")
-    direct_node_agent.add_argument("--checkpoint-registry-repository", default="")
-    add_environment_registry_args(direct_node_agent)
-    direct_node_agent.add_argument("--environment-backend-socket", type=Path)
-    direct_node_agent.add_argument("--environment-rafs", action="store_true",
-                                   help="the environment backend reads chunk-store (RAFS) components")
-    direct_node_agent.add_argument("--environment-device-budget-percent", type=int,
-                                   default=DEFAULT_DEVICE_BUDGET_PERCENT,
-                                   help="collect idle environment images while attached components exceed "
-                                        "this percentage of the block devices")
-    direct_node_agent.add_argument("--runsc", type=Path, required=True)
-    direct_node_agent.add_argument("--runsc-commit", required=True)
-    direct_node_agent.add_argument(
-        "--init-binary",
-        type=Path,
-        default=Path("/usr/libexec/docker-init"),
-    )
-    direct_node_agent.add_argument(
-        "--managed-init-binary",
-        type=Path,
-        default=Path(DEFAULT_MANAGED_INIT),
-    )
-    direct_node_agent.add_argument(
-        "--max-concurrent-image-pulls",
-        type=int,
-        default=DEFAULT_MAX_CONCURRENT_IMAGE_PULLS,
-        help="Maximum distinct cold Docker pulls running concurrently on this node.",
-    )
-    direct_node_agent.add_argument(
-        "--max-concurrent-restores",
-        type=int,
-        default=8,
-    )
-    direct_node_agent.add_argument(
-        "--max-concurrent-startups",
-        type=int,
-        default=8,
-        help="Shared limit for create, restore and file operations on this node.",
-    )
-    direct_node_agent.add_argument(
-        "--idle-park-seconds",
-        type=float,
-        default=0.0,
-        help=(
-            "Optional host-API inactivity heuristic. Disabled by default because "
-            "it cannot observe work executing inside the sandbox; production "
-            "parking should be requested explicitly by the relay or client."
-        ),
-    )
-    direct_node_agent.add_argument(
-        "--network",
-        choices=("none", "sandbox"),
-        default="none",
-        help=(
-            "Node-wide gVisor network mode. sandbox uses node-owned isolated "
-            "network namespaces, veth links, and NAT."
-        ),
-    )
-    direct_node_agent.add_argument(
-        "--direct-network-allow-tcp",
-        action="append",
-        default=[],
-        metavar="IPV4:PORT",
-        help=(
-            "Allow sandbox egress to one exact private TCP service before the "
-            "RFC1918 deny rules. Repeat for multiple infrastructure services."
-        ),
-    )
-    direct_node_agent.add_argument(
-        "--network-relays-json",
-        default="{}",
-        help='Trusted relay map, e.g. {"default":"relay.example.org:443"}. Requires nftables.',
-    )
-    direct_node_agent.add_argument(
-        "--node-control-bearer-token-file",
-        type=Path,
-        required=True,
-    )
-    add_heartbeat_sender_args(direct_node_agent)
-    add_telemetry_args(direct_node_agent)
-    direct_node_agent.set_defaults(func=cmd_serve_direct_node_agent)
 
     builder_agent = subparsers.add_parser(
         "serve-builder-agent",
@@ -1304,104 +1174,6 @@ def raise_open_file_limit(target: int = NODE_AGENT_OPEN_FILES) -> int:
             return soft
         return wanted
     return soft
-
-
-def cmd_serve_direct_node_agent(args: argparse.Namespace) -> int:
-    from .environment_config import environment_registry_from_args
-    from .direct_runtime import build_direct_runtime_service
-    from .node_agent import build_direct_node_agent_server
-
-    raise_open_file_limit()
-    job_id = args.job_id or detect_job_id()
-    if not job_id:
-        raise ValueError("job id is required via --job-id or UCLOUD_JOB_ID.")
-    node_id = args.node_id or default_node_id(job_id)
-    heartbeat = heartbeat_sender_config_from_args(args)
-    telemetry = telemetry_from_args(
-        args,
-        "ucloud-sandboxes-worker",
-        deployment_id=args.deployment_id,
-        attributes={"service.instance.id": node_id, "cloud.instance.id": job_id},
-    )
-    state_root = args.state_root
-    image_file = args.image_file
-    service = build_direct_runtime_service(
-        state_root=state_root.absolute(),
-        image_cache_root=(
-            args.image_cache_root.absolute()
-            if args.image_cache_root is not None
-            else None
-        ),
-        volume_mount_root=args.volume_mount_root.absolute(),
-        runsc=args.runsc.absolute(),
-        runsc_commit=args.runsc_commit,
-        init_binary=args.init_binary.absolute(),
-        managed_init_binary=args.managed_init_binary.absolute(),
-        network=args.network,
-        network_allow_tcp=tuple(args.direct_network_allow_tcp or ()),
-        network_relays=json.loads(args.network_relays_json),
-        max_concurrent_restores=args.max_concurrent_restores,
-        max_concurrent_startups=args.max_concurrent_startups,
-        idle_park_seconds=float(args.idle_park_seconds),
-        storage_native_socket=args.storage_native_socket.absolute(),
-        workspace_initial_grant_mb=args.workspace_initial_grant_mb,
-        application_memory_root=(args.application_memory_root.absolute()
-                                 if args.application_memory_root is not None else None),
-        memory_backing_hard_capacity_bytes=args.memory_backing_hard_capacity_bytes,
-        checkpoint_registry_url=args.checkpoint_registry_url,
-        checkpoint_registry_repository=args.checkpoint_registry_repository,
-        environment_registry=environment_registry_from_args(args),
-        environment_backend_socket=getattr(args, "environment_backend_socket", None),
-        environment_rafs=getattr(args, "environment_rafs", False),
-        environment_device_budget_percent=args.environment_device_budget_percent,
-        telemetry=telemetry,
-    )
-    server = build_direct_node_agent_server(
-        args.host,
-        args.port,
-        service=service,
-        image_file=image_file,
-        job_id=job_id,
-        node_id=node_id,
-        node_url=args.node_url,
-        agent_version=args.agent_version,
-        deployment_id=args.deployment_id,
-        init_version=args.init_version,
-        total_resources=resource_quantity_from_args(args),
-        max_concurrent_image_pulls=args.max_concurrent_image_pulls,
-        node_control_bearer_token=read_required_token_file(
-            args.node_control_bearer_token_file,
-            "node control bearer token",
-        ),
-        telemetry=telemetry,
-        heartbeat=heartbeat,
-        unix_socket=args.unix_socket,
-        rust_admission=args.rust_admission,
-    )
-    if args.unix_socket is not None:
-        print(f"Serving direct-runsc node agent on unix:{args.unix_socket}")
-    else:
-        host, port = server.server_address
-        print(f"Serving direct-runsc node agent on http://{host}:{port}")
-    print(f"Heartbeat push: {heartbeat.url if heartbeat else 'off (GET /v1/heartbeat only)'}")
-    print(f"Direct state root: {state_root}")
-    print(f"noded admission handshake: {'on' if args.rust_admission else 'off'}")
-    print(
-        "Direct image cache root: "
-        f"{args.image_cache_root or state_root / 'image-cache'}"
-    )
-    print(f"Storage-native mount root: {args.volume_mount_root}")
-    print(f"Storage-native service: {args.storage_native_socket}")
-    print(f"Runtime compatibility: {service.provisioner.runtime_compatibility_sha256}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("Stopping direct-runsc node agent.")
-    finally:
-        server.server_close()
-        service.stop()
-        telemetry.shutdown()
-    return 0
 
 
 def cmd_serve_model_relay(args: argparse.Namespace) -> int:
@@ -4334,7 +4106,7 @@ def vm_init_options_for_job(
         ),
         direct_pause_tier_zswap=role == "sandbox" and config.sandbox.direct_pause_tier_zswap,
         direct_node_rust_admission=role == "sandbox" and config.sandbox.direct_node_rust_admission,
-        direct_node_standalone_rust=role == "sandbox" and config.sandbox.direct_node_standalone_rust,
+        direct_node_standalone_rust=role == "sandbox",
         direct_workspace_initial_grant_mb=(
             config.sandbox.direct_workspace_initial_grant_mb if role == "sandbox" else 0
         ),

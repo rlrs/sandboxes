@@ -123,7 +123,7 @@ impl StandaloneRuntime {
 }
 
 /// Boot the entire sandbox worker node daemon in pure Rust (no Python agent).
-pub fn start_standalone(config: StandaloneConfig, token: &str) -> Result<StandaloneRuntime, String> {
+pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<StandaloneRuntime, String> {
     let trusted_keys = match &config.trusted_keys_file {
         Some(path) => load_trusted_keys(path).map_err(|e| format!("trusted keys: {e}"))?,
         None => std::collections::HashMap::new(),
@@ -234,8 +234,8 @@ pub fn start_standalone(config: StandaloneConfig, token: &str) -> Result<Standal
     let fronts = Fronts {
         control: Some(ControlFront::standalone(node_cell.clone(), heartbeat.clone(), lifecycle.clone(), token)),
         create: Some(CreateFront::standalone(node.clone(), heartbeat.clone(), token)),
-        exec: Some(ExecFront::with_limits(node_cell.clone(), token, exec_limits)),
-        files: Some(FilesFront::new(node_cell.clone(), token)),
+        exec: Some(ExecFront::standalone(node_cell.clone(), token, exec_limits)),
+        files: Some(FilesFront::standalone(node_cell.clone(), token)),
         heartbeat: Some(heartbeat.clone()),
         images: images_front,
         jobs: Some(jobs),
@@ -245,15 +245,18 @@ pub fn start_standalone(config: StandaloneConfig, token: &str) -> Result<Standal
         standalone_token: Some(Bytes::copy_from_slice(token.as_bytes())),
     };
 
+    // Settle crashed creates, deletes, parks, wakes, and dead sentries BEFORE
+    // announcing via heartbeats or accepting HTTP traffic.
+    reconcile_startup(&node, &heartbeat).await;
+
     let pusher = HeartbeatPusher::start(heartbeat.clone());
 
-    // Boot-time orphan & periodic TTL / Deleting reconciler.
+    // Periodic TTL / Deleting reconciler.
     let (reconciler_stop, mut stop_rx) = watch::channel(false);
     let reconcile_node = node.clone();
     let reconcile_hb = heartbeat.clone();
     let interval = Duration::from_secs_f64(config.reconcile_interval_secs.clamp(0.25, 300.0));
     let reconciler_task = tokio::spawn(async move {
-        reconcile_once(&reconcile_node, &reconcile_hb).await;
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -276,6 +279,280 @@ pub fn start_standalone(config: StandaloneConfig, token: &str) -> Result<Standal
         reconciler_stop,
         reconciler_task: Some(reconciler_task),
     })
+}
+
+/// Full startup reconciliation after daemon restart or host reboot.
+pub async fn reconcile_startup(node: &Arc<NodePipeline>, heartbeat: &Arc<HeartbeatFront>) {
+    reconcile_once(node, heartbeat).await;
+
+    let reg_store = node.registry().clone();
+    let records = tokio::task::spawn_blocking(move || {
+        reg_store
+            .snapshot()
+            .map(|s| s.records.clone())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    for reg in records {
+        let sid = reg.sandbox_id().to_string();
+        let gen_i64 = reg.sandbox_generation;
+        let gen_u64 = gen_i64 as u64;
+        match reg.phase {
+            Phase::Planned | Phase::QuotaReady | Phase::RootfsReady => {
+                match node.replay_registration(&reg).await {
+                    Ok(_) => {
+                        heartbeat.advance_activity_epoch();
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "ucloud-noded: startup replay failed for {sid} (gen {gen_i64}, phase {}): {err:?}",
+                            reg.phase.as_str()
+                        );
+                    }
+                }
+            }
+            Phase::Owned => {
+                reconcile_owned(node, heartbeat, &reg, &sid, gen_u64).await;
+            }
+            Phase::Deleting
+            | Phase::ImportPlanned
+            | Phase::Importing
+            | Phase::ImportReady
+            | Phase::MovingOut => {}
+        }
+    }
+}
+
+async fn reconcile_owned(
+    node: &Arc<NodePipeline>,
+    heartbeat: &Arc<HeartbeatFront>,
+    reg: &crate::registry::Registration,
+    sid: &str,
+    gen_u64: u64,
+) {
+    let sandbox = Sandbox {
+        sandbox_id: sid.to_string(),
+        generation: gen_u64,
+        container_id: reg.container_id.clone(),
+        bundle: PathBuf::from(&reg.bundle),
+        memory_directory: reg.memory_directory.clone(),
+        spec_sha256: reg.spec_sha256(),
+    };
+    let warden = node.warden().clone();
+    let journal = warden.journal().clone();
+    let sid_owned = sid.to_string();
+    let Ok(Ok(Some(rec))) = tokio::task::spawn_blocking(move || journal.load(&sid_owned, gen_u64)).await else {
+        return;
+    };
+    let state = rec.get("state").and_then(serde_json::Value::as_str).unwrap_or("");
+    let auth = rec.get("authority").and_then(serde_json::Value::as_str).unwrap_or("");
+    let rev = rec.get("revision").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let op_id = rec.get("operation_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    let hib_gen = rec.get("hibernation_generation").and_then(serde_json::Value::as_u64).unwrap_or(1);
+
+    match state {
+        "running" if auth == "live" => {
+            if !crate::exec_front::running(node, &sandbox) {
+                let journal = warden.journal().clone();
+                let sid_q = sid.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    journal.quarantine(&sid_q, gen_u64, "sandbox sentry exited unexpectedly", rev)
+                })
+                .await;
+                heartbeat.advance_activity_epoch();
+            }
+        }
+        "hibernating" => {
+            let gen_dir = node
+                .config()
+                .volume_mount_root
+                .join(&reg.memory_directory)
+                .join("hibernation")
+                .join(hib_gen.to_string());
+            let complete_path = gen_dir.join("COMPLETE");
+            let complete_sha = std::fs::read_to_string(&complete_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.len() == 64);
+
+            if let Some(sha) = complete_sha {
+                // COMPLETE is durable: finish parking.
+                if let (Some(pid), Some(ticks)) = (
+                    rec.get("sentry_pid").and_then(serde_json::Value::as_u64),
+                    rec.get("sentry_start_time_ticks").and_then(serde_json::Value::as_u64),
+                ) {
+                    if let Ok(pidfd) = warden.open_sentry_fence(&sandbox, pid as u32, ticks).await {
+                        let stop_timeout = warden.config().stop_timeout;
+                        let _ = tokio::task::spawn_blocking(move || pidfd.terminate(stop_timeout)).await;
+                    }
+                }
+                let journal = warden.journal().clone();
+                let sid_m = sid.to_string();
+                let op_m = op_id.clone();
+                let pending_rev = tokio::task::spawn_blocking(move || {
+                    journal.mark_sentry_reaped(&sid_m, gen_u64, &op_m, rev)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|m| m.get("revision").and_then(serde_json::Value::as_i64))
+                .unwrap_or(rev + 1);
+                finish_park_reconcile(node, heartbeat, reg, &sandbox, &op_id, &sha, pending_rev).await;
+            } else {
+                // No COMPLETE marker: discard partial checkpoint and resume live sentry if still alive.
+                let _ = std::fs::remove_dir_all(&gen_dir);
+                let sentry_pid = rec.get("sentry_pid").and_then(serde_json::Value::as_u64);
+                let sentry_ticks = rec.get("sentry_start_time_ticks").and_then(serde_json::Value::as_u64);
+                let alive = match (sentry_pid, sentry_ticks) {
+                    (Some(pid), Some(ticks)) => {
+                        crate::runsc::start_time_ticks(&warden.config().proc_root, pid as u32)
+                            .is_ok_and(|now| now == ticks)
+                    }
+                    _ => false,
+                };
+                if alive {
+                    let (pid, ticks) = (sentry_pid.unwrap() as u32, sentry_ticks.unwrap());
+                    if let Some((_, status, _)) = warden.inspect_live_sentry(&sandbox).await {
+                        if status == "paused" {
+                            let _ = warden.resume_and_verify(&sandbox, pid, ticks).await;
+                        }
+                    }
+                    let journal = warden.journal().clone();
+                    let sid_r = sid.to_string();
+                    let op_r = op_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        journal.rollback_hibernate(&sid_r, gen_u64, &op_r, rev)
+                    })
+                    .await;
+                } else {
+                    let journal = warden.journal().clone();
+                    let sid_q = sid.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        journal.quarantine(&sid_q, gen_u64, "hibernation interrupted and sentry lost", rev)
+                    })
+                    .await;
+                }
+                heartbeat.advance_activity_epoch();
+            }
+        }
+        "hibernating_pending_park" => {
+            let gen_dir = node
+                .config()
+                .volume_mount_root
+                .join(&reg.memory_directory)
+                .join("hibernation")
+                .join(hib_gen.to_string());
+            let sha = std::fs::read_to_string(gen_dir.join("COMPLETE"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if sha.len() == 64 {
+                finish_park_reconcile(node, heartbeat, reg, &sandbox, &op_id, &sha, rev).await;
+            }
+        }
+        "restoring" => {
+            if let Some((pid, status, ticks)) = warden.inspect_live_sentry(&sandbox).await {
+                if matches!(status.as_str(), "paused" | "running") {
+                    let cand_rev = if auth != "candidate" {
+                        let journal = warden.journal().clone();
+                        let sid_c = sid.to_string();
+                        let op_c = op_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            journal.mark_candidate(&sid_c, gen_u64, &op_c, rev, pid as u64, ticks)
+                        })
+                        .await
+                        {
+                            Ok(Ok(m)) => m.get("revision").and_then(serde_json::Value::as_i64).unwrap_or(rev + 1),
+                            _ => rev,
+                        }
+                    } else {
+                        rev
+                    };
+                    let ok = if status == "paused" {
+                        warden.resume_and_verify(&sandbox, pid, ticks).await.is_ok()
+                    } else {
+                        true
+                    };
+                    if ok {
+                        let journal = warden.journal().clone();
+                        let sid_k = sid.to_string();
+                        let op_k = op_id.clone();
+                        let bundle_k = sandbox.bundle.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if journal.commit_running(&sid_k, gen_u64, &op_k, cand_rev, pid as u64, ticks).is_ok() {
+                                let _ = crate::node_lifecycle::clear_parked_managed_process(&bundle_k);
+                            }
+                        })
+                        .await;
+                        heartbeat.advance_activity_epoch();
+                        return;
+                    }
+                }
+            }
+            // No adoptable sentry: roll back to parked.
+            let _ = warden.delete_runtime(&sandbox, true).await;
+            let _ = node
+                .overlays()
+                .park_sandbox(sid, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
+                .await;
+            let owner = crate::storage::VolumeOwner {
+                volume_id: reg.workspace_volume_id(),
+                sandbox_id: sid.to_string(),
+                sandbox_generation: gen_u64,
+            };
+            let _ = node
+                .storage()
+                .discard_resume(&owner, &format!("{op_id}:reconcile-rollback"), serde_json::Map::new())
+                .await;
+            let _ = node
+                .storage()
+                .ensure_released(&owner, &format!("{op_id}:reconcile-release"), serde_json::Map::new())
+                .await;
+            let journal = warden.journal().clone();
+            let sid_r = sid.to_string();
+            let op_r = op_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                journal.rollback_restore(&sid_r, gen_u64, &op_r, rev)
+            })
+            .await;
+            heartbeat.advance_activity_epoch();
+        }
+        _ => {}
+    }
+}
+
+async fn finish_park_reconcile(
+    node: &Arc<NodePipeline>,
+    heartbeat: &Arc<HeartbeatFront>,
+    reg: &crate::registry::Registration,
+    sandbox: &Sandbox,
+    op_id: &str,
+    sha: &str,
+    pending_rev: i64,
+) {
+    let _ = node.warden().delete_runtime(sandbox, true).await;
+    let _ = node
+        .overlays()
+        .park_sandbox(&sandbox.sandbox_id, sandbox.generation, &sandbox.bundle, &reg.workspace_volume_id())
+        .await;
+    let owner = crate::storage::VolumeOwner {
+        volume_id: reg.workspace_volume_id(),
+        sandbox_id: sandbox.sandbox_id.clone(),
+        sandbox_generation: sandbox.generation,
+    };
+    let _ = node
+        .storage()
+        .ensure_released(&owner, &format!("{op_id}:reconcile-release"), serde_json::Map::new())
+        .await;
+    let journal = node.warden().journal().clone();
+    let sid = sandbox.sandbox_id.clone();
+    let gen_u64 = sandbox.generation;
+    let op = op_id.to_string();
+    let sha_s = sha.to_string();
+    let _ = tokio::task::spawn_blocking(move || journal.commit_parked(&sid, gen_u64, &sha_s, &op, pending_rev)).await;
+    heartbeat.advance_activity_epoch();
 }
 
 /// Reconcile any crashed `Phase::Deleting` registrations or TTL-expired sandboxes.

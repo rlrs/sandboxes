@@ -304,7 +304,7 @@ impl JournalStore {
             let op_id = rec.get("operation_id").and_then(Value::as_str).unwrap_or("");
             if op_kind == "restore"
                 && op_id == operation_id
-                && matches!(state, "restoring" | "running" | "recovery_required")
+                && matches!(state, "restoring" | "running" | "recovery-required")
             {
                 return Ok(rec);
             }
@@ -442,7 +442,7 @@ impl JournalStore {
                 return Err(JournalError::Conflict("cannot rollback non-restoring journal".into()));
             }
             rec.insert("state".into(), json!("parked"));
-            rec.insert("authority".into(), json!("artifact"));
+            rec.insert("authority".into(), json!("parked"));
             rec.insert("candidate_pid".into(), Value::Null);
             rec.insert("candidate_start_time_ticks".into(), Value::Null);
             rec.insert("revision".into(), json!(rev + 1));
@@ -464,7 +464,7 @@ impl JournalStore {
             if rev != expected_revision {
                 return Err(JournalError::Conflict("hibernation journal revision mismatch".into()));
             }
-            rec.insert("state".into(), json!("recovery_required"));
+            rec.insert("state".into(), json!("recovery-required"));
             rec.insert("recovery_reason".into(), json!(reason));
             rec.insert("revision".into(), json!(rev + 1));
             rec.insert("updated_ns".into(), json!(now_ns()));

@@ -12,12 +12,12 @@ from types import SimpleNamespace
 
 from tests.harness import LocalFleet
 from tests.test_environment_artifact import MemoryRegistry
-from sandboxes.capabilities import ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY
 from sandboxes.environment_artifact import (CHUNK_BYTES, EnvironmentArtifactRegistry, content_digest,
                                                    load_environment, publish_environment, sign_component,
                                                    sign_rafs_component)
 from sandboxes.environment_manifest import EnvironmentManifest
 from sandboxes.gateway.toolkits import ToolkitComposer, ToolkitError, ToolkitStore
+from sandboxes.image_rootfs import DockerImageConfig
 from sandboxes.sandbox import SandboxSpec, sandbox_spec_fingerprint
 
 TEST_TIER = "contract"
@@ -153,19 +153,20 @@ class GatewayToolkitCreateTests(unittest.TestCase):
         composer.pin, composer.compose = pin, compose
         # The composed root is a made-up digest no registry holds, which only
         # the legacy image store ignores.
-        with LocalFleet(nodes=1, environments=False) as fleet:
+        with LocalFleet(nodes=1, rafs_capable=True) as fleet:
             node = fleet.nodes[0]
-            node.server.RequestHandlerClass.__bases__[0].capabilities += (
-                ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY)
-            runtime = node.server.RequestHandlerClass.image_manager.runtime
-            runtime.pulls_environment_roots, pull = True, runtime.pull
-            runtime.pull = lambda image, environment_root=None: pull(image)
-            fleet.catalog.add("harness/base:1", {"etc/hostname": "task\n"})
+            composed_image = fleet.catalog.ref("harness/composed:1")
+            composed_root = fleet.publisher.publish(
+                composed_image,
+                [{"etc/hostname": "task\n"}],
+                DockerImageConfig(command=("sleep", "infinity")),
+            )
+            composer.compose = lambda image_root, pinned: (composer.calls.append((image_root, pinned)), composed_root)[1]
             fleet.heartbeat()
             handler = fleet.gateway.RequestHandlerClass
             handler.services.registry_refs.dependency_resolver = SimpleNamespace(
-                root=lambda image: self.IMAGE_ROOT if image.startswith("harness/base:1") else None)
-            payload = {"id": "tk", "image": "harness/base:1", "toolkits": ["vf-harness:v1"], **self.SPEC}
+                root=lambda image: self.IMAGE_ROOT if image.startswith(composed_image) else None)
+            payload = {"id": "tk", "image": composed_image, "toolkits": ["vf-harness:v1"], **self.SPEC}
 
             unavailable = fleet.request("POST", "/v1/sandboxes", token="sandbox", payload=payload)
             self.assertEqual((unavailable.status, unavailable.json()["error_code"]), (400, "toolkits_unavailable"))
@@ -177,9 +178,9 @@ class GatewayToolkitCreateTests(unittest.TestCase):
             self.assertEqual(created.status, 201, created.body)
             pinned = [f"vf-harness@{self.TOOLKIT_ROOT}"]
             route = fleet.route("tk").spec
-            self.assertEqual((route["toolkits"], route["environment_root"]), (pinned, self.COMPOSED))
+            self.assertEqual((route["toolkits"], route["environment_root"]), (pinned, composed_root))
             self.assertEqual(composer.calls, [(self.IMAGE_ROOT, tuple(pinned))])
-            self.assertEqual(node.registration("tk").spec.environment_root, self.COMPOSED)
+            self.assertEqual(node.registration("tk").spec["environment_root"], composed_root)
             # A retry after the tag moved keeps the route's pins: the same sandbox, not a conflict.
             composer.pin = lambda refs: tuple(f"{ref.split(':')[0]}@sha256:{'8' * 64}" for ref in refs)
             again = fleet.request("POST", "/v1/sandboxes", token="sandbox", payload=payload)

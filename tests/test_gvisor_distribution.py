@@ -81,7 +81,7 @@ class GvisorDistributionTests(unittest.TestCase):
             self.assertNotEqual(before, after)
 
     def test_node_fences_same_runsc_with_changed_companion(self):
-        from sandboxes.direct_runtime import boot_config_sha256
+        from sandboxes.standalone_noded_config import boot_config_sha256
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -22,20 +22,18 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from tests import test_direct_provisioner as direct_fixtures
 from tests.harness import LocalFleet
 from tests.harness.assembly import fixed_metrics
 from tests.test_placement_choice import heartbeat
-from sandboxes.admission import ADMISSION_WAIT_HEADER, CREATE_ADMISSION_WAIT, parse_admission_wait
+from sandboxes.admission import ADMISSION_WAIT_HEADER, parse_admission_wait
 from sandboxes.capabilities import ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY
 from sandboxes.config import DeploymentConfig
-from sandboxes.direct_service import DirectSandboxService
 from sandboxes.gateway.create import CreatePlacement
 from sandboxes.gateway.node_rpc import ProxiedResponse
 from sandboxes.gateway.registry_refs import RegistryReferences
 from sandboxes.models import ResourceQuantity
 from sandboxes.routing import RoutingStore, SandboxRouteAllocation, SandboxRouteConflictError
-from sandboxes.sandbox import SandboxSpec, SandboxStartupBusyError
+from sandboxes.sandbox import SandboxSpec
 from sandboxes.telemetry import Telemetry
 from tests.support import routing_store_for
 
@@ -321,27 +319,6 @@ class AdmissionWaitTests(unittest.TestCase):
         for raw, parsed in (("1", 1.0), (" 0.5 ", 0.5), ("0", 0.0), (None, None), ("", None),
                             ("-1", None), ("nan", None), ("inf", None), ("soon", None)):
             self.assertEqual(parse_admission_wait(raw), parsed, raw)
-
-    def test_it_bounds_the_startup_slot_wait_to_the_nodes_own(self):
-        with TemporaryDirectory() as directory:
-            provisioner, *_ = direct_fixtures.DirectProvisionerTests().make(Path(directory).resolve())
-            service = DirectSandboxService(provisioner, max_concurrent_startups=1)
-            self.assertTrue(service._startup_slots.acquire(blocking=False))
-            token = CREATE_ADMISSION_WAIT.set(0.05)
-            try:
-                started = time.monotonic()
-                with self.assertRaises(SandboxStartupBusyError):
-                    with service.startup_admission():
-                        pass
-                self.assertLess(time.monotonic() - started, 5)
-                service.admission_wait_seconds = 0.01  # The header never extends it.
-                CREATE_ADMISSION_WAIT.set(60.0)
-                with self.assertRaises(SandboxStartupBusyError):
-                    with service.startup_admission():
-                        pass
-            finally:
-                CREATE_ADMISSION_WAIT.reset(token)
-                service._startup_slots.release()
 
     def test_a_config_naming_power_of_k_still_loads_and_ranked_is_refused(self):
         raw = DeploymentConfig.default(scope_id="project").to_dict()

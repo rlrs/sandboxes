@@ -16,7 +16,6 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use ucloud_noded::internal::{self, Internal, NodeView};
-use ucloud_noded::pipeline::CreateConfig;
 
 const TOKEN: &str = "node-secret";
 const NODED_SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -192,99 +191,4 @@ async fn the_socket_is_private_and_only_a_stale_socket_is_replaced() {
     std::fs::write(&file, b"keep").unwrap();
     assert_eq!(internal::bind(&file).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(std::fs::read(&file).unwrap(), b"keep");
-}
-
-fn python() -> Option<PathBuf> {
-    let path = std::env::var_os("UCLOUD_SANDBOXES_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.venv/bin/python")));
-    path.exists().then_some(path)
-}
-
-async fn run_python(python: &Path, script: &str, args: &[&str]) -> String {
-    let output = tokio::process::Command::new(python)
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
-        .arg("-c")
-        .arg(script)
-        .args(args)
-        .output()
-        .await
-        .unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-#[tokio::test]
-async fn the_agents_client_says_hello_to_the_daemon() {
-    let Some(python) = python() else { return };
-    let dir = temp_dir();
-    let socket = dir.0.join("noded").join("noded.sock");
-    let internal = serve(&socket, internal::own_uid(), FixedNode(Some(true), Some("e".repeat(64))));
-    let script = r#"
-import json, sys
-from sandboxes.noded_client import NodedClient, NodedRefused
-client = NodedClient(sys.argv[1], sys.argv[2], agent_session=sys.argv[3])
-hello = client.hello()
-ping = client.ping()
-try:
-    client.call("POST", "/internal/v1/admission/startup", {})
-except NodedRefused as exc:
-    refused = [exc.status, exc.error_code, exc.retryable]
-print(json.dumps({"hello": hello, "ping": ping, "refused": refused, "session": client.noded_session,
-                  "connections": client.connections_opened}))
-client.close()
-"#;
-    let path = socket.to_string_lossy().to_string();
-    let output = run_python(&python, script, &[&path, TOKEN, AGENT_SESSION]).await;
-    let answer: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(answer["hello"], json!({"noded_session": NODED_SESSION, "admission_open": true, "config_sha256": "e".repeat(64)}));
-    assert_eq!(answer["ping"], json!({"noded_session": NODED_SESSION, "hello": true}));
-    assert_eq!(answer["refused"], json!([404, "admission_route_unknown", false]));
-    assert_eq!((answer["session"].as_str(), answer["connections"].as_u64()), (Some(NODED_SESSION), Some(1)));
-    assert_eq!(internal.agent_session().as_deref(), Some(AGENT_SESSION));
-}
-
-#[tokio::test]
-async fn the_agents_create_configuration_parses_with_its_admission_block() {
-    let Some(python) = python() else { return };
-    let dir = temp_dir();
-    let script = r#"
-import hashlib, json, sys
-from pathlib import Path
-from types import SimpleNamespace
-from tests import test_direct_provisioner as fixtures
-from sandboxes.create_handoff import create_config
-from sandboxes.direct_service import DirectSandboxService
-root = Path(sys.argv[1])
-provisioner, _, storage, images, warden = fixtures.DirectProvisionerTests().make(root)
-warden.config.runsc, warden.config.runtime_root = Path("/opt/runsc"), root / "runsc"
-warden.config.journal_root = root / "journals"
-storage.socket_path, images.root = Path("/run/storage.sock"), root / "cache"
-service = DirectSandboxService(provisioner, max_concurrent_startups=12, max_concurrent_restores=3)
-service.configure_active_capacity(fixtures.ResourceQuantity(vcpu=6, memory_mb=24576), runtime_metrics_provider=lambda: None)
-sessions = SimpleNamespace(max_sessions=1024, max_events_per_session=512, completed_retention_seconds=30.0,
-                           delivered_grace_seconds=2.0, output_idle_timeout_seconds=300.0)
-config = create_config(service, node_epoch="epoch", exec_sessions=sessions, rust_admission_enabled=True)
-digest = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-print(json.dumps(dict(config, config_sha256=digest)))
-"#;
-    // The registry's directory must be private, as TemporaryDirectory makes it.
-    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let root = dir.0.to_string_lossy().to_string();
-    let output = run_python(&python, script, &[&root]).await;
-    let mut config: Value = serde_json::from_str(&output).unwrap();
-    // The fixture assembles no init binaries; a node always has both.
-    for binary in ["init_binary", "managed_init_binary"] {
-        assert_eq!(config[binary], Value::Null);
-        config[binary] = json!("/usr/libexec/init");
-    }
-    let config: CreateConfig = serde_json::from_value(config).unwrap();
-    let admission = config.admission;
-    assert!(admission.rust_admission_enabled);
-    assert_eq!((admission.max_concurrent_startups, admission.max_concurrent_restores), (12, 3));
-    let capacity = admission.active_capacity.expect("active capacity");
-    assert_eq!((capacity.vcpu, capacity.memory_mb), (6.0, 24576));
-    assert_eq!((admission.physical_memory_floor_mb, admission.prefetch_max_bytes, admission.publication_lanes), (2048, 1 << 30, 16));
-    assert_eq!((admission.admission_wait_seconds, admission.growth_observation_max_age_seconds, admission.retry_seconds), (30.0, 30.0, 0.21));
-    assert_eq!(config.config_sha256.len(), 64);
 }

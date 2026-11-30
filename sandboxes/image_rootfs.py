@@ -7,21 +7,18 @@ from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import subprocess
 import tempfile
 import time
 from threading import BoundedSemaphore, Lock
-from typing import Any, Callable, Iterable, Iterator, Protocol
+from typing import Any, Callable, Iterable, Iterator, Protocol, Sequence
 
-from .direct_warden import (
-    CommandRunner,
-    DirectSandbox,
-    DirectWardenError,
-    SubprocessCommandRunner,
-)
 from .mount_status import linux_mount_root
 from .environment_manifest import DOCKER_OVERLAY2_ABI, HOST_EROFS_ABI, EnvironmentManifest
 from .build_deadline import (
@@ -34,6 +31,125 @@ _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _OVERLAY2_ROOTFS_SCHEMA = 1
 _OVERLAY_METADATA = ".ucloud-overlay.json"
+
+
+class DirectWardenError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    argv: tuple[str, ...]
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+class CommandRunner(Protocol):
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float,
+    ) -> CommandResult: ...
+
+
+class SubprocessCommandRunner:
+    @staticmethod
+    def _diagnostics_file():
+        try:
+            descriptor = os.memfd_create("sandbox-command", os.MFD_CLOEXEC)
+        except (AttributeError, OSError):
+            return tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+        return os.fdopen(descriptor, "w+", encoding="utf-8")
+
+    @staticmethod
+    def _wait(process: subprocess.Popen, timeout: float) -> int:
+        try:
+            descriptor = os.pidfd_open(process.pid)
+        except (AttributeError, OSError):
+            return process.wait(timeout=timeout)
+        try:
+            poller = select.poll()
+            poller.register(descriptor, select.POLLIN)
+            if not poller.poll(max(0, math.ceil(timeout * 1000))):
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            return process.wait()
+        finally:
+            os.close(descriptor)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float,
+    ) -> CommandResult:
+        command = tuple(str(item) for item in argv)
+        with (
+            self._diagnostics_file() as stdout,
+            self._diagnostics_file() as stderr,
+        ):
+            with subprocess.Popen(
+                command,
+                text=True,
+                stdout=stdout,
+                stderr=stderr,
+            ) as process:
+                try:
+                    returncode = self._wait(process, timeout)
+                except BaseException:
+                    process.kill()
+                    process.wait()
+                    raise
+            stdout.seek(0)
+            stderr.seek(0)
+            rendered_stdout = stdout.read()
+            rendered_stderr = stderr.read()
+        return CommandResult(
+            argv=command,
+            returncode=returncode,
+            stdout=rendered_stdout,
+            stderr=rendered_stderr,
+        )
+
+
+@dataclass(frozen=True)
+class DirectSandbox:
+    sandbox_id: str
+    sandbox_generation: int
+    container_id: str
+    spec_sha256: str
+    rootfs_sha256: str
+    bundle: Path
+    memory_directory: str
+    workspace_directory: str = ""
+    memory: MemoryBackingRef | None = None
+
+    def __post_init__(self) -> None:
+        if not _SAFE_ID.fullmatch(self.sandbox_id):
+            raise ValueError("sandbox_id is invalid")
+        if self.sandbox_generation < 0:
+            raise ValueError("sandbox_generation must be non-negative")
+        if not _DIGEST.fullmatch(self.container_id):
+            raise ValueError("container_id must be a full lowercase SHA-256")
+        if not _DIGEST.fullmatch(self.spec_sha256):
+            raise ValueError("spec_sha256 must be a lowercase SHA-256")
+        if not _DIGEST.fullmatch(self.rootfs_sha256):
+            raise ValueError("rootfs_sha256 must be a lowercase SHA-256")
+        if not self.bundle.is_absolute():
+            raise ValueError("bundle must be absolute")
+        if not _SAFE_ID.fullmatch(self.memory_directory):
+            raise ValueError("memory_directory is invalid")
+        if bool(self.workspace_directory) != (self.memory is not None):
+            raise ValueError("split backing requires workspace and memory identities")
+        if self.workspace_directory and not _SAFE_ID.fullmatch(self.workspace_directory):
+            raise ValueError("workspace_directory is invalid")
+        if self.memory is not None and self.memory.allocation_id != self.memory_directory:
+            raise ValueError("memory allocation does not match its directory")
+
+    @property
+    def workspace_volume_id(self) -> str:
+        return self.workspace_directory or self.memory_directory
 
 
 def _mount_present(path: Path, runner: CommandRunner, binary: str) -> bool:

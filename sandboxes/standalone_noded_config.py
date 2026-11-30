@@ -11,12 +11,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from .admission_decision import PHYSICAL_MEMORY_FLOOR_MB, RETRY_SECONDS
 from .capabilities import (
     ARCHIVE_UPLOAD_CAPABILITY,
     COMMIT_EXPORT_CAPABILITY,
@@ -37,13 +37,68 @@ from .capabilities import (
     STORAGE_NATIVE_DETACH_CAPABILITY,
     STORAGE_NATIVE_MIGRATION_CAPABILITY,
 )
-from .direct_network import DirectNetworkTcpEgress
-from .pause_tier import PREFETCH_MAX_BYTES
-from .relay_network import parse_network_relays
+from .gvisor_distribution import installed_sidecar_fingerprints
+from .relay_network import DirectNetworkTcpEgress, parse_network_relays
+from .resource_admission import PHYSICAL_MEMORY_FLOOR_MB
 
 DEFAULT_STANDALONE_NODED_CONFIG_PATH = "/etc/ucloud-sandboxes/noded-standalone.json"
+RETRY_SECONDS = 0.21
+PREFETCH_MAX_BYTES = 1024**3
 _GROWTH_OBSERVATION_MAX_AGE_SECONDS = 30.0
 _PUBLICATION_LANES = 16
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while block := handle.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _canonical_sha256(payload: object) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("ascii")
+    ).hexdigest()
+
+
+def _cpu_features_sha256() -> str:
+    try:
+        lines = Path("/proc/cpuinfo").read_text(encoding="ascii").splitlines()
+        features = next(
+            line for line in lines if line.startswith(("flags", "Features"))
+        )
+    except (OSError, StopIteration) as exc:
+        raise ValueError(
+            "direct runtime requires a stable /proc/cpuinfo feature set"
+        ) from exc
+    return hashlib.sha256(features.encode("ascii")).hexdigest()
+
+
+def boot_config_sha256(
+    runsc: Path,
+    runsc_commit: str,
+    *,
+    network: str,
+    ram_backing: bool,
+) -> str:
+    boot_settings: dict[str, object] = {
+        "network": network,
+        "platform": "systrap",
+        "rootfs_format": "ucloud-host-erofs-environment-v1",
+        "quota_layout": "split-memory-v3",
+    }
+    if ram_backing:
+        boot_settings["application_memory_backend"] = "ram-sparse-capture-v1"
+    boot_settings["gvisor_companions"] = installed_sidecar_fingerprints(
+        runsc, runsc_commit
+    )
+    return _canonical_sha256(boot_settings)
 
 
 def _host_boot_epoch(boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id")) -> str:
@@ -107,9 +162,6 @@ def build_standalone_noded_config(
     resolved_compat = runtime_compatibility_sha256
     resolved_cpu = cpu_features_sha256
     if not resolved_compat and runsc_commit and Path(runsc).is_file():
-        import os
-
-        from .direct_runtime import _cpu_features_sha256, _sha256_file, boot_config_sha256
         from .hibernation import HibernationRuntimeFingerprint
 
         runsc_path = Path(runsc)

@@ -185,6 +185,25 @@ impl Warden {
         Ok((pid, ticks))
     }
 
+    /// Inspect the live container state via `runsc state` and verify sentry ticks in `proc_root`.
+    pub async fn inspect_live_sentry(&self, sandbox: &Sandbox) -> Option<(u32, String, u64)> {
+        let mut state_argv = self.prefix();
+        state_argv.extend(["state".into(), sandbox.container_id.clone()]);
+        let res = runsc::checked(&state_argv, self.config.command_timeout).await.ok()?;
+        let (pid, status) = runsc::parse_state(&res.stdout).ok()?;
+        if pid == 0 {
+            return None;
+        }
+        let (this, sb) = (self.clone(), sandbox.clone());
+        let ticks = blocking(move || {
+            runsc::sentry_identity(&this.owner(&sb), pid, None)
+                .map_err(|_| fail("sentry not alive"))
+        })
+        .await
+        .ok()?;
+        Some((pid, status, ticks))
+    }
+
     /// Resume a paused container and run `/bin/true` readiness exec.
     pub async fn resume_and_verify(
         &self,
@@ -455,7 +474,7 @@ impl Warden {
                 return Err(fail("reaped capture still has a runtime identity"));
             }
             self.delete_runtime(sandbox, false).await?;
-        } else if !matches!(state, "running" | "parked" | "recovery_required") {
+        } else if !matches!(state, "running" | "parked" | "recovery-required" | "recovery_required") {
             return Err(fail("sandbox transition must be reconciled before deletion"));
         }
         if matches!(authority, "live" | "candidate") {

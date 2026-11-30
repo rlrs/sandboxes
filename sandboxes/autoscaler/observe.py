@@ -23,7 +23,6 @@ from ..control_state import (
     recovered_labels,
 )
 from ..deployment import BUILDER_LABEL, DEPLOYMENT_LABEL, NODE_LABEL
-from ..disk_claims import IDLE_MEMORY_CLAIM_MB
 from ..models import (
     InstancePhase,
     NodeHeartbeat,
@@ -51,6 +50,7 @@ from ..usage_history import (
     record_inventory_usage,
 )
 
+IDLE_MEMORY_CLAIM_MB = 64
 _USAGE_HISTORIES: dict[Path, UsageHistory] = {}
 
 

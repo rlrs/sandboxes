@@ -17,9 +17,8 @@ import subprocess
 import time
 from tempfile import TemporaryDirectory
 
-from .direct_warden import DirectWardenError
 from .environment_artifact import OCI_IMAGE, canonical_bytes, content_digest, sign_component
-from .image_rootfs import DockerOverlay2RootfsStore
+from .image_rootfs import DirectWardenError, DockerOverlay2RootfsStore
 from .managed_registry import RegistryRequestError
 from .build_deadline import (
     ImageBuildTimeoutError, build_execution_deadline,

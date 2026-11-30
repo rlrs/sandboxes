@@ -61,7 +61,7 @@ from sandboxes.models import (
     SandboxInventoryEntry,
     utc_now,
 )
-from sandboxes.node_agent import (
+from sandboxes.builder_agent import (
     build_builder_node_agent_server as _build_builder_node_agent_server,
 )
 from sandboxes.routing import (

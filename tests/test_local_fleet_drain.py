@@ -115,8 +115,7 @@ class DrainAdmissionTests(unittest.TestCase):
             self.assertIsNone(node.registration("beta"))
             if self.noded:
                 # The create's claim was noded's, and noded released it.
-                snapshot = node.service.admission.snapshot()
-                self.assertEqual((snapshot["active_reservations"], snapshot["admission_open"]), (0, False))
+                self.assertEqual((after["active_sandbox_creates"], after["admission_open"]), (0, False))
 
     def test_live_admission_reads_the_host_sample(self):
         with self.fleet(admission_wait_seconds=WAIT) as fleet:

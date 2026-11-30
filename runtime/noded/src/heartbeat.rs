@@ -67,6 +67,7 @@ pub struct DrainSnapshot {
     pub drain: DrainState,
     pub activity_epoch: i64,
     pub active_sandboxes: usize,
+    pub active_creates: usize,
     pub reserved_vcpu: f64,
     pub reserved_memory_mb: i64,
     pub reserved_disk_mb: i64,
@@ -307,12 +308,13 @@ impl HeartbeatFront {
     }
 
     fn drain_snapshot_locked(&self, mut drain: DrainState) -> DrainSnapshot {
-        let (inventory_count, active_sandboxes, reserved_vcpu, reserved_memory_mb, reserved_disk_mb, durable_rev) =
+        let (inventory_count, active_sandboxes, creating_count, reserved_vcpu, reserved_memory_mb, reserved_disk_mb, durable_rev) =
             if let Some(node) = self.node.get() {
                 let snap = node.registry().snapshot().ok();
                 let durable_rev = snap.as_ref().map_or(0, |s| s.activity_revision);
                 let mut count = 0usize;
                 let mut active = 0usize;
+                let mut creating = 0usize;
                 let mut rv = 0.0f64;
                 let mut rm = 0i64;
                 let mut rd = 0i64;
@@ -328,6 +330,7 @@ impl HeartbeatFront {
                                 .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
                                 .unwrap_or_else(|| "unavailable".to_string())
                         } else {
+                            creating += 1;
                             reg.phase.as_str().to_string()
                         };
                         if state == "running" {
@@ -339,9 +342,9 @@ impl HeartbeatFront {
                         }
                     }
                 }
-                (count, active, rv, rm, rd, durable_rev)
+                (count, active, creating, rv, rm, rd, durable_rev)
             } else {
-                (0, 0, 0.0, 0, 0, 0)
+                (0, 0, 0, 0.0, 0, 0, 0)
             };
 
         let active_ops = self
@@ -349,6 +352,7 @@ impl HeartbeatFront {
             .get()
             .and_then(|n| n.admission())
             .map_or(0, |a| a.held());
+        let active_creates = active_ops.max(creating_count);
         let transient = self.activity_epoch_base.load(Ordering::SeqCst);
         let activity_epoch = durable_rev.saturating_add(transient);
         if drain.draining && inventory_count == 0 && active_ops == 0 && drain.drain_activity_epoch != activity_epoch {
@@ -360,6 +364,7 @@ impl HeartbeatFront {
             drain,
             activity_epoch,
             active_sandboxes,
+            active_creates,
             reserved_vcpu,
             reserved_memory_mb,
             reserved_disk_mb,
@@ -413,6 +418,12 @@ impl HeartbeatFront {
                         let req_vcpu = reg.spec.to_dict().get("cpus").and_then(Value::as_f64).unwrap_or(0.0);
                         let req_mem = reg.spec.memory_mb().unwrap_or(0);
                         let req_disk = reg.spec.requested_disk_mb().unwrap_or(disk_mb);
+                        let managed_process = if state == "parked" {
+                            crate::node_lifecycle::load_parked_managed_process(std::path::Path::new(&reg.bundle))
+                                .unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        };
                         inventory.push(json!({
                             "sandbox_id": reg.sandbox_id(),
                             "generation": reg.sandbox_generation,
@@ -427,7 +438,7 @@ impl HeartbeatFront {
                             "storage_snapshot": {},
                             "storage_dependency": null,
                             "memory_observation": null,
-                            "managed_process": null,
+                            "managed_process": managed_process,
                         }));
                     }
                 }
@@ -478,7 +489,7 @@ impl HeartbeatFront {
 
         let (phys_total_mb, phys_free_mb) = physical_disk_usage_mb(&self.config.physical_disk_path);
         let pull_metrics = (self.pull_metrics_fn)();
-        let runtime_metrics = sample_node_runtime_metrics(
+        let mut runtime_metrics = sample_node_runtime_metrics(
             std::path::Path::new("/proc"),
             mem_root.as_deref(),
             &self.cpu_sampler,
@@ -489,6 +500,19 @@ impl HeartbeatFront {
             workspace_grant_mb,
             demonstrated_memory,
         );
+        if let Some(override_path) = self.node.get().and_then(|n| n.config().metrics_override_file.as_deref()) {
+            if let Ok(bytes) = std::fs::read(override_path) {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                    if parsed.is_null() {
+                        runtime_metrics = Value::Null;
+                    } else if let (Some(dst), Some(src)) = (runtime_metrics.as_object_mut(), parsed.as_object()) {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
         let cached_images = self
             .catalog
             .as_ref()
@@ -503,7 +527,7 @@ impl HeartbeatFront {
             "received_at": null,
             "active_sandboxes": drain_snap.active_sandboxes,
             "active_image_builds": 0,
-            "active_sandbox_creates": 0,
+            "active_sandbox_creates": drain_snap.active_creates,
             "idle_since": null,
             "draining": drain_snap.drain.draining,
             "node_url": self.config.node_url,

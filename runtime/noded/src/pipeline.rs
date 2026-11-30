@@ -79,6 +79,17 @@ pub struct CreateConfig {
     /// Maximum file/archive upload or download body size in bytes.
     #[serde(default = "default_max_file_body_bytes")]
     pub max_file_body_bytes: u64,
+    /// Optional harness overrides (all default to real Linux host paths).
+    #[serde(default)]
+    pub proc_root: Option<PathBuf>,
+    #[serde(default)]
+    pub mount_binary: Option<PathBuf>,
+    #[serde(default)]
+    pub umount_binary: Option<PathBuf>,
+    #[serde(default)]
+    pub mountpoint_binary: Option<PathBuf>,
+    #[serde(default)]
+    pub metrics_override_file: Option<PathBuf>,
     /// The agent's digest of this configuration (`config_sha256`).
     pub config_sha256: String,
 }

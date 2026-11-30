@@ -333,7 +333,7 @@ class FakeKernel:
                 self.configured.discard(link)
 
     def run(self, command) -> None:
-        from sandboxes.direct_network import DirectNetworkError
+        from sandboxes.relay_network import DirectNetworkError
 
         self._record(command)
         if command[:3] == ("ip", "netns", "add"):
@@ -355,7 +355,7 @@ class FakeKernel:
             raise AssertionError(f"unexpected command {command}")
 
     def batch(self, argv, commands: str) -> None:
-        from sandboxes.direct_network import DirectNetworkError
+        from sandboxes.relay_network import DirectNetworkError
 
         self._record(argv)
         with self._guard:

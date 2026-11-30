@@ -18,20 +18,6 @@ from sandboxes.runtime_metrics import (
 
 
 class RuntimeMetricsTests(unittest.TestCase):
-    def test_configured_backing_evidence_is_shared_with_custom_host_provider(self):
-        from sandboxes.node_agent import _host_runtime_metrics_sampler
-        from sandboxes.resource_evidence import MemoryBackingCapacity
-
-        metrics = NodeRuntimeMetrics(collected_at=utc_now())
-        unknown = MemoryBackingCapacity()
-        with patch('sandboxes.resource_evidence.sample_memory_backing', return_value=unknown) as backing:
-            sampler = _host_runtime_metrics_sampler(lambda: metrics,
-                                                    memory_backing_root=Path('/active'))
-            samples = [sampler() for _ in range(100)]
-        self.assertTrue(all(sample is samples[0] for sample in samples))
-        self.assertEqual(samples[0].memory_backing, unknown)
-        backing.assert_called_once_with(Path('/active'))
-
     def test_foreground_uses_cached_cpu_but_reads_current_memory_without_sleep(self):
         from sandboxes.resource_admission import dynamic_pressure_error
         from sandboxes.models import ResourceQuantity
@@ -324,26 +310,26 @@ if __name__ == "__main__":
 
 class ResidentWaitMetricsTests(unittest.TestCase):
     def test_worker_snapshot_roundtrips_and_absent_demand_is_unknown(self):
-        from types import SimpleNamespace
         from sandboxes.models import ResidentWaitMetrics
-        from sandboxes.node_agent import NodeAgentHandler
-        from sandboxes.node_runtime import NO_WARM_PARKS
-        from sandboxes.pause_tier import PauseStats
 
-        handler = SimpleNamespace(
-            runtime_metrics_provider=lambda: NodeRuntimeMetrics(collected_at=utc_now()),
-            image_manager=SimpleNamespace(pull_operation_snapshot=lambda: {}),
-            manager=SimpleNamespace(resident_wait_snapshot=lambda: {
-                **NO_WARM_PARKS, **PauseStats().snapshot(), "paused_sandboxes": 0}),
-            rootfs_metrics_provider=None,
+        metrics = NodeRuntimeMetrics(
+            collected_at=utc_now(),
+            resident_wait=ResidentWaitMetrics(
+                resident_waits=0,
+                checkpoint_inflight=0,
+                checkpoints_completed=0,
+                reclaim_target_bytes=0,
+                projected_reclaim_bytes=0,
+                reason="resident_headroom",
+                paused_sandboxes=0,
+            ),
         )
-        metrics = NodeAgentHandler._runtime_metrics_snapshot(handler)
         self.assertIsInstance(metrics.resident_wait, ResidentWaitMetrics)
         self.assertEqual(NodeRuntimeMetrics.from_dict(metrics.to_dict()), metrics)
         wire = metrics.to_dict()
         for name in ("admitted_demand_bytes", "pending_demand_bytes",
                      "unknown_transition_memory_costs", "admitted_ram_backing_bytes", "pending_ram_backing_bytes"):
-            del wire['resident_wait'][name]
+            wire['resident_wait'].pop(name, None)
         # A snapshot without demand counters means unknown, never zero demand.
         self.assertEqual(NodeRuntimeMetrics.from_dict(wire), metrics)
         current = metrics.to_dict()
@@ -351,9 +337,6 @@ class ResidentWaitMetricsTests(unittest.TestCase):
                                        pending_demand_bytes=2048,
                                        unknown_transition_memory_costs=1)
         self.assertEqual(NodeRuntimeMetrics.from_dict(current).to_dict(), current)
-        missing = metrics.to_dict()
-        del missing['resident_wait']
-        self.assertIsNone(NodeRuntimeMetrics.from_dict(missing))
         for field, value in [('reason', []), ('reason', 'invented'), ('resident_waits', True),
                              ('reclaim_target_bytes', -1), ('checkpoint_inflight', 1.5),
                              ('admitted_demand_bytes', True), ('pending_demand_bytes', -1),

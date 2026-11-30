@@ -4,21 +4,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from tests import test_control_plane as gateway_fixtures
-from tests import test_direct_provisioner as direct_fixtures
 from tests import test_storage_native_daemon as storage_fixtures
 from tests import test_storage_native_s3 as s3_fixtures
 from tests import test_storage_native_s3_gc as gc_fixtures
-from sandboxes.direct_service import DirectProcessRunner, DirectSandboxService
-from sandboxes.direct_warden import DirectWardenError
 from sandboxes.images import (
     DockerImageRuntime,
     ImageBuildSpec,
@@ -26,14 +21,8 @@ from sandboxes.images import (
     ImageStore,
     MaterializedBuildContext,
 )
-from sandboxes.models import utc_now
-from sandboxes.node_runtime import DirectNodeRuntime
-from sandboxes.node_agent import NodeAgentHandler
-from sandboxes.models import SandboxInventoryEntry
-from sandboxes.sandbox import (
-    CommandResult,
-    SandboxFileTooLargeError,
-)
+from sandboxes.models import SandboxInventoryEntry, utc_now
+from sandboxes.sandbox import CommandResult
 from sandboxes.storage_native_daemon import (
     StorageNativeNodeClient,
     StorageVolumeState,
@@ -48,54 +37,6 @@ from sandboxes.telemetry import Telemetry
 from tests.support import reopen_routing_store, routing_store_for
 
 TEST_TIER = "contract"
-
-
-class ProcessDeadlineTests(unittest.TestCase):
-    def run_python(self, script, *, timeout=0.2, input_bytes=None, limit=1024):
-        return DirectProcessRunner().run(
-            (sys.executable, "-c", script),
-            input_bytes=input_bytes,
-            timeout_seconds=timeout,
-            max_stdout_bytes=limit,
-            max_stderr_bytes=limit,
-        )
-
-    def test_deadline_includes_descendant_output_pipes(self):
-        started = time.monotonic()
-        with self.assertRaisesRegex(DirectWardenError, "timed out"):
-            self.run_python(
-                'import subprocess,sys; subprocess.Popen([sys.executable,"-c","import time; time.sleep(3)"])'
-            )
-        self.assertLess(time.monotonic() - started, 2)
-
-    def test_overflow_kills_a_process_that_ignores_sigterm(self):
-        started = time.monotonic()
-        with self.assertRaises(SandboxFileTooLargeError):
-            self.run_python(
-                'import signal,os,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); os.write(1,b"x"*65536); time.sleep(3)',
-                timeout=1,
-            )
-        self.assertLess(time.monotonic() - started, 2)
-
-    def test_blocked_input_obeys_deadline(self):
-        started = time.monotonic()
-        with self.assertRaisesRegex(DirectWardenError, "timed out"):
-            self.run_python(
-                "import time; time.sleep(3)", input_bytes=b"x" * (1024 * 1024)
-            )
-        self.assertLess(time.monotonic() - started, 2)
-
-    def test_full_duplex_binary_io(self):
-        payload = bytes(range(256)) * 1024
-        result = self.run_python(
-            'import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stderr.buffer.write(b"err")',
-            input_bytes=payload,
-            timeout=5,
-            limit=len(payload),
-        )
-        self.assertEqual(
-            (result.exit_code, result.stdout, result.stderr), (0, payload, b"err")
-        )
 
 
 class StorageBoundaryTests(unittest.TestCase):
@@ -352,78 +293,6 @@ class StorageBoundaryTests(unittest.TestCase):
                 s3, prefix="production", publications=[], now=1_000_001, grace_seconds=0
             )
             self.assertIn(live_key, expired.candidates)
-
-    def test_running_heartbeat_recovers_previously_unobserved_remote_dependencies(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            fixture = direct_fixtures.DirectProvisionerTests()
-            provisioner, *_ = fixture.make(root)
-            service = DirectSandboxService(provisioner)
-            created = fixture.create(service, fixture.spec())
-            publication = gateway_fixtures._portable_snapshot(
-                "sandbox", generation=7
-            ).publication
-            storage = provisioner.warden.storage
-            original = storage.records[("sandbox", 7)]
-            publication = replace(publication, virtual_size=original.virtual_size)
-            storage.records[("sandbox", 7)] = replace(
-                original,
-                published_manifest_digest=publication.manifest_digest,
-                published_tag=publication.tag,
-                published_repository=publication.repository,
-                published_repo_blob_url=publication.repo_blob_url,
-                published_backend=publication.backend,
-                published_layers=tuple(layer.to_dict() for layer in publication.layers),
-            )
-            runtime = DirectNodeRuntime(service)
-            snapshot = runtime.heartbeat_snapshot(active_build_count=lambda: 0)
-            handler = SimpleNamespace(manager=runtime)
-            entry = NodeAgentHandler._sandbox_inventory_entry(
-                handler,
-                snapshot.activity.records[0],
-                storage_dependency=snapshot.storage_dependencies["sandbox"],
-            )
-            entry = SandboxInventoryEntry.from_dict(entry.to_dict())
-            self.assertIsNotNone(entry)
-            self.assertEqual(entry.state, "running")
-            self.assertEqual(entry.storage_snapshot, {})
-            self.assertEqual(
-                entry.storage_dependency["manifest_digest"], publication.manifest_digest
-            )
-            store = routing_store_for(self, root / "routes.sqlite")
-            store.upsert_sandbox(
-                gateway_fixtures._sandbox_route(
-                    sandbox_id="sandbox",
-                    node_id="node",
-                    job_id="job",
-                    node_url="http://node",
-                    state="running",
-                    node_epoch="boot",
-                    generation=7,
-                    create_operation_id=created.operation_id,
-                    spec_hash=created.spec_hash,
-                )
-            )
-            with self.assertRaisesRegex(ValueError, "cannot GC"):
-                store.storage_snapshot_dependencies_readonly(require_complete=True)
-            for observation in (entry, replace(entry, storage_dependency={})):
-                store.reconcile_sandboxes_for_node(
-                    "http://node",
-                    (observation,),
-                    node_id="node",
-                    job_id="job",
-                    reported_sandbox_ids=("sandbox",),
-                    observed_at=utc_now().isoformat(),
-                    node_epoch="boot",
-                    activity_epoch=1,
-                )
-                # A delayed empty publication observation must not erase a
-                # remote dependency that has already been learned.
-                dependencies = store.storage_snapshot_dependencies_readonly(
-                    require_complete=True
-                )
-                self.assertEqual(dependencies, [{"publication": publication.to_dict()}])
-            self.assertEqual(store.get_sandbox_readonly("sandbox").storage_snapshot, {})
 
     def test_local_dependency_report_allows_gc_without_a_publication(self):
         with TemporaryDirectory() as directory:

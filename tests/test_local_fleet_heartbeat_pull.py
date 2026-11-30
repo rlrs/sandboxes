@@ -48,12 +48,13 @@ class HeartbeatPullTests(unittest.TestCase):
             self.assertEqual(store.get_heartbeat(node.job_id).labels["pool"], "a")
 
             # Another agent at the stored URL is not this worker.
-            served = node.server.RequestHandlerClass.node_heartbeat
             fleet.expire_heartbeat(node)
             stale = store.get_heartbeat(node.job_id)
-            with patch.object(node.server.RequestHandlerClass, "node_heartbeat",
-                              lambda handler: replace(served(handler), agent_version="other")):
+            node.heartbeat_override = lambda hb: {**hb, "agent_version": "other"}
+            try:
                 self.assertEqual(fleet.start_exec("alpha", ["true"]).status, 503)
+            finally:
+                node.heartbeat_override = None
             self.assertEqual(store.get_heartbeat(node.job_id).freshness_at, stale.freshness_at)
             self.assertEqual(pull_outcomes(fleet), ["refreshed", "identity_mismatch"])
 

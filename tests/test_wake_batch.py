@@ -8,9 +8,8 @@ from unittest.mock import patch
 
 from tests.support import wait_until
 from tests.test_control_plane import _gateway_server, _sandbox_route, build_heartbeat
-from tests import test_wake_capacity as capacity_fixtures
 from sandboxes.gateway.sandbox_proxy import LocalWakeBatcher
-from sandboxes.models import ResourceQuantity
+from sandboxes.models import NodeRuntimeMetrics, ResourceQuantity, utc_now
 from sandboxes.routing import RoutingUnavailable
 
 TEST_TIER = "contract"
@@ -21,11 +20,25 @@ class WakeBatchTests(unittest.TestCase):
         server = _gateway_server(self, root)
         self.addCleanup(server.server_close)
         handler = object.__new__(server.RequestHandlerClass)
-        owner = (capacity_fixtures.WakeCapacityTests().heartbeat(active=63) if device_bound else build_heartbeat(
-            node_id="node", job_id="job", node_url="http://node:8090",
-            capabilities=("sandbox", "disk-quota"),
-            total_resources=ResourceQuantity(vcpu=32, memory_mb=98304, disk_mb=1000000),
-        ))
+        if device_bound:
+            owner = build_heartbeat(
+                node_id="node", job_id="job", node_url="http://node:8090", node_epoch="boot",
+                capabilities=("sandbox", "disk-quota", "storage-native-v1"),
+                total_resources=ResourceQuantity(vcpu=32, memory_mb=98304, disk_mb=1000000),
+                runtime_metrics=NodeRuntimeMetrics(
+                    collected_at=utc_now(), cpu_percent=0, cpu_count=32,
+                    memory_total_mb=98304, memory_available_mb=98304,
+                    storage_hard_capacity_mb=1000000,
+                    storage_ublk_active_devices=63, storage_ublk_max_devices=64,
+                ),
+                inventory_complete=True,
+            )
+        else:
+            owner = build_heartbeat(
+                node_id="node", job_id="job", node_url="http://node:8090",
+                capabilities=("sandbox", "disk-quota"),
+                total_resources=ResourceQuantity(vcpu=32, memory_mb=98304, disk_mb=1000000),
+            )
         handler.services.fleet.store.upsert_heartbeat(owner)
         routes = []
         for n in range(count):

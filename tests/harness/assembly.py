@@ -1,44 +1,48 @@
-"""Assemble one direct node agent, in the test process or in its own.
-
-``FleetNode`` uses this in process; ``node_process.py`` uses it in a child
-process the test can SIGKILL. It imports no harness module, so the child
-loads only node-side code. The caller supplies the fakes that differ:
-the image store and, where ``os.pidfd_open`` is missing, the fencer.
-"""
+"""Assemble one standalone Rust ``ucloud-noded`` worker for the local fleet harness."""
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import threading
+import unittest
+import uuid
 
-from sandboxes.direct_oci import DirectOciConfigBuilder
-from sandboxes.direct_provisioner import DirectSandboxProvisioner
-from sandboxes.direct_registry import DirectSandboxRegistry
-from sandboxes.direct_service import DirectSandboxService
-from sandboxes.direct_warden import (
-    DirectRunscWarden,
-    DirectRunscWardenConfig,
-    SubprocessCommandRunner,
+from sandboxes.capabilities import (
+    ARCHIVE_UPLOAD_CAPABILITY,
+    COMMIT_EXPORT_CAPABILITY,
+    DISK_QUOTA_CAPABILITY,
+    ENVIRONMENT_CONTRACT_CAPABILITY,
+    ENVIRONMENT_RAFS_CAPABILITY,
+    ENVIRONMENT_ROOT_CAPABILITY,
+    HIBERNATE_LOCAL_CAPABILITY,
+    HOST_EROFS_CAPABILITY,
+    MANAGED_PRIMARY_CAPABILITY,
+    RELAY_WAKE_FENCE_CAPABILITY,
+    REQUEST_BODY_KEEPALIVE_CAPABILITY,
+    RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX,
+    RUNTIME_CPU_CAPABILITY_PREFIX,
+    SPLIT_CHECKPOINT_CAPABILITY,
+    STATIC_FILE_MANAGEMENT_CAPABILITY,
+    STORAGE_NATIVE_CAPABILITY,
 )
-from sandboxes.disk_claims import DiskClaimPolicy
-from sandboxes.environment_artifact import EnvironmentArtifactRegistry
-from sandboxes.environment_backend import EnvironmentBackendClient
 from sandboxes.environment_manifest import HOST_EROFS_ABI
-from sandboxes.environment_rootfs import EnvironmentRootfsStore
-from sandboxes.hibernation import HibernationRuntimeFingerprint
-from sandboxes.image_rootfs import OverlayRootfsManager
-from sandboxes.images import DockerImageRuntime
-from sandboxes.managed_registry import RegistryClient
-from sandboxes.models import NodeRuntimeMetrics, ResourceQuantity, utc_now
-from sandboxes.heartbeat_sender import HeartbeatSenderConfig
-from sandboxes.node_agent import build_direct_node_agent_server
-from sandboxes.runtime_metrics import SingleFlightRuntimeMetricsSampler
-from sandboxes.storage_native_daemon import StorageNativeNodeClient
+from sandboxes.models import NodeRuntimeMetrics, utc_now
 
 HARNESS = Path(__file__).resolve().parent
+REPO = HARNESS.parents[1]
+NODED_DIR = REPO / "runtime" / "noded"
+ENVIRONMENT_BLOCK_DEVICES = 16
+
+_BUILD_GUARD = threading.Lock()
+_BINARY: Path | None = None
 
 
 def _canonical_sha256(payload: object) -> str:
@@ -47,34 +51,55 @@ def _canonical_sha256(payload: object) -> str:
     ).hexdigest()
 
 
-# A fake pool of NBD devices: the image store's device budget and metrics.
-ENVIRONMENT_BLOCK_DEVICES = 16
+def compatibility_sha256(rootfs_format: str = HOST_EROFS_ABI) -> str:
+    runsc_sha256 = hashlib.sha256((HARNESS / "fake_runsc.py").read_bytes()).hexdigest()
+    cpu_features = hashlib.sha256(b"fake-runsc-cpu").hexdigest()
+    boot_config = _canonical_sha256({
+        "network": "none",
+        "platform": "systrap",
+        "rootfs_format": rootfs_format,
+        "quota_layout": "storage-native-v1",
+        "runtime": "fake-runsc-v1",
+    })
+    return _canonical_sha256({
+        "architecture": os.uname().machine,
+        "boot_config_sha256": boot_config,
+        "cpu_features_sha256": cpu_features,
+        "page_size": os.sysconf("SC_PAGE_SIZE"),
+        "platform": "systrap",
+        "runsc_commit": "f" * 40,
+        "runsc_sha256": runsc_sha256,
+    })
 
 
-def fingerprint(rootfs_format: str) -> HibernationRuntimeFingerprint:
-    """One fleet-wide fingerprint per image store, like one pinned runsc on
-    every node: nodes stay migration-compatible although each has its own
-    wrapper file. The rootfs format is ``build_direct_runtime_service``'s."""
-    return HibernationRuntimeFingerprint(
-        runsc_sha256=hashlib.sha256((HARNESS / "fake_runsc.py").read_bytes()).hexdigest(),
-        runsc_commit="f" * 40,
-        platform="systrap",
-        architecture=os.uname().machine,
-        page_size=os.sysconf("SC_PAGE_SIZE"),
-        cpu_features_sha256=hashlib.sha256(b"fake-runsc-cpu").hexdigest(),
-        boot_config_sha256=_canonical_sha256({
-            "network": "none",
-            "platform": "systrap",
-            "rootfs_format": rootfs_format,
-            "quota_layout": "storage-native-v1",
-            "runtime": "fake-runsc-v1",
-        }),
-        rootfs_sha256="0" * 64,
-    )
+CPU_FEATURES_SHA256 = hashlib.sha256(b"fake-runsc-cpu").hexdigest()
+ENVIRONMENT_COMPATIBILITY_SHA256 = compatibility_sha256(HOST_EROFS_ABI)
 
 
-FINGERPRINT = fingerprint("ucloud-overlay2-rootfs-v1")
-ENVIRONMENT_FINGERPRINT = fingerprint(HOST_EROFS_ABI)
+def noded_binary() -> Path:
+    """Build or reuse ``ucloud-noded`` from this worktree (``UCLOUD_NODED_BINARY`` overrides)."""
+    global _BINARY
+    configured = os.environ.get("UCLOUD_NODED_BINARY")
+    if configured:
+        return Path(configured)
+    with _BUILD_GUARD:
+        if _BINARY is not None:
+            return _BINARY
+        cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
+        if not Path(cargo).exists():
+            raise unittest.SkipTest("LocalFleet builds runtime/noded and requires cargo")
+        built = subprocess.run(
+            [cargo, "build", "--offline", "--locked", "--bin", "ucloud-noded"],
+            cwd=NODED_DIR,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if built.returncode != 0:
+            raise AssertionError(f"cargo build of ucloud-noded failed:\n{built.stderr[-4000:]}")
+        target = Path(os.environ.get("CARGO_TARGET_DIR") or NODED_DIR / "target")
+        _BINARY = target / "debug" / "ucloud-noded"
+        return _BINARY
 
 
 def fixed_metrics() -> NodeRuntimeMetrics:
@@ -90,7 +115,7 @@ def fixed_metrics() -> NodeRuntimeMetrics:
 
 @dataclass(frozen=True)
 class NodeAgentConfig:
-    """Everything a node agent needs; JSON-encodable for the child process."""
+    """Configuration for one standalone Rust ``ucloud-noded`` harness worker."""
 
     bin: str
     proc_root: str
@@ -109,128 +134,263 @@ class NodeAgentConfig:
     admission_wait_seconds: float
     heartbeat_url: str
     heartbeat_token: str
-    # Scenarios send heartbeats explicitly; the periodic one never fires in a test.
     heartbeat_interval_seconds: float = 3600.0
-    # Node admission in a real noded (LocalFleet(rust_admission=True)).
-    rust_admission: bool = False
-    # Environment images (LocalFleet(environments=True)): the registry, its
-    # environments repository and trusted keys (key id -> raw key, hex), and
-    # this node's environment backend socket and fake mount table.
+    rust_admission: bool = True
     environment_registry_url: str = ""
     environment_repository: str = ""
     environment_trusted_keys: dict = field(default_factory=dict)
     environment_backend_socket: str = ""
     mount_table: str = ""
+    rafs_capable: bool = False
+    checkpoint_registry_url: str = ""
+    checkpoint_registry_repository: str = ""
 
 
-class FakeMountRunner:
-    """Runs the image store's mount commands on this node's fake binaries.
-
-    ``env -C dir VAR=value mount ...`` (a composed image's mount) keeps the
-    real ``env``, so relative lowers resolve as they do in production.
-    """
-
-    commands = ("mount", "umount", "mountpoint")
-
-    def __init__(self, bin_dir: Path) -> None:
-        self.bin = bin_dir
-        self.runner = SubprocessCommandRunner()
-
-    def run(self, argv, *, timeout: float):
-        argv = [str(item) for item in argv]
-        index = 0
-        if argv[0] == "env":
-            index = next(position for position, item in enumerate(argv) if item in self.commands)
-        if argv[index] not in self.commands:
-            raise ValueError(f"the harness image store runs only {self.commands}: {argv}")
-        argv[index] = str(self.bin / argv[index])
-        return self.runner.run(argv, timeout=timeout)
+def write_private_file(path: Path, text: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
 
 
-def environment_rootfs_store(config: NodeAgentConfig, *, referenced) -> EnvironmentRootfsStore:
-    """The production immutable image store, as ``build_direct_runtime_service``
-    builds it, with the fake mount binaries, a fixed device pool and
-    ``referenced(path)`` for the kernel's overlay dependencies: whether the
-    fake mount table names ``path`` as a lower (``fake_mount.has_dependents``,
-    which this module may not import)."""
-    registry = EnvironmentArtifactRegistry(
-        RegistryClient(config.environment_registry_url), config.environment_repository,
-        {key: bytes.fromhex(value) for key, value in config.environment_trusted_keys.items()},
+def write_metrics_override(path: Path, metrics: NodeRuntimeMetrics | None) -> None:
+    if metrics is None:
+        payload: object = None
+    else:
+        raw = metrics.to_dict()
+        # Keep only host fields so noded preserves live storage-native metrics.
+        payload = {
+            key: raw[key]
+            for key in (
+                "cpu_percent",
+                "cpu_vcpu",
+                "cpu_count",
+                "memory_total_mb",
+                "memory_used_mb",
+                "memory_available_mb",
+                "memory_percent",
+                "memory_working_set_mb",
+                "swap_total_mb",
+                "swap_used_mb",
+                "swap_free_mb",
+                "memory_psi_some_avg10",
+                "memory_psi_full_avg10",
+                "io_psi_some_avg10",
+                "io_psi_full_avg10",
+                "load_average_1m",
+                "load_average_5m",
+                "load_average_15m",
+                "memory_backing",
+            )
+            if key in raw
+        }
+    write_private_file(path, json.dumps(payload))
+
+
+def write_standalone_config(
+    config: NodeAgentConfig,
+    *,
+    node_url: str,
+    metrics_override_file: Path,
+    config_path: Path,
+    token_path: Path,
+    trusted_keys_path: Path,
+) -> None:
+    state_root = Path(config.state_root)
+    bin_dir = Path(config.bin)
+    write_private_file(token_path, config.node_control_token + "\n")
+    trusted_b64 = {
+        key_id: base64.b64encode(bytes.fromhex(hex_key)).decode("ascii")
+        for key_id, hex_key in config.environment_trusted_keys.items()
+    }
+    write_private_file(trusted_keys_path, json.dumps(trusted_b64, sort_keys=True))
+
+    capabilities = [
+        REQUEST_BODY_KEEPALIVE_CAPABILITY,
+        ENVIRONMENT_CONTRACT_CAPABILITY,
+        "sandbox",
+        "image-cache",
+        DISK_QUOTA_CAPABILITY,
+        HIBERNATE_LOCAL_CAPABILITY,
+        RELAY_WAKE_FENCE_CAPABILITY,
+        ARCHIVE_UPLOAD_CAPABILITY,
+        "direct-runsc-v1",
+        MANAGED_PRIMARY_CAPABILITY,
+        STATIC_FILE_MANAGEMENT_CAPABILITY,
+        STORAGE_NATIVE_CAPABILITY,
+        SPLIT_CHECKPOINT_CAPABILITY,
+        f"{RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX}{ENVIRONMENT_COMPATIBILITY_SHA256}",
+        f"{RUNTIME_CPU_CAPABILITY_PREFIX}{CPU_FEATURES_SHA256}",
+        HOST_EROFS_CAPABILITY,
+        ENVIRONMENT_ROOT_CAPABILITY,
+    ]
+    if config.rafs_capable:
+        capabilities.append(ENVIRONMENT_RAFS_CAPABILITY)
+    if config.checkpoint_registry_url and config.checkpoint_registry_repository:
+        capabilities.append(COMMIT_EXPORT_CAPABILITY)
+    create_block = {
+        "state_root": str(state_root),
+        "image_cache_root": str(state_root / "image-cache"),
+        "volume_mount_root": config.volumes,
+        "storage_native_socket": config.storage_socket,
+        "runsc": str(bin_dir / "runsc"),
+        "runtime_root": config.runtime_root,
+        "bundle_root": str(state_root / "bundles"),
+        "journal_root": str(state_root / "journals"),
+        "network": "none",
+        "network_mtu": 1420,
+        "network_pool_size": 0,
+        "direct_network_allow_tcp": [],
+        "dns_named_egress": False,
+        "relays_configured": False,
+        "relay_hosts": {},
+        "split_memory_backing": False,
+        "memory_backing_hard_capacity_bytes": 0,
+        "application_memory_root": None,
+        "workspace_initial_grant_mb": 0,
+        "demonstrated_memory": False,
+        "init_binary": config.init_binary,
+        "managed_init_binary": config.init_binary,
+        "environment": {
+            "registry_url": config.environment_registry_url,
+            "registry_repository": config.environment_repository,
+            "backend_socket": config.environment_backend_socket,
+            "rafs": False,
+        },
+        "runtime_compatibility_sha256": ENVIRONMENT_COMPATIBILITY_SHA256,
+        "node_epoch": config.node_epoch,
+        "exec": {
+            "runsc": str(bin_dir / "runsc"),
+            "runtime_root": config.runtime_root,
+            "warden_locks_dir": str(Path(config.runtime_root) / "warden-locks"),
+            "warden_paused_dir": str(Path(config.runtime_root) / "warden-paused"),
+            "active_capacity_configured": True,
+            "memory_floor_mib": 2048,
+            "sessions": {
+                "max_sessions": 1024,
+                "max_events_per_session": 512,
+                "completed_retention_seconds": 30.0,
+                "delivered_grace_seconds": 2.0,
+                "output_idle_timeout_seconds": 300.0,
+            },
+            "admission_wait_seconds": float(config.admission_wait_seconds),
+        },
+        "pause": {
+            "idle_park_seconds": 0.0,
+            "local_waits": {"enabled": False, "endpoints": []},
+        },
+        "admission": {
+            "rust_admission_enabled": True,
+            "max_concurrent_startups": 4,
+            "max_concurrent_restores": 4,
+            "admission_wait_seconds": float(config.admission_wait_seconds),
+            "active_capacity": {"vcpu": 8.0, "memory_mb": 16384},
+            "physical_memory_floor_mb": 2048,
+            "growth_observation_max_age_seconds": 30.0,
+            "prefetch_max_bytes": 1024 * 1024 * 1024,
+            "publication_lanes": 16,
+            "retry_seconds": 0.21,
+        },
+        "max_file_body_bytes": 256 * 1024 * 1024,
+        "proc_root": config.proc_root,
+        "mount_binary": str(bin_dir / "mount"),
+        "umount_binary": str(bin_dir / "umount"),
+        "mountpoint_binary": str(bin_dir / "mountpoint"),
+        "metrics_override_file": str(metrics_override_file),
+    }
+    create_block["config_sha256"] = _canonical_sha256(create_block)
+
+    doc = {
+        "create": create_block,
+        "heartbeat": {
+            "job_id": config.job_id,
+            "node_id": config.node_id,
+            "node_url": node_url,
+            "agent_version": "0.10.12",
+            "deployment_id": config.deployment_id,
+            "init_version": "1",
+            "node_epoch": config.node_epoch,
+            "capabilities": capabilities,
+            "total_vcpu": 8.0,
+            "total_memory_mb": 16384,
+            "total_disk_mb": 65536,
+            "physical_disk_path": config.volumes,
+            "labels": {},
+            "push_url": config.heartbeat_url,
+            "push_bearer_token": config.heartbeat_token,
+            "push_interval_secs": float(config.heartbeat_interval_seconds),
+        },
+        "trusted_keys_file": str(trusted_keys_path),
+        "image_catalog_path": str(state_root / "images.json"),
+        "max_concurrent_image_pulls": 8,
+        "checkpoint_registry_url": config.checkpoint_registry_url or None,
+        "checkpoint_registry_repository": config.checkpoint_registry_repository or None,
+        "reconcile_interval_secs": 60.0,
+    }
+    write_private_file(config_path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+
+@dataclass(frozen=True)
+class RegistryRow:
+    sandbox_id: str
+    sandbox_generation: int
+    phase: str
+    operation_id: str
+    container_id: str
+    bundle: str
+    memory_directory: str
+    workspace_directory: str
+    spec: dict
+    revision: int
+
+
+def read_registration(state_root: Path, sandbox_id: str) -> RegistryRow | None:
+    db = state_root / "direct-registry.sqlite"
+    if not db.exists():
+        return None
+    conn = sqlite3.connect(str(db), timeout=5.0)
+    try:
+        row = conn.execute(
+            "SELECT record_json FROM registrations WHERE sandbox_id = ?",
+            (sandbox_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
+    if row is None or not row[0]:
+        return None
+    rec = json.loads(row[0])
+    spec = rec.get("spec") if isinstance(rec.get("spec"), dict) else {}
+    return RegistryRow(
+        sandbox_id=str(spec.get("id") or sandbox_id),
+        sandbox_generation=int(rec.get("sandbox_generation") or 0),
+        phase=str(rec.get("phase") or ""),
+        operation_id=str(rec.get("operation_id") or ""),
+        container_id=str(rec.get("container_id") or ""),
+        bundle=str(rec.get("bundle") or ""),
+        memory_directory=str(rec.get("memory_directory") or ""),
+        workspace_directory=str(rec.get("workspace_directory") or ""),
+        spec=spec,
+        revision=int(rec.get("revision") or 0),
     )
-    return EnvironmentRootfsStore(
-        Path(config.state_root) / "image-cache", registry,
-        EnvironmentBackendClient(Path(config.environment_backend_socket)),
-        runner=FakeMountRunner(Path(config.bin)), referenced=referenced,
-        block_devices=ENVIRONMENT_BLOCK_DEVICES,
-    )
 
 
-def assemble_node_agent(config: NodeAgentConfig, *, rootfs_store, fencer, sample_metrics):
-    """Return ``(server, service)``, assembled as ``cmd_serve_direct_node_agent`` does."""
-    bin_dir, state_root = Path(config.bin), Path(config.state_root)
-    overlays = OverlayRootfsManager(
-        rootfs_store,
-        writable_root=Path(config.volumes),
-        bundle_root=state_root / "bundles",
-        runner=SubprocessCommandRunner(),
-        mount_binary=str(bin_dir / "mount"),
-        mountpoint_binary=str(bin_dir / "mountpoint"),
-        umount_binary=str(bin_dir / "umount"),
-        require_precreated_writable=True,
-    )
-    warden = DirectRunscWarden(
-        DirectRunscWardenConfig(
-            runsc=bin_dir / "runsc",
-            runtime_root=Path(config.runtime_root),
-            memory_root=Path(config.volumes),
-            bundle_root=state_root / "bundles",
-            journal_root=state_root / "journals",
-            runtime_fingerprint=(ENVIRONMENT_FINGERPRINT if rootfs_store.backend_abi == HOST_EROFS_ABI
-                                 else FINGERPRINT),
-            proc_root=Path(config.proc_root),
-            network="none",
-            command_timeout_seconds=30.0,
-            stop_timeout_seconds=10.0,
-        ),
-        storage=StorageNativeNodeClient(Path(config.storage_socket)),
-        rootfs_lifecycle=overlays,
-        fencer=fencer,
-    )
-    provisioner = DirectSandboxProvisioner(
-        # A foreign writer, as under noded; without noded nothing owns the file.
-        registry=DirectSandboxRegistry(state_root / "direct-registry.sqlite", cached_reads=True),
-        overlays=overlays,
-        # The fake runtime never runs either init; the managed one only has to be
-        # a trusted binary for managed_process sandboxes to be created.
-        oci=DirectOciConfigBuilder(init_binary=Path(config.init_binary),
-                                   managed_init_binary=Path(config.init_binary), network_mode="none"),
-        warden=warden,
-        disk_claim_policy=DiskClaimPolicy(),
-    )
-    service = DirectSandboxService(provisioner, max_concurrent_restores=4, max_concurrent_startups=4)
-    service.admission_wait_seconds = config.admission_wait_seconds
-    server = build_direct_node_agent_server(
-        "127.0.0.1",
-        config.port,
-        service=service,
-        image_file=state_root / "images.json",
-        job_id=config.job_id,
-        node_id=config.node_id,
-        node_url=config.url,
-        deployment_id=config.deployment_id,
-        total_resources=ResourceQuantity(vcpu=8, memory_mb=16384, disk_mb=65536),
-        image_runtime=DockerImageRuntime(dry_run=True),
-        node_control_bearer_token=config.node_control_token,
-        # Uncached, so a sample the test sets governs the very next admission.
-        runtime_metrics_provider=SingleFlightRuntimeMetricsSampler(sample_metrics, freshness_seconds=0),
-        node_epoch=config.node_epoch,
-        heartbeat=HeartbeatSenderConfig(
-            url=config.heartbeat_url,
-            bearer_token=config.heartbeat_token,
-            interval_seconds=config.heartbeat_interval_seconds,
-        ),
-    )
-    if config.url is None:
-        # The URL is part of route identity; restarts rebind this port.
-        server.RequestHandlerClass.node_url = f"http://127.0.0.1:{server.server_address[1]}"
-    return server, service
+def read_disk_claims_mb(state_root: Path) -> dict[tuple[str, int], int]:
+    db = state_root / "direct-registry.sqlite"
+    if not db.exists():
+        return {}
+    conn = sqlite3.connect(str(db), timeout=5.0)
+    try:
+        rows = conn.execute(
+            "SELECT sandbox_id, sandbox_generation, reserved_mb FROM registration_disk"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        conn.close()
+    return {(str(r[0]), int(r[1])): int(r[2]) for r in rows}

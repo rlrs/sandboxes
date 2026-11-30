@@ -38,13 +38,12 @@ its own process (``node_process.py``) so a test can SIGKILL it mid-operation.
 
 from __future__ import annotations
 
-import atexit
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from functools import partial
 import hashlib
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import os
@@ -65,12 +64,9 @@ from urllib.parse import quote, urlparse
 import uuid
 import weakref
 
-import sandboxes
 from sandboxes import routing
 from sandboxes.agent import fetch_node_agent_heartbeat, post_heartbeat_with_headers
 from sandboxes.control_plane import build_server
-from sandboxes.direct_registry import DirectSandboxRegistry
-from sandboxes.direct_service import DirectSandboxService
 from sandboxes.models import NodeRuntimeMetrics
 from sandboxes.storage_native_daemon import (
     StorageNativeNodeClient,
@@ -80,12 +76,18 @@ from sandboxes.storage_native_daemon import (
 )
 
 from . import faults
-from .assembly import NodeAgentConfig, assemble_node_agent, environment_rootfs_store, fixed_metrics
+from .assembly import (
+    NodeAgentConfig,
+    fixed_metrics,
+    noded_binary,
+    read_disk_claims_mb,
+    read_registration,
+    write_metrics_override,
+    write_standalone_config,
+)
 from .environments import EnvironmentBackendService, EnvironmentPublisher, FakeEnvironmentBackend, FakeOciRegistry
-from .fake_mount import has_dependents
 from .fake_runsc import kill_exec_groups
-from .images import ImageCatalog, LocalRootfsStore
-from .pidfd import SyscallPidfdFencer, native_pidfd_available
+from .images import ImageCatalog
 from .storage import FakeBlockBackend, FakeStorageHost
 from ..support import POSTGRES_DSN, POSTGRES_SKIP_REASON, create_routing_file, drop_routing_schema, wait_until
 
@@ -206,42 +208,86 @@ def _request(origin: str, method: str, path: str, credential: str, *, payload: o
         connection.close()
 
 
-_ZYGOTE: subprocess.Popen | None = None
-_ZYGOTE_GUARD = threading.Lock()
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
-@atexit.register
-def _stop_zygote() -> None:
-    if _ZYGOTE is not None:
-        _ZYGOTE.stdin.close()  # It exits at end of input; its agents die with it.
-        try:
-            _ZYGOTE.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            _ZYGOTE.kill()
-            _ZYGOTE.wait()
-        _ZYGOTE.stdout.close()
+class _ObserverProxyServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
-def _fork_node_agent(request: dict) -> int:
-    """Fork a node-agent process from the shared zygote (``node_process.py``)."""
-    global _ZYGOTE
-    with _ZYGOTE_GUARD:
-        if _ZYGOTE is None or _ZYGOTE.poll() is not None:
-            environment = dict(os.environ)
-            environment["PYTHONPATH"] = os.pathsep.join(
-                item for item in (str(Path(sandboxes.__file__).parent.parent),
-                                  environment.get("PYTHONPATH", "")) if item)
-            _ZYGOTE = subprocess.Popen(
-                # The venv interpreter: PYTHON is its realpath, without site-packages.
-                [sys.executable, str(HARNESS / "node_process.py")],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment, text=True,
-            )
-        _ZYGOTE.stdin.write(json.dumps(request) + "\n")
-        _ZYGOTE.stdin.flush()
-        answer = _ZYGOTE.stdout.readline()
-    if not answer:
-        raise AssertionError("the node-agent zygote exited")
-    return int(answer)
+def _build_observer_proxy(
+    port: int,
+    get_backend_port: Callable[[], int],
+    *,
+    on_request: Callable[[str, str], None],
+    connections: weakref.WeakSet[socket.socket],
+    get_heartbeat_override: Callable[[], Callable[[dict], dict] | None],
+) -> _ObserverProxyServer:
+    hop_by_hop = frozenset({
+        "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+        "te", "trailers", "transfer-encoding", "upgrade",
+    })
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def _forward(self) -> None:
+            on_request(self.command, self.path)
+            backend_port = get_backend_port()
+            length_header = self.headers.get("Content-Length")
+            body = self.rfile.read(int(length_header)) if length_header is not None else None
+            headers = {
+                k: v for k, v in self.headers.items()
+                if k.lower() not in hop_by_hop and k.lower() != "host"
+            }
+            headers["Host"] = f"127.0.0.1:{backend_port}"
+            headers["Connection"] = "close"
+            conn = HTTPConnection("127.0.0.1", backend_port, timeout=60.0)
+            try:
+                conn.request(self.command, self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                override = get_heartbeat_override() if (self.command == "GET" and self.path == "/v1/heartbeat" and resp.status == 200) else None
+                if override is not None:
+                    decoded = json.loads(resp_body)
+                    if isinstance(decoded, dict) and isinstance(decoded.get("heartbeat"), dict):
+                        decoded["heartbeat"] = override(decoded["heartbeat"])
+                        resp_body = json.dumps(decoded).encode("utf-8")
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() in hop_by_hop or k.lower() == "content-length":
+                        continue
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if resp_body:
+                    self.wfile.write(resp_body)
+                self.close_connection = True
+            except OSError:
+                self.close_connection = True
+            finally:
+                conn.close()
+
+        do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do_PATCH = _forward
+
+    server = _ObserverProxyServer(("127.0.0.1", port), ProxyHandler)
+    accept = server.get_request
+
+    def tracked_accept():
+        connection, address = accept()
+        connections.add(connection)
+        return connection, address
+
+    server.get_request = tracked_accept
+    return server
 
 
 def _serve(server) -> threading.Thread:
@@ -291,60 +337,70 @@ class FleetNode:
         self.port = 0
         self.url: str | None = None
         self.server = None
-        # (pid, start ticks) of a node-agent process.
+        # Running standalone Rust ucloud-noded process and its (pid, ticks).
+        self._noded_proc: subprocess.Popen | None = None
+        self._noded_port: int = 0
         self.process: tuple[int, int | None] | None = None
-        self.service: DirectSandboxService | None = None
         self._thread: threading.Thread | None = None
         self._storage_server: StorageNativeNodeServer | None = None
         self._storage_thread: threading.Thread | None = None
         self._socket_dir: Path | None = None
         self.storage_backend: FakeBlockBackend | None = None
         self.storage_host: FakeStorageHost | None = None
-        # The running in-process agent's image store (``images.LocalRootfsStore``
-        # when ``environments=False``), for holds.
-        self.rootfs_store = None
-        # LocalFleet(environments=True): the node's artifact-I/O backend,
-        # which outlives agent restarts as the root service does.
         self.environment_backend: FakeEnvironmentBackend | None = None
         self.environment_socket: Path | None = None
         self._environment_service: EnvironmentBackendService | None = None
-        # Closed connections drop out once the server releases them.
         self._connections: weakref.WeakSet[socket.socket] = weakref.WeakSet()
-        # LocalFleet(rust_admission=True): this node's noded, across agent restarts.
-        self.noded = None
-        # Stopped in-process agents whose request handlers may still run.
-        self._stopped_servers: list = []
+        self._metrics_file: Path = self.root / "metrics-override.json"
+        self._metrics_lock = threading.Lock()
+        self._metrics_stop = threading.Event()
+        self._metrics_thread: threading.Thread | None = None
+        self.heartbeat_override: Callable[[dict], dict] | None = None
 
-    # -- in-process observation and knobs ------------------------------------
-    # A node-agent process has none of these; touching one there is an error,
-    # never a silently vacuous assertion.
+    def _sync_metrics(self) -> None:
+        with self._metrics_lock:
+            write_metrics_override(self._metrics_file, self._sample_metrics())
 
-    def _in_process(self, knob: str) -> None:
-        if self.fleet.node_processes:
-            raise RuntimeError(f"node.{knob} needs an in-process node agent")
+    def _start_metrics_sync(self) -> None:
+        self._metrics_stop.clear()
+        def _loop() -> None:
+            while not self._metrics_stop.wait(0.03):
+                with suppress(OSError):
+                    self._sync_metrics()
+        self._metrics_thread = threading.Thread(target=_loop, name=f"metrics-sync-{self.node_id}", daemon=True)
+        self._metrics_thread.start()
+
+    def _stop_metrics_sync(self) -> None:
+        self._metrics_stop.set()
+        thread, self._metrics_thread = self._metrics_thread, None
+        if thread is not None:
+            thread.join(timeout=2.0)
 
     @property
     def sample_metrics(self) -> Callable[[], NodeRuntimeMetrics | None]:
         """The host sample behind heartbeats and live admission, read uncached."""
-        self._in_process("sample_metrics")
         return self._sample_metrics
 
     @sample_metrics.setter
     def sample_metrics(self, provider: Callable[[], NodeRuntimeMetrics | None]) -> None:
-        self._in_process("sample_metrics")
         self._sample_metrics = provider
+        if self.running:
+            self._sync_metrics()
 
     @property
     def requests(self) -> list[tuple[str, str]]:
-        """(method, path) of every request this node's agent parsed."""
-        self._in_process("requests")
+        """(method, path) of every request this node's daemon received."""
         return self._requests
 
     # -- lifecycle -----------------------------------------------------------
 
     def provision(self) -> None:
-        for path in (self.bin, self.faults, self.state_root, self.volumes, self.root / "mounts"):
-            path.mkdir(mode=0o700, parents=True)
+        for path in (
+            self.bin, self.faults, self.state_root, self.volumes, self.root / "mounts",
+            self.runtime_root, self.runtime_root / "warden-locks", self.runtime_root / "warden-paused",
+        ):
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.chmod(0o700)
         (self.proc_root / "sys/kernel/random").mkdir(mode=0o700, parents=True)
         self.set_boot_id(self.boot_id)
         runsc_config = self.bin / "fake-runsc.json"
@@ -368,11 +424,10 @@ class FleetNode:
             _write_wrapper(self.bin / kind, "fake_mount",
                            f"fake_mount.main({kind!r}, sys.argv, {str(mount_config)!r})")
         self._start_storage()
-        if self.fleet.environments:
-            self.environment_backend = FakeEnvironmentBackend(
-                self.root / "environment-backend", self.fleet.publisher.environments, self.root / "mounts")
-            self.environment_socket = self._socket_path(self.root / "environment-backend", "backend.sock")
-            self._environment_service = EnvironmentBackendService(self.environment_socket, self.environment_backend)
+        self.environment_backend = FakeEnvironmentBackend(
+            self.root / "environment-backend", self.fleet.publisher.environments, self.root / "mounts")
+        self.environment_socket = self._socket_path(self.root / "environment-backend", "backend.sock")
+        self._environment_service = EnvironmentBackendService(self.environment_socket, self.environment_backend)
 
     def _socket_path(self, directory: Path, name: str) -> Path:
         path = directory / name
@@ -425,13 +480,8 @@ class FleetNode:
         unix_server.handle_error = handle_error
 
     def _agent_config(self) -> NodeAgentConfig:
-        environment = {} if not self.fleet.environments else dict(
-            environment_registry_url=self.fleet.registry.url,
-            environment_repository=self.fleet.publisher.repository,
-            environment_trusted_keys={key: value.hex() for key, value in self.fleet.publisher.trusted_keys.items()},
-            environment_backend_socket=str(self.environment_socket),
-            mount_table=str(self.root / "mounts"),
-        )
+        assert self.fleet.registry is not None and self.fleet.publisher is not None
+        assert self.environment_socket is not None
         return NodeAgentConfig(
             bin=str(self.bin), proc_root=str(self.proc_root), state_root=str(self.state_root),
             volumes=str(self.volumes), runtime_root=str(self.runtime_root),
@@ -442,121 +492,139 @@ class FleetNode:
             heartbeat_url=self.fleet.gateway_url + "/v1/nodes/heartbeat",
             heartbeat_token=self.fleet.tokens.heartbeat,
             heartbeat_interval_seconds=HEARTBEAT_INTERVAL_SECONDS,
-            rust_admission=self.fleet.rust_admission,
-            **environment,
+            rust_admission=True,
+            environment_registry_url=self.fleet.registry.url,
+            environment_repository=self.fleet.publisher.repository,
+            environment_trusted_keys={key: value.hex() for key, value in self.fleet.publisher.trusted_keys.items()},
+            environment_backend_socket=str(self.environment_socket),
+            mount_table=str(self.root / "mounts"),
+            rafs_capable=self.fleet.rafs_capable,
+            checkpoint_registry_url=self.fleet.registry.url if self.fleet.commit_registry else "",
+            checkpoint_registry_repository="ucloud-commits" if self.fleet.commit_registry else "",
         )
-
-    def _rootfs_store(self, config: NodeAgentConfig):
-        if self.fleet.environments:
-            return environment_rootfs_store(config, referenced=partial(has_dependents, Path(config.mount_table)))
-        return LocalRootfsStore(self.state_root / "image-cache", self.fleet.catalog)
 
     @property
     def running(self) -> bool:
-        return self.server is not None or self.process is not None
+        return self._noded_proc is not None and self._noded_proc.poll() is None
 
     def start(self) -> None:
-        """Start a node-agent process over this node's durable state."""
+        """Start standalone Rust ``ucloud-noded`` over this node's durable state."""
         if self.running:
-            raise RuntimeError("node agent is already running")
-        if self.fleet.node_processes:
-            self._spawn()
-            # As in-process, return once the gateway kept a heartbeat from the
-            # new agent. Its own startup send, sampled after the same startup
-            # reconciliation, may still land after this one.
-            self.post_heartbeat()
-            return
-        config = self._agent_config()
-        self.rootfs_store = self._rootfs_store(config)
-        server, self.service = assemble_node_agent(
-            config,
-            rootfs_store=self.rootfs_store,
-            fencer=None if native_pidfd_available() else SyscallPidfdFencer(proc_root=self.proc_root),
-            sample_metrics=lambda: self._sample_metrics(),
+            raise RuntimeError("node daemon is already running")
+
+        def on_request(method: str, path: str) -> None:
+            self._requests.append((method, path))
+            self._sync_metrics()
+
+        # Bind the observer proxy first so port 0 is assigned atomically by the
+        # kernel and held while ucloud-noded starts (no TOCTOU port race under
+        # parallel test runs).
+        self.server = _build_observer_proxy(
+            self.port,
+            lambda: self._noded_port,
+            on_request=on_request,
+            connections=self._connections,
+            get_heartbeat_override=lambda: self.heartbeat_override,
         )
-        if self.fleet.rust_admission:
-            from tests.noded_admission import NodedHarness
+        self.port = int(self.server.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        try:
+            self._sync_metrics()
+            config_path = self.root / "noded-standalone.json"
+            token_path = self.root / "node-control-token"
+            trusted_keys_path = self.root / "trusted-keys.json"
+            write_standalone_config(
+                self._agent_config(),
+                node_url=self.url,
+                metrics_override_file=self._metrics_file,
+                config_path=config_path,
+                token_path=token_path,
+                trusted_keys_path=trusted_keys_path,
+            )
+            log_path = self.root / "noded.log"
+            for attempt in range(5):
+                self._noded_port = _free_port()
+                log_offset = log_path.stat().st_size if log_path.exists() else 0
+                log_handle = log_path.open("ab")
+                try:
+                    proc = subprocess.Popen(
+                        [
+                            str(noded_binary()),
+                            "--listen", f"127.0.0.1:{self._noded_port}",
+                            "--standalone-config", str(config_path),
+                            "--node-control-token-file", str(token_path),
+                        ],
+                        stdout=log_handle,
+                        stderr=log_handle,
+                    )
+                finally:
+                    log_handle.close()
+                self._noded_proc = proc
+                self.process = (proc.pid, _process_ticks(proc.pid))
 
-            if self.noded is None:
-                self.noded = NodedHarness(self.state_root / "direct-registry.sqlite")
-            self.noded.attach(self.service)
-        self._bound(server.server_address[1])
-        node = self
+                deadline = time.monotonic() + 30.0
+                ready = False
+                bind_conflict = False
+                while True:
+                    if proc.poll() is not None:
+                        log = log_path.read_text(encoding="utf-8", errors="replace")
+                        recent = log[log_offset:]
+                        self._noded_proc = None
+                        self.process = None
+                        if attempt < 4 and ("Address already in use" in recent or "AddrInUse" in recent):
+                            bind_conflict = True
+                            break
+                        raise AssertionError(f"ucloud-noded {self.node_id} exited ({proc.returncode}):\n{log[-4000:]}")
+                    try:
+                        resp = _request(f"http://127.0.0.1:{self._noded_port}", "GET", "/healthz",
+                                        self.fleet.tokens.node_control, timeout=1.0)
+                        if resp.status == 200:
+                            ready = True
+                            break
+                    except OSError:
+                        pass
+                    if time.monotonic() > deadline:
+                        self._reap_process(signal.SIGKILL)
+                        log = log_path.read_text(encoding="utf-8", errors="replace")
+                        raise AssertionError(f"ucloud-noded {self.node_id} did not become ready:\n{log[-4000:]}")
+                    time.sleep(0.01)
+                if ready:
+                    break
+                if not bind_conflict:
+                    break
 
-        class ObservedHandler(server.RequestHandlerClass):
-            def parse_request(self) -> bool:
-                if not super().parse_request():
-                    return False
-                node._requests.append((self.command, self.path))
-                return True
-
-        server.RequestHandlerClass = ObservedHandler
-        accept = server.get_request
-
-        def tracked_accept():
-            connection, address = accept()
-            self._connections.add(connection)
-            return connection, address
-
-        server.get_request = tracked_accept
-        self.server = server
-        self._thread = _serve(server)
-        # The new agent's sender also sends at once; wait until the gateway
-        # accepted one, so no send is in flight when a scenario continues.
-        self.post_heartbeat()
-
-    def _bound(self, port: int) -> None:
-        if self.url is None:
-            self.port = port
-            self.url = f"http://127.0.0.1:{port}"
-
-    def _spawn(self) -> None:
-        ready = self.root / "agent.ready"
-        ready.unlink(missing_ok=True)
-        pid = _fork_node_agent({
-            "config": asdict(self._agent_config()), "ready": str(ready),
-            "catalog": str(self.fleet.catalog.root), "log": str(self.root / "agent.log"),
-        })
-        ticks = _process_ticks(pid)
-        self.process = (pid, ticks)
-        deadline = time.monotonic() + 30
-        while not ready.exists():
-            if ticks is None or _process_ticks(pid) != ticks or time.monotonic() > deadline:
-                self._reap_process(signal.SIGKILL)
-                log = (self.root / "agent.log").read_text(encoding="utf-8", errors="replace")
-                raise AssertionError(f"node agent {self.node_id} did not start:\n{log[-4000:]}")
-            time.sleep(0.005)
-        self._bound(int(ready.read_text(encoding="ascii")))
+            self._thread = _serve(self.server)
+            self._start_metrics_sync()
+            self.post_heartbeat()
+        except BaseException:
+            self._stop_proxy()
+            self._reap_process(signal.SIGKILL)
+            raise
 
     def _reap_process(self, sig: int) -> None:
-        process, self.process = self.process, None
-        if process is None:
+        proc, self._noded_proc = self._noded_proc, None
+        self.process = None
+        if proc is None:
             return
-        pid, ticks = process
-        if ticks is None or _process_ticks(pid) != ticks:
-            return  # It already exited; the kernel reaped it.
-        with suppress(ProcessLookupError):
-            os.kill(pid, sig)
-            deadline = time.monotonic() + 10
-            while _process_ticks(pid) == ticks:
-                if time.monotonic() > deadline:
-                    os.kill(pid, signal.SIGKILL)
-                time.sleep(0.005)
+        if proc.poll() is None:
+            with suppress(ProcessLookupError):
+                proc.send_signal(sig)
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                proc.wait(timeout=5.0)
 
-    def stop(self) -> None:
-        """Stop the node agent; sentries and mounts survive, as on a VM.
-
-        Process exit would also sever every accepted connection, including the
-        gateway's pooled keep-alives. In-process handler threads would keep
-        serving those with the old service, so they are shut down here.
-        """
-        self._reap_process(signal.SIGTERM)
+    def _stop_proxy(self) -> None:
+        self._stop_metrics_sync()
         server, self.server = self.server, None
         if server is None:
             return
-        server.shutdown()
         if self._thread is not None:
+            server.shutdown()
             self._thread.join(timeout=5)
+            self._thread = None
         for connection in list(self._connections):
             try:
                 connection.shutdown(socket.SHUT_RDWR)
@@ -564,32 +632,26 @@ class FleetNode:
                 pass
         self._connections.clear()
         server.server_close()
-        self._stopped_servers.append(server)
-        # Process exit would close its registry connections.
-        self.service.provisioner.registry.close()
-        self.service = None
+
+    def stop(self) -> None:
+        """Stop ``ucloud-noded`` cleanly; sentries and mounts survive, as on a VM."""
+        self._stop_proxy()
+        self._reap_process(signal.SIGTERM)
 
     def crash(self) -> None:
-        """SIGKILL the node-agent process (``LocalFleet(node_processes=True)``).
-
-        Nothing of the agent's own runs afterwards; runtime invocations it
-        started keep running or blocking, as orphans would.
-        """
-        if self.process is None:
-            raise RuntimeError("only a node-agent process can crash")
+        """SIGKILL ``ucloud-noded`` mid-operation; runtime invocations keep running."""
+        if self._noded_proc is None:
+            raise RuntimeError("node daemon is not running")
         self._reap_process(signal.SIGKILL)
+        self._stop_proxy()
 
     def restart(self) -> None:
         self.stop()
         self.start()
 
     def reboot(self) -> None:
-        """Power-cycle the VM: guest processes die and the boot ID changes.
-
-        Durable node state survives, as on the VM disk. Mount tables and
-        storage devices are not reset (see README).
-        """
-        if self.process is not None:
+        """Power-cycle the VM: guest processes die and the boot ID changes."""
+        if self.running:
             self.crash()
         else:
             self.stop()
@@ -609,15 +671,6 @@ class FleetNode:
                 self.storage_host.release_holds()
             self.stop()
         finally:
-            # Killing guests and noded first ends the waits a handler may be in.
-            self.reap_containers()
-            if self.noded is not None:
-                self.noded.close()
-                self.noded = None
-            servers, self._stopped_servers = self._stopped_servers, []
-            for server in servers:
-                _wait_for_handlers(server, f"node-{self.index}")
-            # Whatever a finishing handler started.
             self.reap_containers()
             if self._storage_server is not None:
                 self._stop_storage()
@@ -695,28 +748,19 @@ class FleetNode:
     # -- observation and fault injection --------------------------------------
 
     def post_heartbeat(self) -> dict:
-        """Send this node's heartbeat now; return the gateway's answer.
-
-        An in-process agent's real sender sends it. A node-agent process is
-        relayed from its own heartbeat endpoint, which the sender also reads,
-        until the gateway keeps a relayed sample: it keeps the latest receipt
-        and answers 200 with that one, so a send from the agent's own sender
-        received after the relay but committed first supersedes it, and that
-        send's routes may not be reconciled yet when the answer arrives.
-        """
-        if self.server is not None:
-            result = self.server.heartbeat_sender.send_now()
-        else:
-            assert self.process is not None and self.url is not None
-            result = wait_until(self._relay_heartbeat, timeout=30,
-                                message=f"the gateway kept no heartbeat relayed from {self.node_id}")
+        """Send this node's heartbeat now; return the gateway's answer."""
+        assert self.running and self.url is not None
+        self._sync_metrics()
+        result = wait_until(self._relay_heartbeat, timeout=30,
+                            message=f"the gateway kept no heartbeat relayed from {self.node_id}")
         if result.status != 200:
             raise AssertionError(f"heartbeat rejected ({result.status}): {result.payload}")
         return result.payload
 
     def _relay_heartbeat(self):
-        """Relay one fresh sample; None if the gateway kept another send."""
-        sample = fetch_node_agent_heartbeat(self.url, bearer_token=self.fleet.tokens.node_control)
+        """Relay one fresh sample directly from noded; None if superseded."""
+        sample = fetch_node_agent_heartbeat(f"http://127.0.0.1:{self._noded_port}",
+                                            bearer_token=self.fleet.tokens.node_control)
         result = post_heartbeat_with_headers(
             self.fleet.gateway_url + "/v1/nodes/heartbeat", sample,
             {"Authorization": f"Bearer {self.fleet.tokens.heartbeat}"},
@@ -728,10 +772,10 @@ class FleetNode:
         return result if kept is not None and datetime.fromisoformat(kept) == sent else None
 
     def registration(self, sandbox_id: str):
-        if self.service is not None:
-            return self.service.provisioner.registry.get(sandbox_id)
-        # A node-agent process, running or not: read its durable registry.
-        return DirectSandboxRegistry(self.state_root / "direct-registry.sqlite").get(sandbox_id)
+        return read_registration(self.state_root, sandbox_id)
+
+    def disk_claims_mb(self) -> dict[tuple[str, int], int]:
+        return read_disk_claims_mb(self.state_root)
 
     def request(self, method: str, path: str, *, payload: object | None = None,
                 headers: dict[str, str] | None = None) -> Response:
@@ -848,13 +892,14 @@ class LocalFleet:
                  node_processes: bool = False, admission_wait_seconds: float = 30.0,
                  max_concurrent_sandbox_creates: int | None = None, gateways: int = 1,
                  gateway_options: dict | None = None,
-                 rust_admission: bool = False, environments: bool = True) -> None:
+                 rust_admission: bool = False, environments: bool = True,
+                 rafs_capable: bool = False, commit_registry: bool = True) -> None:
         if nodes < 1:
             raise ValueError("a fleet needs at least one node")
-        if rust_admission and node_processes:
-            raise ValueError("noded's admission harness runs with in-process node agents")
-        self.rust_admission = rust_admission
-        self.environments = environments
+        self.rust_admission = True
+        self.environments = True
+        self.rafs_capable = rafs_capable
+        self.commit_registry = commit_registry
         self.registry: FakeOciRegistry | None = None
         self.publisher: EnvironmentPublisher | None = None
         if not POSTGRES_DSN:
