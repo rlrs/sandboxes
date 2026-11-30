@@ -106,6 +106,14 @@ fn unavailable(message: impl Into<String>) -> CreateError {
     CreateError::Unavailable(message.into())
 }
 
+#[derive(Debug)]
+pub enum DeleteError {
+    Invalid(String),
+    Conflict(String),
+    Busy(String),
+    Failed(String),
+}
+
 /// Run blocking work (SQLite, flocks, netlink) off the reactor.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, CreateError> + Send + 'static,
@@ -119,24 +127,45 @@ pub struct NodePipeline {
     pause: Arc<PauseTier>,
     /// The pause policy and local waits, while the daemon owns the pause tier.
     pause_runtime: crate::pause_runtime::PauseRuntime,
-    /// The node's own admission (`--rust-admission`, step 3c.2).
+    /// The node's own admission (`--rust-admission`, step 3c.2; mandatory in standalone).
     admission: Option<Arc<AdmissionService>>,
     config: CreateConfig,
-    agent: Arc<AgentClient>,
+    agent: Option<Arc<AgentClient>>,
+    resolver: Option<Arc<crate::image::EnvironmentResolver>>,
     registry: Arc<Registry>,
     memory: Option<Arc<MemoryBackingStore>>,
     storage: StorageClient,
     network: Option<Arc<NetworkManager>>,
-    images: ImageStore,
+    images: Arc<ImageStore>,
     overlays: OverlayManager,
     oci: OciBuilder,
     warden: Arc<Warden>,
 }
 
 impl NodePipeline {
-    /// Open everything the node's configuration names. The daemon becomes the
-    /// registry owner here; the agent writes as a foreign process.
+    /// Open everything the node's configuration names behind a Python agent.
     pub fn open(config: CreateConfig, agent: Arc<AgentClient>) -> Result<NodePipeline, String> {
+        Self::open_inner(config, Some(agent), None, None, None)
+    }
+
+    /// Open the full sandbox worker pipeline in standalone Rust mode (no Python agent).
+    pub fn open_standalone(
+        mut config: CreateConfig,
+        resolver: Option<Arc<crate::image::EnvironmentResolver>>,
+        escalator: Option<Arc<dyn crate::pause_policy::Escalator>>,
+        wake_hook: Option<crate::pause_runtime::WakeHook>,
+    ) -> Result<NodePipeline, String> {
+        config.admission.rust_admission_enabled = true;
+        Self::open_inner(config, None, resolver, escalator, wake_hook)
+    }
+
+    fn open_inner(
+        config: CreateConfig,
+        agent: Option<Arc<AgentClient>>,
+        resolver: Option<Arc<crate::image::EnvironmentResolver>>,
+        escalator: Option<Arc<dyn crate::pause_policy::Escalator>>,
+        wake_hook: Option<crate::pause_runtime::WakeHook>,
+    ) -> Result<NodePipeline, String> {
         let environment = config.environment.clone().ok_or("no environment image store")?;
         let hard_capacity_mb = if config.split_memory_backing {
             (config.memory_backing_hard_capacity_bytes / MIB as u64) as i64
@@ -212,7 +241,6 @@ impl NodePipeline {
             memory_root: config.volume_mount_root.clone(),
             application_memory_root: config.application_memory_root.clone(),
             network: config.network.clone(),
-            reflink_memory_restore: config.reflink_memory_restore,
             proc_root: PathBuf::from("/proc"),
             command_timeout: Duration::from_secs(60),
             stop_timeout: Duration::from_secs(30),
@@ -249,12 +277,19 @@ impl NodePipeline {
                 Some((AdmissionService::open(service_config, drain.admission_open, sources)?, observations))
             }
         };
+        let session = agent
+            .as_ref()
+            .map(|a| a.session().to_string())
+            .unwrap_or_else(|| "standalone".to_string());
         // Phase 3b: with --rust-admission and the agent's say-so (the
         // `admission` block), sample managed sandboxes and publish them.
         let pause_runtime = crate::pause_runtime::PauseRuntime::start(crate::pause_runtime::PauseInputs {
             resident_sampling: config.admission.rust_admission_enabled,
             admission: admission.as_ref().map(|(service, _)| service.clone()),
+            session,
             agent: agent.clone(),
+            escalator,
+            wake_hook,
             tier: pause.clone(),
             registry: registry.clone(),
             state_root: config.state_root.clone(),
@@ -266,7 +301,12 @@ impl NodePipeline {
             if let Some(sampler) = pause_runtime.sampler() {
                 observations.set_sampler(sampler);
             }
-            service.start_recovery(Some(Arc::new(AgentSocketProbe(agent.socket().to_path_buf()))));
+            if let Some(agent_client) = &agent {
+                service.start_recovery(Some(Arc::new(AgentSocketProbe(agent_client.socket().to_path_buf()))));
+            } else {
+                // Standalone Rust mode: no Python agent to wait on; end recovery immediately.
+                service.hello("standalone", Vec::new());
+            }
             service
         });
         // Last, once nothing can fail: a failed open is retried, and a pool
@@ -283,10 +323,11 @@ impl NodePipeline {
             storage: StorageClient::new(&config.storage_native_socket),
             config,
             agent,
+            resolver,
             registry,
             memory,
             network,
-            images,
+            images: Arc::new(images),
             overlays,
             oci,
             warden: Arc::new(warden),
@@ -305,6 +346,51 @@ impl NodePipeline {
         &self.warden
     }
 
+    pub fn storage(&self) -> &StorageClient {
+        &self.storage
+    }
+
+    pub fn overlays(&self) -> &OverlayManager {
+        &self.overlays
+    }
+
+    pub fn memory(&self) -> Option<&Arc<MemoryBackingStore>> {
+        self.memory.as_ref()
+    }
+
+    pub fn network(&self) -> Option<&Arc<NetworkManager>> {
+        self.network.as_ref()
+    }
+
+    pub fn images(&self) -> &Arc<ImageStore> {
+        &self.images
+    }
+
+    pub async fn ensure_network_for(&self, sandbox_id: &str, generation: u64) -> Result<Option<PathBuf>, String> {
+        let Some(network) = self.network.clone() else {
+            return Ok(None);
+        };
+        let sid = sandbox_id.to_string();
+        let lease = tokio::task::spawn_blocking(move || network.ensure_direct(&sid, generation))
+            .await
+            .map_err(|e| format!("network worker failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+        Ok(Some(lease.namespace_path))
+    }
+
+    pub fn memory_mode_for(&self, registration: &Registration) -> MemoryMode {
+        let recorded = self
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.active_mode(registration.sandbox_id(), registration.sandbox_generation as u64));
+        match recorded {
+            Some(ActiveMode::Ram) => MemoryMode::Ram,
+            Some(ActiveMode::File) => MemoryMode::File,
+            None if self.config.application_memory_root.is_some() => MemoryMode::Ram,
+            None => MemoryMode::File,
+        }
+    }
+
     /// Stop the daemon's loops (the pause tier, the network pool) before the process exits.
     pub async fn shutdown(&self) {
         self.pause_runtime.stop().await;
@@ -321,6 +407,192 @@ impl NodePipeline {
     /// The node's own admission, when it runs one (step 3c.2).
     pub fn admission(&self) -> Option<&Arc<AdmissionService>> {
         self.admission.as_ref()
+    }
+
+    /// Port of `DirectSandboxService.delete` + `DirectSandboxProvisioner.delete`:
+    /// acquire the exclusive transition fence, transition to `deleting`, tear
+    /// down warden/overlay/network/storage/memory, commit deleted, cancel
+    /// admission, and discard the fence files.
+    pub async fn delete_sandbox(&self, sandbox_id: &str, generation: i64) -> Result<Option<Value>, DeleteError> {
+        if generation <= 0 {
+            return Err(DeleteError::Invalid("delete generation must be positive".into()));
+        }
+        let reg_store = self.registry.clone();
+        let sid = sandbox_id.to_string();
+        let initial = tokio::task::spawn_blocking(move || reg_store.get(&sid))
+            .await
+            .map_err(|e| DeleteError::Failed(format!("delete worker failed: {e}")))?
+            .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        let Some(initial) = initial else {
+            return Ok(None);
+        };
+        if initial.sandbox_generation != generation {
+            return Err(DeleteError::Conflict("delete generation does not own direct sandbox".into()));
+        }
+
+        // Snapshot pre-delete record for the response body.
+        let pre_state = if initial.phase == Phase::Owned {
+            let warden = self.warden.clone();
+            let sid = sandbox_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                warden
+                    .journal()
+                    .load(&sid, generation as u64)
+                    .ok()
+                    .flatten()
+                    .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_else(|| "unavailable".to_string())
+            })
+            .await
+            .unwrap_or_else(|_| "unavailable".to_string())
+        } else {
+            initial.phase.as_str().to_string()
+        };
+        let deleted_record = crate::sandbox_record::sandbox_record_json(&initial, &pre_state);
+
+        // Acquire exclusive T fence (tolerates running execs holding A).
+        let locks_dir = self.config.exec.warden_locks_dir.clone();
+        let sid = sandbox_id.to_string();
+        let transition_guard = tokio::task::spawn_blocking(move || {
+            crate::exec_fence::ExecFence::new(locks_dir).acquire_transition(&sid)
+        })
+        .await
+        .map_err(|e| DeleteError::Failed(format!("fence worker failed: {e}")))?
+        .map_err(|e| DeleteError::Failed(format!("cannot acquire delete fence: {e}")))?;
+
+        // Re-read under fence and enter `deleting` phase if not already there.
+        let reg_store = self.registry.clone();
+        let sid = sandbox_id.to_string();
+        let deleting = tokio::task::spawn_blocking(move || {
+            let Some(reg) = reg_store.get(&sid).map_err(|e| DeleteError::Failed(e.to_string()))? else {
+                return Ok(None);
+            };
+            if reg.sandbox_generation != generation {
+                return Err(DeleteError::Conflict("delete generation does not own direct sandbox".into()));
+            }
+            if reg.phase != Phase::Deleting {
+                if !reg.migration_id.is_empty() && reg.phase != Phase::Owned {
+                    return Err(DeleteError::Failed(
+                        "migration registration requires its fenced deletion path".into(),
+                    ));
+                }
+                let updated = reg_store
+                    .begin_delete(&sid, reg.revision, Some(generation))
+                    .map_err(|e| DeleteError::Failed(e.to_string()))?;
+                if updated.phase != Phase::Deleting {
+                    return Err(DeleteError::Failed("direct sandbox could not enter deletion".into()));
+                }
+                return Ok(Some(updated));
+            }
+            Ok(Some(reg))
+        })
+        .await
+        .map_err(|e| DeleteError::Failed(format!("delete registry worker failed: {e}")))??;
+
+        let Some(reg) = deleting else {
+            transition_guard.discard();
+            return Ok(None);
+        };
+
+        // 1. Warden + overlay teardown.
+        if reg.has_direct_sandbox() {
+            let sandbox = Sandbox {
+                sandbox_id: reg.sandbox_id().to_string(),
+                generation: generation as u64,
+                container_id: reg.container_id.clone(),
+                bundle: PathBuf::from(&reg.bundle),
+                memory_directory: reg.memory_directory.clone(),
+                spec_sha256: reg.spec_sha256(),
+            };
+            self.warden
+                .delete(&sandbox)
+                .await
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+            self.overlays
+                .release_sandbox(sandbox_id, generation as u64, &sandbox.bundle, &reg.workspace_volume_id())
+                .await
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        } else {
+            self.overlays
+                .discard_unregistered(sandbox_id, generation as u64, &reg.workspace_directory)
+                .await
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        }
+
+        // 2. Network teardown.
+        if let Some(network) = self.network.clone() {
+            let sid = sandbox_id.to_string();
+            tokio::task::spawn_blocking(move || network.release(&sid, generation as u64))
+                .await
+                .map_err(|e| DeleteError::Failed(format!("network release worker failed: {e}")))?
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+        }
+
+        // 3. Storage volume teardown.
+        let volume_id = reg.workspace_volume_id();
+        let owner = VolumeOwner {
+            sandbox_id: sandbox_id.to_string(),
+            sandbox_generation: generation as u64,
+            volume_id: volume_id.clone(),
+        };
+        match self.storage.get_volume(&volume_id, Map::new()).await {
+            Ok(vol_record) => {
+                let accounting_id = vol_record
+                    .get("accounting_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| DeleteError::Failed("storage volume record lacks accounting_id".into()))?;
+                let mut delete_op_id = format!("quota-delete:{accounting_id}");
+                if !reg.migration_id.is_empty() {
+                    delete_op_id.push(':');
+                    delete_op_id.push_str(&reg.migration_id);
+                }
+                let expected_virtual = reg.spec.disk_mb().map(|mb| (mb as u64) * (MIB as u64));
+                self.storage
+                    .delete_volume(&owner, &delete_op_id, reg.quota_project_id, expected_virtual, Map::new())
+                    .await
+                    .map_err(|e| DeleteError::Failed(e.to_string()))?;
+            }
+            Err(StorageError::Conflict(_)) if reg.quota_project_id.is_none() => {}
+            Err(StorageError::Conflict(_)) => {
+                return Err(DeleteError::Failed("storage-native quota owner is absent".into()));
+            }
+            Err(e) => return Err(DeleteError::Failed(e.to_string())),
+        }
+
+        // 4. Split memory backing teardown.
+        if let Some((alloc_id, quota_bytes)) = reg.memory_reference().filter(|(_, q)| *q > 0) {
+            let memory = self
+                .memory
+                .clone()
+                .ok_or_else(|| DeleteError::Failed("split memory allocator is unavailable".into()))?;
+            let reference = MemoryBackingRef::new(alloc_id, quota_bytes as u64)
+                .map_err(|e| DeleteError::Failed(e.to_string()))?;
+            let sid = sandbox_id.to_string();
+            let result = tokio::task::spawn_blocking(move || memory.delete(&reference, &sid, generation as u64))
+                .await
+                .map_err(|e| DeleteError::Failed(format!("memory delete worker failed: {e}")))?;
+            match result {
+                Ok(()) => {}
+                Err(MemoryBackingError::Busy(msg)) => return Err(DeleteError::Busy(msg)),
+                Err(e) => return Err(DeleteError::Failed(e.to_string())),
+            }
+        }
+
+        // 5. Commit durable deletion in registry.
+        let reg_store = self.registry.clone();
+        let sid = sandbox_id.to_string();
+        let rev = reg.revision;
+        tokio::task::spawn_blocking(move || reg_store.commit_deleted(&sid, generation, rev))
+            .await
+            .map_err(|e| DeleteError::Failed(format!("commit deleted worker failed: {e}")))?
+            .map_err(|e| DeleteError::Failed(e.to_string()))?;
+
+        // 6. Release admission ledger claims and discard exec fence files.
+        if let Some(admission) = &self.admission {
+            admission.cancel(&(sandbox_id.to_string(), generation as u64));
+        }
+        transition_guard.discard();
+        Ok(Some(deleted_record))
     }
 
     /// S2.2: a warm lease from the store's receipts, else the agent mounts
@@ -349,10 +621,22 @@ impl NodePipeline {
             Err(ImageError::NotMaterialized(_) | ImageError::MutableReference(_)) => {}
             Err(error) => return Err(error.into()),
         }
+        // Standalone mode: materialize directly via pure-Rust EnvironmentResolver + ImageStore.
+        if let Some(resolver) = &self.resolver {
+            let started = timings.start();
+            let resolution = self.images.materialize(resolver, image, root).await?;
+            timings.add("image_materialize", started);
+            let started = timings.start();
+            let lease = self.images.lease_resolved(image, root, &resolution).await?;
+            timings.add("image_lease", started);
+            return Ok(lease);
+        }
+        let Some(agent) = &self.agent else {
+            return Err(unavailable("image materialization requires an environment resolver"));
+        };
         let started = timings.start();
         let request = json!({"image": image, "environment_root": root});
-        let reply = self
-            .agent
+        let reply = agent
             // A cold materialization pulls the image: the gateway's create budget.
             .call_within(Duration::from_secs(600), Method::POST, "/internal/v1/images/materialize", Some(&request))
             .await

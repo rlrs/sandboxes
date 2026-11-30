@@ -1,3 +1,5 @@
+//! ucloud-noded --listen ADDR --standalone-config PATH --node-control-token-file PATH
+//!               [--max-connections N]
 //! ucloud-noded --listen ADDR --upstream-unix PATH --node-control-token-file PATH
 //!               [--max-connections N] [--rust-admission --internal-unix PATH]
 //! ucloud-noded --admission-only --internal-unix PATH --registry PATH --node-control-token-file PATH
@@ -12,7 +14,8 @@ use tokio::signal::unix::{SignalKind, signal};
 fn usage(message: &str) -> ExitCode {
     eprintln!("ucloud-noded: {message}");
     eprintln!(
-        "usage: ucloud-noded --listen ADDR --upstream-unix PATH --node-control-token-file PATH \
+        "usage: ucloud-noded --listen ADDR --standalone-config PATH --node-control-token-file PATH [--max-connections N]\n       \
+         ucloud-noded --listen ADDR --upstream-unix PATH --node-control-token-file PATH \
          [--max-connections N] [--rust-admission --internal-unix PATH]\n       \
          ucloud-noded --admission-only --internal-unix PATH --registry PATH --node-control-token-file PATH \
          [--admission-config PATH] [--metrics-file PATH] [--observations-file PATH]"
@@ -64,6 +67,7 @@ fn admission_only(options: ucloud_noded::admission::standalone::Options) -> Exit
 fn main() -> ExitCode {
     let mut listen: Option<SocketAddr> = None;
     let mut upstream: Option<PathBuf> = None;
+    let mut standalone_config: Option<PathBuf> = None;
     let mut max_connections: Option<usize> = None;
     let mut rust_admission = false;
     let mut admission_only = false;
@@ -90,6 +94,7 @@ fn main() -> ExitCode {
                 Err(_) => return usage(&format!("invalid --listen {value}")),
             },
             "--upstream-unix" => upstream = Some(PathBuf::from(value)),
+            "--standalone-config" => standalone_config = Some(PathBuf::from(value)),
             "--node-control-token-file" => token_file = Some(PathBuf::from(value)),
             "--internal-unix" => internal_unix = Some(PathBuf::from(value)),
             "--registry" => registry = Some(PathBuf::from(value)),
@@ -134,8 +139,64 @@ fn main() -> ExitCode {
     if registry.is_some() || admission_config.is_some() || metrics_file.is_some() || observations_file.is_some() {
         return usage("--registry, --admission-config, --metrics-file and --observations-file go with --admission-only");
     }
+    if let Some(config_path) = standalone_config {
+        if upstream.is_some() || rust_admission || internal_unix.is_some() {
+            return usage("--standalone-config cannot be combined with --upstream-unix or --rust-admission");
+        }
+        let Some(listen) = listen else {
+            return usage("--listen is required with --standalone-config");
+        };
+        let token = match read_token(token_file) {
+            Ok(token) => token,
+            Err(error) => return usage(&error),
+        };
+        let loaded = match ucloud_noded::standalone::StandaloneConfig::load(&config_path) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                eprintln!("ucloud-noded: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut config = ucloud_noded::Config::standalone();
+        if let Some(count) = max_connections {
+            config.max_connections = count;
+        }
+        let Some(runtime) = runtime() else { return ExitCode::FAILURE };
+        return runtime.block_on(async move {
+            let listener = match ucloud_noded::listen(listen) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    eprintln!("ucloud-noded: cannot listen on {listen}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (Ok(mut terminate), Ok(mut interrupt)) =
+                (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
+            else {
+                eprintln!("ucloud-noded: cannot install signal handlers");
+                return ExitCode::FAILURE;
+            };
+            let standalone = match ucloud_noded::standalone::start_standalone(loaded, &token) {
+                Ok(rt) => rt,
+                Err(error) => {
+                    eprintln!("ucloud-noded: standalone startup failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            eprintln!("ucloud-noded: serving standalone worker on {listen}");
+            let shutdown = async move {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = interrupt.recv() => {}
+                }
+            };
+            ucloud_noded::serve_with(listener, config, standalone.fronts.clone(), shutdown).await;
+            standalone.shutdown().await;
+            ExitCode::SUCCESS
+        });
+    }
     let (Some(listen), Some(upstream)) = (listen, upstream) else {
-        return usage("--listen and --upstream-unix are required");
+        return usage("--listen and either --standalone-config or --upstream-unix are required");
     };
     if rust_admission != internal_unix.is_some() {
         return usage("--rust-admission and --internal-unix go together");
@@ -144,7 +205,7 @@ fn main() -> ExitCode {
         Ok(token) => token,
         Err(error) => return usage(&error),
     };
-    let mut config = ucloud_noded::Config::new(upstream);
+    let mut config = ucloud_noded::Config::new(upstream.clone());
     if let Some(count) = max_connections {
         config.max_connections = count;
     }
@@ -163,14 +224,14 @@ fn main() -> ExitCode {
             eprintln!("ucloud-noded: cannot install signal handlers");
             return ExitCode::FAILURE;
         };
-        eprintln!("ucloud-noded: serving {listen} -> unix:{}", config.upstream.display());
+        eprintln!("ucloud-noded: serving {listen} -> unix:{}", upstream.display());
         let shutdown = async move {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
             }
         };
-        let fronts = match ucloud_noded::start_fronts(&config.upstream, &token, rust_admission) {
+        let fronts = match ucloud_noded::start_fronts(&upstream, &token, rust_admission) {
             Ok(fronts) => fronts,
             Err(error) => {
                 eprintln!("ucloud-noded: {error}");

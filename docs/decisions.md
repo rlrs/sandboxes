@@ -99,8 +99,9 @@ Full record: `git show a04c1ad:docs/managed-process-reads.md`
 `runsc pause` takes 9–26 ms; memory goes to swap only under pressure. At 140 rollouts
 this cut wake p95 from 14.2 s to 0.13 s; a full checkpoint copies every written byte
 (48–96 s after 2.5 GB). The node watches relay TCP headers (NFLOG, never payloads),
-saving ~20 PostgreSQL statements per wait; it needs `guest_relay_url`. zswap is off: it
-freed ~13 MB per reclaim on incompressible memory.
+saving ~20 PostgreSQL statements per wait; trainers set `guest_relay_url`, so the older
+relay/gateway-driven park-and-wake protocol is retired. zswap is off: it freed ~13 MB per
+reclaim on incompressible memory.
 
 Full record: `git show a04c1ad:docs/rl-scale-architecture-plan.md` (§9 qualification
 results, ledger 2026-10-03), `git show a04c1ad:docs/rollout-0.8.0.md` ("0.8.5"),
@@ -109,12 +110,19 @@ results, ledger 2026-10-03), `git show a04c1ad:docs/rollout-0.8.0.md` ("0.8.5"),
 `git show a04c1ad:docs/node-local-model-waits.md`,
 `git show a04c1ad:docs/benchmarks/node-local-wake-2026-10-03/README.md`
 
-### Live guest memory is RAM-backed, separate from the workspace volume
+### Live guest memory is swappable RAM-backed only; file-active and reflink-restore are retired
 
-Splitting it cut physical writes ~87%; a disk-file split raised them ~6.4×. Backing
-capacity is admitted on its own: free host RAM did not prove tmpfs room (16 SIGBUS
-deaths at 256 × 1.5 GiB). `O_DIRECT` on the storage upper was rejected: random IOPS
-fell from 169,732 to 9,341.
+Splitting live guest memory from the workspace volume cut physical writes ~87%, while a
+disk-file split raised them ~6.4×. Backing capacity is admitted on its own: free host RAM
+did not prove tmpfs room (16 SIGBUS deaths at 256 × 1.5 GiB). `O_DIRECT` on the storage
+upper was rejected: random IOPS fell from 169,732 to 9,341.
+
+Swappable RAM-backed (`direct_ram_memory_backing`) is the single memory mode: it pairs
+with `ucloud-noded`'s pause tier (`runsc pause` + `memory.reclaim` to NVMe swap) and keeps
+running sandboxes at a 64 MiB checkpoint disk claim so RAM + swap rather than disk bounds
+density. File-active backing and XFS `reflink-restore` (`direct_reflink_memory_restore`,
+which forced dual `ram`/`file` live modes, mode-conversion journals and retention project
+IDs to speed up rare cold restores) are retired.
 
 Full record: `git show a04c1ad:docs/benchmarks/split-memory-2026-09-23/README.md`,
 `git show a04c1ad:docs/reviews/hybrid-memory-pressure-2026-09-23.md`,
@@ -152,7 +160,8 @@ Full record: `git show a04c1ad:docs/chunk-store-design.md`,
 Kernel EROFS over NBD attaches in ~0.2 s and keeps mtimes (zeroed mtimes made `.pyc`
 recompile: 3.74 s against 0.9 s). The chunk dictionary panicked at 254 blobs and
 `merge` corrupted images. Our Python NBD reader capped at ~45 MB/s; nydusd took 64 cold
-images in 10.6 s against 31.5 s, so the planned custom Rust reader was dropped.
+images in 10.6 s against 31.5 s, so the planned custom Rust reader was dropped. Sandbox
+workers attach immutable chunk-store environments only; legacy OCI pulls stay on builders.
 
 Full record: `git show a04c1ad:docs/benchmarks/nydus-spike-2026-10-02/README.md`,
 `git show a04c1ad:docs/benchmarks/nydusd-spike-2026-10-03/README.md`,

@@ -13,7 +13,7 @@ from ..capabilities import (
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..network_policy import SandboxNetworkPolicy
 from ..placement_accounting import (
-    PlacementRecord, PlacementReservation, _node_available_resources, _route_targets_node,
+    PlacementRecord, PlacementReservation, node_available_resources, route_targets_node,
 )
 from ..resource_admission import node_accepts_dynamic_request
 from ..routing import RoutingStore, SandboxRoute
@@ -62,7 +62,7 @@ class Placement:
                 node_url=migration.destination_node_url,
                 resources=ResourceQuantity(), image="",
             )
-            if not _route_targets_node(destination, heartbeat):
+            if not route_targets_node(destination, heartbeat):
                 continue
             source = by_id.get(migration.sandbox_id)
             if source is None:
@@ -117,7 +117,7 @@ def migration_reservations(
     return reservations
 
 
-def _sandbox_required_capabilities(spec: dict[str, Any]) -> tuple[str, ...]:
+def sandbox_required_capabilities(spec: dict[str, Any]) -> tuple[str, ...]:
     capabilities = []
     policy = SandboxNetworkPolicy.from_dict(spec.get("network_policy", {}))
     if policy.egress == "relay":
@@ -147,19 +147,19 @@ def _sandbox_required_capabilities(spec: dict[str, Any]) -> tuple[str, ...]:
     return tuple(capabilities)
 
 
-def _node_can_fit(
+def node_can_fit(
     heartbeat: NodeHeartbeat,
     requested: ResourceQuantity,
     routes: list[PlacementRecord],
 ) -> bool:
-    return _node_can_fit_available(
+    return node_can_fit_available(
         heartbeat,
         requested,
-        _node_available_resources(heartbeat, routes),
+        node_available_resources(heartbeat, routes),
     )
 
 
-def _node_can_fit_available(
+def node_can_fit_available(
     heartbeat: NodeHeartbeat,
     requested: ResourceQuantity,
     available: ResourceQuantity,
@@ -167,5 +167,5 @@ def _node_can_fit_available(
     return node_accepts_dynamic_request(heartbeat, requested, available)
 
 
-def _has_resource_values(resources: ResourceQuantity) -> bool:
+def has_resource_values(resources: ResourceQuantity) -> bool:
     return resources.vcpu > 0 or resources.memory_mb > 0 or resources.disk_mb > 0

@@ -7,7 +7,6 @@ RELAY_WAKE_FENCE_CAPABILITY = "relay-wake-fence-v1"
 MANAGED_PRIMARY_CAPABILITY = "managed-primary-v1"
 STORAGE_NATIVE_CAPABILITY = "storage-native-v1"
 SPLIT_CHECKPOINT_CAPABILITY = "sandbox-checkpoint-v3"
-REFLINK_MEMORY_RESTORE_CAPABILITY = "sandbox-memory-reflink-restore-v1"
 HOST_EROFS_CAPABILITY = "immutable-environment-host-erofs-v1"
 # Chunk store M2: honours SandboxSpec.environment_root; reads RAFS components
 # through a chunk index and store node.

@@ -12,14 +12,17 @@ from ..metrics import MetricsStore
 from ..registry_disk import RegistryDiskMonitor
 from ..routing import RoutingStore
 from ..telemetry import Telemetry
+from .build_service import ImageBuilds
 from .create import CreatePlacement
 from .fleet import FleetView
 from .groups import GroupCreate
 from .heartbeats import HeartbeatIngest, RebootReaper, WorkerDelete
 from .image_resolution import ImageResolution
+from .migration_service import SandboxMigrations
 from .operator import OperatorDrains, QueuedCreates
 from .placement import Placement
 from .registry_refs import RegistryReferences
+from .sandbox_proxy import SandboxProxy
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,9 @@ class GatewayServices:
     images: ImageResolution
     drains: OperatorDrains
     queued_creates: QueuedCreates
+    migrations: SandboxMigrations
+    builds: ImageBuilds
+    sandbox_proxy: SandboxProxy
 
 
 def build_services(
@@ -65,25 +71,53 @@ def build_services(
         target_creates_per_node=create_target_concurrency_per_node,
         api_processes=api_processes,
     )
+    placement = Placement(routing_store, telemetry=telemetry)
+    images = ImageResolution(
+        image_manager=image_manager, registry_url=registry_url,
+        registry_worker_url=registry_worker_url, disk_monitor=registry_disk_monitor,
+        fleet=fleet, image_roots=getattr(dependency_resolver, "image_roots", None),
+    )
+    heartbeats = HeartbeatIngest(
+        store=store, routing_store=routing_store, metrics_store=metrics_store,
+        deployment_id=deployment_id, registry_refs=registry_refs,
+        reaper=RebootReaper(
+            routing_store=routing_store, registry_refs=registry_refs,
+            metrics_store=metrics_store, delete_on_worker=delete_on_worker,
+        ) if delete_on_worker is not None else None,
+    )
+    migrations = SandboxMigrations(
+        routing_store=routing_store,
+        registry_refs=registry_refs,
+        fleet=fleet,
+        placement=placement,
+    )
     return GatewayServices(
         registry_refs=registry_refs,
         fleet=fleet,
-        heartbeats=HeartbeatIngest(
-            store=store, routing_store=routing_store, metrics_store=metrics_store,
-            deployment_id=deployment_id, registry_refs=registry_refs,
-            reaper=RebootReaper(
-                routing_store=routing_store, registry_refs=registry_refs,
-                metrics_store=metrics_store, delete_on_worker=delete_on_worker,
-            ) if delete_on_worker is not None else None,
-        ),
-        placement=Placement(routing_store, telemetry=telemetry),
+        heartbeats=heartbeats,
+        placement=placement,
         creates=creates,
         groups=GroupCreate(creates, target_creates_per_node=create_target_concurrency_per_node),
-        images=ImageResolution(
-            image_manager=image_manager, registry_url=registry_url,
-            registry_worker_url=registry_worker_url, disk_monitor=registry_disk_monitor,
-            fleet=fleet, image_roots=getattr(dependency_resolver, "image_roots", None),
-        ),
+        images=images,
         drains=OperatorDrains(store, routing_store),
         queued_creates=QueuedCreates(routing_store),
+        migrations=migrations,
+        builds=ImageBuilds(
+            routing_store=routing_store,
+            fleet=fleet,
+            registry_refs=registry_refs,
+            images=images,
+            image_manager=image_manager,
+            metrics_store=metrics_store,
+            telemetry=telemetry,
+        ),
+        sandbox_proxy=SandboxProxy(
+            routing_store=routing_store,
+            fleet=fleet,
+            placement=placement,
+            registry_refs=registry_refs,
+            metrics_store=metrics_store,
+            heartbeats=heartbeats,
+            migrations=migrations,
+        ),
     )

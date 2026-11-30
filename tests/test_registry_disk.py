@@ -486,6 +486,7 @@ class RegistryGuardConfigTests(unittest.TestCase):
                          DeploymentConfig.from_dict(custom).to_dict())
         self.assertEqual(DeploymentConfig.from_dict(custom).registry_disk_refuse_percent, 95)
         for invalid in (
+            {"registry_disk_guard_enabled": "no"},
             {"registry_disk_cleanup_percent": 95},  # above refuse
             {"registry_disk_target_percent": 75},  # above cleanup
             {"registry_disk_refuse_percent": 101},
@@ -493,6 +494,11 @@ class RegistryGuardConfigTests(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 DeploymentConfig.from_dict(config.to_dict() | invalid)
+        disabled = DeploymentConfig.from_dict(config.to_dict() | {"registry_disk_guard_enabled": False})
+        self.assertFalse(disabled.registry_disk_guard_enabled)
+        self.assertFalse(disabled.to_dict()["registry_disk_guard_enabled"])
+        self.assertIsNone(registry_disk_usage(disabled))
+        self.assertIsNone(RegistryDiskMonitor.from_config(disabled))
         self.assertTrue(config.registry_maintenance_state_file().name.endswith(".json"))
         self.assertTrue(os.path.isabs(config.registry_maintenance_state_file()))
 

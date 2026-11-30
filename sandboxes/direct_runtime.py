@@ -22,7 +22,6 @@ from .gvisor_distribution import (
     installed_sidecar_fingerprints,
     require_capture_barrier_runtime,
     require_ram_backing_runtime,
-    require_reflink_restore_runtime,
 )
 from .environment_backend import EnvironmentBackendClient
 from .environment_rootfs import EnvironmentRootfsStore
@@ -48,7 +47,6 @@ def build_direct_runtime_service(
     idle_park_seconds: float = 0.0,
     storage_native_socket: Path,
     memory_backing_hard_capacity_bytes: int,
-    reflink_memory_restore: bool = False,
     workspace_initial_grant_mb: int = 0,
     application_memory_root: Path | None = None,
     checkpoint_registry_url: str = "",
@@ -96,15 +94,11 @@ def build_direct_runtime_service(
     resolved_image_cache_root = image_cache_root or state_root / "image-cache"
     resolved_image_cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     volume_mount_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not isinstance(reflink_memory_restore, bool):
-        raise ValueError("reflink_memory_restore must be a boolean")
     if memory_backing_hard_capacity_bytes <= 0:
         raise ValueError(
             "split memory backing requires the shared physical disk budget"
         )
-    if reflink_memory_restore:
-        require_reflink_restore_runtime(runsc, runsc_commit)
-    elif application_memory_root is None:
+    if application_memory_root is None:
         require_capture_barrier_runtime(runsc, runsc_commit)
     else:
         require_ram_backing_runtime(runsc, runsc_commit)
@@ -115,7 +109,7 @@ def build_direct_runtime_service(
     runsc_digest = _sha256_file(runsc)
     boot_digest = boot_config_sha256(
         runsc, runsc_commit, network=network,
-        reflink_memory_restore=reflink_memory_restore, ram_backing=application_memory_root is not None,
+        ram_backing=application_memory_root is not None,
     )
     fingerprint = HibernationRuntimeFingerprint(
         runsc_sha256=runsc_digest,
@@ -157,10 +151,6 @@ def build_direct_runtime_service(
         hard_disk_capacity_mb=memory_backing_hard_capacity_bytes // (1024 * 1024),
         cached_reads=True,
     )
-    if not reflink_memory_restore and registry.reflink_overlap_bytes():
-        # A crash may leave a global reservation before the allocator writes
-        # its retention row. Keep the cleanup-capable reader until it drains.
-        raise ValueError("reflink restore reader is required until overlap capacity drains")
     storage_client = StorageNativeNodeClient(
         storage_native_socket,
         telemetry=telemetry,
@@ -199,7 +189,6 @@ def build_direct_runtime_service(
             runtime_root=state_root / "runsc",
             memory_root=volume_mount_root,
             application_memory_root=application_memory_root,
-            reflink_memory_restore=reflink_memory_restore,
             bundle_root=state_root / "bundles",
             journal_root=state_root / "journals",
             runtime_fingerprint=fingerprint,
@@ -207,7 +196,6 @@ def build_direct_runtime_service(
         ),
         storage=storage_client,
         memory_backing=memory_backing,
-        memory_capacity=registry if reflink_memory_restore else None,
         disk_capacity=registry,
         rootfs_lifecycle=overlays,
         telemetry=telemetry,
@@ -223,12 +211,9 @@ def build_direct_runtime_service(
         warden=warden,
         network_manager=network_manager,
         checkpoint_store=checkpoint_store,
-        # docs/architecture.md: claims follow demonstrated usage. Reflink
-        # restore turns owners file-backed at their first park, so their
-        # memory keeps the formula claim.
         disk_claim_policy=DiskClaimPolicy(
             workspace_grant_mb=workspace_initial_grant_mb,
-            demonstrated_memory=application_memory_root is not None and not reflink_memory_restore,
+            demonstrated_memory=application_memory_root is not None,
         ),
     )
     return DirectSandboxService(
@@ -241,7 +226,7 @@ def build_direct_runtime_service(
 
 
 def boot_config_sha256(runsc: Path, runsc_commit: str, *, network: str,
-                       reflink_memory_restore: bool, ram_backing: bool) -> str:
+                       ram_backing: bool) -> str:
     """The boot configuration a node's checkpoints bind (runtime fingerprint)."""
     boot_settings: dict[str, object] = {
         "network": network,
@@ -249,11 +234,7 @@ def boot_config_sha256(runsc: Path, runsc_commit: str, *, network: str,
         "rootfs_format": "ucloud-host-erofs-environment-v1",
         "quota_layout": "split-memory-v3",
     }
-    if reflink_memory_restore:
-        # This is the portable reader capability. Fresh RAM/file placement and
-        # a particular owner's later restore mode never change checkpoint ABI.
-        boot_settings["application_memory_backend"] = "reflink-restore-v1"
-    elif ram_backing:
+    if ram_backing:
         boot_settings["application_memory_backend"] = "ram-sparse-capture-v1"
     # Bind checkpoints to every executable that can implement their kernel
     # and restore operations.

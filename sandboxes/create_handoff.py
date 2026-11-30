@@ -253,7 +253,8 @@ def admission_config(service: Any, *, rust_admission_enabled: bool) -> dict[str,
 
 
 def create_config(service: Any, *, node_epoch: str, exec_sessions: Any = None,
-                  rust_admission_enabled: bool = False) -> dict[str, Any]:
+                  rust_admission_enabled: bool = False,
+                  max_file_body_bytes: int | None = None) -> dict[str, Any]:
     """The agent's effective create configuration, read from the assembled node.
 
     Python stays the single source of truth for flags and assembly checks;
@@ -310,7 +311,6 @@ def create_config(service: Any, *, node_epoch: str, exec_sessions: Any = None,
         "split_memory_backing": backing is not None,
         "memory_backing_hard_capacity_bytes": backing.hard_capacity_bytes if backing is not None else 0,
         "application_memory_root": path(getattr(config, "application_memory_root", None)),
-        "reflink_memory_restore": bool(getattr(config, "reflink_memory_restore", False)),
         "workspace_initial_grant_mb": policy.workspace_grant_mb,
         "demonstrated_memory": policy.demonstrated_memory,
         "init_binary": path(provisioner.oci.init_binary),
@@ -338,4 +338,5 @@ def create_config(service: Any, *, node_epoch: str, exec_sessions: Any = None,
         },
         "pause": pause_config(service),
         "admission": admission_config(service, rust_admission_enabled=rust_admission_enabled),
+        "max_file_body_bytes": (256 * 1024 * 1024 if max_file_body_bytes is None else int(max_file_body_bytes)),
     }

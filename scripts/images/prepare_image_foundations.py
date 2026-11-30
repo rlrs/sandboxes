@@ -147,7 +147,7 @@ def main():  # noqa: C901
     sys.path.insert(0, str(args.sdk_wheel))
     import ucloud_sandboxes_sdk as sdk
     from sandboxes.config import DeploymentConfig
-    from sandboxes.gateway.registry_refs import _persist_registry_image_protection
+    from sandboxes.gateway.registry_refs import persist_registry_image_protection
     from sandboxes.environment_artifact import load_image_environment
     from sandboxes.environment_config import environment_registry_from_deployment
     from sandboxes.environment_dependencies import EnvironmentDependencyResolver
@@ -296,7 +296,7 @@ def main():  # noqa: C901
             environment_root, environment = load_image_environment(registry, repository, digest)
             components = [registry.load(d) for d in environment.components]
             owner = "image-foundation:" + item["key"]
-            if not _persist_registry_image_protection(usage, reference, owner, touch=True, persistent=True,
+            if not persist_registry_image_protection(usage, reference, owner, touch=True, persistent=True,
                                                        dependency_resolver=dependencies):
                 raise RuntimeError("foundation artifact closure was not retained")
             record = ImageRecord.from_dict({k: v for k, v in published.items() if k in ImageRecord.__dataclass_fields__})

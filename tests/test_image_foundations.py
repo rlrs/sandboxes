@@ -206,7 +206,7 @@ class ImageFoundationTests(unittest.TestCase):
                     "sandboxes.managed_registry.RegistryUsageStore": Mock(),
                     "sandboxes.environment_dependencies.EnvironmentDependencyResolver": Mock(),
                     "sandboxes.images.ImageStore": store,
-                    "sandboxes.gateway.registry_refs._persist_registry_image_protection": True,
+                    "sandboxes.gateway.registry_refs.persist_registry_image_protection": True,
                     "sandboxes.environment_artifact.load_image_environment": ("root", SimpleNamespace(components=[])),
                     "sandboxes.registry_disk.registry_disk_usage": SimpleNamespace(used_bytes=0, available_bytes=1024**4),
                     "sandboxes.host_locks.HOST_LOCKS.configure": None,

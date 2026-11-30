@@ -5,9 +5,7 @@ import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
-from http import HTTPStatus
 import json
-import math
 import os
 from pathlib import Path, PurePosixPath
 import socket
@@ -17,8 +15,8 @@ import sys
 import threading
 from threading import Event, Lock, local
 import time
-from typing import Any, Callable, Iterable
-from urllib.error import HTTPError, URLError
+from typing import Any, Callable
+from urllib.error import HTTPError as HTTPError
 from urllib.parse import quote, urlparse
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from uuid import uuid4
@@ -26,41 +24,50 @@ from uuid import uuid4
 from opentelemetry.propagate import inject
 
 from .gvisor_distribution import distribution_files
-from .disk_claims import IDLE_MEMORY_CLAIM_MB
-from .usage_history import (
-    UsageHistory,
-    demand_with_usage_forecast,
-    record_inventory_usage,
-)
 
 from .agent import default_node_id, detect_job_id, fetch_node_agent_heartbeat
+from .autoscaler import (
+    AutoscalerPorts,
+    CREATE_QUOTA_BACKOFF as CREATE_QUOTA_BACKOFF,
+    ProviderObservation as _ProviderObservation,
+    apply_prepared_provider_operations as apply_prepared_provider_operations,
+    apply_route_reservations_to_heartbeats as apply_route_reservations_to_heartbeats,
+    apply_route_reservations_to_nodes as apply_route_reservations_to_nodes,
+    apply_soft_drain as _autoscaler_apply_soft_drain,
+    build_activity_sandbox_warm_resources as build_activity_sandbox_warm_resources,
+    builder_pool_nodes as builder_pool_nodes,
+    delete_stuck_starts as _autoscaler_delete_stuck_starts,
+    demand_with_build_warm_resources as demand_with_build_warm_resources,
+    is_managed_compute_instance as is_managed_compute_instance,
+    observe_provider_nodes as _autoscaler_observe_provider_nodes,
+    partition_storage_native_detachable_stop_job_ids as partition_storage_native_detachable_stop_job_ids,
+    probe_nodes as _autoscaler_probe_nodes,
+    probe_unreachable_node as _autoscaler_probe_unreachable_node,
+    quarantine_unverified_guests as _autoscaler_quarantine_unverified_guests,
+    quota_blocked_roles as quota_blocked_roles,
+    replay_pending_deletes as _autoscaler_replay_pending_deletes,
+    run_reconcile_cycle as _autoscaler_run_reconcile_cycle,
+    sandbox_pool_nodes as sandbox_pool_nodes,
+    sandbox_route_reservations as sandbox_route_reservations,
+    should_include_job as should_include_job,
+)
 from .autoscaler_state import (
     AutoscalerStateError,
     AutoscalerProcessLock,
     AutoscalerStateStore,
-    DrainIntent,
-    ProviderOperation,
-    ProviderOperationOutcome,
-    stable_provider_operation_id,
 )
-from .capabilities import STORAGE_NATIVE_CAPABILITY, STORAGE_NATIVE_DETACH_CAPABILITY
 from .bootstrap import (
     VmBootstrapIntent,
     VmBootstrapRecord,
-    build_vm_bootstrap_intents,
-    mark_bootstrap_access_refresh,
     mark_bootstrap_attempt,
     mark_bootstrap_failure,
     mark_bootstrap_success,
-    prune_bootstrap_records,
 )
 from .config import DeploymentConfig
-from .cold_offload import plan_cold_offload
 from .control_state import (
-    CONTINUITY_VERIFIED_THROUGH, QUARANTINE_EPOCH, QUARANTINE_REASON, ControlStateStore,
-    quarantined_labels, recovered_labels,
+    ControlStateStore,
 )
-from .control_plane import SANDBOX_GENERATION_HEADER, SANDBOX_OPERATION_ID_HEADER, build_server
+from .control_plane import build_server
 from .heartbeat_sender import DEFAULT_HEARTBEAT_INTERVAL_SECONDS, HeartbeatSenderConfig
 from .deployment import (
     AGENT_VERSION_LABEL,
@@ -81,53 +88,21 @@ from .deploy import (
     stage_file_over_ssh,
 )
 from .gateway.registry_refs import release_registry_route_references
-from .images import DEFAULT_MAX_ACTIVE_IMAGE_BUILDS, DockerImageRuntime, ImageRecord, ImageStore
+from .images import DEFAULT_MAX_ACTIVE_IMAGE_BUILDS, DockerImageRuntime
 from .managed_registry import (
     RegistryClient,
-    RegistryRequestError,
-    RegistryUsageGenerationChanged,
     RegistryUsageStore,
-    apply_registry_usage,
-    execute_registry_prune,
-    list_registry_tags,
-    registry_host_from_image_ref,
     registry_repository_tag_from_image_ref,
-    registry_prune_plan,
-    select_prune_candidates,
-    RegistryTag,
+)
+from .registry_prune import (
+    run_registry_prune as _run_registry_prune,
 )
 from .registry_disk import (
     RegistryDiskMonitor,
-    RegistryDiskUsage,
-    record_image_evictions,
-    record_registry_prune,
     registry_disk_usage,
-)
-from .registry_retention import (
-    ENVIRONMENT_REASON,
-    SNAPSHOT_REASON,
-    EnvironmentBlobIndex,
-    ImageEnvironmentIndex,
-    ManagedImage,
-    ReferenceRetentionDecision,
-    RegistryTagClock,
-    environment_live_identities,
-    hold_unrecorded_conversions,
-    execute_reference_prune,
-    image_is_referenced,
-    list_repository_tags,
-    managed_images,
-    manifest_blob_sizes,
-    manifest_layer_bytes,
-    routing_image_identities,
-    select_lru_evictions,
-    select_unreferenced,
-    snapshot_live_identities,
-    still_unreferenced_environment,
 )
 from .metrics import (
     MetricsStore,
-    build_live_scale_signals,
     record_autoscaler_cycle,
     record_vm_init_attempt,
     record_vm_observed,
@@ -139,24 +114,18 @@ from .model_relay import (
     create_model_relay_app,
 )
 from .models import (
-    InstancePhase,
     NodeHeartbeat,
     ResourceQuantity,
     SandboxDemand,
     SandboxNode,
-    SandboxPlacementRequest,
     ScalePolicy,
     ProviderInstance,
-    is_soft_drained,
-    parse_iso_datetime,
     utc_now,
 )
 from .providers.base import (
     ComputeProvider,
-    InstanceBootstrapAccess,
     InstanceCreateIntent,
     ProviderError,
-    QUOTA_EXCEEDED,
 )
 from .providers.loader import load_external_provider
 from .providers.ucloud import (
@@ -170,22 +139,8 @@ from .providers.ucloud.composition import (
 from .networking import (
     stable_hostname,
 )
-from .policy import (
-    evaluate_scale,
-    unreachable_node_reference,
-    unreachable_node_stop_ready,
-)
-from .reconcile import (
-    build_create_intents,
-    evaluate_builder_scale,
-    requested_builder_nodes,
-    node_drain_ready,
-    partition_safe_stop_job_ids,
-    with_provider_operation_label,
-)
 from .registry import (
     heartbeat_to_dict,
-    merge_jobs_and_heartbeats,
 )
 from .routing import (
     open_routing_store,
@@ -193,11 +148,9 @@ from .routing import (
     ProgramRequestState,
     RoutingStore,
     SandboxRoute,
-    is_portable_parked_route,
-    is_worker_detachable_parked_route,
     sandbox_demand_from_routing_state,
 )
-from .stuck_starts import StuckStart, stuck_start_candidates, stuck_starts_due, unowned
+from .stuck_starts import StuckStart
 from .telemetry import Telemetry, TelemetrySettings
 from .providers.ucloud.api import (
     SessionStore,
@@ -415,10 +368,6 @@ def build_parser() -> argparse.ArgumentParser:
                                    help="The XFS project-quota memory backing's physical disk budget.")
     direct_node_agent.add_argument("--application-memory-root", type=Path,
                                    help="Qualified nodewide noswap tmpfs for active application memory.")
-    direct_node_agent.add_argument(
-        "--reflink-memory-restore", action="store_true",
-        help="Use the qualified file-backed reflink restore capability with split checkpoints.",
-    )
     direct_node_agent.add_argument(
         "--workspace-initial-grant-mb", type=int, default=0,
         help="Format split workspaces at this size and grow them online toward disk_mb (0: full size).",
@@ -1049,7 +998,7 @@ def cmd_toolkit_register(args: argparse.Namespace) -> int:
     from .environment_artifact import load_image_environment
     from .environment_config import environment_registry_from_deployment
     from .gateway.toolkits import ToolkitComposer, ToolkitStore, toolkits_path
-    from .managed_registry import manifest_digest_from_image_ref, registry_repository_tag_from_image_ref
+    from .managed_registry import manifest_digest_from_image_ref
     config = load_config(args)
     registry = environment_registry_from_deployment(config)
     coordinates = registry_repository_tag_from_image_ref(args.image_ref)
@@ -1275,8 +1224,8 @@ def _exit_when_orphaned():
 
 
 def cmd_serve_builder_agent(args: argparse.Namespace) -> int:
+    from .builder_agent import build_builder_node_agent_server
     from .environment_config import environment_publisher_from_args
-    from .node_agent import build_builder_node_agent_server
 
     job_id = args.job_id or detect_job_id()
     if not job_id:
@@ -1395,7 +1344,6 @@ def cmd_serve_direct_node_agent(args: argparse.Namespace) -> int:
         max_concurrent_startups=args.max_concurrent_startups,
         idle_park_seconds=float(args.idle_park_seconds),
         storage_native_socket=args.storage_native_socket.absolute(),
-        reflink_memory_restore=args.reflink_memory_restore,
         workspace_initial_grant_mb=args.workspace_initial_grant_mb,
         application_memory_root=(args.application_memory_root.absolute()
                                  if args.application_memory_root is not None else None),
@@ -1864,486 +1812,15 @@ def run_registry_prune(
     repository_prefix: str = "",
     evict_lru: bool = False,
 ) -> dict[str, Any]:
-    """Age retention for image repositories, reference retention for the rest.
-
-    The snapshot and environment repositories are excluded from the age rules
-    and pruned by reference (docs/images.md). With ``evict_lru`` and
-    the registry volume above its cleanup threshold, least-recently-used
-    managed images are evicted down to the target first, so their
-    environments are pruned in the same run. Callers hold the registry
-    maintenance lock; this function never garbage collects.
-    """
-
-    client = RegistryClient(config.registry_url)
-    usage_store = RegistryUsageStore(config.registry_usage_file())
-    usage_snapshot = usage_store.snapshot()
-    usage_records = usage_snapshot.records
-    reference_repositories = _reference_retained_repositories(config)
-    cache_policy = None
-    excluded_repositories = list(reference_repositories.values())
-    if config.builder.buildx_cache_ref:
-        from .build_cache import RegistryBuildCache
-        cache_policy = RegistryBuildCache(
-            config.builder.buildx_cache_ref, registry_url=config.registry_url,
-            max_bytes=config.builder.buildx_cache_max_bytes,
-            max_entries=config.builder.buildx_cache_max_entries,
-            max_age_seconds=config.builder.buildx_cache_max_age_seconds,
-        )
-        excluded_repositories.append(cache_policy.repository)
-    plan = registry_prune_plan(
-        client,
-        keep_per_repository=config.registry_keep_per_repository,
-        repository_prefix=repository_prefix,
-        max_age_days=config.registry_retention_days,
-        usage_records=usage_records,
-        active_leases=usage_snapshot.leases,
-        usage_generation=usage_snapshot.generation,
-        exclude_repositories=excluded_repositories,
-    )
-    plan["execute"] = bool(execute)
-    plan["usage_file"] = str(config.registry_usage_file())
-    plan["image_file"] = str(config.image_file())
-    image_records = [RegistryTag(**item) for item in plan["tags"]]
-    removed_images = {(item["repository"], item["tag"]) for item in plan["delete"]}
-    deleted: list[RegistryTag] = []
-    if execute:
-        for attempt in range(3):
-            usage_snapshot = usage_store.snapshot()
-            usage_records = usage_snapshot.records
-            records = list_registry_tags(
-                client,
-                repository_prefix=repository_prefix,
-                exclude_repositories=excluded_repositories,
-            )
-            records = apply_registry_usage(records, usage_records)
-            candidates = select_prune_candidates(
-                records,
-                keep_per_repository=config.registry_keep_per_repository,
-                max_age_days=config.registry_retention_days,
-                use_last_used_at=True,
-                active_leases=usage_snapshot.leases,
-            )
-            try:
-                deleted = execute_registry_prune(
-                    client,
-                    candidates,
-                    usage_store=usage_store,
-                    expected_usage_generation=usage_snapshot.generation,
-                    all_records=records,
-                )
-                break
-            except RegistryUsageGenerationChanged:
-                if attempt == 2:
-                    raise
-                continue
-        image_records = records
-        removed_images = {(item.repository, item.tag) for item in deleted}
-        plan["deleted"] = [item.to_dict() for item in deleted]
-        plan["usage_generation"] = usage_snapshot.generation
-        plan["active_lease_count"] = len(usage_snapshot.leases)
-        removed = _remove_image_records_for_registry_tags(
-            config.image_file(),
-            {(record.repository, record.tag) for record in deleted},
-        )
-        removed.extend(
-            _remove_stale_private_build_image_records(
-                config.image_file(),
-                client,
-            )
-        )
-        plan["removed_image_records"] = [
-            item.to_dict() for item in _dedupe_image_records(removed)
-        ]
-    evicted: list[RegistryTag] = []
-    usage = registry_disk_usage(config) if evict_lru else None
-    if usage is not None and usage.cleanup_needed and not repository_prefix:
-        eviction, evicted, evicted_records = _run_lru_eviction(
-            config,
-            client,
-            usage_store,
-            images=[
-                record
-                for record in image_records
-                if (record.repository, record.tag) not in removed_images
-            ],
-            usage=usage,
-            execute=execute,
-        )
-        plan["lru_eviction"] = eviction
-        if execute:
-            removed_images |= {(item.repository, item.tag) for item in evicted}
-            plan.setdefault("removed_image_records", []).extend(
-                item.to_dict() for item in evicted_records
-            )
-        else:
-            removed_images |= {
-                (item["repository"], tag)
-                for item in eviction["evict_sample_all"]
-                for tag in item["tags"]
-            }
-        eviction.pop("evict_sample_all", None)
-    reference = _run_reference_retention(
+    """Age retention for image repositories, reference retention for the rest."""
+    return _run_registry_prune(
         config,
-        client,
-        usage_store,
-        repositories=reference_repositories,
-        # A dry run treats its planned deletions as already gone.
-        remaining_images=[
-            record
-            for record in image_records
-            if (record.repository, record.tag) not in removed_images
-        ],
-        repository_prefix=repository_prefix,
         execute=execute,
+        repository_prefix=repository_prefix,
+        evict_lru=evict_lru,
+        client_factory=RegistryClient,
+        disk_usage_fn=registry_disk_usage,
     )
-    plan["reference_retention"] = reference
-    cache_deleted = 0
-    if cache_policy is not None and (
-        not repository_prefix or cache_policy.repository.startswith(repository_prefix)
-    ):
-        try:
-            plan["build_cache"] = cache_policy.prune(execute=execute)
-            cache_deleted = plan["build_cache"].get("deleted_manifests", 0)
-        except (OSError, ValueError, RuntimeError) as exc:
-            # A disposable cache must not prevent image/reference maintenance.
-            plan["build_cache"] = {"error": type(exc).__name__, "deleted_manifests": 0}
-    if execute:
-        deleted_manifests = len(
-            {(item.repository, item.digest) for item in (*deleted, *evicted)}
-        )
-        deleted_manifests += sum(
-            item["deleted_manifests"] for item in reference["decisions"]
-        )
-        deleted_manifests += cache_deleted
-        plan["deleted_manifest_count"] = deleted_manifests
-        try:
-            state = record_registry_prune(
-                config.registry_maintenance_state_file(), deleted=deleted_manifests
-            )
-            state.pop("evicted_images", None)
-            plan["maintenance_state"] = state
-        except OSError as exc:
-            plan["maintenance_state_error"] = str(exc)
-    usage = registry_disk_usage(config)
-    plan["registry_disk"] = usage.to_dict() if usage is not None else None
-    return plan
-
-
-def _run_lru_eviction(
-    config: DeploymentConfig,
-    client: RegistryClient,
-    usage_store: RegistryUsageStore,
-    *,
-    images: list[RegistryTag],
-    usage: RegistryDiskUsage,
-    execute: bool,
-) -> tuple[dict[str, Any], list[RegistryTag], list[ImageRecord]]:
-    """Evict managed images, oldest use first, down to the target usage."""
-
-    grace = config.registry_reference_grace_seconds
-    usage_snapshot = usage_store.snapshot()
-    data_dir = (
-        config.registry_data_dir()
-        if config.registry_store.kind == "filesystem"
-        and config.registry_data_dir().is_dir()
-        else None
-    )
-    routing_store = open_routing_store(config.routing_file())
-    environments = (
-        (ImageEnvironmentIndex(client),
-         EnvironmentBlobIndex(client, config.immutable_environments.repository))
-        if config.immutable_environments is not None
-        else None
-    )
-
-    def blobs(repository: str, digest: str) -> dict[str, int]:
-        result = manifest_blob_sizes(client, repository, digest)
-        if environments is not None:
-            roots, environment_blobs = environments
-            try:
-                result.update(environment_blobs.blobs(roots.root(repository, digest)))
-            except (RegistryRequestError, ValueError):
-                # An unreadable environment only makes the projection
-                # undercount what evicting this image frees.
-                pass
-        return result
-
-    # Chunk store M2: a dispatched image's bytes are in the chunk store; its
-    # OCI goes by OCI release, which remembers its tags (plan §3.3, §5.4).
-    from .gateway.image_roots import retention_view
-    _mapped_roots, dispatched = retention_view(config.image_file())
-    now = utc_now()
-    plan = select_lru_evictions(
-        managed_images(
-            [record for record in images if (record.repository, record.digest) not in dispatched],
-            tag_time=RegistryTagClock(data_dir, usage_snapshot.records),
-            blobs=blobs,
-        ),
-        used_bytes=usage.used_bytes,
-        target_used_bytes=usage.target_used_bytes,
-        grace_seconds=grace,
-        live=routing_image_identities(routing_store),
-        leased_digests=usage_snapshot.active_lease_digests(),
-        now=now,
-    )
-    summary = plan.to_dict()
-    summary["evict_sample_all"] = [
-        {"repository": image.repository, "tags": [tag.tag for tag in image.tags]}
-        for image in plan.evict
-    ]
-    if not execute or not plan.evict:
-        return summary, [], []
-    fresh = routing_image_identities(routing_store)
-    evicted = execute_reference_prune(
-        client,
-        plan.records,
-        usage_store=usage_store,
-        still_unreferenced=lambda record: not image_is_referenced(
-            ManagedImage(record.repository, record.digest, (record,), None), fresh,
-        ),
-        unused_since=now - timedelta(seconds=grace),
-    )
-    # A later create must rebuild or re-import the image, never resolve a
-    # gateway record to the deleted manifest.
-    removed = _remove_image_records_for_registry_tags(
-        config.image_file(),
-        {(record.repository, record.tag) for record in evicted},
-    )
-    if evicted:
-        try:
-            record_image_evictions(
-                config.registry_maintenance_state_file(),
-                [{"image_id": item.id, "tag": item.tag} for item in removed],
-            )
-        except OSError as exc:
-            summary["tombstone_error"] = str(exc)
-    summary["evicted_images"] = len({(item.repository, item.digest) for item in evicted})
-    summary["evicted_tags"] = len(evicted)
-    print(
-        "registry disk pressure evicted "
-        f"{summary['evicted_images']} least-recently-used managed images",
-        file=sys.stderr,
-    )
-    return summary, evicted, removed
-
-
-def _reference_retained_repositories(config: DeploymentConfig) -> dict[str, str]:
-    repositories: dict[str, str] = {}
-    if config.snapshot_store.kind == "registry":
-        repositories[SNAPSHOT_REASON] = config.sandbox.storage_native_repository
-    if config.immutable_environments is not None:
-        repositories[ENVIRONMENT_REASON] = config.immutable_environments.repository
-    return repositories
-
-
-def _run_reference_retention(
-    config: DeploymentConfig,
-    client: RegistryClient,
-    usage_store: RegistryUsageStore,
-    *,
-    repositories: dict[str, str],
-    remaining_images: list[RegistryTag],
-    repository_prefix: str,
-    execute: bool,
-) -> dict[str, Any]:
-    grace = config.registry_reference_grace_seconds
-    result: dict[str, Any] = {"grace_seconds": grace, "decisions": []}
-    if not repositories:
-        return result
-    catalog = set(client.catalog())
-    usage_snapshot = usage_store.snapshot()
-    leased = usage_snapshot.active_lease_digests()
-    data_dir = (
-        config.registry_data_dir()
-        if config.registry_store.kind == "filesystem"
-        and config.registry_data_dir().is_dir()
-        else None
-    )
-    tag_time = RegistryTagClock(data_dir, usage_snapshot.records)
-    now = utc_now()
-
-    def present(reason: str) -> bool:
-        repository = repositories.get(reason, "")
-        return repository in catalog and repository.startswith(repository_prefix)
-
-    def decide(reason: str, live: set[str]) -> ReferenceRetentionDecision:
-        return select_unreferenced(
-            list_repository_tags(client, repositories[reason]),
-            reason=reason,
-            repository=repositories[reason],
-            live=live,
-            grace_seconds=grace,
-            tag_time=tag_time,
-            leased_digests=leased,
-            now=now,
-        )
-
-    def skip(reason: str, message: str) -> ReferenceRetentionDecision:
-        return ReferenceRetentionDecision(
-            reason=reason, repository=repositories[reason], skipped=message,
-        )
-
-    outcomes: list[tuple[ReferenceRetentionDecision, list[RegistryTag]]] = []
-    if present(SNAPSHOT_REASON):
-        routing_store = open_routing_store(config.routing_file())
-        try:
-            decision = decide(SNAPSHOT_REASON, snapshot_live_identities(routing_store))
-        except ValueError as exc:
-            decision = skip(SNAPSHOT_REASON, f"snapshot liveness unknown: {exc}")
-        deleted_snapshots: list[RegistryTag] = []
-        if execute and decision.delete:
-            # Revalidate against references committed while the repository
-            # was listed; a route adopting an old snapshot also leases it.
-            fresh = snapshot_live_identities(routing_store)
-            deleted_snapshots = execute_reference_prune(
-                client, decision, usage_store=usage_store,
-                still_unreferenced=lambda record: (
-                    record.digest not in fresh and record.tag not in fresh
-                ),
-            )
-        outcomes.append((decision, deleted_snapshots))
-    if present(ENVIRONMENT_REASON):
-        environment_repository = repositories[ENVIRONMENT_REASON]
-        excluded = set(repositories.values())
-        index = ImageEnvironmentIndex(client)
-        # Chunk store M2 (plan §3.3): converted and dispatched roots stay live on
-        # their image_roots rows; a dispatched image's annotation no longer counts.
-        from .gateway.image_roots import retention_view
-        mapped_roots, dispatched = retention_view(config.image_file())
-        if repository_prefix:
-            decision = skip(
-                ENVIRONMENT_REASON, "a repository prefix limits the managed image scan",
-            )
-        else:
-            try:
-                live = environment_live_identities(
-                    client,
-                    environment_repository,
-                    index.roots(
-                        record
-                        for record in remaining_images
-                        if record.repository not in excluded
-                        and (record.repository, record.digest) not in dispatched
-                    ) | mapped_roots,
-                )
-                decision = hold_unrecorded_conversions(decide(ENVIRONMENT_REASON, live), tag_time, now)
-                if decision.delete:
-                    decision = replace(
-                        decision,
-                        delete_layer_bytes=manifest_layer_bytes(
-                            client,
-                            environment_repository,
-                            (record.digest for record in decision.delete),
-                        ),
-                    )
-            except (RegistryRequestError, ValueError) as exc:
-                decision = skip(
-                    ENVIRONMENT_REASON, f"environment liveness unknown: {exc}",
-                )
-        deleted_environments: list[RegistryTag] = []
-        if execute and decision.delete:
-            # An image pushed since the scan may annotate an old root, and a
-            # row may have been recorded or switched since.
-            mapped_roots, dispatched = retention_view(config.image_file())
-            fresh = environment_live_identities(
-                client,
-                environment_repository,
-                index.roots(
-                    record
-                    for repository in client.catalog()
-                    if repository not in excluded
-                    for record in list_repository_tags(client, repository)
-                    if (record.repository, record.digest) not in dispatched
-                ) | mapped_roots,
-            )
-            deleted_environments = execute_reference_prune(
-                client, decision, usage_store=usage_store,
-                still_unreferenced=still_unreferenced_environment(
-                    fresh, tag_time, now - timedelta(seconds=grace),
-                ),
-            )
-        outcomes.append((decision, deleted_environments))
-    for decision, deleted in outcomes:
-        item = decision.to_dict()
-        if execute:
-            item["deleted_manifests"] = len({record.digest for record in deleted})
-            item["deleted_tags"] = len(deleted)
-        result["decisions"].append(item)
-    return result
-
-
-def _remove_image_records_for_registry_tags(
-    image_file: Path,
-    registry_tags: set[tuple[str, str]],
-) -> list[ImageRecord]:
-    if not registry_tags:
-        return []
-    store = ImageStore(image_file)
-    records = store.load()
-    tags_to_remove = [
-        record.tag
-        for record in records.values()
-        if registry_repository_tag_from_image_ref(record.tag) in registry_tags
-    ]
-    return store.delete_by_tags(tags_to_remove)
-
-
-def _remove_stale_private_build_image_records(
-    image_file: Path,
-    client: RegistryClient,
-) -> list[ImageRecord]:
-    from .gateway.image_roots import released_lookup
-    store = ImageStore(image_file)
-    records = store.load()
-    tags_to_remove: list[str] = []
-    released = released_lookup(image_file)
-    for record in records.values():
-        if not _image_record_is_pushed_private_build(record, client.base_url):
-            continue
-        parsed = registry_repository_tag_from_image_ref(record.tag)
-        if parsed is None:
-            continue
-        try:
-            exists = client.tag_exists(*parsed)
-        except (OSError, ValueError, RegistryRequestError):
-            continue
-        # Chunk store M2: OCI release deleted a released image's tags, not the image.
-        if not exists and not released(parsed[0], parsed[1], record.manifest_digest):
-            tags_to_remove.append(record.tag)
-    return store.delete_by_tags(tags_to_remove)
-
-
-def _image_record_is_pushed_private_build(
-    record: ImageRecord,
-    registry_url: str,
-) -> bool:
-    return bool(
-        record.pushed
-        and record.source.startswith("build:")
-        and _image_ref_uses_private_registry(record.tag, registry_url)
-    )
-
-
-def _image_ref_uses_private_registry(image_ref: str, registry_url: str) -> bool:
-    host = registry_host_from_image_ref(image_ref)
-    if not host:
-        return False
-    registry_host = urlparse(registry_url).netloc
-    allowed = {
-        "ucloud-sandbox-registry:5000",
-        "localhost:5000",
-        "127.0.0.1:5000",
-    }
-    if registry_host:
-        allowed.add(registry_host)
-    return host in allowed
-
-
-def _dedupe_image_records(records: list[ImageRecord]) -> list[ImageRecord]:
-    deduped: dict[str, ImageRecord] = {}
-    for record in records:
-        deduped[record.id] = record
-    return [deduped[key] for key in sorted(deduped)]
 
 
 def cmd_submit_vm(args: argparse.Namespace) -> int:
@@ -3101,76 +2578,6 @@ def _post_gateway_sandbox_migration(
     )[0]
 
 
-# Measured moves take under a second; a slower one is retried by migration id.
-_SOFT_DRAIN_MOVE_TIMEOUT_SECONDS = 60.0
-
-
-def _soft_drain_migration_id(route: SandboxRoute) -> str:
-    # Stable per parked incarnation, so an ambiguous retry resumes the same
-    # migration instead of starting a second one.
-    return f"drain-{route.job_id}-{route.sandbox_id}-{route.generation}"
-
-
-def _soft_drain_movable_routes(
-    routes: Iterable[SandboxRoute],
-    *,
-    pending_wake_sandbox_ids: set[str],
-    limit: int,
-) -> list[SandboxRoute]:
-    # Running, waking and creating sandboxes stay; they move after parking.
-    # A park the gateway has not yet seen published still qualifies: the move
-    # asks the owner to publish (or reuse) its snapshot first.
-    return [
-        route
-        for route in routes
-        if route.worker_state == "attached"
-        and (route.state or "").lower() == "parked"
-        and not route.delete_operation_id
-        and route.sandbox_id not in pending_wake_sandbox_ids
-    ][: max(0, limit)]
-
-
-def _move_soft_drained_sandbox(
-    route: SandboxRoute,
-    *,
-    gateway_url: str,
-    bearer_token: str | None,
-) -> dict[str, Any]:
-    migration_id = _soft_drain_migration_id(route)
-    entry: dict[str, Any] = {
-        "jobId": route.job_id,
-        "sandboxId": route.sandbox_id,
-        "migrationId": migration_id,
-        "requestSucceeded": False,
-        "skipped": False,
-        "destinationJobId": "",
-        "error": "",
-    }
-    try:
-        payload = _post_gateway_sandbox_migration(
-            gateway_url,
-            route.sandbox_id,
-            bearer_token=bearer_token,
-            timeout_seconds=_SOFT_DRAIN_MOVE_TIMEOUT_SECONDS,
-            migration_id=migration_id,
-            soft_drain=True,
-        )
-    except HTTPError as exc:
-        # 503: no destination fits now, or a retryable incomplete migration.
-        # Either way the next cycle retries; nothing is lost.
-        entry["skipped"] = exc.code == HTTPStatus.SERVICE_UNAVAILABLE
-        entry["error"] = f"HTTP {exc.code}: {exc.reason}"
-        return entry
-    except Exception as exc:
-        entry["error"] = str(exc)
-        return entry
-    migration = payload.get("migration")
-    migration = migration if isinstance(migration, dict) else {}
-    entry["requestSucceeded"] = migration.get("phase") == "complete"
-    entry["destinationJobId"] = str(migration.get("destination_job_id") or "")
-    return entry
-
-
 def _apply_soft_drain(
     decision: Any,
     nodes: list[SandboxNode],
@@ -3185,47 +2592,20 @@ def _apply_soft_drain(
     execute: bool,
     assert_provider_fence: Callable[[], None],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Persist the soft-drain plan, then move the worker's published parks."""
-
-    job_id = decision.soft_drain_job_id
-    selected = bool(job_id and decision.soft_drain_selected)
-    if selected and job_id in blocked_job_ids:
-        # Stopping, lost or quarantined workers are never newly selected.
-        job_id, selected = "", False
-    result: dict[str, Any] = {
-        "jobId": job_id,
-        "selected": selected,
-        "clearedJobIds": list(decision.soft_drain_clear_job_ids),
-        "applied": False,
-    }
-    if not execute:
-        return result, []
-    for cleared in decision.soft_drain_clear_job_ids:
-        control_state.clear_soft_drain(cleared)
-    heartbeats = {node.job_id: node.heartbeat for node in nodes}
-    if job_id and not is_soft_drained(heartbeats.get(job_id)):
-        control_state.set_soft_drain(job_id, utc_now().isoformat())
-    result["applied"] = True
-    if not job_id or job_id in blocked_job_ids:
-        return result, []
-    routes = _soft_drain_movable_routes(
-        route_reservations.get(job_id, ()),
+    return _autoscaler_apply_soft_drain(
+        decision,
+        nodes,
+        control_state=control_state,
+        policy=policy,
+        route_reservations=route_reservations,
+        blocked_job_ids=blocked_job_ids,
         pending_wake_sandbox_ids=pending_wake_sandbox_ids,
-        limit=policy.drain_on_park_moves_per_cycle,
+        gateway_url=gateway_url,
+        bearer_token=bearer_token,
+        execute=execute,
+        assert_provider_fence=assert_provider_fence,
+        post_migration=_post_gateway_sandbox_migration,
     )
-    if not routes:
-        return result, []
-    assert_provider_fence()
-    with ThreadPoolExecutor(max_workers=len(routes)) as pool:
-        moves = list(
-            pool.map(
-                lambda route: _move_soft_drained_sandbox(
-                    route, gateway_url=gateway_url, bearer_token=bearer_token,
-                ),
-                routes,
-            )
-        )
-    return result, moves
 
 
 def _post_gateway_sandbox_detach(
@@ -3269,380 +2649,34 @@ def _delete_gateway_sandbox(
 # A hung worker holds one bounded slot, never the cycle; the durable delete
 # operation id makes an abandoned attempt safe to repeat.
 _PENDING_DELETE_REPLAY_TIMEOUT_SECONDS = 30.0
-_PENDING_DELETE_REPLAY_CONCURRENCY = 8
 
 
 def _delete_stuck_starts(
     items: list[StuckStart], *, bearer_token: str,
 ) -> list[dict[str, Any]]:
-    """Delete each stuck registration on its worker, fenced to its own incarnation."""
-
-    def delete(item: StuckStart) -> dict[str, Any]:
-        error = ""
-        try:
-            _delete_bounded_json(
-                item.node_url, f"/v1/sandboxes/{quote(item.sandbox_id, safe='')}",
-                bearer_token=bearer_token,
-                invalid_url_error="node heartbeat has an invalid node URL",
-                empty_token_error="node control bearer token cannot be empty",
-                timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
-                response_name="node stuck start delete",
-                extra_headers={
-                    SANDBOX_GENERATION_HEADER: str(item.generation),
-                    SANDBOX_OPERATION_ID_HEADER: item.operation_id,
-                },
-            )
-        except Exception as exc:
-            error = str(exc)
-        return {
-            "job_id": item.job_id, "sandbox_id": item.sandbox_id, "generation": item.generation,
-            "operation_id": item.operation_id, "deleted": not error, "error": error,
-        }
-
-    if not items:
-        return []
-    with ThreadPoolExecutor(min(_PENDING_DELETE_REPLAY_CONCURRENCY, len(items))) as pool:
-        return list(pool.map(delete, items))
+    return _autoscaler_delete_stuck_starts(
+        items,
+        bearer_token=bearer_token,
+        delete_node_sandbox=_delete_bounded_json,
+        timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
+    )
 
 
 def _replay_pending_deletes(
     routes: list[SandboxRoute], *, skip_job_ids: set[str], provider_state: AutoscalerStateStore,
     deployment_id: str, budget: int, gateway_url: str, bearer_token: str | None,
 ) -> list[dict[str, Any]]:
-    """Deliver recorded client DELETE intents, least recently attempted first.
-
-    Intent age alone would let a silent worker's oldest intents take the
-    whole budget every cycle and starve every younger one. A skipped job's
-    intents keep their attempt times, so they cannot jump the queue later.
-    """
-    by_key = {(route.sandbox_id, route.delete_operation_id): route for route in sorted(
-        routes, key=lambda route: (route.updated_at, route.sandbox_id))}
-    eligible = [key for key, route in by_key.items() if route.job_id not in skip_job_ids]
-
-    def replay(key: tuple[str, str]) -> dict[str, Any]:
-        route, error, payload = by_key[key], "", {}
-        try:
-            payload = _delete_gateway_sandbox(
-                gateway_url, route.sandbox_id, bearer_token=bearer_token,
-                timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
-            )
-        except Exception as exc:
-            error = str(exc)
-        return {
-            "job_id": route.job_id, "sandbox_id": route.sandbox_id, "gateway_url": gateway_url,
-            "delete_operation_id": route.delete_operation_id, "request_succeeded": not error,
-            "deleted": payload.get("deleted"), "error": error,
-        }
-
-    selected = provider_state.rotate_pending_deletes(
-        deployment_id=deployment_id, pending=eligible, recorded=by_key, budget=budget,
+    return _autoscaler_replay_pending_deletes(
+        routes,
+        skip_job_ids=skip_job_ids,
+        provider_state=provider_state,
+        deployment_id=deployment_id,
+        budget=budget,
+        gateway_url=gateway_url,
+        bearer_token=bearer_token,
+        delete_gateway_sandbox=_delete_gateway_sandbox,
+        timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
     )
-    if not selected:
-        return []
-    with ThreadPoolExecutor(min(_PENDING_DELETE_REPLAY_CONCURRENCY, len(selected))) as pool:
-        return list(pool.map(replay, selected))
-
-
-def _drain_response_acknowledges(
-    response: dict[str, Any],
-    *,
-    token: str,
-    draining: bool,
-) -> bool:
-    drain = response.get("drain")
-    return bool(
-        isinstance(drain, dict)
-        and str(drain.get("token") or "").strip() == str(token).strip()
-        and drain.get("draining") is draining
-        and drain.get("admission_open") is (not draining)
-    )
-
-
-def _nodes_with_drain_admission_reopened(
-    nodes: list[SandboxNode],
-    job_ids: set[str],
-) -> list[SandboxNode]:
-    """Return a planning-only view where selected drain intents are canceled."""
-
-    reopened: list[SandboxNode] = []
-    for node in nodes:
-        heartbeat = node.heartbeat
-        if node.job_id not in job_ids or heartbeat is None:
-            reopened.append(node)
-            continue
-        reopened.append(
-            replace(
-                node,
-                heartbeat=replace(
-                    heartbeat,
-                    draining=False,
-                    admission_open=True,
-                ),
-            )
-        )
-    return reopened
-
-
-def _drain_intent_to_dict(intent: DrainIntent) -> dict[str, Any]:
-    return {
-        "deploymentId": intent.deployment_id,
-        "jobId": intent.job_id,
-        "role": intent.role,
-        "token": intent.token,
-        "state": intent.state,
-        "updatedAt": intent.updated_at.isoformat(),
-    }
-
-
-def _stop_operation_has_safety_proof(
-    provider_state: AutoscalerStateStore,
-    provider: ComputeProvider,
-    operation: ProviderOperation,
-) -> bool:
-    if operation.kind != "stop" or len(operation.target_job_ids) != 1:
-        return operation.kind != "stop"
-    if operation.request.get("unreachableStaleReady") is True:
-        route_count = operation.request.get("routeCount")
-        active_sandboxes = operation.request.get("lastKnownActiveSandboxes")
-        return bool(
-            str(operation.request.get("unreachableReference") or "").strip()
-            and type(route_count) is int
-            and route_count == 0
-            and type(active_sandboxes) is int
-            and active_sandboxes == 0
-            and operation.request.get("lastHeartbeatSafeToStop") is True
-            # A worker that heartbeated also failed this cycle's direct probe.
-            and (
-                operation.request.get("lastHeartbeatPresent") is False
-                or operation.request.get("directProbeFailed") is True
-            )
-        )
-    token = str(operation.request.get("drainToken") or "").strip()
-    if not token or operation.request.get("drainReady") is not True:
-        return False
-    intent = provider_state.get_drain_intent(
-        operation.deployment_id,
-        operation.target_job_ids[0],
-    )
-    return bool(
-        intent is not None
-        and intent.state == "active"
-        and intent.token == token
-        and intent.role == operation.role
-    )
-
-
-def apply_prepared_provider_operations(
-    provider_state: AutoscalerStateStore,
-    provider: ComputeProvider,
-    *,
-    source: str,
-    allowed_kinds: set[str],
-    allowed_stop_operation_ids: set[str] | None = None,
-    telemetry: Telemetry | None = None,
-) -> list[ProviderOperationOutcome]:
-    telemetry = telemetry or _DISABLED_AUTOSCALER_TELEMETRY
-    results: list[ProviderOperationOutcome] = []
-    prepared_operations = provider_state.list_operations(states={"prepared"})
-    for prepared in prepared_operations:
-        if prepared.kind not in allowed_kinds:
-            continue
-        if prepared.kind == "stop" and prepared.operation_id not in (
-            allowed_stop_operation_ids or set()
-        ):
-            continue
-        # Autoscaler stops require a fresh drain proof or a conservative
-        # unreachable-empty lease proof.
-        if prepared.kind == "stop" and not _stop_operation_has_safety_proof(
-            provider_state,
-            provider,
-            prepared,
-        ):
-            continue
-        submitting = provider_state.begin_provider_call(prepared.operation_id)
-        try:
-            with telemetry.span(
-                f"provider.{submitting.kind}",
-                attributes={
-                    "provider.operation.id": submitting.operation_id,
-                    "provider.operation.kind": submitting.kind,
-                    "provider.role": submitting.role,
-                    "provider.target_count": len(submitting.target_job_ids),
-                },
-            ) as provider_span:
-                if submitting.kind == "create":
-                    outcome = provider.create(submitting.request)
-                else:
-                    outcome = provider.terminate(submitting.target_job_ids)
-                provider_span.set_attribute("provider.outcome", outcome.status)
-        except Exception as exc:
-            # Unknown adapter failures cannot prove whether the provider applied
-            # the request. Adapters should normally return an uncertain result.
-            operation = provider_state.mark_operation_uncertain(
-                submitting.operation_id,
-                error=str(exc),
-            )
-        else:
-            if outcome.status == "rejected":
-                operation = provider_state.mark_operation_failed(
-                    submitting.operation_id,
-                    error=outcome.error or "provider explicitly rejected the operation",
-                    response=outcome.response,
-                )
-            elif outcome.status == "accepted":
-                operation = provider_state.mark_operation_accepted(
-                    submitting.operation_id,
-                    response=outcome.response,
-                    target_job_ids=outcome.instance_ids,
-                )
-            else:
-                operation = provider_state.mark_operation_uncertain(
-                    submitting.operation_id,
-                    error=outcome.error
-                    or "provider response did not prove whether the operation applied",
-                )
-        results.append(
-            ProviderOperationOutcome.from_operation(operation, source=source)
-        )
-    return results
-
-
-def _successful_create_operation_count(
-    operation_results: list[ProviderOperationOutcome],
-    role: str,
-) -> int:
-    relevant = [
-        item
-        for item in operation_results
-        if item.kind == "create" and item.role == role
-    ]
-    job_ids = [job_id for item in relevant for job_id in item.job_ids]
-    if (
-        not relevant
-        or not all(item.state in {"accepted", "recovered"} for item in relevant)
-        or len(job_ids) != len(relevant)
-        or len(set(job_ids)) != len(job_ids)
-    ):
-        return 0
-    return len(job_ids)
-
-
-def _sandbox_capacity_operation_succeeded(
-    operation_results: list[ProviderOperationOutcome],
-    resource_deficit: ResourceQuantity,
-    default_node_resources: ResourceQuantity,
-) -> bool:
-    count = _successful_create_operation_count(operation_results, "sandbox")
-    if count <= 0:
-        return False
-    created = ResourceQuantity(
-        vcpu=default_node_resources.vcpu * count,
-        memory_mb=default_node_resources.memory_mb * count,
-        disk_mb=default_node_resources.disk_mb * count,
-    )
-    return resource_deficit.fits_within(created)
-
-
-def _builder_capacity_operation_succeeded(
-    operation_results: list[ProviderOperationOutcome],
-    *,
-    existing_builders: int,
-    desired_builders: int,
-) -> bool:
-    count = _successful_create_operation_count(operation_results, "builder")
-    return count > 0 and existing_builders + count >= desired_builders
-
-
-# An account limit does not lift within a cycle. Retrying it every cycle spends
-# the provider's API rate limit, which inventory and stops share.
-CREATE_QUOTA_BACKOFF = timedelta(minutes=5)
-
-
-def quota_blocked_roles(
-    failed_creates: Iterable[ProviderOperation], now: datetime,
-    backoff: timedelta = CREATE_QUOTA_BACKOFF,
-) -> set[str]:
-    """Roles whose creates the provider refused for quota within ``backoff``."""
-
-    return {
-        operation.role for operation in failed_creates
-        if operation.response.get(QUOTA_EXCEEDED) and now - operation.updated_at < backoff
-    }
-
-
-def _reconcile_provider_operation_inventory(
-    *,
-    provider_state: AutoscalerStateStore | None,
-    provider: ComputeProvider,
-    jobs: list[ProviderInstance],
-    execution_authorized: bool,
-    execute: bool,
-    telemetry: Telemetry,
-) -> tuple[list[ProviderOperationOutcome], list[dict[str, Any]], set[str]]:
-    """Replay safe creates and fence creates not yet visible in inventory."""
-
-    if not execution_authorized or provider_state is None:
-        return [], [], set()
-    results = list(provider_state.reconcile_provider_inventory(jobs))
-    # Stops are replayed only after this cycle refreshes every active drain.
-    replay_results = apply_prepared_provider_operations(
-        provider_state,
-        provider,
-        source="prepared-replay",
-        allowed_kinds={"create"} if execute else set(),
-        allowed_stop_operation_ids=set(),
-        telemetry=telemetry,
-    )
-    results.extend(replay_results)
-    blocked_roles = {
-        operation.role
-        for operation in provider_state.list_operations(
-            kind="create",
-            states={"uncertain", "accepted"},
-        )
-    }
-    blocked_roles.update(
-        item.role
-        for item in replay_results
-        if item.kind == "create" and item.state == "accepted"
-    )
-    blocked_roles.update(quota_blocked_roles(
-        provider_state.list_operations(kind="create", states={"failed"}), utc_now(),
-    ))
-    observed_job_ids = {job.id for job in jobs if job.id}
-    guards: list[dict[str, Any]] = []
-    for operation in provider_state.list_operations(
-        kind="create",
-        states={"accepted"},
-    ):
-        missing_job_ids = sorted(set(operation.target_job_ids) - observed_job_ids)
-        if not missing_job_ids:
-            continue
-        blocked_roles.add(operation.role)
-        guards.append(
-            {
-                "operationId": operation.operation_id,
-                "role": operation.role,
-                "state": operation.state,
-                "missingJobIds": missing_job_ids,
-            }
-        )
-    return results, guards, blocked_roles
-
-
-@dataclass(frozen=True)
-class _ProviderObservation:
-    jobs: list[ProviderInstance]
-    nodes: list[SandboxNode]
-    sandbox_nodes: list[SandboxNode]
-    builder_nodes: list[SandboxNode]
-    unreachable_probe_results: list[dict[str, Any]]
-    # Lease-expired empty workers whose direct probe failed in transport.
-    unreachable_probe_failed_job_ids: frozenset[str]
-    final_heartbeat_job_ids: tuple[str, ...]
-    orphaned_stale_heartbeat_job_ids: tuple[str, ...]
-    # Routes a verified same-boot quarantine probe proved absent.
-    retired_routes: tuple[SandboxRoute, ...] = ()
 
 
 def _probe_unreachable_node(
@@ -3650,103 +2684,23 @@ def _probe_unreachable_node(
     bearer_token: str | None,
     heartbeat_ttl_seconds: int = 60,
 ) -> tuple[NodeHeartbeat | None, bool]:
-    """Recover a lost push path; only transport failure supports retirement."""
-    if not heartbeat.node_url:
-        return None, False
-    try:
-        fresh = fetch_node_agent_heartbeat(
-            heartbeat.node_url,
-            bearer_token=bearer_token,
-            timeout_seconds=3.0,
-        )
-    except Exception as exc:
-        reason = exc.__cause__ or exc
-        # HTTP/auth/schema failures prove contact, not VM loss. Do not turn a
-        # token or protocol misconfiguration into destructive VM retirement.
-        return None, isinstance(reason, (URLError, OSError)) and not isinstance(
-            reason, HTTPError
-        )
-    if (fresh.job_id, fresh.node_id, fresh.deployment_id) != (
-        heartbeat.job_id,
-        heartbeat.node_id,
-        heartbeat.deployment_id,
-    ):
-        return None, False
-    if not fresh.is_fresh(utc_now(), heartbeat_ttl_seconds):
-        return None, False
-    # The probe reached this canonical endpoint; that is the proven node URL.
-    return replace(fresh, node_url=heartbeat.node_url, received_at=utc_now()), False
-
-
-def _guest_continuity_matches(
-    previous: NodeHeartbeat,
-    fresh: NodeHeartbeat,
-    routes: tuple[SandboxRoute, ...],
-) -> bool:
-    """A reachable endpoint alone cannot restore placement authority."""
-    if (
-        not fresh.node_epoch
-        or not fresh.inventory_complete
-        or fresh.active_sandbox_creates
-        or fresh.node_epoch in previous.retired_node_epochs
-    ):
-        return False
-    anchor = previous.labels.get(QUARANTINE_EPOCH, previous.node_epoch)
-    if anchor != fresh.node_epoch and (
-        routes or fresh.inventory or fresh.active_workloads
-    ):
-        return False
-    inventory = {item.sandbox_id: item for item in fresh.inventory}
-    if len(inventory) != len(fresh.inventory):
-        return False
-    for route in routes:
-        item = inventory.get(route.sandbox_id)
-        if (
-            item is None
-            or route.node_epoch != fresh.node_epoch
-            or route.node_id != fresh.node_id
-            or (route.generation, route.create_operation_id, route.spec_hash)
-            != (item.generation, item.operation_id, item.spec_hash)
-        ):
-            return False
-    return True
-
-
-def _unverified_interruption(job: ProviderInstance, heartbeat: NodeHeartbeat) -> bool:
-    """A provider interruption newer than the last verified guest continuity."""
-    verified = parse_iso_datetime(heartbeat.labels.get(CONTINUITY_VERIFIED_THROUGH))
-    return job.interrupted_at is not None and (verified is None or job.interrupted_at > verified)
-
-
-def _retire_absent_routes(
-    routing_store: RoutingStore, fresh: NodeHeartbeat, routes: tuple[SandboxRoute, ...],
-) -> tuple[tuple[SandboxRoute, ...], list[SandboxRoute]]:
-    """Apply a verified same-boot inventory's absences by the ingest rules."""
-    removed, _ = routing_store.reconcile_sandboxes_for_node(
-        fresh.node_url or "", (), node_id=fresh.node_id, job_id=fresh.job_id,
-        reported_sandbox_ids=[item.sandbox_id for item in fresh.inventory],
-        observed_at=fresh.freshness_at.isoformat(), node_epoch=fresh.node_epoch,
-        activity_epoch=fresh.activity_epoch,
+    return _autoscaler_probe_unreachable_node(
+        heartbeat,
+        bearer_token,
+        heartbeat_ttl_seconds,
+        fetch_heartbeat=fetch_node_agent_heartbeat,
     )
-    # A protected absence (in-flight state, newer activity) still blocks.
-    return tuple(route for route in routes if (
-        (current := routing_store.get_sandbox_readonly(route.sandbox_id)) is not None
-        and current.job_id == route.job_id and current.worker_state != "detached"
-    )), removed
 
 
 def _probe_nodes(
     heartbeats: dict[str, NodeHeartbeat], bearer_token: str | None, ttl_seconds: int,
 ) -> dict[str, tuple[NodeHeartbeat | None, bool]]:
-    """Probe each worker directly, eight at a time; results in input order."""
-    if not heartbeats:
-        return {}
-    with ThreadPoolExecutor(max_workers=min(8, len(heartbeats))) as pool:
-        futures = {
-            job_id: pool.submit(_probe_unreachable_node, heartbeat, bearer_token, ttl_seconds)
-            for job_id, heartbeat in heartbeats.items()
-        }
-    return {job_id: future.result() for job_id, future in futures.items()}
+    return _autoscaler_probe_nodes(
+        heartbeats,
+        bearer_token,
+        ttl_seconds,
+        probe_one=_probe_unreachable_node,
+    )
 
 
 def _quarantine_unverified_guests(
@@ -3762,82 +2716,19 @@ def _quarantine_unverified_guests(
     routing_store: RoutingStore | None = None,
     retired_routes: list[SandboxRoute] | None = None,
 ) -> tuple[list[ProviderInstance], dict[str, NodeHeartbeat]]:
-    """Fence unverified guests; ``retired_routes`` receives verified absences."""
-    candidates = {}
-    jobs_by_id = {job.id: job for job in jobs}
-    for job in jobs:
-        previous = heartbeats.get(job.id)
-        if job.is_final or not is_managed_compute_instance(job, deployment_id):
-            continue
-        if previous is None:
-            continue
-        unready = job.is_unavailable or _unverified_interruption(job, previous)
-        if not (
-            unready
-            or previous.labels.get(QUARANTINE_REASON)
-            or not previous.is_fresh(utc_now(), policy.heartbeat_ttl_seconds)
-        ):
-            continue
-        reason = (
-            "provider_readiness_unverified"
-            if unready
-            else "heartbeat_continuity_unverified"
-        )
-        if execution_authorized:
-            guarded = control_state.quarantine_node(job.id, reason)
-            if guarded is None:
-                continue
-        else:
-            guarded = replace(
-                previous, admission_open=False, labels=quarantined_labels(previous, reason),
-            )
-        heartbeats[job.id] = guarded
-        # An authenticated guest may still serve existing work while UCloud
-        # readiness is false. Do not reopen placement until both agree.
-        if job.state == "RUNNING":
-            candidates[job.id] = guarded
-    recovered = set()
-    probes = _probe_nodes(candidates, bearer_token, policy.heartbeat_ttl_seconds)
-    for jid, (fresh, _transport_failed) in probes.items():
-        previous, routes = candidates[jid], route_reservations.get(jid, ())
-        if fresh is None:
-            continue
-        reported = {item.sandbox_id for item in fresh.inventory}
-        if (
-            routing_store is not None
-            and fresh.node_epoch == previous.node_epoch == previous.labels.get(QUARANTINE_EPOCH)
-            and _guest_continuity_matches(previous, fresh, tuple(
-                route for route in routes if route.sandbox_id in reported
-            ))
-        ):
-            # Quarantined ingest retires nothing, yet continuity needs every
-            # route present: without this, one vanished sandbox pins
-            # quarantine. Never across an epoch.
-            routes, removed = _retire_absent_routes(routing_store, fresh, routes)
-            if retired_routes is not None:
-                retired_routes.extend(removed)
-        if not _guest_continuity_matches(previous, fresh, routes):
-            continue
-        verified_through = jobs_by_id[jid].interrupted_at
-        if not execution_authorized:
-            fresh = replace(fresh, labels=recovered_labels(fresh, previous, verified_through))
-        elif (fresh := control_state.recover_quarantined_node(
-            fresh, verified_through=verified_through,
-        )) is None:
-            continue
-        heartbeats[jid] = fresh
-        recovered.add(jid)
-    jobs = [
-        replace(job, phase=InstancePhase.RUNNING)
-        if job.id in recovered
-        else replace(job, phase=InstancePhase.UNAVAILABLE)
-        if job.id in heartbeats
-        and heartbeats[job.id].labels.get(QUARANTINE_REASON)
-        and not job.is_final
-        else job
-        for job in jobs
-    ]
-    return jobs, heartbeats
+    return _autoscaler_quarantine_unverified_guests(
+        jobs,
+        heartbeats,
+        control_state=control_state,
+        policy=policy,
+        deployment_id=deployment_id,
+        route_reservations=route_reservations,
+        execution_authorized=execution_authorized,
+        bearer_token=bearer_token,
+        routing_store=routing_store,
+        retired_routes=retired_routes,
+        probe_nodes_fn=_probe_nodes,
+    )
 
 
 def _observe_provider_nodes(
@@ -3854,145 +2745,50 @@ def _observe_provider_nodes(
     node_control_bearer_token: str | None = None,
     routing_store: RoutingStore | None = None,
 ) -> _ProviderObservation:
-    """Normalize provider continuity and heartbeat evidence into node state."""
-
-    heartbeats = control_state.load_heartbeats()
-    jobs_by_id = {job.id: job for job in jobs}
-    if retrieve_history:
-        for job in tuple(jobs):
-            heartbeat = heartbeats.get(job.id)
-            owned_routes = route_reservations.get(job.id, ())
-            stale_heartbeat = bool(
-                heartbeat is not None
-                and not heartbeat.is_fresh(utc_now(), policy.heartbeat_ttl_seconds)
-            )
-            route_epoch_mismatch = bool(
-                heartbeat is not None
-                and heartbeat.node_epoch
-                and any(
-                    route.node_epoch and route.node_epoch != heartbeat.node_epoch
-                    for route in owned_routes
-                )
-            )
-            continuity_history_required = bool(
-                provider.requires_continuity_history
-                and is_managed_compute_instance(job, deployment_id)
-            )
-            should_retrieve_history = bool(
-                job.state == "RUNNING"
-                and not job.is_lost
-                and (
-                    continuity_history_required
-                    or (owned_routes and (stale_heartbeat or route_epoch_mismatch))
-                )
-            )
-            if not should_retrieve_history:
-                continue
-            try:
-                jobs_by_id[job.id] = provider.retrieve_instance(
-                    job.id,
-                    include_updates=True,
-                )
-            except ProviderError:
-                continue
-        jobs = [jobs_by_id[job.id] for job in jobs]
-
-    provider_job_ids = {job.id for job in jobs}
-    orphaned_stale_heartbeat_job_ids = tuple(
-        sorted(
-            job_id
-            for job_id, heartbeat in heartbeats.items()
-            if job_id not in provider_job_ids
-            and not route_reservations.get(job_id)
-            and not heartbeat.is_fresh(utc_now(), policy.heartbeat_ttl_seconds)
-        )
-    )
-    if orphaned_stale_heartbeat_job_ids and execution_authorized:
-        control_state.remove_heartbeats(orphaned_stale_heartbeat_job_ids)
-        heartbeats = {
-            job_id: heartbeat
-            for job_id, heartbeat in heartbeats.items()
-            if job_id not in orphaned_stale_heartbeat_job_ids
-        }
-
-    retired_routes: list[SandboxRoute] = []
-    if provider.requires_guest_continuity:
-        jobs, heartbeats = _quarantine_unverified_guests(
-            jobs,
-            heartbeats,
-            control_state=control_state,
-            policy=policy,
-            deployment_id=deployment_id,
-            route_reservations=route_reservations,
-            execution_authorized=execution_authorized,
-            bearer_token=node_control_bearer_token,
-            routing_store=routing_store if execution_authorized else None,
-            retired_routes=retired_routes,
-        )
-
-    observed_nodes = merge_jobs_and_heartbeats(
-        jobs,
-        apply_route_reservations_to_heartbeats(heartbeats, route_reservations),
-        policy,
-    )
-    # Silence is never loss: an unreachable-empty stop of a worker that has
-    # heartbeated also needs this cycle's direct probe to fail in transport.
-    unreachable_probe_results: list[dict[str, Any]] = []
-    probe_failed: set[str] = set()
-    expired = {
-        node.job_id: node.heartbeat
-        for node in observed_nodes
-        if is_managed_compute_instance(node.job, deployment_id)
-        and node.heartbeat is not None
-        and unreachable_node_stop_ready(node, policy)
-    }
-    probes = _probe_nodes(expired, node_control_bearer_token, policy.heartbeat_ttl_seconds)
-    for job_id, (fresh, transport_failed) in probes.items():
-        unreachable_probe_results.append({"jobId": job_id, "status": (
-            "healthy" if fresh else "unreachable" if transport_failed else "unverified"
-        )})
-        stored = heartbeats[job_id]
-        if transport_failed:
-            probe_failed.add(job_id)
-        elif fresh is not None and fresh.node_epoch == stored.node_epoch:
-            # Only the same boot; a new one arrives through ingest.
-            heartbeats[job_id] = (
-                control_state.receive_heartbeat(fresh).stored if execution_authorized else fresh
-            )
-        else:
-            # Contact without a same-boot heartbeat proves no empty worker.
-            heartbeats[job_id] = replace(stored, inventory_complete=False)
-
-    final_heartbeat_job_ids = tuple(
-        sorted(job.id for job in jobs if job.is_final and job.id in heartbeats)
-    )
-    if final_heartbeat_job_ids and execution_authorized:
-        control_state.remove_heartbeats(final_heartbeat_job_ids)
-        heartbeats = {
-            job_id: heartbeat
-            for job_id, heartbeat in heartbeats.items()
-            if job_id not in final_heartbeat_job_ids
-        }
-    heartbeats = apply_route_reservations_to_heartbeats(
-        heartbeats,
-        route_reservations,
-    )
-    nodes = merge_jobs_and_heartbeats(jobs, heartbeats, policy)
-    nodes = apply_route_reservations_to_nodes(nodes, route_reservations)
-    return _ProviderObservation(
+    return _autoscaler_observe_provider_nodes(
         jobs=jobs,
-        nodes=nodes,
-        sandbox_nodes=sandbox_pool_nodes(nodes),
-        builder_nodes=builder_pool_nodes(nodes),
-        unreachable_probe_results=unreachable_probe_results,
-        unreachable_probe_failed_job_ids=frozenset(probe_failed),
-        final_heartbeat_job_ids=final_heartbeat_job_ids,
-        orphaned_stale_heartbeat_job_ids=orphaned_stale_heartbeat_job_ids,
-        retired_routes=tuple(retired_routes),
+        provider=provider,
+        provider_state=provider_state,
+        control_state=control_state,
+        policy=policy,
+        deployment_id=deployment_id,
+        route_reservations=route_reservations,
+        execution_authorized=execution_authorized,
+        retrieve_history=retrieve_history,
+        node_control_bearer_token=node_control_bearer_token,
+        routing_store=routing_store,
+        probe_nodes_fn=_probe_nodes,
+        quarantine_fn=_quarantine_unverified_guests,
     )
 
 
-def run_reconcile_cycle(  # noqa: C901
+def _autoscaler_ports() -> AutoscalerPorts:
+    return AutoscalerPorts(
+        load_instances=load_instances_for_plan,
+        read_required_token_file=read_required_token_file,
+        post_node_drain=_post_node_drain,
+        post_gateway_migration=_post_gateway_sandbox_migration,
+        post_gateway_detach=_post_gateway_sandbox_detach,
+        delete_gateway_sandbox=_delete_gateway_sandbox,
+        delete_node_sandbox=_delete_bounded_json,
+        probe_nodes=_probe_nodes,
+        vm_init_options_for_node=vm_init_options_for_autoscaled_node,
+        apply_bootstrap_requirements=apply_bootstrap_requirements,
+        execute_bootstrap_phase=_execute_bootstrap_phase,
+        compute_provider_from_args=compute_provider_from_args,
+        node_to_dict=node_to_dict,
+        scale_decision_to_dict=scale_decision_to_dict,
+        dashboard_scale_policy_to_dict=dashboard_scale_policy_to_dict,
+        vm_bootstrap_intent_to_dict=vm_bootstrap_intent_to_dict,
+        apply_soft_drain=_apply_soft_drain,
+        replay_pending_deletes=_replay_pending_deletes,
+        delete_stuck_starts=_delete_stuck_starts,
+        quarantine_unverified_guests=_quarantine_unverified_guests,
+        pending_delete_timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
+    )
+
+
+def run_reconcile_cycle(
     config: DeploymentConfig,
     args: argparse.Namespace,
     *,
@@ -4012,940 +2808,26 @@ def run_reconcile_cycle(  # noqa: C901
     telemetry: Telemetry | None = None,
     routing_store: RoutingStore | None = None,
 ) -> dict[str, Any]:
-    execution_requested = bool(args.execute)
-    if (
-        execution_requested
-        and not provider_mutations_allowed
-        and provider_state is None
-    ):
-        raise AutoscalerStateError(
-            "provider mutations require the local autoscaler controller lock"
-        )
-    if execution_requested and provider_mutations_allowed and provider_state is None:
-        raise AutoscalerStateError(
-            "provider mutations require the autoscaler operation journal"
-        )
-    execution_authorized = bool(provider_mutations_allowed)
-
-    def assert_provider_fence() -> None:
-        if not provider_mutations_allowed:
-            raise AutoscalerStateError("autoscaler controller lock is not held")
-        if provider_fence is not None:
-            provider_fence()
-
-    provider = provider or compute_provider_from_args(args, config)
-    telemetry = telemetry or _DISABLED_AUTOSCALER_TELEMETRY
-    jobs = load_instances_for_plan(config, provider, args, telemetry=telemetry)
-    operation_deployment_id = config.deployment_id or provider.scope_id
-    (
-        provider_operation_results,
-        create_visibility_guards,
-        blocked_create_roles,
-    ) = _reconcile_provider_operation_inventory(
-        provider_state=provider_state,
+    return _autoscaler_run_reconcile_cycle(
+        config,
+        args,
+        ports=_autoscaler_ports(),
         provider=provider,
-        jobs=jobs,
-        execution_authorized=execution_authorized,
-        execute=bool(args.execute),
+        demand=demand,
+        pending_image_builds=pending_image_builds,
+        prepared_builder_count=prepared_builder_count,
+        metrics_store=metrics_store,
+        provider_state=provider_state,
+        provider_mutations_allowed=provider_mutations_allowed,
+        route_reservations=route_reservations,
+        sandbox_routes=sandbox_routes,
+        program_requests=program_requests,
+        pending_wake_sandbox_ids=pending_wake_sandbox_ids,
+        bootstrap_coordinator=bootstrap_coordinator,
+        provider_fence=provider_fence,
         telemetry=telemetry,
-    )
-
-    control_state_file = config.control_state_file()
-    control_state = ControlStateStore(control_state_file)
-    effective_policy = config.policy
-    observation = _observe_provider_nodes(
-        jobs=jobs,
-        provider=provider,
-        provider_state=provider_state,
-        control_state=control_state,
-        policy=effective_policy,
-        deployment_id=config.deployment_id,
-        route_reservations=route_reservations or {},
-        execution_authorized=execution_authorized,
-        retrieve_history=not bool(getattr(args, "jobs_file", None)),
-        node_control_bearer_token=read_required_token_file(
-            config.node_control_token_file(),
-            "node control bearer token",
-        ),
         routing_store=routing_store,
     )
-    jobs = observation.jobs
-    nodes = observation.nodes
-    sandbox_nodes = observation.sandbox_nodes
-    builder_nodes = observation.builder_nodes
-    final_heartbeat_job_ids = observation.final_heartbeat_job_ids
-    orphaned_stale_heartbeat_job_ids = observation.orphaned_stale_heartbeat_job_ids
-    quarantined_job_ids = {node.job_id for node in nodes if node.job.is_unavailable}
-    builder_pending = max(
-        0,
-        int(
-            pending_image_builds
-            if pending_image_builds is not None
-            else getattr(args, "pending_image_builds", 0) or 0
-        ),
-    )
-    builder_prepared = max(
-        0,
-        int(prepared_builder_count if prepared_builder_count is not None else 0),
-    )
-    active_image_builds = sum(
-        max(0, node.heartbeat.active_image_builds)
-        for node in builder_nodes
-        if node.heartbeat is not None and node.heartbeat_fresh
-    )
-    build_warm_resources = build_activity_sandbox_warm_resources(
-        active_image_builds=active_image_builds,
-        pending_image_builds=builder_pending,
-        prepared_builder_count=builder_prepared,
-        policy=effective_policy,
-    )
-    demand = _demand_forecast_from_usage(
-        config,
-        demand,
-        [
-            node.heartbeat for node in sandbox_nodes
-            if node.heartbeat is not None and node.heartbeat_fresh
-        ],
-        route_reservations or {},
-    )
-    sandbox_demand = demand_with_build_warm_resources(
-        demand,
-        build_warm_resources,
-    )
-    live_scale_signals = None
-    if metrics_store is not None:
-        pressure_events = metrics_store.load_events(
-            max_events=10_000,
-            kinds=("node_heartbeat", "sandbox_create_busy"),
-            since_seconds=max(
-                effective_policy.live_pressure_window_seconds,
-                effective_policy.create_pressure_window_seconds,
-            ),
-        )
-        lifecycle_events = metrics_store.load_events(
-            max_events=20_000,
-            kinds=(
-                "vm_submitted",
-                "node_first_heartbeat",
-                "sandbox_scheduled",
-            ),
-            since_seconds=effective_policy.provisioning_latency_lookback_seconds,
-        )
-        live_scale_signals = build_live_scale_signals(
-            sorted(
-                [*pressure_events, *lifecycle_events],
-                key=lambda event: event.timestamp,
-            ),
-            effective_policy,
-        )
-    decision = evaluate_scale(
-        sandbox_nodes,
-        sandbox_demand,
-        effective_policy,
-        live_signals=live_scale_signals,
-    )
-    builder_decision = evaluate_builder_scale(
-        builder_nodes,
-        pending_builds=builder_pending,
-        prepared_builders=builder_prepared,
-        policy=effective_policy,
-        max_builder_nodes=config.builder.max_nodes,
-    )
-    drain_workflow_enabled = bool(
-        args.execute and execution_authorized and provider_state is not None
-    )
-    pending_drain_intents: list[DrainIntent] = []
-    irreversible_stop_job_ids: set[str] = set()
-    if drain_workflow_enabled:
-        # Adopt both directions of the durable handshake before planning.  An
-        # active drain is evaluated counterfactually as admission-open so a
-        # demand increase can cancel it, while an already-started provider
-        # termination is irreversible and must never reopen the node.
-        pending_drain_intents = provider_state.pending_drain_intents(
-            deployment_id=operation_deployment_id,
-        )
-        final_job_ids = {job.id for job in jobs if job.id and job.is_final}
-        for intent in pending_drain_intents:
-            if intent.job_id in final_job_ids:
-                provider_state.retire_drain_intent(
-                    deployment_id=intent.deployment_id,
-                    job_id=intent.job_id,
-                )
-        pending_drain_intents = provider_state.pending_drain_intents(
-            deployment_id=operation_deployment_id,
-        )
-        for operation in provider_state.list_operations(
-            kind="stop",
-        ):
-            provider_call_started = operation.state in {
-                "uncertain",
-                "accepted",
-            } or (
-                operation.state == "prepared"
-                and (
-                    operation.response.get("providerCallStarted") is True
-                    or operation.updated_at > operation.created_at
-                    or bool(operation.last_error)
-                )
-            )
-            if provider_call_started:
-                irreversible_stop_job_ids.update(operation.target_job_ids)
-
-        nodes_by_job_id = {node.job_id: node for node in nodes}
-        reopen_job_ids = {
-            intent.job_id
-            for intent in pending_drain_intents
-            if intent.state == "active"
-            and intent.job_id not in irreversible_stop_job_ids
-            and (node := nodes_by_job_id.get(intent.job_id)) is not None
-            and node.heartbeat is not None
-            and node.heartbeat_fresh
-        }
-        if reopen_job_ids:
-            counterfactual_sandbox_nodes = _nodes_with_drain_admission_reopened(
-                sandbox_nodes,
-                reopen_job_ids,
-            )
-            counterfactual_builder_nodes = _nodes_with_drain_admission_reopened(
-                builder_nodes,
-                reopen_job_ids,
-            )
-            decision = evaluate_scale(
-                counterfactual_sandbox_nodes,
-                sandbox_demand,
-                effective_policy,
-                live_signals=live_scale_signals,
-            )
-            builder_decision = evaluate_builder_scale(
-                counterfactual_builder_nodes,
-                pending_builds=builder_pending,
-                prepared_builders=builder_prepared,
-                policy=effective_policy,
-                max_builder_nodes=config.builder.max_nodes,
-            )
-    sandbox_create_intents = build_create_intents(
-        config,
-        decision,
-        role="sandbox",
-        seed_prefix=args.seed_prefix,
-    )
-    builder_create_intents = build_create_intents(
-        config,
-        builder_decision,
-        role="builder",
-        seed_prefix=args.seed_prefix,
-    )
-    if "sandbox" in blocked_create_roles:
-        sandbox_create_intents = []
-    if "builder" in blocked_create_roles:
-        builder_create_intents = []
-    create_intents = [*sandbox_create_intents, *builder_create_intents]
-    requested_sandbox_stop_job_ids = decision.stops
-    requested_builder_stop_job_ids = builder_decision.stops
-    (
-        sandbox_stop_job_ids_with_detachable_storage,
-        blocked_storage_native_detach_stop_job_ids,
-    ) = partition_storage_native_detachable_stop_job_ids(
-        sandbox_nodes,
-        requested_sandbox_stop_job_ids,
-        route_reservations or {},
-    )
-    sandbox_stop_job_ids, blocked_sandbox_stop_job_ids = partition_safe_stop_job_ids(
-        sandbox_nodes,
-        sandbox_stop_job_ids_with_detachable_storage,
-        deployment_id=config.deployment_id,
-        ownership_label=NODE_LABEL,
-    )
-    builder_stop_job_ids, blocked_builder_stop_job_ids = partition_safe_stop_job_ids(
-        builder_nodes,
-        requested_builder_stop_job_ids,
-        deployment_id=config.deployment_id,
-        ownership_label=BUILDER_LABEL,
-    )
-    requested_stop_job_ids = tuple(
-        dict.fromkeys(
-            [
-                *requested_sandbox_stop_job_ids,
-                *requested_builder_stop_job_ids,
-            ]
-        )
-    )
-    stop_job_ids = tuple(dict.fromkeys([*sandbox_stop_job_ids, *builder_stop_job_ids]))
-    blocked_stop_job_ids = tuple(
-        dict.fromkeys(
-            [
-                *blocked_sandbox_stop_job_ids,
-                *blocked_storage_native_detach_stop_job_ids,
-                *blocked_builder_stop_job_ids,
-            ]
-        )
-    )
-    if drain_workflow_enabled:
-        canceling_job_ids = {
-            intent.job_id
-            for intent in pending_drain_intents
-            if intent.state == "canceling"
-        }
-        if canceling_job_ids:
-            blocked_canceling = tuple(
-                job_id
-                for job_id in stop_job_ids
-                if job_id in canceling_job_ids
-            )
-            sandbox_stop_job_ids = tuple(
-                job_id
-                for job_id in sandbox_stop_job_ids
-                if job_id not in canceling_job_ids
-            )
-            builder_stop_job_ids = tuple(
-                job_id
-                for job_id in builder_stop_job_ids
-                if job_id not in canceling_job_ids
-            )
-            stop_job_ids = (*sandbox_stop_job_ids, *builder_stop_job_ids)
-            blocked_stop_job_ids = (*blocked_stop_job_ids, *blocked_canceling)
-    stop_nodes_by_job_id = {
-        node.job_id: node for node in (*sandbox_nodes, *builder_nodes)
-    }
-    unreachable_stop_job_ids = tuple(
-        job_id
-        for job_id in stop_job_ids
-        if (node := stop_nodes_by_job_id.get(job_id)) is not None
-        and unreachable_node_stop_ready(node, effective_policy)
-        and (
-            node.heartbeat is None
-            or job_id in observation.unreachable_probe_failed_job_ids
-        )
-    )
-    unreachable_stop_job_id_set = set(unreachable_stop_job_ids)
-    active_drain_intents: list[DrainIntent] = []
-    drain_results: list[dict[str, Any]] = []
-    storage_native_migration_results: list[dict[str, Any]] = []
-    storage_native_detach_results: list[dict[str, Any]] = []
-    pending_delete_results: list[dict[str, Any]] = []
-    stuck_start_results: list[dict[str, Any]] = []
-    drain_ready_stop_job_ids: list[str] = []
-    canceled_drain_job_ids: list[str] = []
-    detach_gateway_url = f"http://127.0.0.1:{config.gateway_port}"
-    detach_gateway_error = ""
-    node_control_bearer_token = read_required_token_file(
-        config.node_control_token_file(),
-        "node control bearer token",
-    )
-    gateway_control_bearer_token = read_required_token_file(
-        config.gateway_token_file(),
-        "gateway control bearer token",
-    )
-    if execution_requested and execution_authorized:
-        assert provider_state is not None
-        pending_delete_results = _replay_pending_deletes(
-            [route for route in sandbox_routes if route.delete_operation_id],
-            skip_job_ids=quarantined_job_ids,
-            provider_state=provider_state,
-            deployment_id=operation_deployment_id,
-            budget=config.autoscaler_max_pending_delete_retries_per_cycle,
-            gateway_url=detach_gateway_url,
-            bearer_token=gateway_control_bearer_token,
-        )
-        stuck_budget = config.autoscaler_max_stuck_start_deletes_per_cycle
-        unrouted_budget = config.autoscaler_max_unrouted_sandbox_deletes_per_cycle
-        if (stuck_budget > 0 or unrouted_budget > 0) and routing_store is not None:
-            candidates = stuck_start_candidates(
-                [node for node in sandbox_nodes if node.job_id not in quarantined_job_ids],
-                sandbox_routes, unrouted=unrouted_budget > 0,
-            )
-            first_seen = provider_state.track_stuck_starts(
-                deployment_id=operation_deployment_id, keys=[item.key for item in candidates],
-            )
-            now = utc_now()
-            due = stuck_starts_due([item for item in candidates if item.state == "planned"],
-                                   first_seen, now, budget=stuck_budget)
-            due += stuck_starts_due([item for item in candidates if item.state != "planned"],
-                                    first_seen, now, budget=unrouted_budget)
-            # The cycle's route snapshot may predate a new create: re-read each.
-            due = [item for item in due if unowned(
-                item.state, item.generation, routing_store.get_sandbox_readonly(item.sandbox_id))]
-            assert_provider_fence()
-            stuck_start_results = _delete_stuck_starts(due, bearer_token=node_control_bearer_token)
-    remaining_detach_budget = max(
-        0,
-        config.autoscaler_max_storage_native_detaches_per_cycle,
-    )
-    cold_offload_plan = plan_cold_offload(
-        sandbox_nodes, sandbox_routes, program_requests,
-        pending_wake_sandbox_ids=pending_wake_sandbox_ids or (),
-        excluded_job_ids=(*stop_job_ids, *quarantined_job_ids),
-        limit=remaining_detach_budget,
-        pending_disk_mb=(
-            max((item.resources.disk_mb for item in demand.placement_requests), default=0)
-            or math.ceil(demand.pending_resources.disk_mb / max(1, demand.pending_count))
-        ) if demand.pending_count else 0,
-    )
-    if execution_requested and execution_authorized:
-        for candidate in cold_offload_plan:
-            assert_provider_fence()
-            detach_payload, detach_error = {}, ""
-            try:
-                detach_payload = _post_gateway_sandbox_detach(
-                    detach_gateway_url, candidate.route.sandbox_id,
-                    bearer_token=gateway_control_bearer_token, if_cold=candidate.route,
-                )
-            except Exception as exc:
-                # An ambiguous eviction retains the canonical detaching route;
-                # retry the same gateway protocol next cycle or during wake.
-                detach_error = str(exc)
-            storage_native_detach_results.append({
-                **candidate.to_dict(), "gateway_url": detach_gateway_url,
-                "request_succeeded": not detach_error,
-                "sandbox": detach_payload.get("sandbox", {}), "error": detach_error,
-            })
-            remaining_detach_budget -= 1
-            # No speculative capacity credit: routing/worker journal commit and
-            # the next heartbeat must expose the released hard reservation.
-    if drain_workflow_enabled:
-        nodes_by_job_id = {node.job_id: node for node in nodes}
-        pending_drain_intents = provider_state.pending_drain_intents(
-            deployment_id=operation_deployment_id,
-        )
-        desired_stop_job_ids = set(stop_job_ids)
-        for intent in pending_drain_intents:
-            node = nodes_by_job_id.get(intent.job_id)
-            if (
-                intent.state == "active"
-                and intent.job_id not in desired_stop_job_ids
-                and intent.job_id not in irreversible_stop_job_ids
-                and node is not None
-                and node.heartbeat is not None
-                and node.heartbeat_fresh
-            ):
-                provider_state.begin_drain_cancellation(
-                    deployment_id=intent.deployment_id,
-                    job_id=intent.job_id,
-                )
-
-        sandbox_stop_set = set(sandbox_stop_job_ids)
-        for job_id in stop_job_ids:
-            if job_id in unreachable_stop_job_id_set:
-                continue
-            provider_state.prepare_drain_intent(
-                deployment_id=operation_deployment_id,
-                job_id=job_id,
-                role="sandbox" if job_id in sandbox_stop_set else "builder",
-            )
-
-        pending_drain_intents = provider_state.pending_drain_intents(
-            deployment_id=operation_deployment_id,
-        )
-        for intent in pending_drain_intents:
-            node = nodes_by_job_id.get(intent.job_id)
-            heartbeat = node.heartbeat if node is not None else None
-            node_url = str(heartbeat.node_url or "").strip() if heartbeat else ""
-            response: dict[str, Any] = {}
-            error = ""
-            if (
-                intent.state == "active"
-                and intent.job_id in unreachable_stop_job_id_set
-            ):
-                error = "unreachable stale-node stop proof selected"
-            elif intent.state == "active" and intent.job_id in quarantined_job_ids:
-                error = (
-                    "guest continuity is unverified; drain cannot authorize termination"
-                )
-            elif not node_url:
-                error = "fresh node heartbeat has no node URL"
-            else:
-                try:
-                    if intent.state == "canceling":
-                        response = _post_node_drain(
-                            node_url,
-                            intent.token,
-                            draining=False,
-                            bearer_token=node_control_bearer_token,
-                        )
-                    elif node_control_bearer_token is None:
-                        response = _post_node_drain(node_url, intent.token)
-                    else:
-                        response = _post_node_drain(
-                            node_url,
-                            intent.token,
-                            bearer_token=node_control_bearer_token,
-                        )
-                except Exception as exc:
-                    # A timeout or malformed response is ambiguous. The stable
-                    # intent remains in its current direction and a canceling
-                    # intent can never authorize a provider stop.
-                    error = str(exc)
-            drain_acknowledged = bool(
-                intent.state == "active"
-                and not error
-                and _drain_response_acknowledges(
-                    response,
-                    token=intent.token,
-                    draining=True,
-                )
-            )
-            if (
-                drain_acknowledged
-                and intent.role == "sandbox"
-                and heartbeat is not None
-                and STORAGE_NATIVE_CAPABILITY in heartbeat.capabilities
-                and STORAGE_NATIVE_DETACH_CAPABILITY in heartbeat.capabilities
-                and remaining_detach_budget > 0
-            ):
-                parked_routes = [
-                    route
-                    for route in (route_reservations or {}).get(intent.job_id, ())
-                    if is_worker_detachable_parked_route(route)
-                ]
-                for route in parked_routes[:remaining_detach_budget]:
-                    detach_error = detach_gateway_error
-                    detach_payload: dict[str, Any] = {}
-                    if not detach_error and not detach_gateway_url:
-                        detach_error = (
-                            "gateway control URL is required for storage-native "
-                            "worker detach"
-                        )
-                    if not detach_error:
-                        try:
-                            detach_payload = _post_gateway_sandbox_detach(
-                                detach_gateway_url,
-                                route.sandbox_id,
-                                bearer_token=gateway_control_bearer_token,
-                            )
-                        except Exception as exc:
-                            # The route and node deletion journals make an ambiguous
-                            # request safe to retry in a later autoscaler cycle.
-                            detach_error = str(exc)
-                    storage_native_detach_results.append(
-                        {
-                            "job_id": intent.job_id,
-                            "sandbox_id": route.sandbox_id,
-                            "gateway_url": detach_gateway_url,
-                            "request_succeeded": not detach_error,
-                            "sandbox": detach_payload.get("sandbox", {}),
-                            "error": detach_error,
-                        }
-                    )
-                    remaining_detach_budget -= 1
-                    if remaining_detach_budget <= 0:
-                        break
-            cancellation_acknowledged = False
-            ready = False
-            if intent.state == "canceling":
-                cancellation_acknowledged = bool(
-                    not error
-                    and _drain_response_acknowledges(
-                        response,
-                        token=intent.token,
-                        draining=False,
-                    )
-                )
-                if cancellation_acknowledged:
-                    provider_state.retire_drain_intent(
-                        deployment_id=intent.deployment_id,
-                        job_id=intent.job_id,
-                    )
-                    canceled_drain_job_ids.append(intent.job_id)
-            else:
-                ready = (
-                    not error
-                    and node is not None
-                    and node_drain_ready(node, intent.token)
-                )
-                if ready:
-                    drain_ready_stop_job_ids.append(intent.job_id)
-            drain_results.append(
-                {
-                    "jobId": intent.job_id,
-                    "role": intent.role,
-                    "action": ("undrain" if intent.state == "canceling" else "drain"),
-                    "nodeUrl": node_url,
-                    "requestSucceeded": not error,
-                    "heartbeatReady": ready,
-                    "cancellationAcknowledged": cancellation_acknowledged,
-                    "error": error,
-                }
-            )
-        pending_drain_intents = provider_state.pending_drain_intents(
-            deployment_id=operation_deployment_id,
-        )
-        active_drain_intents = [
-            intent for intent in pending_drain_intents if intent.state == "active"
-        ]
-    active_drain_job_ids = {intent.job_id for intent in active_drain_intents}
-    canceling_drain_job_ids = {
-        intent.job_id for intent in pending_drain_intents if intent.state == "canceling"
-    }
-    pending_drain_job_ids = active_drain_job_ids | canceling_drain_job_ids
-    soft_drain_result, soft_drain_move_results = _apply_soft_drain(
-        decision,
-        sandbox_nodes,
-        control_state=control_state,
-        policy=effective_policy,
-        route_reservations=route_reservations or {},
-        blocked_job_ids=(
-            pending_drain_job_ids
-            | set(stop_job_ids)
-            | quarantined_job_ids
-        ),
-        pending_wake_sandbox_ids=pending_wake_sandbox_ids or set(),
-        gateway_url=detach_gateway_url,
-        bearer_token=gateway_control_bearer_token,
-        execute=bool(execution_requested and execution_authorized),
-        assert_provider_fence=assert_provider_fence,
-    )
-    active_bootstrap_job_ids = {
-        node.job_id
-        for node in (*sandbox_nodes, *builder_nodes)
-        if not node.job.is_final
-    }
-    bootstrap_records = prune_bootstrap_records(
-        control_state.load_bootstrap_records(),
-        active_bootstrap_job_ids,
-    )
-    completed_bootstrap_results: list[dict[str, Any]] = []
-    if bootstrap_coordinator is not None and execution_authorized:
-        bootstrap_records, completed_bootstrap_results = (
-            bootstrap_coordinator.collect_completed(
-                bootstrap_records,
-                control_state,
-                active_job_ids=active_bootstrap_job_ids,
-            )
-        )
-
-    def refresh_access_for_instance(
-        instance: ProviderInstance,
-    ) -> InstanceBootstrapAccess:
-        try:
-            refreshed = provider.retrieve_instance(instance.id, include_updates=True)
-        except ProviderError as exc:
-            current = provider.bootstrap_access(instance)
-            return replace(
-                current,
-                runnable=False,
-                reason=f"Provider access refresh failed: {exc}",
-            )
-        return provider.bootstrap_access(refreshed)
-
-    bootstrap_nodes = [*sandbox_nodes, *builder_nodes]
-    max_bootstraps = config.autoscaler_max_init_per_cycle
-    if bootstrap_coordinator is not None:
-        in_flight_job_ids = bootstrap_coordinator.in_flight_job_ids
-        bootstrap_nodes = [
-            node for node in bootstrap_nodes if node.job_id not in in_flight_job_ids
-        ]
-        max_bootstraps = min(
-            max_bootstraps,
-            bootstrap_coordinator.available_slots,
-        )
-    bootstrap_intents = build_vm_bootstrap_intents(
-        bootstrap_nodes,
-        bootstrap_records,
-        retry_seconds=config.autoscaler_init_retry_seconds,
-        max_per_cycle=max_bootstraps,
-        options_for_node=lambda node, role: vm_init_options_for_autoscaled_node(
-            node,
-            role,
-            args,
-            config,
-        ),
-        access_for_instance=provider.bootstrap_access,
-        refresh_access_for_instance=(
-            refresh_access_for_instance
-            if args.execute and not getattr(args, "jobs_file", None)
-            else None
-        ),
-        max_access_refreshes=max_bootstraps,
-        excluded_job_ids=set(stop_job_ids) | pending_drain_job_ids,
-    )
-    refreshed_access = False
-    for intent in bootstrap_intents:
-        if intent.access_refreshed_at is not None:
-            refreshed_access = True
-            bootstrap_records = mark_bootstrap_access_refresh(
-                bootstrap_records,
-                intent,
-            )
-    if refreshed_access:
-        control_state.save_bootstrap_records(bootstrap_records)
-    bootstrap_intents = [
-        apply_bootstrap_requirements(intent) for intent in bootstrap_intents
-    ]
-    journaled_create_operations: list[ProviderOperation] = []
-    journaled_stop_operations: list[ProviderOperation] = []
-    if execution_authorized and provider_state is not None:
-        if args.execute:
-            labeled_sandbox_intents: list[InstanceCreateIntent] = []
-            labeled_builder_intents: list[InstanceCreateIntent] = []
-            for role, intents, destination in (
-                ("sandbox", sandbox_create_intents, labeled_sandbox_intents),
-                ("builder", builder_create_intents, labeled_builder_intents),
-            ):
-                for intent in intents:
-                    intent_key = provider_state.allocate_operation_intent_key(
-                        deployment_id=operation_deployment_id,
-                        kind="create",
-                        base_key=f"{role}:{intent.seed}",
-                    )
-                    operation_id = stable_provider_operation_id(
-                        operation_deployment_id,
-                        "create",
-                        intent_key,
-                    )
-                    labeled = with_provider_operation_label(
-                        intent,
-                        operation_id,
-                        deployment_id=operation_deployment_id,
-                    )
-                    operation = provider_state.prepare_operation(
-                        intent_key=intent_key,
-                        kind="create",
-                        deployment_id=operation_deployment_id,
-                        role=role,
-                        request=provider.render_create_request([labeled]),
-                    )
-                    journaled_create_operations.append(operation)
-                    destination.append(labeled)
-            sandbox_create_intents = labeled_sandbox_intents
-            builder_create_intents = labeled_builder_intents
-            create_intents = [*sandbox_create_intents, *builder_create_intents]
-        if args.execute:
-            stop_ids_to_journal = tuple(
-                dict.fromkeys(
-                    [
-                        *drain_ready_stop_job_ids,
-                        *unreachable_stop_job_ids,
-                    ]
-                )
-            )
-            sandbox_stop_set = set(sandbox_stop_job_ids)
-            drain_intents_by_job = {
-                intent.job_id: intent for intent in active_drain_intents
-            }
-            for job_id in stop_ids_to_journal:
-                unreachable_ready = job_id in unreachable_stop_job_id_set
-                drain_intent = drain_intents_by_job.get(job_id)
-                role = (
-                    drain_intent.role
-                    if drain_intent is not None
-                    and not unreachable_ready
-                    else ("sandbox" if job_id in sandbox_stop_set else "builder")
-                )
-                request: dict[str, Any] = {
-                    "type": "bulk",
-                    "items": [{"id": job_id}],
-                }
-                if unreachable_ready:
-                    node = stop_nodes_by_job_id[job_id]
-                    reference = unreachable_node_reference(node)
-                    request.update(
-                        {
-                            "unreachableStaleReady": True,
-                            "unreachableReference": (
-                                reference.isoformat() if reference is not None else ""
-                            ),
-                            "routeCount": len(
-                                (route_reservations or {}).get(job_id, ())
-                            ),
-                            "lastKnownActiveSandboxes": node.active_sandboxes,
-                            "lastHeartbeatSafeToStop": True,
-                            "lastHeartbeatPresent": node.heartbeat is not None,
-                            "directProbeFailed": node.heartbeat is not None,
-                        }
-                    )
-                elif drain_intent is None:
-                    raise AutoscalerStateError(
-                        f"drain-ready job has no durable intent: {job_id}"
-                    )
-                else:
-                    request.update(
-                        {
-                            "drainToken": drain_intent.token,
-                            "drainReady": True,
-                        }
-                    )
-                intent_key = (
-                    f"{role}:{job_id}:unreachable-empty:{request['unreachableReference']}"
-                    if unreachable_ready
-                    else f"{role}:{job_id}:{drain_intent.token}"
-                )
-                journaled_stop_operations.append(
-                    provider_state.prepare_operation(
-                        intent_key=intent_key,
-                        kind="stop",
-                        deployment_id=operation_deployment_id,
-                        role=role,
-                        request=request,
-                        target_job_ids=(job_id,),
-                    )
-                )
-    result: dict[str, Any] = {
-        "provider": {
-            "kind": provider.kind,
-            "scopeId": provider.scope_id,
-        },
-        "controlStateFile": str(control_state_file),
-        "nodes": [node_to_dict(node) for node in nodes],
-        "decision": scale_decision_to_dict(decision),
-        "effectivePolicy": dashboard_scale_policy_to_dict(effective_policy),
-        "builderDecision": scale_decision_to_dict(builder_decision),
-        "pendingImageBuilds": builder_pending,
-        "activeImageBuilds": active_image_builds,
-        "preparedBuilderCount": builder_prepared,
-        "unexpectedly_suspended_job_ids": sorted(
-            node.job_id for node in (*sandbox_nodes, *builder_nodes) if node.job.is_lost
-        ),
-        "quarantined_job_ids": sorted(quarantined_job_ids),
-        "unreachableNodeProbes": observation.unreachable_probe_results,
-        "buildWarmSandboxResources": build_warm_resources.to_dict(),
-        "createIntents": [intent.to_dict() for intent in create_intents],
-        "requestedStopJobIds": list(requested_stop_job_ids),
-        "stopJobIds": list(stop_job_ids),
-        "blockedStopJobIds": list(blocked_stop_job_ids),
-        "blocked_storage_native_detach_stop_job_ids": list(
-            blocked_storage_native_detach_stop_job_ids
-        ),
-        "drainingJobIds": sorted(active_drain_job_ids),
-        "cancelingDrainJobIds": sorted(canceling_drain_job_ids),
-        "canceledDrainJobIds": sorted(canceled_drain_job_ids),
-        "drainReadyStopJobIds": list(drain_ready_stop_job_ids),
-        "unreachableReadyStopJobIds": list(unreachable_stop_job_ids),
-        "drainIntents": [
-            _drain_intent_to_dict(intent) for intent in pending_drain_intents
-        ],
-        "drainResults": drain_results,
-        "pending_delete_results": pending_delete_results,
-        "stuck_start_results": stuck_start_results,
-        "storage_native_migration_results": storage_native_migration_results,
-        "storage_native_detach_results": storage_native_detach_results,
-        "softDrain": soft_drain_result,
-        "softDrainMoveResults": soft_drain_move_results,
-        "coldOffloadPlan": [candidate.to_dict() for candidate in cold_offload_plan],
-        "prunedFinalHeartbeats": list(final_heartbeat_job_ids),
-        "prunedOrphanedStaleHeartbeats": list(orphaned_stale_heartbeat_job_ids),
-        "removedStoppedHeartbeats": [],
-        "bootstrapIntents": [
-            vm_bootstrap_intent_to_dict(intent) for intent in bootstrap_intents
-        ],
-        "bootstrapResults": list(completed_bootstrap_results),
-        "execute": bool(args.execute and execution_authorized),
-        "controllerLockHeld": provider_mutations_allowed,
-        "blockedCreateRoles": sorted(blocked_create_roles),
-        "createVisibilityGuards": create_visibility_guards,
-        "providerOperationResults": [],
-        "sandboxCapacityOperationSucceeded": False,
-        "builderCapacityOperationSucceeded": False,
-        "definitelyTerminatedJobIds": [],
-        "rawNodes": nodes,
-        "rawRetiredRoutes": observation.retired_routes,
-        "rawSandboxNodes": sandbox_nodes,
-        "rawBuilderNodes": builder_nodes,
-        "rawDecision": decision,
-        "rawBuilderDecision": builder_decision,
-        "rawCreateIntents": create_intents,
-        "rawBootstrapIntents": bootstrap_intents,
-    }
-
-    if (
-        execution_authorized
-        and provider_state is not None
-        and (
-            journaled_create_operations
-            or journaled_stop_operations
-            or any(
-                operation.kind == "stop"
-                for operation in provider_state.list_operations(states={"prepared"})
-            )
-        )
-    ):
-        planned_allowed_kinds: set[str] = set()
-        if args.execute:
-            planned_allowed_kinds.update(("create", "stop"))
-        planned_results = apply_prepared_provider_operations(
-            provider_state,
-            provider,
-            source="planned",
-            allowed_kinds=planned_allowed_kinds,
-            allowed_stop_operation_ids={
-                operation.operation_id for operation in journaled_stop_operations
-            },
-            telemetry=telemetry,
-        )
-        provider_operation_results.extend(planned_results)
-        # An already-applied stop can be encountered again before the next job
-        # inventory observes it final; it remains definite and is never replayed.
-        for operation in journaled_stop_operations:
-            current = provider_state.get_operation(operation.operation_id)
-            if (
-                current is not None
-                and current.state == "accepted"
-                and not any(
-                    item.operation_id == current.operation_id
-                    for item in provider_operation_results
-                )
-            ):
-                provider_operation_results.append(
-                    ProviderOperationOutcome.from_operation(
-                        current,
-                        source="journal",
-                    )
-                )
-        result["createdJobIds"] = [
-            job_id
-            for item in planned_results
-            if item.kind == "create" and item.state == "accepted"
-            for job_id in item.job_ids
-        ]
-    definitely_terminated = sorted(
-        {
-            job_id
-            for item in provider_operation_results
-            if item.kind == "stop" and item.state in {"accepted", "recovered"}
-            for job_id in item.job_ids
-        }
-    )
-    result["definitelyTerminatedJobIds"] = definitely_terminated
-    if definitely_terminated:
-        result["removedStoppedHeartbeats"] = sorted(
-            control_state.remove_heartbeats(definitely_terminated)
-        )
-    result["sandboxCapacityOperationSucceeded"] = _sandbox_capacity_operation_succeeded(
-        provider_operation_results,
-        decision.resource_deficit,
-        effective_policy.default_node_resources,
-    )
-    desired_builders = min(
-        requested_builder_nodes(
-            builder_nodes, pending_builds=builder_pending, prepared_builders=builder_prepared,
-        ),
-        config.builder.max_nodes,
-    )
-    result["builderCapacityOperationSucceeded"] = _builder_capacity_operation_succeeded(
-        provider_operation_results,
-        existing_builders=builder_decision.total_nodes,
-        desired_builders=desired_builders,
-    )
-
-    if args.execute and execution_authorized:
-        bootstrap_records, result["bootstrapResults"] = _execute_bootstrap_phase(
-            coordinator=bootstrap_coordinator,
-            intents=bootstrap_intents,
-            records=bootstrap_records,
-            completed_results=completed_bootstrap_results,
-            config=config,
-            control_state=control_state,
-            assert_provider_fence=assert_provider_fence,
-            metrics_store=metrics_store,
-            telemetry=telemetry,
-        )
-    if execution_authorized and provider_state is not None:
-        result["compactedProviderOperations"] = provider_state.compact_terminal_history(
-            keep=1000
-        )
-    result["providerOperationResults"] = [
-        item.to_dict() for item in provider_operation_results
-    ]
-    return result
 
 
 def _execute_bootstrap_phase(
@@ -5591,323 +3473,6 @@ def load_instances_for_plan(
         ):
             jobs.append(job)
     return jobs
-
-
-def sandbox_route_reservations(
-    routes: Iterable[SandboxRoute],
-) -> dict[str, tuple[SandboxRoute, ...]]:
-    routes_by_job: dict[str, list[SandboxRoute]] = {}
-    for route in routes:
-        if route.worker_state == "detached" and is_portable_parked_route(route):
-            continue
-        job_id = route.job_id.strip()
-        if not job_id:
-            continue
-        routes_by_job.setdefault(job_id, []).append(route)
-    return {
-        job_id: tuple(sorted(items, key=lambda route: route.sandbox_id))
-        for job_id, items in routes_by_job.items()
-    }
-
-
-def partition_storage_native_detachable_stop_job_ids(
-    nodes: list[SandboxNode],
-    requested_job_ids: tuple[str, ...],
-    routes_by_job: dict[str, tuple[SandboxRoute, ...]],
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Allow stops whose remaining routes can release worker-local storage."""
-    if not requested_job_ids:
-        return (), ()
-    nodes_by_job_id = {node.job_id: node for node in nodes}
-    allowed: list[str] = []
-    blocked: list[str] = []
-    for job_id in dict.fromkeys(requested_job_ids):
-        if _storage_native_stop_set_has_detachable_storage(
-            nodes,
-            nodes_by_job_id,
-            (job_id,),
-            routes_by_job,
-        ):
-            allowed.append(job_id)
-        else:
-            blocked.append(job_id)
-    return tuple(allowed), tuple(blocked)
-
-
-def _storage_native_stop_set_has_detachable_storage(
-    nodes: list[SandboxNode],
-    nodes_by_job_id: dict[str, SandboxNode],
-    stop_job_ids: tuple[str, ...],
-    routes_by_job: dict[str, tuple[SandboxRoute, ...]],
-) -> bool:
-    del nodes
-    for job_id in stop_job_ids:
-        routes = tuple(
-            route
-            for route in routes_by_job.get(job_id, ())
-            if route.worker_state != "detached"
-        )
-        if not routes:
-            continue
-        node = nodes_by_job_id.get(job_id)
-        heartbeat = node.heartbeat if node is not None else None
-        if not (
-            node is not None
-            and node.heartbeat_fresh
-            and heartbeat is not None
-            and heartbeat.inventory_complete
-            and STORAGE_NATIVE_CAPABILITY in heartbeat.capabilities
-            and STORAGE_NATIVE_DETACH_CAPABILITY in heartbeat.capabilities
-            and all(is_worker_detachable_parked_route(route) for route in routes)
-        ):
-            return False
-        for route in routes:
-            inventory = {item.sandbox_id: item for item in heartbeat.inventory}
-            if (
-                route.worker_state == "attached"
-                and not _heartbeat_inventory_contains_route(
-                    inventory,
-                    route,
-                )
-            ):
-                return False
-    return True
-
-
-def apply_route_reservations_to_heartbeats(
-    heartbeats: dict[str, NodeHeartbeat],
-    routes_by_job: dict[str, tuple[SandboxRoute, ...]],
-) -> dict[str, NodeHeartbeat]:
-    """Conservatively merge newer route reservations into stale heartbeats."""
-
-    reconciled: dict[str, NodeHeartbeat] = {}
-    for job_id, heartbeat in heartbeats.items():
-        inventory = {item.sandbox_id: item for item in heartbeat.inventory}
-        missing_routes = [
-            route
-            for route in routes_by_job.get(job_id, ())
-            if route.worker_state != "detached"
-            if not _heartbeat_inventory_contains_route(inventory, route)
-        ]
-        missing_resources = ResourceQuantity()
-        for route in missing_routes:
-            missing_resources = missing_resources + ResourceQuantity(
-                disk_mb=route.resources.disk_mb
-            )
-        used = heartbeat.used_resources + missing_resources
-        # A newly assigned create/wake may precede its worker reservation.
-        # Forecast that near-term RAM demand, but do not reserve every parked
-        # owner's limit. The worker and route views describe overlapping work;
-        # taking their maximum avoids charging the same transition twice.
-        transitioning = {
-            (item.sandbox_id, item.generation, item.spec_hash, item.operation_id):
-                item.resources.memory_mb
-            for item in heartbeat.inventory
-            if item.state in {"creating", "waking"}
-        }
-        for route in routes_by_job.get(job_id, ()):
-            if route.worker_state == "attached" and route.state in {"creating", "waking"}:
-                identity = (route.sandbox_id, route.generation, route.spec_hash,
-                            route.create_operation_id)
-                transitioning[identity] = max(
-                    transitioning.get(identity, 0), route.resources.memory_mb,
-                )
-        reserved = replace(heartbeat.reserved_resources, memory_mb=max(
-            heartbeat.reserved_resources.memory_mb, sum(transitioning.values()),
-        ))
-        active_sandboxes = heartbeat.active_sandboxes + len(missing_routes)
-        reconciled[job_id] = replace(
-            heartbeat,
-            used_resources=used,
-            reserved_resources=reserved,
-            active_sandboxes=active_sandboxes,
-        )
-    return reconciled
-
-
-def apply_route_reservations_to_nodes(
-    nodes: list[SandboxNode],
-    routes_by_job: dict[str, tuple[SandboxRoute, ...]],
-) -> list[SandboxNode]:
-    """Keep route ownership visible even when a job has no heartbeat record."""
-
-    reconciled: list[SandboxNode] = []
-    for node in nodes:
-        heartbeat = node.heartbeat
-        owns_releasable_inventory = bool(
-            node.heartbeat_fresh
-            and heartbeat is not None
-            and heartbeat.inventory_complete
-            and STORAGE_NATIVE_CAPABILITY in heartbeat.capabilities
-            and STORAGE_NATIVE_DETACH_CAPABILITY in heartbeat.capabilities
-            and all(
-                is_worker_detachable_parked_route(route)
-                for route in routes_by_job.get(node.job_id, ())
-                if route.worker_state != "detached"
-            )
-        )
-        reconciled.append(
-            replace(
-                node,
-                # Parked ownership is disk inventory, not active
-                # compute. A fresh complete inventory can therefore enter the
-                # storage-native detach workflow. Missing or stale observations
-                # retain the conservative route-count fence.
-                active_sandboxes=(
-                    node.active_sandboxes
-                    if owns_releasable_inventory
-                    else max(
-                        node.active_sandboxes,
-                        len(routes_by_job.get(node.job_id, ())),
-                    )
-                ),
-            )
-        )
-    return reconciled
-
-
-def _heartbeat_inventory_contains_route(
-    inventory: dict[str, Any],
-    route: SandboxRoute,
-) -> bool:
-    item = inventory.get(route.sandbox_id)
-    if item is None:
-        return False
-    if route.generation <= 0 and item.generation <= 0:
-        return True
-    return bool(
-        route.generation == item.generation
-        and route.create_operation_id == item.operation_id
-        and route.spec_hash == item.spec_hash
-    )
-
-
-def build_activity_sandbox_warm_resources(
-    *,
-    active_image_builds: int,
-    pending_image_builds: int,
-    prepared_builder_count: int,
-    policy: ScalePolicy,
-) -> ResourceQuantity:
-    del prepared_builder_count
-    if max(0, active_image_builds) <= 0 and max(0, pending_image_builds) <= 0:
-        return ResourceQuantity()
-    # A build proves that a sandbox node will probably be needed soon, but it
-    # says nothing about the eventual sandbox shape. Reserve a small runnable
-    # probe to keep one node warm. Reserving the entire schedulable node shape
-    # (especially all hard disk) demanded a pristine empty node and created a
-    # second VM as soon as the first node stored even one image or sandbox.
-    capacity = policy.default_node_resources
-    return ResourceQuantity(
-        vcpu=min(1.0, capacity.vcpu),
-        memory_mb=min(512, capacity.memory_mb),
-        disk_mb=min(1024, capacity.disk_mb),
-    )
-
-
-_USAGE_HISTORIES: dict[Path, UsageHistory] = {}
-
-
-def _initial_disk_claim_mb(config: DeploymentConfig, heartbeats) -> int:
-    """What a worker charges a new sandbox's disk at create; 0 if not dynamic."""
-
-    for heartbeat in heartbeats:
-        metrics = heartbeat.runtime_metrics
-        if metrics is not None and metrics.storage_workspace_grant_mb > 0:
-            return metrics.storage_workspace_grant_mb + metrics.storage_memory_idle_claim_mb
-    # No worker yet (a cold start): the deployment says what they will charge.
-    sandbox = config.sandbox
-    if sandbox.direct_workspace_initial_grant_mb > 0:
-        return sandbox.direct_workspace_initial_grant_mb + IDLE_MEMORY_CLAIM_MB
-    return 0
-
-
-def _demand_forecast_from_usage(
-    config: DeploymentConfig,
-    demand: SandboxDemand,
-    heartbeats: list[NodeHeartbeat],
-    route_reservations: dict[str, tuple[SandboxRoute, ...]],
-) -> SandboxDemand:
-    """Record running sandboxes' usage, then size cold demand from that history."""
-
-    path = config.usage_history_file()
-    history = _USAGE_HISTORIES.get(path)
-    if history is None:
-        history = _USAGE_HISTORIES[path] = UsageHistory.load(path)
-    now = time.time()
-    images = {
-        (route.sandbox_id, route.generation): str(route.spec.get("image") or "")
-        for routes in route_reservations.values()
-        for route in routes
-    }
-    record_inventory_usage(history, heartbeats, images, now)
-    history.prune(now)
-    forecast = demand_with_usage_forecast(
-        demand,
-        history,
-        initial_disk_claim_mb=_initial_disk_claim_mb(config, heartbeats),
-        now=now,
-    )
-    try:
-        history.save_if_due(now)
-    except OSError as exc:
-        print(f"warning: could not save sandbox usage history: {exc}", file=sys.stderr)
-    return forecast
-
-
-def demand_with_build_warm_resources(
-    demand: SandboxDemand,
-    build_warm_resources: ResourceQuantity,
-) -> SandboxDemand:
-    desired = demand.desired_resources
-    supplement = ResourceQuantity(
-        vcpu=max(0.0, build_warm_resources.vcpu - desired.vcpu),
-        memory_mb=max(0, build_warm_resources.memory_mb - desired.memory_mb),
-        disk_mb=max(0, build_warm_resources.disk_mb - desired.disk_mb),
-    )
-    if supplement == ResourceQuantity():
-        return demand
-    return replace(
-        demand,
-        prepared_placement_requests=(
-            *demand.prepared_placement_requests,
-            SandboxPlacementRequest(resources=supplement),
-        ),
-    )
-
-
-def should_include_job(
-    job: ProviderInstance,
-    config: DeploymentConfig,
-    provider: ComputeProvider,
-    include_ids: set[str],
-) -> bool:
-    if job.id in include_ids:
-        return True
-    if not is_managed_compute_instance(job, config.deployment_id):
-        return False
-    return provider.instance_is_eligible(job)
-
-
-def is_managed_compute_instance(job: ProviderInstance, deployment_id: str) -> bool:
-    """Return whether a provider instance belongs to this managed deployment."""
-
-    return bool(
-        deployment_id
-        and job.labels.get(DEPLOYMENT_LABEL) == deployment_id
-        and (
-            job.labels.get(NODE_LABEL) == "true"
-            or job.labels.get(BUILDER_LABEL) == "true"
-        )
-    )
-
-
-def sandbox_pool_nodes(nodes: list[Any]) -> list[Any]:
-    return [node for node in nodes if node.job.labels.get(NODE_LABEL) == "true"]
-
-
-def builder_pool_nodes(nodes: list[Any]) -> list[Any]:
-    return [node for node in nodes if node.job.labels.get(BUILDER_LABEL) == "true"]
 
 
 def vm_init_options_for_autoscaled_node(
@@ -6767,11 +4332,9 @@ def vm_init_options_for_job(
         direct_ram_memory_backing=(
             role == "sandbox" and config.sandbox.direct_ram_memory_backing
         ),
-        direct_reflink_memory_restore=(
-            role == "sandbox" and config.sandbox.direct_reflink_memory_restore
-        ),
         direct_pause_tier_zswap=role == "sandbox" and config.sandbox.direct_pause_tier_zswap,
         direct_node_rust_admission=role == "sandbox" and config.sandbox.direct_node_rust_admission,
+        direct_node_standalone_rust=role == "sandbox" and config.sandbox.direct_node_standalone_rust,
         direct_workspace_initial_grant_mb=(
             config.sandbox.direct_workspace_initial_grant_mb if role == "sandbox" else 0
         ),
@@ -6824,9 +4387,9 @@ def vm_init_options_to_dict(options: VmInitOptions) -> dict[str, Any]:
         "directNetworkAllowTcp": list(options.direct_network_allow_tcp),
         "networkRelays": dict(options.network_relays or {}),
         "directRamMemoryBacking": options.direct_ram_memory_backing,
-        "directReflinkMemoryRestore": options.direct_reflink_memory_restore,
         "directPauseTierZswap": options.direct_pause_tier_zswap,
         "directNodeRustAdmission": options.direct_node_rust_admission,
+        "directNodeStandaloneRust": options.direct_node_standalone_rust,
         "directWorkspaceInitialGrantMb": options.direct_workspace_initial_grant_mb,
         "storageNativeRegistryUrl": options.storage_native_registry_url,
         "storageNativeRepository": options.storage_native_repository,

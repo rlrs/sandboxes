@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from sandboxes.gateway.registry_refs import _persist_registry_image_protection
+from sandboxes.gateway.registry_refs import persist_registry_image_protection
 from sandboxes.managed_registry import (
     RegistryImageLeaseNotFound, RegistryUsageStateError, RegistryUsageStore,
 )
@@ -23,7 +23,7 @@ class RegistryUsageHotpathTests(unittest.TestCase):
             image = 'registry.example/repo:tag@' + DIGEST
 
             def protect(owner, seconds=0, *, persistent=False, touch=False, ref=image):
-                return _persist_registry_image_protection(
+                return persist_registry_image_protection(
                     store, ref, owner, touch=touch, persistent=persistent,
                     now=now + timedelta(seconds=seconds), ttl_seconds=10,
                 )

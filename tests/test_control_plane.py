@@ -26,8 +26,11 @@ from sandboxes.agent import (
 )
 from sandboxes import control_plane
 from sandboxes.control_state import ControlStateStore
-from sandboxes.capabilities import HIBERNATE_LOCAL_CAPABILITY
-from sandboxes.gateway import image_resolution, node_rpc, placement, registry_refs
+from sandboxes.capabilities import (
+    HIBERNATE_LOCAL_CAPABILITY,
+    RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX,
+)
+from sandboxes.gateway import build_service, image_resolution, node_rpc, placement, registry_refs
 from sandboxes.gateway.groups import group_budget
 from sandboxes.image_inventory_cache import ImageInventoryCache, ImageInventorySnapshot
 from tests.gateway_support import gateway_services
@@ -359,6 +362,7 @@ def _prepare_wake_route(handler, route):
 class ControlPlaneTests(unittest.TestCase):
     def test_expected_park_deferral_does_not_write_program_error(self):
         handler = object.__new__(control_plane.ControlPlaneHandler)
+        handler.services = gateway_services()
         route = _sandbox_route(sandbox_id="warm", node_id="node", job_id="job", node_url="http://node.invalid")
         for code, retryable, expected in (("park_deferred", True, 0), ("park_deferred", False, 1), ("other_conflict", True, 1)):
             with self.subTest(code=code, retryable=retryable):
@@ -560,7 +564,7 @@ class ControlPlaneTests(unittest.TestCase):
             record = dict(spec=spec.to_dict(), state="running", generation=route.generation,
                           operation_id=route.create_operation_id, spec_hash=route.spec_hash,
                           node_epoch="boot-1", activity_epoch=21)
-            routing.upsert_sandbox(control_plane._route_with_sandbox_record(route, record))
+            routing.upsert_sandbox(control_plane.route_with_sandbox_record(route, record))
             # Sampled while create was pending (revision 20), received after
             # confirmation. Receipt timestamps alone cannot prove absence.
             removed, _ = routing.reconcile_sandboxes_for_node(
@@ -578,7 +582,7 @@ class ControlPlaneTests(unittest.TestCase):
             )
             self.assertEqual([r.sandbox_id for r in removed], [spec.id])
             with self.assertRaisesRegex(ValueError, "another node boot"):
-                control_plane._route_with_sandbox_record(route, dict(record, node_epoch="retired-boot"))
+                control_plane.route_with_sandbox_record(route, dict(record, node_epoch="retired-boot"))
 
     def test_relay_lifecycle_persists_program_request_transitions(self) -> None:
         with _temporary_root() as root:
@@ -1684,7 +1688,7 @@ class ControlPlaneTests(unittest.TestCase):
                     capabilities=(
                         *legacy_destination.capabilities,
                         HIBERNATE_LOCAL_CAPABILITY,
-                        control_plane.RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX
+                        RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX
                         + snapshot.manifest.runtime.node_compatibility_sha256,
                     ),
                 )
@@ -2066,10 +2070,10 @@ class ControlPlaneTests(unittest.TestCase):
             state="creating",
         )
 
-        self.assertTrue(placement._node_can_fit(heartbeat, requested, []))
-        self.assertFalse(placement._node_can_fit(heartbeat, requested, [inflight]))
+        self.assertTrue(placement.node_can_fit(heartbeat, requested, []))
+        self.assertFalse(placement.node_can_fit(heartbeat, requested, [inflight]))
         self.assertFalse(
-            placement._node_can_fit(
+            placement.node_can_fit(
                 replace(
                     heartbeat,
                     runtime_metrics=replace(
@@ -3736,7 +3740,7 @@ class ControlPlaneTests(unittest.TestCase):
         sleeper = Mock()
         clock = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
         clock.sleep = sleeper
-        with patch.object(control_plane, "time", clock):
+        with patch.object(build_service, "time", clock):
             response = handler._pull_image_on_node(heartbeat, "image")
 
         self.assertEqual(response.status, 200)

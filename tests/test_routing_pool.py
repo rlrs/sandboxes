@@ -126,6 +126,7 @@ class RoutingPoolTests(unittest.TestCase):
     def test_warm_durable_wake_records_observation_with_outcome_only(self):
         from unittest.mock import Mock
         from sandboxes.control_plane import ControlPlaneHandler
+        from tests.gateway_support import gateway_services
         with TemporaryDirectory() as tmp:
             store = routing_store_for(self, Path(tmp) / 'routing.sqlite')
             route = store.upsert_sandbox(_sandbox_route(
@@ -134,6 +135,7 @@ class RoutingPoolTests(unittest.TestCase):
             handler = object.__new__(ControlPlaneHandler)
             handler.routing_store = store
             handler.metrics_store = Mock()
+            handler.services = gateway_services(routing_store=store, metrics_store=handler.metrics_store)
             payload = dict(request_id='request', rollout_id='rollout', durable_lifecycle=True)
             handler._prepare_program_lifecycle(route, 'wake', payload)
             self.assertIsNone(store.program_request_readonly('request'))
@@ -152,6 +154,7 @@ class RoutingPoolTests(unittest.TestCase):
     def test_failed_warm_wake_retains_demand_and_original_start_observation(self):
         from unittest.mock import Mock
         from sandboxes.control_plane import ControlPlaneHandler
+        from tests.gateway_support import gateway_services
         with TemporaryDirectory() as tmp:
             store = routing_store_for(self, Path(tmp) / 'routing.sqlite')
             route = store.upsert_sandbox(_sandbox_route(
@@ -160,6 +163,7 @@ class RoutingPoolTests(unittest.TestCase):
             handler = object.__new__(ControlPlaneHandler)
             handler.routing_store = store
             handler.metrics_store = Mock()
+            handler.services = gateway_services(routing_store=store, metrics_store=handler.metrics_store)
             payload = dict(request_id='request', rollout_id='rollout', durable_lifecycle=True)
             handler._prepare_program_lifecycle(route, 'wake', payload)
             started = handler._warm_program_wake_observation[3]

@@ -445,7 +445,7 @@ def main():  # noqa: C901
     sys.path.insert(0, str(args.sdk_wheel))
     import ucloud_sandboxes_sdk as sdk
     from sandboxes.config import DeploymentConfig
-    from sandboxes.gateway.registry_refs import _persist_registry_image_protection
+    from sandboxes.gateway.registry_refs import persist_registry_image_protection
     from sandboxes.environment_artifact import load_image_environment
     from sandboxes.environment_config import environment_registry_from_deployment
     from sandboxes.environment_dependencies import EnvironmentDependencyResolver
@@ -589,7 +589,7 @@ def main():  # noqa: C901
                         build_source = stage_source(resolved, registry.client, claim_root,
                             publication_url=config.registry_worker_url, metrics=staging_metrics,
                             blob_sources=blob_sources, mirrors=mirrors,
-                            protect=lambda ref, owner: _persist_registry_image_protection(
+                            protect=lambda ref, owner: persist_registry_image_protection(
                                 usage, ref, owner, touch=True, persistent=True))
                         receipt["staged_source"] = build_source
                         receipt["staging"] = staging_metrics
@@ -630,7 +630,7 @@ def main():  # noqa: C901
                 environment_root, environment = load_image_environment(registry, repository, published["manifest_digest"])
                 components = [registry.load(d) for d in environment.components]
                 owner = "image-pool:" + key
-                if not _persist_registry_image_protection(usage, reference, owner, touch=True, persistent=True,
+                if not persist_registry_image_protection(usage, reference, owner, touch=True, persistent=True,
                                                            dependency_resolver=dependencies):
                     raise RuntimeError("image closure was not retained")
                 with guard:

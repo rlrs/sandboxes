@@ -22,8 +22,18 @@ from .models import (
     utc_now,
 )
 from .managed_process import ManagedProcessRecord
+from .routing_transitions import (
+    PROGRAM_REQUEST_STATES,
+    PROGRAM_STATE_RANK as _PROGRAM_STATE_RANK,
+    classify_absent_node_routes,
+    plan_node_epoch_retirement,
+    plan_observed_route_updates,
+    plan_sandbox_state_transition,
+    project_program_request_transition,
+    validate_program_transition_args,
+    validate_sandbox_state_transition_args,
+)
 from .sandbox import OPERATION_ID_RE
-from .storage_native_registry import StorageSnapshotPublication
 
 
 _POSTGRES_ROUTING_STORES_GUARD = Lock()
@@ -105,16 +115,6 @@ def close_routing_store(path: Path) -> None:
 
 
 SANDBOX_WORKER_STATES = ("attached", "detaching", "detached")
-PROGRAM_REQUEST_STATES = (
-    "model_wait",
-    "ready_to_wake",
-    "waking",
-    "acting",
-    "terminal",
-)
-_PROGRAM_STATE_RANK = {
-    state: index for index, state in enumerate(PROGRAM_REQUEST_STATES)
-}
 
 
 class SandboxRouteConflictError(RuntimeError):
@@ -1112,83 +1112,28 @@ class RoutingStore:
         clear_error: bool = False,
         _connection=None,
     ) -> tuple[ProgramRequestState, bool]:
-        request_id = request_id.strip()
-        rollout_id = rollout_id.strip()
-        if not request_id or not rollout_id:
-            raise ValueError("program request and rollout ids are required")
-        if state not in _PROGRAM_STATE_RANK:
-            raise ValueError(f"unsupported program request state: {state}")
+        request_id, rollout_id = validate_program_transition_args(
+            request_id=request_id, rollout_id=rollout_id, state=state
+        )
         transition_at = transition_at or utc_now().isoformat()
 
         def project(existing):
-            if existing is not None and (
-                existing.rollout_id != rollout_id
-                or existing.sandbox_id != route.sandbox_id
-                or existing.sandbox_generation != route.generation
-            ):
-                raise SandboxRouteConflictError(
-                    "program request id belongs to another rollout or sandbox"
-                )
-            effective_state = state
-            if (
-                existing is not None
-                and _PROGRAM_STATE_RANK[existing.state] > _PROGRAM_STATE_RANK[state]
-            ):
-                effective_state = existing.state
-            timestamps = {
-                "accepted_at": existing.accepted_at if existing else "",
-                "parked_at": existing.parked_at if existing else "",
-                "response_ready_at": (
-                    existing.response_ready_at if existing else ""
-                ),
-                "wake_started_at": existing.wake_started_at if existing else "",
-                "wake_completed_at": (
-                    existing.wake_completed_at if existing else ""
-                ),
-            }
-            if accepted_at and not timestamps["accepted_at"]:
-                timestamps["accepted_at"] = accepted_at
-            if not timestamps["accepted_at"]:
-                timestamps["accepted_at"] = transition_at
-            if parked_at and not timestamps["parked_at"]:
-                timestamps["parked_at"] = parked_at
-            if response_ready_at and not timestamps["response_ready_at"]:
-                timestamps["response_ready_at"] = response_ready_at
-            if wake_started_at and not timestamps["wake_started_at"]:
-                timestamps["wake_started_at"] = wake_started_at
-            transition_field = {
-                "ready_to_wake": "response_ready_at",
-                "waking": "wake_started_at",
-                "acting": "wake_completed_at",
-            }.get(state)
-            if transition_field and not timestamps[transition_field]:
-                timestamps[transition_field] = transition_at
-            advanced = bool(
-                existing is not None
-                and _PROGRAM_STATE_RANK[effective_state]
-                > _PROGRAM_STATE_RANK[existing.state]
+            return project_program_request_transition(
+                existing,
+                route,
+                request_id=request_id,
+                rollout_id=rollout_id,
+                state=state,
+                transition_at=transition_at,
+                accepted_at=accepted_at,
+                parked_at=parked_at,
+                response_ready_at=response_ready_at,
+                wake_started_at=wake_started_at,
+                last_error=last_error,
+                clear_error=clear_error,
+                state_cls=ProgramRequestState,
+                conflict_error_cls=SandboxRouteConflictError,
             )
-            error = (
-                last_error
-                if last_error
-                else (
-                    ""
-                    if clear_error or advanced
-                    else (existing.last_error if existing else "")
-                )
-            )
-            if existing is not None and (
-                existing.state == effective_state
-                and existing.resources == route.resources
-                and existing.accepted_at == timestamps["accepted_at"]
-                and existing.parked_at == timestamps["parked_at"]
-                and existing.response_ready_at == timestamps["response_ready_at"]
-                and existing.wake_started_at == timestamps["wake_started_at"]
-                and existing.wake_completed_at == timestamps["wake_completed_at"]
-                and existing.last_error == error
-            ):
-                return effective_state, timestamps, error, True
-            return effective_state, timestamps, error, False
 
         def read_current(conn):
             snapshot = conn.execute(
@@ -1201,19 +1146,28 @@ class RoutingStore:
                 raise SandboxRouteConflictError(
                     "program transition does not own the current sandbox generation"
                 )
-            return _program_request_from_row(snapshot) if snapshot["request_id"] is not None else None
+            return (
+                _program_request_from_row(snapshot)
+                if snapshot["request_id"] is not None
+                else None
+            )
 
         # Retries are observational. Changed projections recheck both request
         # identity and generation in one joined read inside the transaction.
-        with (self._connect() if _connection is None else nullcontext(_connection)) as conn:
+        with (
+            self._connect() if _connection is None else nullcontext(_connection)
+        ) as conn:
             previous = read_current(conn)
-        if previous is not None and project(previous)[3]:
+        if previous is not None and not project(previous).changed:
             return previous, False
-        with (self._transaction() if _connection is None else nullcontext(_connection)) as conn:
+        with (
+            self._transaction() if _connection is None else nullcontext(_connection)
+        ) as conn:
             existing = read_current(conn) if _connection is None else previous
-            effective_state, timestamps, error, unchanged = project(existing)
-            if unchanged:
+            outcome = project(existing)
+            if not outcome.changed:
                 return existing, False
+            projected = outcome.state
             conn.execute(
                 """
                 INSERT INTO program_requests (
@@ -1235,31 +1189,22 @@ class RoutingStore:
                     last_error = excluded.last_error
                 """,
                 (
-                    request_id,
-                    rollout_id,
-                    route.sandbox_id,
-                    route.generation,
-                    effective_state,
+                    projected.request_id,
+                    projected.rollout_id,
+                    projected.sandbox_id,
+                    projected.sandbox_generation,
+                    projected.state,
                     _resources_json(route.resources),
-                    timestamps["accepted_at"],
-                    timestamps["parked_at"],
-                    timestamps["response_ready_at"],
-                    timestamps["wake_started_at"],
-                    timestamps["wake_completed_at"],
-                    transition_at,
-                    error,
+                    projected.accepted_at,
+                    projected.parked_at,
+                    projected.response_ready_at,
+                    projected.wake_started_at,
+                    projected.wake_completed_at,
+                    projected.updated_at,
+                    projected.last_error,
                 ),
             )
-            # These are the exact values just committed; there are no SQL
-            # defaults/triggers to read back. The context still waits for FULL
-            # commit before returning them to the caller.
-            return ProgramRequestState(
-                request_id=request_id, rollout_id=rollout_id,
-                sandbox_id=route.sandbox_id, sandbox_generation=route.generation,
-                state=effective_state,
-                resources=ResourceQuantity.from_dict(route.resources.to_dict()),
-                **timestamps, updated_at=transition_at, last_error=error,
-            ), True
+            return projected, True
 
     def program_request_readonly(self, request_id: str) -> ProgramRequestState | None:
         with self._read() as conn:
@@ -1323,89 +1268,30 @@ class RoutingStore:
         route behind a heartbeat that has already been reconciled.
         """
 
-        expected = {str(item or "unknown").strip().lower() for item in expected_states}
-        cleaned_state = str(state).strip()
-        if not expected or not cleaned_state:
-            raise ValueError("expected and destination sandbox states are required")
-        if (node_epoch is None) != (activity_epoch is None):
-            raise ValueError("node_epoch and activity_epoch must be supplied together")
-        lifecycle_node_epoch: str | None = None
-        lifecycle_activity_epoch: int | None = None
-        if node_epoch is not None:
-            lifecycle_node_epoch = node_epoch.strip()
-            if not lifecycle_node_epoch:
-                raise ValueError("lifecycle node_epoch must be nonempty")
-            if isinstance(activity_epoch, bool) or not isinstance(activity_epoch, int):
-                raise ValueError("lifecycle activity_epoch must be an integer")
-            if activity_epoch < 0:
-                raise ValueError("lifecycle activity_epoch must be non-negative")
-            lifecycle_activity_epoch = activity_epoch
+        proof = validate_sandbox_state_transition_args(
+            expected_states=expected_states,
+            state=state,
+            node_epoch=node_epoch,
+            activity_epoch=activity_epoch,
+        )
         # The transaction serializes this database-only mutation. Inventory
         # projection must not block lifecycle progress.
         with (self._transaction() if _connection is None else nullcontext(_connection)) as conn:
             current = self._get_sandbox_unlocked(conn, route.sandbox_id)
-            if (
-                current is None
-                or (current.state or "unknown").lower() not in expected
-                or not _same_sandbox_route_incarnation(current, route)
-                or current.worker_state != route.worker_state
-                or bool(current.delete_operation_id)
-                or (
-                    lifecycle_node_epoch is not None
-                    and (
-                        lifecycle_activity_epoch is None
-                        or lifecycle_activity_epoch <= route.activity_epoch
-                        or bool(
-                            route.node_epoch
-                            and route.node_epoch != lifecycle_node_epoch
-                        )
-                        or bool(
-                            current.node_epoch
-                            and current.node_epoch != lifecycle_node_epoch
-                        )
-                        or current.activity_epoch > lifecycle_activity_epoch
-                    )
-                )
-            ):
-                return None
-            stored = replace(
+            stored = plan_sandbox_state_transition(
                 current,
-                state=cleaned_state,
-                node_epoch=(
-                    current.node_epoch
-                    if lifecycle_node_epoch is None
-                    else lifecycle_node_epoch
-                ),
-                activity_epoch=(
-                    current.activity_epoch
-                    if lifecycle_activity_epoch is None
-                    else lifecycle_activity_epoch
-                ),
-                storage_schema=(
-                    current.storage_schema
-                    if storage_schema is None
-                    else storage_schema
-                ),
-                snapshot_manifest_digest=(
-                    current.snapshot_manifest_digest
-                    if snapshot_manifest_digest is None
-                    else snapshot_manifest_digest
-                ),
-                snapshot_repository=(
-                    current.snapshot_repository
-                    if snapshot_repository is None
-                    else snapshot_repository
-                ),
-                snapshot_tag=(
-                    current.snapshot_tag if snapshot_tag is None else snapshot_tag
-                ),
-                storage_snapshot=(
-                    current.storage_snapshot
-                    if storage_snapshot is None
-                    else dict(storage_snapshot)
-                ),
+                route,
+                proof,
+                same_incarnation=_same_sandbox_route_incarnation,
                 updated_at=utc_now().isoformat(),
+                storage_schema=storage_schema,
+                snapshot_manifest_digest=snapshot_manifest_digest,
+                snapshot_repository=snapshot_repository,
+                snapshot_tag=snapshot_tag,
+                storage_snapshot=storage_snapshot,
             )
+            if stored is None:
+                return None
             self._write_sandbox_lifecycle(conn, stored)
         return stored
 
@@ -2354,12 +2240,8 @@ class RoutingStore:
         reported_ids.update(item.sandbox_id for item in observed)
         observed_at_dt = parse_iso_datetime(observed_at)
         # The SQL transaction serializes all incarnation and ownership checks.
-        removed_sandbox_ids: list[str] = []
         removed_routes: list[SandboxRoute] = []
-        stale_snapshot_routes: list[SandboxRoute] = []
         with self._transaction() as conn:
-            # One snapshot under the writer transaction preserves the same
-            # incarnation fences without a SELECT for every inventory entry.
             existing_by_id = {
                 route.sandbox_id: route
                 for row in conn.execute(
@@ -2368,135 +2250,53 @@ class RoutingStore:
                 )
                 if (route := _sandbox_route_from_row(row)) is not None
             }
-            touched_ids: set[str] = set()
-            accepted_ids: set[str] = set()
-            dependencies = []
-            unique_observations = len({item.sandbox_id for item in observed}) == len(observed)
-
-            def write_dependencies():
-                if not dependencies:
-                    return
-                self._write_storage_dependencies(conn, dependencies)
-                dependencies.clear()
-
-            for item in observed:
-                existing = existing_by_id.get(item.sandbox_id)
-                if existing is None:
-                    continue
-                observed_state = item.route_state
-                # Heartbeats are sampled independently of synchronous
-                # lifecycle requests. Registration, transition, recovery,
-                # unavailable, and unrecognised samples still prove
-                # presence through ``reported_ids``, but none may become
-                # durable gateway routing state. The next stable
-                # RUNNING/PARKED observation remains authoritative.
-                if observed_state is None:
-                    continue
-                parked = observed_state == "parked"
-                published_snapshot = bool(parked and item.storage_snapshot)
-                validated_snapshot: SandboxRoute | None = None
-                if published_snapshot:
-                    try:
-                        validated_snapshot = route_with_inventory_snapshot(
-                            existing,
-                            item,
-                        )
-                    except ValueError:
-                        # Presence and stable lifecycle state remain useful,
-                        # but malformed publication metadata can never grant
-                        # portable authority.
-                        published_snapshot = False
-                candidate = replace(
-                    existing,
-                    node_id=node_id,
-                    job_id=job_id,
-                    node_url=node_url,
-                    resources=(
-                        item.resources
-                        if item.resources != ResourceQuantity()
-                        else existing.resources
-                    ),
-                    state=observed_state,
-                    generation=item.generation,
-                    create_operation_id=item.operation_id,
-                    spec_hash=item.spec_hash,
-                    node_epoch=node_epoch,
-                    # Activity counters are scoped to a node epoch.  Do not
-                    # carry the old epoch's high water into a proven restart.
-                    activity_epoch=max(0, activity_epoch),
-                    storage_schema=(
-                        validated_snapshot.storage_schema
-                        if published_snapshot
-                        else (existing.storage_schema if parked else "")
-                    ),
-                    snapshot_manifest_digest=(
-                        validated_snapshot.snapshot_manifest_digest
-                        if published_snapshot
-                        else (existing.snapshot_manifest_digest if parked else "")
-                    ),
-                    snapshot_repository=(
-                        validated_snapshot.snapshot_repository
-                        if published_snapshot
-                        else (existing.snapshot_repository if parked else "")
-                    ),
-                    snapshot_tag=(
-                        validated_snapshot.snapshot_tag
-                        if published_snapshot
-                        else (existing.snapshot_tag if parked else "")
-                    ),
-                    storage_snapshot=(
-                        dict(validated_snapshot.storage_snapshot)
-                        if published_snapshot
-                        else (dict(existing.storage_snapshot) if parked else {})
-                    ),
-                    updated_at=observed_at,
-                )
-                if candidate.generation != existing.generation:
-                    continue
-                if not _route_update_is_current(
-                    existing, candidate, allow_node_epoch_adoption=False,
-                ):
-                    continue
-                if existing.snapshot_manifest_digest and (
-                    existing.snapshot_manifest_digest
-                    != candidate.snapshot_manifest_digest
-                    or existing.snapshot_repository != candidate.snapshot_repository
-                    or existing.snapshot_tag != candidate.snapshot_tag
-                ):
-                    stale_snapshot_routes.append(existing)
-                if replace(
-                    candidate, activity_epoch=existing.activity_epoch,
-                    updated_at=existing.updated_at,
-                ) == existing:
-                    # Only the observation watermark changed. Rewriting the
-                    # full spec, snapshot and generation HWM for every running
-                    # guest turns startup heartbeats into quadratic SQL work.
-                    touched_ids.add(candidate.sandbox_id)
+            updates = plan_observed_route_updates(
+                existing_by_id,
+                observed,
+                node_id=node_id,
+                job_id=job_id,
+                node_url=node_url,
+                observed_at=observed_at,
+                node_epoch=node_epoch,
+                activity_epoch=activity_epoch,
+                route_with_inventory_snapshot=route_with_inventory_snapshot,
+                route_update_is_current=_route_update_is_current,
+            )
+            for candidate in updates.writes:
+                self._write_sandbox(conn, candidate)
+            if updates.storage_dependencies:
+                if updates.unique_observations:
+                    self._write_storage_dependencies(
+                        conn,
+                        [
+                            [
+                                dep.sandbox_id,
+                                dep.generation,
+                                _object_json({"publication": dep.publication})
+                                if dep.publication
+                                else "{}",
+                            ]
+                            for dep in updates.storage_dependencies
+                        ],
+                    )
                 else:
-                    self._write_sandbox(conn, candidate)
-                existing_by_id[candidate.sandbox_id] = candidate
-                accepted_ids.add(candidate.sandbox_id)
-                if item.storage_dependency is not None:
-                    # This metadata conveys liveness only, never permission
-                    # to restore a running sandbox from an old checkpoint.
-                    dependency = item.storage_dependency
-                    if dependency:
-                        dependency = StorageSnapshotPublication.from_dict(
-                            dependency
-                        ).to_dict()
-                    dependencies.append([
-                        candidate.sandbox_id, candidate.generation,
-                        _object_json({"publication": dependency}) if dependency else "{}",
-                    ])
-                    if not unique_observations:
-                        # Preserve per-entry ordering if a malformed inventory
-                        # repeats an identity with different snapshot metadata.
-                        write_dependencies()
-            write_dependencies()
-            if accepted_ids:
+                    for dep in updates.storage_dependencies:
+                        self._write_storage_dependencies(
+                            conn,
+                            [
+                                [
+                                    dep.sandbox_id,
+                                    dep.generation,
+                                    _object_json({"publication": dep.publication})
+                                    if dep.publication
+                                    else "{}",
+                                ]
+                            ],
+                        )
+            if updates.accepted_ids:
                 conn.execute(
                     f"DELETE FROM pending WHERE sandbox_id IN ({self._json_values_query})",
-                    (json.dumps(sorted(accepted_ids)),),
+                    (json.dumps(sorted(updates.accepted_ids)),),
                 )
 
             current_routes = self._sandbox_routes_for_node_url_unlocked(
@@ -2504,57 +2304,37 @@ class RoutingStore:
                 node_url,
                 excluded_ids=reported_ids,
             )
-            for route in current_routes:
-                sandbox_id = route.sandbox_id
-                if sandbox_id in reported_ids or not inventory_complete:
-                    continue
-                if route.node_epoch and route.node_epoch != node_epoch:
-                    # Only retire_node_epochs settles another boot's routes.
-                    # Inventory proves state for its own boot alone, and an
-                    # unversioned observation for none.
-                    continue
-                if (route.state or "unknown").lower() in {"creating", "unknown"}:
-                    # An empty inventory does not distinguish "create never
-                    # arrived" from "create is still in progress" with the
-                    # current node protocol. Preserve the reservation until a
-                    # later generation-aware reconciliation can prove absence.
-                    continue
-                if route.activity_epoch > max(0, activity_epoch):
-                    continue
-                route_updated_at = parse_iso_datetime(
-                    route.updated_at
-                ) or parse_iso_datetime(route.created_at)
-                if not (
-                    observed_at_dt is None
-                    or route_updated_at is None
-                    or route_updated_at <= observed_at_dt
-                ):
-                    continue
-                if (
-                    sandbox_owner_loss_disposition(route)
-                    is SandboxOwnerLossDisposition.RECOVER_DETACHED
-                ):
-                    self._detach_owner_lost_route_unlocked(
-                        conn,
-                        route,
-                        updated_at=observed_at,
-                    )
-                    removed_sandbox_ids.append(sandbox_id)
-                    continue
-                if not self._delete_sandbox_unlocked(conn, route):
-                    continue
-                removed_routes.append(route)
-                removed_sandbox_ids.append(sandbox_id)
-            if touched_ids:
+            absences = classify_absent_node_routes(
+                current_routes,
+                reported_ids=reported_ids,
+                inventory_complete=inventory_complete,
+                node_epoch=node_epoch,
+                activity_epoch=activity_epoch,
+                observed_at_dt=observed_at_dt,
+                owner_loss_disposition=sandbox_owner_loss_disposition,
+                recover_detached_value=SandboxOwnerLossDisposition.RECOVER_DETACHED,
+            )
+            for route in absences.detach:
+                self._detach_owner_lost_route_unlocked(
+                    conn, route, updated_at=observed_at
+                )
+            for route in absences.delete:
+                if self._delete_sandbox_unlocked(conn, route):
+                    removed_routes.append(route)
+            if updates.touched_ids:
                 # Last statement: these row locks conflict with wake and
                 # placement writes, so hold them only until commit. Absence
                 # processing above never reads a reported (touched) route.
                 conn.execute(
                     f"""UPDATE sandboxes SET activity_epoch = ?, updated_at = ?
                     WHERE sandbox_id IN ({self._json_values_query})""",
-                    (max(0, activity_epoch), observed_at, json.dumps(sorted(touched_ids))),
+                    (
+                        max(0, activity_epoch),
+                        observed_at,
+                        json.dumps(sorted(updates.touched_ids)),
+                    ),
                 )
-        return removed_routes, stale_snapshot_routes
+        return removed_routes, list(updates.stale_snapshot_routes)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         with self._transaction() as conn:
@@ -2576,38 +2356,41 @@ class RoutingStore:
         retired = {str(epoch) for epoch in retired_node_epochs} - {"", node_epoch}
         if not job_id or not node_epoch or not retired:
             return NodeEpochRetirement((), ())
-        parked = {
-            (item.sandbox_id, item.generation, item.operation_id, item.spec_hash)
-            for item in inventory or () if item.route_state == "parked"
-        }
         lost: list[SandboxRoute] = []
-        pending_deletes: list[SandboxRoute] = []
         with self._transaction() as conn:
-            for row in conn.execute(
-                "SELECT * FROM sandboxes WHERE job_id = ? ORDER BY sandbox_id", (job_id,),
-            ).fetchall():
-                route = _sandbox_route_from_row(row)
-                if route is None or route.node_epoch not in retired:
-                    continue
-                disposition = sandbox_owner_loss_disposition(route)
-                deleting = disposition is SandboxOwnerLossDisposition.TERMINAL_DELETE
-                if deleting or route.worker_state == "attached" and (
-                    route.sandbox_id, route.generation, route.create_operation_id, route.spec_hash,
-                ) in parked:
-                    if deleting:
-                        pending_deletes.append(route)
-                    else:
-                        self._write_sandbox(conn, replace(
-                            route, state="parked", node_epoch=node_epoch,
-                            activity_epoch=max(0, activity_epoch), updated_at=observed_at,
-                        ))
-                elif disposition is SandboxOwnerLossDisposition.RECOVER_DETACHED:
-                    self._detach_owner_lost_route_unlocked(conn, route, updated_at=observed_at)
-                elif self._delete_sandbox_unlocked(
-                    conn, route, terminal_error="node_lost", loss_reason=REBOOTED_LOSS_REASON,
+            routes = [
+                _sandbox_route_from_row(row)
+                for row in conn.execute(
+                    "SELECT * FROM sandboxes WHERE job_id = ? ORDER BY sandbox_id",
+                    (job_id,),
+                ).fetchall()
+            ]
+            plan = plan_node_epoch_retirement(
+                routes,
+                retired,
+                node_epoch=node_epoch,
+                activity_epoch=activity_epoch,
+                inventory=inventory,
+                observed_at=observed_at,
+                owner_loss_disposition=sandbox_owner_loss_disposition,
+                terminal_delete_value=SandboxOwnerLossDisposition.TERMINAL_DELETE,
+                recover_detached_value=SandboxOwnerLossDisposition.RECOVER_DETACHED,
+            )
+            for route in plan.readopted_routes:
+                self._write_sandbox(conn, route)
+            for route in plan.detach_routes:
+                self._detach_owner_lost_route_unlocked(
+                    conn, route, updated_at=observed_at
+                )
+            for route in plan.lost_routes:
+                if self._delete_sandbox_unlocked(
+                    conn,
+                    route,
+                    terminal_error="node_lost",
+                    loss_reason=REBOOTED_LOSS_REASON,
                 ):
                     lost.append(route)
-        return NodeEpochRetirement(tuple(lost), tuple(pending_deletes))
+        return NodeEpochRetirement(tuple(lost), plan.pending_deletes)
 
     def reboot_lost_incarnations(
         self, job_id: str, incarnations: Iterable[tuple[str, int]],

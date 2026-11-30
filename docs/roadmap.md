@@ -7,11 +7,14 @@ under [Open decisions](#open-decisions).
 
 ## Node daemon (`ucloud-noded`)
 
-- **File writes and archive uploads in noded.** Still served by the Python agent; the
-  largest setup cost left at 512 rollouts (`node_agent.py`, `runtime/noded/src/exec_front.rs`).
-- **Park, wake, migration, commit, reconcile and heartbeats in noded**, then delete the
-  Python agent (`direct_service.py`, `direct_warden.py`, `hibernation.py`, `node_agent.py`,
-  `heartbeat_sender.py`).
+- **Flip `sandbox.direct_node_standalone_rust` to default on**, then delete the legacy
+  Python sandbox node daemon (`node_agent.py` direct path, `direct_service.py`,
+  `direct_warden.py`, `hibernation.py`, `heartbeat_sender.py`, `transition_admission.py`).
+  Standalone Rust `ucloud-noded --standalone-config` now implements all sandbox worker routes
+  (create, exec, jobs, files/archive/environment, list/delete, images/pull with pure-Rust
+  Ed25519 verification, RAM-only park/wake, snapshot publication, migration, commit-export,
+  `/healthz`, `/v1/heartbeat`, `/v1/drain`, heartbeat pusher, and boot-time/TTL reconciler),
+  and the builder-only HTTP server is split into `sandboxes/builder_agent.py`.
 - **Create-path tails.** `runsc_create`, storage prepare (`mkfs.xfs` per create) and
   registry commit set node-side create p95 (`runtime/noded/src/`: `create.rs`, `storage.rs`, `registry/`).
 - **CPU QoS for background work** (`cpu.idle`/`cpu.weight` for prefetch, publication, offload, cache fill).
@@ -79,8 +82,12 @@ under [Open decisions](#open-decisions).
 
 ## Open decisions
 
-- **Turn on `sandbox.direct_node_rust_admission`** once the two gates pass.
-- **Retire relay-driven park and wake** once every trainer sets `guest_relay_url`.
-- **Registry disk guard on a shared drive:** replace `statvfs` percentages with a byte bound, or turn it off.
-- **One memory mode:** pick one of split, RAM or reflink-restore backing and delete the rest.
-- **A second store node:** removes the ~1.5 h cache-refill window after a loss, at a monthly cost.
+- **Second store node (deferred):** removes the ~1.5 h cache-refill window after a loss, at a monthly cost; revisit only if that refill window violates training SLOs.
+
+### Decided (2026-11-27)
+
+- **Single memory mode:** standardize on swappable RAM-backed (`direct_ram_memory_backing`) and delete file-active (`direct_reflink_memory_restore` is removed).
+- **No legacy OCI pulls on sandbox workers:** workers attach immutable chunk-store environments only; Docker/OCI pulls stay on builders.
+- **Turn on `sandbox.direct_node_rust_admission`** once its two benchmark gates pass, then delete the Python admission ledger.
+- **Retire relay-driven park and wake** (`guest_relay_url` + node-local model waits replace it).
+- **Registry disk guard on shared drives:** `registry_disk_guard_enabled: false` disables `statvfs` percentage refusal on shared drives.

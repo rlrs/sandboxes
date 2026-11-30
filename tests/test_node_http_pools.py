@@ -90,12 +90,12 @@ class NodeHttpPoolTests(unittest.TestCase):
                     request.Request("http://node/v1/sandboxes/one/exec", data=b"{}"),
                     timeout=1, authenticated=True,
                 )
-        response = node_rpc._node_transport_error_response(raised.exception.reason)
+        response = node_rpc.node_transport_error_response(raised.exception.reason)
         self.assertEqual(response.status, 503)
         self.assertTrue(json.loads(response.body)["retryable"])
         self.assertEqual(json.loads(response.body)["error_code"], "http_request_capacity_exhausted")
         self.assertEqual(response.headers["Retry-After"], "1")
         self.assertEqual(response.transport_error_kind, "")
-        ambiguous = node_rpc._node_transport_error_response(TimeoutError("timed out"))
+        ambiguous = node_rpc.node_transport_error_response(TimeoutError("timed out"))
         self.assertEqual(ambiguous.status, 504)
         self.assertNotIn("error_code", json.loads(ambiguous.body))

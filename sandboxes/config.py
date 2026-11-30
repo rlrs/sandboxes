@@ -26,6 +26,7 @@ DEFAULT_REGISTRY_ALIAS = "ucloud-sandbox-registry"
 DEFAULT_INSTALL_ROOT = "/work/ucloud-sandboxes"
 DEFAULT_DIRECT_RUNSC_COMMIT = "0" * 40
 _REGISTRY_GUARD_DEFAULTS = {
+    "registry_disk_guard_enabled": True,
     "registry_disk_cleanup_percent": 70.0,
     "registry_disk_target_percent": 60.0,
     "registry_disk_refuse_percent": 90.0,
@@ -267,6 +268,7 @@ RETIRED_NODED_FLAGS = (
     "direct_node_rust_pause", "direct_pause_tier", "direct_local_model_waits",
     "direct_split_memory_backing",
 )
+RETIRED_FALSE_FLAGS = ("direct_reflink_memory_restore",)
 
 
 @dataclass(frozen=True)
@@ -300,14 +302,15 @@ class SandboxPoolConfig:
     direct_disk_headroom_mb: int = 16 * 1024
     direct_max_concurrent_restores: int = 8
     direct_idle_park_seconds: float = 0.0
-    direct_ram_memory_backing: bool = False
-    direct_reflink_memory_restore: bool = False
+    direct_ram_memory_backing: bool = True
     # zswap ahead of the pause tier's swap: only for measured compressible heaps.
     direct_pause_tier_zswap: bool = False
     # Node admission moves to noded (docs/architecture.md); step 3c.0
     # adds noded's internal socket and the agent's hello on it, and noded's
     # resident sampling of managed sandboxes for the agent (3b).
     direct_node_rust_admission: bool = False
+    # Standalone Rust ucloud-noded worker without Python ucloud-sandbox-node.service.
+    direct_node_standalone_rust: bool = False
     # Split workspaces start with an XFS filesystem this large and grow online
     # toward disk_mb (docs/architecture.md). 0 formats full-size workspaces.
     direct_workspace_initial_grant_mb: int = 512
@@ -331,9 +334,10 @@ class SandboxPoolConfig:
     def from_dict(cls, raw: object) -> "SandboxPoolConfig":
         # Optional extension of schema 5; existing deployment files remain valid.
         if isinstance(raw, dict):
-            raw = {"network_relays": {}, "direct_ram_memory_backing": False,
-                   "direct_reflink_memory_restore": False, "direct_pause_tier_zswap": False,
+            raw = {"network_relays": {}, "direct_ram_memory_backing": True,
+                   "direct_pause_tier_zswap": False,
                    "direct_node_rust_admission": False,
+                   "direct_node_standalone_rust": False,
                    "direct_workspace_initial_grant_mb": cls.direct_workspace_initial_grant_mb,
                    "storage_native_max_concurrent_prepares": 0,
                    **raw}
@@ -341,6 +345,9 @@ class SandboxPoolConfig:
                 if raw.pop(name, True) is not True:
                     raise ValueError(f"sandbox.{name} is retired and must be true or absent: "
                                      "the agent and noded always run it")
+            for name in RETIRED_FALSE_FLAGS:
+                if raw.pop(name, False) is not False:
+                    raise ValueError(f"sandbox.{name} is retired and must be false or absent")
         values = _exact_dataclass_values("sandbox", raw, cls())
         values["direct_network_allow_tcp"] = _string_tuple(
             "sandbox.direct_network_allow_tcp",
@@ -397,8 +404,9 @@ class SandboxPoolConfig:
             )
         if result.swap_gb < 1:
             raise ValueError("the pause tier requires sandbox.swap_gb")
-        for name in ("direct_ram_memory_backing", "direct_reflink_memory_restore",
-                     "direct_pause_tier_zswap", "direct_node_rust_admission"):
+        for name in ("direct_ram_memory_backing",
+                     "direct_pause_tier_zswap", "direct_node_rust_admission",
+                     "direct_node_standalone_rust"):
             if not isinstance(getattr(result, name), bool):
                 raise ValueError(f"sandbox.{name} must be a boolean")
         grant = result.direct_workspace_initial_grant_mb
@@ -616,6 +624,9 @@ class DeploymentConfig:
     # threshold the registry-pressure unit prunes, evicts least-recently-used
     # managed images down to the target, and garbage collects; at the refuse
     # threshold the gateway stops accepting image builds and imports.
+    # Set false on shared filesystems where whole-volume statvfs percentages do
+    # not reflect registry usage.
+    registry_disk_guard_enabled: bool = True
     registry_disk_cleanup_percent: float = 70.0
     registry_disk_target_percent: float = 60.0
     registry_disk_refuse_percent: float = 90.0
@@ -836,6 +847,10 @@ class DeploymentConfig:
             policy=policy,
             sandbox=sandbox,
             builder=builder,
+            registry_disk_guard_enabled=_require_bool(
+                "registry_disk_guard_enabled",
+                raw["registry_disk_guard_enabled"],
+            ),
             registry_disk_cleanup_percent=_require_float(
                 "registry_disk_cleanup_percent",
                 raw["registry_disk_cleanup_percent"],
@@ -1060,6 +1075,7 @@ class DeploymentConfig:
             "registry_port": self.registry_port,
             "registry_retention_days": self.registry_retention_days,
             "registry_keep_per_repository": self.registry_keep_per_repository,
+            **({"registry_disk_guard_enabled": False} if not self.registry_disk_guard_enabled else {}),
             "registry_disk_cleanup_percent": self.registry_disk_cleanup_percent,
             "registry_disk_target_percent": self.registry_disk_target_percent,
             "registry_disk_refuse_percent": self.registry_disk_refuse_percent,
@@ -1227,6 +1243,12 @@ def _require_absolute_path(label: str, value: object) -> str:
     if not Path(path).is_absolute() or path == "/":
         raise ValueError(f"{label} must be an absolute non-root path")
     return path
+
+
+def _require_bool(label: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a boolean")
+    return value
 
 
 def _require_int(

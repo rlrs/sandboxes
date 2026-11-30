@@ -44,9 +44,9 @@ class DirectRuntimeAssemblyTests(unittest.TestCase):
 
     def test_split_and_ram_runtime_start_over_real_storage_wire(self):
         fingerprints = {}
-        for ram, reflink in ((False, False), (True, False), (False, True), (True, True)):
+        for ram in (False, True):
             with (
-                self.subTest(ram=ram, reflink=reflink),
+                self.subTest(ram=ram),
                 TemporaryDirectory(prefix="assembly-", dir="/tmp") as raw,
                 ExitStack() as stack,
             ):
@@ -81,9 +81,6 @@ class DirectRuntimeAssemblyTests(unittest.TestCase):
                 )
                 stack.enter_context(
                     patch("sandboxes.direct_runtime.require_ram_backing_runtime")
-                )
-                reflink_gate = stack.enter_context(
-                    patch("sandboxes.direct_runtime.require_reflink_restore_runtime")
                 )
                 stack.enter_context(
                     patch(
@@ -127,7 +124,6 @@ class DirectRuntimeAssemblyTests(unittest.TestCase):
                     storage_native_socket=socket,
                     memory_backing_hard_capacity_bytes=capacity,
                     application_memory_root=active,
-                    reflink_memory_restore=reflink,
                     checkpoint_registry_url="http://127.0.0.1:5000",
                     checkpoint_registry_repository="qualification",
                     # Nothing is attached: the empty image cache never reads either.
@@ -136,9 +132,7 @@ class DirectRuntimeAssemblyTests(unittest.TestCase):
                     environment_backend_socket=root / "environment-io.sock",
                 )
                 stack.callback(service.stop)
-                self.assertEqual(reflink_gate.call_count, int(reflink))
-                self.assertEqual(service.warden.config.reflink_memory_restore, reflink)
-                fingerprints[ram, reflink] = service.warden.config.runtime_fingerprint.node_compatibility_sha256
+                fingerprints[ram] = service.warden.config.runtime_fingerprint.node_compatibility_sha256
                 self.assertEqual(
                     service.warden.storage.get_metrics()["hard_capacity_bytes"],
                     capacity,
@@ -156,9 +150,9 @@ class DirectRuntimeAssemblyTests(unittest.TestCase):
                     runtime_metrics_provider=lambda: None,
                 )
                 stack.callback(server.server_close)
-                self.assertEqual(
-                    "sandbox-memory-reflink-restore-v1" in server.RequestHandlerClass.capabilities,
-                    reflink,
+                self.assertNotIn(
+                    "sandbox-memory-reflink-restore-v1",
+                    server.RequestHandlerClass.capabilities,
                 )
                 stack.callback(server.RequestHandlerClass.manager.stop)
                 thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -221,10 +215,7 @@ class DirectRuntimeAssemblyTests(unittest.TestCase):
                     heartbeat = json.load(response)
                 self.assertEqual(heartbeat["heartbeat"]["job_id"], "job")
                 self.assertIsNotNone(service.provisioner.checkpoint_store)
-        self.assertEqual(fingerprints[False, True], fingerprints[True, True])
-        self.assertNotEqual(fingerprints[False, False], fingerprints[True, False])
-        self.assertNotEqual(fingerprints[False, True], fingerprints[False, False])
-        self.assertNotEqual(fingerprints[True, True], fingerprints[True, False])
+        self.assertNotEqual(fingerprints[False], fingerprints[True])
 
 
 if __name__ == "__main__":

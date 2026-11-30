@@ -16,7 +16,7 @@ from sandboxes.environment_artifact import OCI_IMAGE, attach_environment_to_imag
 from sandboxes.environment_dependencies import EnvironmentDependencyResolver
 from sandboxes.environment_manifest import EnvironmentManifest
 from sandboxes.gateway.image_roots import ImageRootsStore, retention_view
-from sandboxes.gateway.placement import _sandbox_required_capabilities
+from sandboxes.gateway.placement import sandbox_required_capabilities
 from sandboxes.managed_registry import RegistryUsageStore, digest_protection_tag
 from sandboxes.sandbox import SandboxSpec
 
@@ -83,9 +83,9 @@ class ImageRootsTests(artifact_fixtures.EnvironmentArtifactTests):
 
     def test_a_dispatched_root_requires_both_worker_capabilities(self):
         spec = SandboxSpec(id="s", image="r/a@" + D["1"], cpus=1, memory_mb=512)
-        self.assertEqual(_sandbox_required_capabilities(spec.to_dict()), ())
+        self.assertEqual(sandbox_required_capabilities(spec.to_dict()), ())
         pinned = SandboxSpec(id="s", image="r/a@" + D["1"], cpus=1, memory_mb=512, environment_root=D["2"])
-        self.assertEqual(_sandbox_required_capabilities(pinned.to_dict()),
+        self.assertEqual(sandbox_required_capabilities(pinned.to_dict()),
                          (ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY))
 
 
@@ -297,7 +297,7 @@ class GatewayDispatchTests(unittest.TestCase):
         image = "10.42.0.2:5000/managed/a@" + D["1"]
         self.assertIsNone(ControlPlaneHandler._ensure_image_for_create(handler, heartbeat, image, D["5"]))
         self.assertEqual(pulls, [])
-        with mock.patch("sandboxes.control_plane._heartbeat_has_image", return_value=False):
+        with mock.patch("sandboxes.control_plane.heartbeat_has_image", return_value=False):
             ControlPlaneHandler._ensure_image_for_create(handler, heartbeat, image, D["6"])  # Not its dispatched root.
             ControlPlaneHandler._ensure_image_for_create(handler, heartbeat, image)
         self.assertEqual(len(pulls), 2)

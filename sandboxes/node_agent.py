@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 
 from .admission import ADMISSION_WAIT_HEADER, CREATE_ADMISSION_WAIT, parse_admission_wait
 from .agent import build_heartbeat
+from .builder_agent import build_builder_node_agent_server as build_builder_node_agent_server
 from .build_context_store import (
     BuildContextBlobStore,
     BuildContextHttpHandler,
@@ -36,7 +37,6 @@ from .capabilities import (
     MANAGED_PRIMARY_CAPABILITY,
     STORAGE_NATIVE_CAPABILITY,
     SPLIT_CHECKPOINT_CAPABILITY,
-    REFLINK_MEMORY_RESTORE_CAPABILITY,
     HOST_EROFS_CAPABILITY,
     ENVIRONMENT_ROOT_CAPABILITY,
     ENVIRONMENT_RAFS_CAPABILITY,
@@ -62,7 +62,6 @@ from .http_server import (
 )
 from .http_contract import UPLOAD_ACTIONS, match_sandbox_http_route
 from .images import (
-    DEFAULT_MAX_ACTIVE_IMAGE_BUILDS,
     DockerImageRuntime,
     ImageBuildCapacityError,
     ImageBuildConflictError,
@@ -92,7 +91,7 @@ from .node_commit import CommitExports
 from .admission_backend import NodedAdmission
 from .noded_client import NodedClient, NodedLink, noded_socket_path
 from .pause_handoff import MANAGED_GROWTH_CALLS, parse_escalation, parse_growth_events, parse_managed_growth_call
-from .node_runtime import BuilderNodeRuntime, DirectNodeRuntime, NodeStateStore
+from .node_runtime import DirectNodeRuntime
 from .registry import heartbeat_to_dict
 from .runtime_metrics import (
     SingleFlightRuntimeMetricsSampler,
@@ -399,7 +398,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
                 }
             )
             return
-        build_key = _image_build_key_from_path(parsed.path)
+        build_key = image_build_key_from_path(parsed.path)
         if build_key is not None:
             record = self.image_manager.get_build(build_key)
             if record is None:
@@ -667,7 +666,8 @@ class NodeAgentHandler(BuildContextHttpHandler):
         if cached is None:
             config = create_config(self.manager.service, node_epoch=self.node_epoch,
                                    exec_sessions=self.exec_manager,
-                                   rust_admission_enabled=self.noded_link is not None)
+                                   rust_admission_enabled=self.noded_link is not None,
+                                   max_file_body_bytes=self.max_file_body_bytes)
             digest = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             cached = type(self)._create_config_cache = dict(config, config_sha256=digest)
         return cached
@@ -1015,7 +1015,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"job": record.to_dict()})
 
     def _park_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/park")
+        sandbox_id = sandbox_id_from_path(path, suffix="/park")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1098,7 +1098,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
             generation = raw["generation"]
             if type(generation) is not int or generation <= 0:
                 raise ValueError("publication generation must be a positive integer")
-            sandbox_id = _sandbox_id_from_path(path, suffix="/snapshot/publish")
+            sandbox_id = sandbox_id_from_path(path, suffix="/snapshot/publish")
             self.manager.service.request_storage_publication(sandbox_id, generation=generation)
         except (RuntimeError, ValueError) as exc:
             self._write_exception(exc)
@@ -1173,7 +1173,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _wake_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/wake")
+        sandbox_id = sandbox_id_from_path(path, suffix="/wake")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1251,7 +1251,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _prepare_migration(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/migration/prepare")
+        sandbox_id = sandbox_id_from_path(path, suffix="/migration/prepare")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1328,7 +1328,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._complete_migration_action(path, action="abort-import")
 
     def _evict_published_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/evict-published")
+        sandbox_id = sandbox_id_from_path(path, suffix="/evict-published")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1357,7 +1357,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
                 raise CommitRefused("commit_export_unavailable", "commit export is not served here",
                                     status=HTTPStatus.NOT_FOUND)
             status, payload = self.commit_exports.request(
-                _sandbox_id_from_path(path, suffix="/commit-export"), self._read_json_body())
+                sandbox_id_from_path(path, suffix="/commit-export"), self._read_json_body())
         except CommitRefused as exc:
             self._write_json(exc.payload(), status=exc.status,
                              headers={"Retry-After": "1"} if exc.retryable else None)
@@ -1368,7 +1368,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json(payload, status=status)
 
     def _publish_parked_sandbox(self, path: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix="/publish-parked")
+        sandbox_id = sandbox_id_from_path(path, suffix="/publish-parked")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1405,7 +1405,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _complete_migration_action(self, path: str, *, action: str) -> None:
-        sandbox_id = _sandbox_id_from_path(path, suffix=f"/migration/{action}")
+        sandbox_id = sandbox_id_from_path(path, suffix=f"/migration/{action}")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1451,7 +1451,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         return self.manager.service
 
     def _exec_session(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path)
+        session_id = self.exec_session_id_from_path(path)
         session = self.exec_manager.get(session_id)
         if session is None:
             self._write_json(
@@ -1461,7 +1461,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"session": session.to_dict()})
 
     def _exec_events(self, parsed: Any) -> None:
-        session_id = self._exec_session_id_from_path(parsed.path, suffix="/events")
+        session_id = self.exec_session_id_from_path(parsed.path, suffix="/events")
         query = parse_qs(parsed.query)
         after = _int_query(query, "after", 0)
         limit = _int_query(query, "limit", 100)
@@ -1487,7 +1487,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         )
 
     def _write_exec_stdin(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path, suffix="/stdin")
+        session_id = self.exec_session_id_from_path(path, suffix="/stdin")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
@@ -1502,7 +1502,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"session": session.to_dict()})
 
     def _close_exec_stdin(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path, suffix="/close-stdin")
+        session_id = self.exec_session_id_from_path(path, suffix="/close-stdin")
         try:
             session = self.exec_manager.close_stdin(session_id)
         except ValueError as exc:
@@ -1511,7 +1511,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json({"session": session.to_dict()})
 
     def _signal_exec(self, path: str) -> None:
-        session_id = self._exec_session_id_from_path(path, suffix="/signal")
+        session_id = self.exec_session_id_from_path(path, suffix="/signal")
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict) or set(raw) != {"signal"}:
@@ -1550,7 +1550,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
 
     def _upload_file(self, parsed: Any, *, archive: bool = False) -> None:
         """Write one file, or extract an archive's files below the path (directory)."""
-        sandbox_id = _sandbox_id_from_path(parsed.path, suffix="/archive" if archive else "/files")
+        sandbox_id = sandbox_id_from_path(parsed.path, suffix="/archive" if archive else "/files")
         container_path = _file_path_from_query(parsed)
         if container_path is None:
             self._write_json(
@@ -1618,7 +1618,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
         self._write_json(result)
 
     def _download_file(self, parsed: Any) -> None:
-        sandbox_id = _sandbox_id_from_path(parsed.path, suffix="/files")
+        sandbox_id = sandbox_id_from_path(parsed.path, suffix="/files")
         container_path = _file_path_from_query(parsed)
         if container_path is None:
             self._write_json(
@@ -1890,7 +1890,7 @@ class NodeAgentHandler(BuildContextHttpHandler):
             ),
         )
 
-    def _exec_session_id_from_path(self, path: str, *, suffix: str = "") -> str:
+    def exec_session_id_from_path(self, path: str, *, suffix: str = "") -> str:
         prefix = "/v1/exec/"
         if suffix:
             return unquote(path[len(prefix) : -len(suffix)])
@@ -2095,110 +2095,6 @@ class NodeAgentHTTPServer(HighBacklogThreadingHTTPServer):
         super().server_close()
 
 
-def build_builder_node_agent_server(
-    host: str,
-    port: int,
-    *,
-    state_file: Path,
-    image_file: Path,
-    job_id: str,
-    node_id: str,
-    node_url: str | None = None,
-    agent_version: str = "",
-    deployment_id: str,
-    init_version: str = "",
-    total_resources: ResourceQuantity | None = None,
-    image_runtime: DockerImageRuntime,
-    node_control_bearer_token: str,
-    runtime_metrics_provider: Callable[[], NodeRuntimeMetrics | None] | None = None,
-    max_json_body_bytes: int = DEFAULT_MAX_JSON_BODY_BYTES,
-    max_file_body_bytes: int = DEFAULT_MAX_FILE_BODY_BYTES,
-    max_active_image_builds: int = DEFAULT_MAX_ACTIVE_IMAGE_BUILDS,
-    max_finishing_image_builds: int = 0,
-    build_execution_timeout_seconds: float = 1800.0,
-    max_concurrent_image_pulls: int = 8,
-    physical_disk_path: Path | None = None,
-    build_context_store_dir: Path | None = None,
-    node_epoch: str | None = None,
-    telemetry: Telemetry | None = None,
-    environment_publisher: Callable[[Any], str] | None = None,
-    heartbeat: HeartbeatSenderConfig | None = None,
-) -> NodeAgentHTTPServer:
-    token = node_control_bearer_token.strip()
-    if not token:
-        raise ValueError("node control bearer token cannot be empty")
-    if not deployment_id.strip():
-        raise ValueError("deployment_id cannot be empty")
-    if (
-        max_json_body_bytes < 1
-        or max_file_body_bytes < 1
-        or max_active_image_builds < 1
-        or max_concurrent_image_pulls < 1
-    ):
-        raise ValueError("node-agent request and build limits must be positive")
-    if type(max_finishing_image_builds) is not int or not 0 <= max_finishing_image_builds <= 2:
-        raise ValueError("max finishing image builds must be between 0 and 2")
-    resources = total_resources or ResourceQuantity()
-    if not resources.is_valid:
-        raise ValueError("total_resources cannot contain negative or non-finite values")
-
-    resolved_telemetry = telemetry or Telemetry.disabled("ucloud-sandbox-builder")
-    runtime = BuilderNodeRuntime(NodeStateStore(state_file))
-    image_manager = ImageManager(
-        ImageStore(image_file),
-        image_runtime,
-        max_active_builds=max_active_image_builds,
-        max_finishing_builds=max_finishing_image_builds,
-        build_execution_timeout_seconds=build_execution_timeout_seconds,
-        queue_builds=True,
-        # Atomically admit only execution capacity, including preparations.
-        # Excess demand stays at the gateway so another builder can take it;
-        # stale load samples from different gateway processes cannot queue it
-        # behind slow work here. The queue still handles brief cleanup handoff.
-        max_queued_builds=0,
-        max_concurrent_pulls=max_concurrent_image_pulls,
-        telemetry=resolved_telemetry,
-        environment_publisher=environment_publisher,
-    )
-    context_store = BuildContextBlobStore(
-        build_context_store_dir or image_file.parent / f"{image_file.stem}-contexts",
-        max_blob_bytes=max_file_body_bytes,
-        max_total_bytes=DEFAULT_MAX_BUILD_CONTEXT_STORE_BYTES,
-        max_entries=DEFAULT_MAX_BUILD_CONTEXT_ENTRIES,
-        max_age_seconds=DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS,
-    )
-
-    class BuilderHandler(NodeAgentHandler):
-        pass
-
-    BuilderHandler.manager = runtime
-    BuilderHandler.exec_manager = None
-    BuilderHandler.image_manager = image_manager
-    BuilderHandler.build_context_store = context_store
-    BuilderHandler.job_id = job_id
-    BuilderHandler.node_id = node_id
-    BuilderHandler.node_url = node_url
-    BuilderHandler.agent_version = agent_version
-    BuilderHandler.deployment_id = deployment_id
-    BuilderHandler.init_version = init_version
-    BuilderHandler.total_resources = resources
-    BuilderHandler.capabilities = ("image-cache", "image-build", REQUEST_BODY_KEEPALIVE_CAPABILITY)
-    BuilderHandler.image_builds_enabled = True
-    BuilderHandler.sandboxes_enabled = False
-    BuilderHandler.node_epoch = _resolve_node_epoch(node_epoch)
-    BuilderHandler.physical_disk_path = physical_disk_path or image_file.parent
-    BuilderHandler.node_control_bearer_token = token
-    BuilderHandler.max_json_body_bytes = max_json_body_bytes
-    BuilderHandler.max_file_body_bytes = max_file_body_bytes
-    BuilderHandler.runtime_metrics_provider = staticmethod(
-        _host_runtime_metrics_sampler(runtime_metrics_provider)
-    )
-    BuilderHandler.telemetry = resolved_telemetry
-    server = NodeAgentHTTPServer((host, port), BuilderHandler)
-    server.attach_heartbeats(heartbeat)
-    return server
-
-
 def build_direct_node_agent_server(
     host: str,
     port: int,
@@ -2346,8 +2242,6 @@ def build_direct_node_agent_server(
     if (getattr(service.warden, "memory_backing", None) is not None
             and getattr(service.provisioner, "checkpoint_store", None) is not None):
         direct_capabilities.append(SPLIT_CHECKPOINT_CAPABILITY)
-        if getattr(service.warden.config, "reflink_memory_restore", False):
-            direct_capabilities.append(REFLINK_MEMORY_RESTORE_CAPABILITY)
     fingerprint = getattr(getattr(service.warden, "config", None), "runtime_fingerprint", None)
     if fingerprint is not None:
         direct_capabilities.append(RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX + fingerprint.node_compatibility_sha256)
@@ -2534,14 +2428,14 @@ def _elapsed_ms(started: float) -> int:
     return max(0, int((time.monotonic() - started) * 1000))
 
 
-def _sandbox_id_from_path(path: str, *, suffix: str = "") -> str:
+def sandbox_id_from_path(path: str, *, suffix: str = "") -> str:
     prefix = "/v1/sandboxes/"
     if suffix:
         return unquote(path[len(prefix) : -len(suffix)])
     return unquote(path[len(prefix) :])
 
 
-def _image_build_key_from_path(path: str) -> str | None:
+def image_build_key_from_path(path: str) -> str | None:
     prefix = "/v1/images/builds/"
     if not path.startswith(prefix):
         return None
@@ -2551,7 +2445,7 @@ def _image_build_key_from_path(path: str) -> str | None:
 
 def _image_build_cancel_id_from_path(path: str) -> str | None:
     """The build id of POST /v1/images/builds/<id>:cancel, else None."""
-    key = _image_build_key_from_path(path)
+    key = image_build_key_from_path(path)
     if key is None or not key.endswith(":cancel"):
         return None
     return key[: -len(":cancel")] or None

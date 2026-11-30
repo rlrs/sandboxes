@@ -28,6 +28,12 @@ from .. import model_relay as api
 from ..telemetry import Telemetry
 from .database import PostgresDatabase
 from .model import cancel_until_done
+from .relay_transitions import (
+    RetryLifecycle,
+    canonicalize_relay_request,
+    classify_wait_mode,
+    plan_lifecycle_dispatch_outcome,
+)
 
 LOGGER = logging.getLogger(__name__)
 # Reserve response space BEFORE accepting work. This is a durable-storage safety
@@ -617,32 +623,17 @@ class PostgresRelayState:
             )
         if idempotency_key is not None:
             api.validate_idempotency_key(idempotency_key)
-        identity_headers = {
-            k: v
-            for k, v in headers.items()
-            if k.lower()
-            not in {
-                "baggage",
-                "traceparent",
-                "tracestate",
-                "x-correlation-id",
-                "x-request-id",
-                "x-stainless-read-timeout",
-                "x-stainless-retry-count",
-            }
-        }
-        metadata = json.dumps(
-            dict(endpoint=endpoint, method=method, headers=identity_headers),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode()
-        digest = hashlib.sha256(
-            b"\0".join(
-                (rollout_id.encode(), endpoint.encode(), method.encode(), metadata, raw)
-            )
-        ).hexdigest()
-        size = len(raw) + len(metadata)
+        canonical = canonicalize_relay_request(
+            rollout_id=rollout_id,
+            endpoint=endpoint,
+            method=method,
+            headers=headers,
+            raw_body=raw,
+            response_reservation=RESPONSE_RESERVATION,
+        )
+        digest = canonical.digest
+        size = canonical.payload_bytes
+        reserved = canonical.reserved_bytes
         async with self.store.transaction("relay_enqueue") as conn:
             reg = await self._registration(conn, rollout_id, expected_registration_token)
             token = reg["registration_token"]
@@ -664,12 +655,15 @@ class PostgresRelayState:
                             text="idempotency key was already used for a different relay request"
                         )
                     return await self._load(conn, existing["request_id"])
-            reserved = size + RESPONSE_RESERVATION
             now = await self._now(conn)
             request_id = uuid4().hex
             sandbox_id = api._registration_sandbox_id(reg)
-            local = bool(local_wait and self.local_model_waits and sandbox_id)
-            park = bool(sandbox_id and self.notifiers["park"] and not local)
+            local, park = classify_wait_mode(
+                sandbox_id=sandbox_id,
+                local_wait_requested=local_wait,
+                local_model_waits_enabled=bool(self.local_model_waits),
+                has_park_notifier=bool(self.notifiers["park"]),
+            )
             await conn.execute(
                 """INSERT INTO relay_requests(deployment_id,request_id,rollout_id,registration_token,endpoint,method,
                 created_at,expires_at,payload_bytes,reserved_bytes,state,idempotency_key,request_digest,reattachable,sandbox_id,sandbox_generation,
@@ -1638,22 +1632,32 @@ class PostgresRelayState:
                 or current["claim_token"] != work["claim_token"]
             ):
                 return
-            if failure or deferred is not None:
-                if action == 'park' and epoch is not None:
-                    # A retained sandbox can park locally as pressure changes.
-                    # The worker accepted ownership of the local park decision.
-                    # Publish that receipt with its original transport as one
-                    # monotonic pair; SDK lease renewal observes this state.
-                    # This is not a claim that checkpointing has completed.
+            plan = plan_lifecycle_dispatch_outcome(
+                action=action,
+                attempts=work["attempts"],
+                parked_transport_epoch=row["parked_transport_epoch"],
+                wake_transport_epoch=row["wake_transport_epoch"],
+                result_epoch=epoch,
+                unavailable=unavailable,
+                failure=failure,
+                deferred=deferred,
+            )
+            if isinstance(plan, RetryLifecycle):
+                if plan.record_park_epoch is not None:
                     await conn.execute(
                         "UPDATE relay_requests SET accepted_notified_at=COALESCE(accepted_notified_at,%s),parked_transport_epoch=COALESCE(parked_transport_epoch,%s) WHERE deployment_id=%s AND request_id=%s",
-                        (await self._now(conn), epoch, self.deployment, request_id),
+                        (
+                            await self._now(conn),
+                            plan.record_park_epoch,
+                            self.deployment,
+                            request_id,
+                        ),
                     )
                 await conn.execute(
                     "UPDATE relay_lifecycle SET claim_token=NULL,claim_until=NULL,last_error=%s,next_attempt_at=clock_timestamp()+%s*interval '1 second' WHERE deployment_id=%s AND request_id=%s AND action=%s",
                     (
-                        failure,
-                        deferred if deferred is not None else min(5, 0.05 * 2 ** min(work["attempts"], 7)),
+                        plan.last_error,
+                        plan.delay_seconds,
                         self.deployment,
                         request_id,
                         action,
@@ -1661,41 +1665,31 @@ class PostgresRelayState:
                 )
                 return
             now = await self._now(conn)
-            if action == "wake":
-                # Response remains available even if its caller definitively died.
+            if plan.action == "wake":
                 await conn.execute(
                     "UPDATE relay_requests SET wake_notified_at=%s,wake_transport_epoch=%s,delivery_pending=false,delivery_released_at=%s WHERE deployment_id=%s AND request_id=%s",
                     (
-                        None if unavailable else now,
-                        epoch,
+                        now if plan.wake_notified else None,
+                        plan.epoch,
                         now,
                         self.deployment,
                         request_id,
                     ),
                 )
-                if (
-                    epoch is not None
-                    and row["parked_transport_epoch"] is not None
-                    and epoch != row["parked_transport_epoch"]
-                ):
+                if plan.reattach_required:
                     await self._reattach(conn, row)
                 await self._notify(conn, "r:" + request_id)
             else:
                 await conn.execute(
                     "UPDATE relay_requests SET accepted_notified_at=COALESCE(accepted_notified_at,%s),parked_transport_epoch=COALESCE(parked_transport_epoch,%s) WHERE deployment_id=%s AND request_id=%s",
-                    (now, epoch, self.deployment, request_id),
+                    (now, plan.epoch, self.deployment, request_id),
                 )
-                original_epoch = row["parked_transport_epoch"] or epoch
-                if (
-                    original_epoch is not None
-                    and row["wake_transport_epoch"] is not None
-                    and original_epoch != row["wake_transport_epoch"]
-                ):
+                if plan.reattach_required:
                     await self._reattach(conn, row)
             await conn.execute(
                 "UPDATE relay_lifecycle SET done=true,claim_token=NULL,claim_until=NULL,last_error=%s WHERE deployment_id=%s AND request_id=%s AND action=%s",
                 (
-                    "caller_unavailable" if unavailable else None,
+                    plan.last_error,
                     self.deployment,
                     request_id,
                     action,

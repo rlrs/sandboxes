@@ -148,6 +148,148 @@ impl StorageClient {
         fields.insert("volume_id".into(), json!(volume_id));
         record(self.call("GetVolume", fields, trace_context).await?)
     }
+
+    /// `GetMetrics`: node-wide storage-native capacity, reservations, and pool counters.
+    pub async fn get_metrics(
+        &self,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        self.call("GetMetrics", Map::new(), trace_context).await
+    }
+
+    /// `DeleteVolume`: tear down the workspace volume and release its quota.
+    pub async fn delete_volume(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_accounting_id: Option<i64>,
+        expected_virtual_size: Option<u64>,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert(
+            "expected_accounting_id".into(),
+            expected_accounting_id.map_or(Value::Null, |v| json!(v)),
+        );
+        fields.insert(
+            "expected_virtual_size".into(),
+            expected_virtual_size.map_or(Value::Null, |v| json!(v)),
+        );
+        record(self.call("DeleteVolume", fields, trace_context).await?)
+    }
+
+    /// `PrepareCapture`: flush/sync the mounted workspace before sealing.
+    pub async fn prepare_capture(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_revision: i64,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert("expected_revision".into(), json!(expected_revision));
+        record(self.call("PrepareCapture", fields, trace_context).await?)
+    }
+
+    /// `CommitCapture`: seal the prepared workspace capture into a local layer.
+    pub async fn commit_capture(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_revision: i64,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert("expected_revision".into(), json!(expected_revision));
+        record(self.call("CommitCapture", fields, trace_context).await?)
+    }
+
+    /// `AbortCapture`: roll back a prepared capture if checkpointing failed.
+    pub async fn abort_capture(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_revision: i64,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert("expected_revision".into(), json!(expected_revision));
+        record(self.call("AbortCapture", fields, trace_context).await?)
+    }
+
+    /// `EnsureReleased`: unmount workspace ublk device and release its active lease.
+    pub async fn ensure_released(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        record(self.call("EnsureReleased", fields, trace_context).await?)
+    }
+
+    /// `EnsureMounted`: attach and mount a parked workspace volume for resume.
+    pub async fn ensure_mounted(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        record(self.call("EnsureMounted", fields, trace_context).await?)
+    }
+
+    /// `EnsurePublished`: push sealed workspace layers to the snapshot store.
+    pub async fn ensure_published(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        expected_revision: Option<i64>,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        if let Some(revision) = expected_revision {
+            fields.insert("expected_revision".into(), json!(revision));
+        }
+        record(self.call("EnsurePublished", fields, trace_context).await?)
+    }
+
+    /// `PrepareImport`: stage a published workspace snapshot on this destination node.
+    pub async fn prepare_import(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        publication: Value,
+        capture_id: Option<&str>,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        fields.insert("publication".into(), publication);
+        if let Some(id) = capture_id.filter(|s| !s.is_empty()) {
+            fields.insert("capture_id".into(), json!(id));
+        }
+        record(self.call("PrepareImport", fields, trace_context).await?)
+    }
+
+    /// `DiscardResume`: detach a mounted resume workspace if restore rolls back.
+    pub async fn discard_resume(
+        &self,
+        owner: &VolumeOwner,
+        operation_id: &str,
+        trace_context: Map<String, Value>,
+    ) -> Result<Map<String, Value>, StorageError> {
+        let mut fields = owner_fields(owner);
+        fields.insert("operation_id".into(), json!(operation_id));
+        record(self.call("DiscardResume", fields, trace_context).await?)
+    }
 }
 
 fn owner_fields(owner: &VolumeOwner) -> Map<String, Value> {
@@ -320,6 +462,63 @@ mod tests {
             r#"{"operation":"PrepareVolume","operation_id":"op-1","sandbox_generation":1,"sandbox_id":"sb-1","schema":4,"trace_context":{"traceparent":"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"},"virtual_size":10737418240,"volume_id":"vol-1"}"#
         );
         assert_eq!(requests[1], r#"{"operation":"GetVolume","schema":4,"trace_context":{},"volume_id":"vol-1"}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_and_metrics_frames_match_storage_native_protocol() {
+        let dir = std::env::temp_dir().join(format!("noded-storage-proto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("service.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in [
+                r#"{"result":{"hard_capacity_bytes":547608330240,"hard_reserved_bytes":0},"status":"ok"}"#,
+                r#"{"result":{"record":{"state":"deleted"}},"status":"ok"}"#,
+                r#"{"result":{"record":{"revision":2,"state":"capture_committed"}},"status":"ok"}"#,
+                r#"{"result":{"record":{"revision":3,"state":"released"}},"status":"ok"}"#,
+                r#"{"result":{"record":{"revision":4,"state":"mounted"}},"status":"ok"}"#,
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = [0u8; 4];
+                stream.read_exact(&mut header).await.unwrap();
+                let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
+                stream.read_exact(&mut body).await.unwrap();
+                requests.push(String::from_utf8(body).unwrap());
+                let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+                frame.extend_from_slice(reply.as_bytes());
+                stream.write_all(&frame).await.unwrap();
+            }
+            requests
+        });
+        let client = StorageClient::new(&socket);
+        let owner = VolumeOwner { volume_id: "vol-1".into(), sandbox_id: "sb-1".into(), sandbox_generation: 1 };
+        let metrics = client.get_metrics(Map::new()).await.unwrap();
+        assert_eq!(metrics["hard_capacity_bytes"], 547608330240u64);
+        client.delete_volume(&owner, "op-del", None, None, Map::new()).await.unwrap();
+        client.commit_capture(&owner, "op-cap", 1, Map::new()).await.unwrap();
+        client.ensure_released(&owner, "op-rel", Map::new()).await.unwrap();
+        client.ensure_mounted(&owner, "op-mnt", Map::new()).await.unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0], r#"{"operation":"GetMetrics","schema":4,"trace_context":{}}"#);
+        assert_eq!(
+            requests[1],
+            r#"{"expected_accounting_id":null,"expected_virtual_size":null,"operation":"DeleteVolume","operation_id":"op-del","sandbox_generation":1,"sandbox_id":"sb-1","schema":4,"trace_context":{},"volume_id":"vol-1"}"#
+        );
+        assert_eq!(
+            requests[2],
+            r#"{"expected_revision":1,"operation":"CommitCapture","operation_id":"op-cap","sandbox_generation":1,"sandbox_id":"sb-1","schema":4,"trace_context":{},"volume_id":"vol-1"}"#
+        );
+        assert_eq!(
+            requests[3],
+            r#"{"operation":"EnsureReleased","operation_id":"op-rel","sandbox_generation":1,"sandbox_id":"sb-1","schema":4,"trace_context":{},"volume_id":"vol-1"}"#
+        );
+        assert_eq!(
+            requests[4],
+            r#"{"operation":"EnsureMounted","operation_id":"op-mnt","sandbox_generation":1,"sandbox_id":"sb-1","schema":4,"trace_context":{},"volume_id":"vol-1"}"#
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

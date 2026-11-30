@@ -19,7 +19,7 @@ from sandboxes.config import DeploymentConfig
 from sandboxes.shared_control.__main__ import main as shared_control_main
 from sandboxes.routing import open_routing_store
 from sandboxes.shared_control.routing_repository import init_routing_authority
-from sandboxes.control_plane import _sandbox_transport_epoch
+from sandboxes.gateway.sandbox_proxy import sandbox_transport_epoch
 from sandboxes.models import SandboxInventoryEntry, ResourceQuantity, utc_now
 from sandboxes.managed_process import ManagedProcessRecord
 from tests.support import (
@@ -217,8 +217,8 @@ class RoutingStoreTests(unittest.TestCase):
                 scoped = store.sandbox_migrations(active_only=False, sandbox_id=moved.sandbox_id)
                 self.assertEqual(decode.call_count, 1)
             self.assertEqual(scoped[0].phase, "complete")
-            self.assertEqual(_sandbox_transport_epoch(moved, scoped), _sandbox_transport_epoch(moved, history))
-            self.assertNotEqual(_sandbox_transport_epoch(moved, scoped), _sandbox_transport_epoch(moved, []))
+            self.assertEqual(sandbox_transport_epoch(moved, scoped), sandbox_transport_epoch(moved, history))
+            self.assertNotEqual(sandbox_transport_epoch(moved, scoped), sandbox_transport_epoch(moved, []))
 
     def test_active_migration_lookup_is_scoped_to_sandbox(self) -> None:
         with routing_store(self) as store:

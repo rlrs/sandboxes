@@ -301,7 +301,7 @@ def switch_wave(roots, environments, usage, wave, *, registry_host, keys=None, w
     wave 1: a cold object waits on S3's tail, past the NBD timeout)."""
     from .environment_artifact import load_environment
     from .environment_dependencies import EnvironmentDependencyResolver
-    from .gateway.registry_refs import _persist_registry_image_protection
+    from .gateway.registry_refs import persist_registry_image_protection
     resolver = EnvironmentDependencyResolver(environments, image_roots=roots)
     owners, switched, repointed, cold = durable_owners(usage), 0, 0, {}
     pending = [(row["repository"], row["manifest_digest"], row["new_root"]) for row in roots.rows(wave=wave)
@@ -329,7 +329,7 @@ def switch_wave(roots, environments, usage, wave, *, registry_host, keys=None, w
             roots.transition(*key, "switched", detail=json.dumps({"owners": [owner for owner, _ in held]}))
             for owner, tag in held:
                 image = f"{registry_host}/{key[0]}:{tag}@{key[1]}"
-                if not _persist_registry_image_protection(usage, image, owner, touch=False, persistent=True,
+                if not persist_registry_image_protection(usage, image, owner, touch=False, persistent=True,
                                                           dependency_resolver=resolver):
                     raise RuntimeError(f"{image}: the new closure was not retained for {owner}")
             switched += 1

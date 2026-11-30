@@ -87,6 +87,45 @@ fn locked(path: &Path, operation: libc::c_int) -> std::io::Result<Option<File>> 
     }
 }
 
+/// A held exclusive T lock for a lifecycle transition (e.g. delete).
+#[derive(Debug)]
+pub struct TransitionGuard {
+    _transition: File,
+    activity_path: PathBuf,
+    transition_path: PathBuf,
+}
+
+impl TransitionGuard {
+    /// Unlink A then T while still holding exclusive T (`ExecFence.discard`).
+    pub fn discard(self) {
+        let _ = std::fs::remove_file(&self.activity_path);
+        let _ = std::fs::remove_file(&self.transition_path);
+    }
+}
+
+/// Open and flock (blocking if `nonblocking` is false), retrying while the
+/// lock landed on an unlinked or replaced inode.
+fn locked_blocking(path: &Path, operation: libc::c_int) -> std::io::Result<File> {
+    loop {
+        let file = open(path)?;
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        let held = file.metadata()?;
+        match std::fs::symlink_metadata(path) {
+            Ok(current) if (current.dev(), current.ino()) == (held.dev(), held.ino()) => return Ok(file),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl ExecFence {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         ExecFence { directory: directory.into() }
@@ -105,6 +144,19 @@ impl ExecFence {
         let Some(_transition) = locked(&transition, libc::LOCK_SH)? else { return Ok(Fenced::Busy) };
         let Some(file) = locked(&activity, libc::LOCK_SH)? else { return Ok(Fenced::Busy) };
         Ok(Fenced::Held(ActivityLease { file }))
+    }
+
+    /// Exclusive T lock (allow_shared=true, for delete): blocks until any
+    /// competing transition finishes while tolerating active execs holding A.
+    pub fn acquire_transition(&self, sandbox_id: &str) -> std::io::Result<TransitionGuard> {
+        let (Some(transition_path), Some(activity_path)) =
+            (self.path(sandbox_id, "transition"), self.path(sandbox_id, "activity"))
+        else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "sandbox id is invalid"));
+        };
+        std::fs::create_dir_all(&self.directory)?;
+        let transition = locked_blocking(&transition_path, libc::LOCK_EX)?;
+        Ok(TransitionGuard { _transition: transition, activity_path, transition_path })
     }
 }
 

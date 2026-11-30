@@ -21,10 +21,10 @@ from ..registry import HeartbeatIdentityError, heartbeat_from_dict, heartbeat_to
 from ..routing import (
     RoutingStore, SandboxRoute, SandboxRouteConflictError, route_with_inventory_snapshot,
 )
-from ..worker_receipts import _record_generation
+from ..worker_receipts import record_generation
 from .job_reads import parked_job_record
 from .registry_refs import (
-    RegistryImageReferenceUnavailable, RegistryReferences, _portable_snapshot_for_route,
+    RegistryImageReferenceUnavailable, RegistryReferences, portable_snapshot_for_route,
 )
 
 # A pull stands in for a late push on a request thread: one bounded worker RPC,
@@ -124,7 +124,7 @@ class RebootReaper:
                 try:
                     status, payload = self.delete_on_worker(
                         node_url, reap.sandbox_id, reap.generation, reap.operation_id)
-                    confirmed = 200 <= status < 300 and _record_generation(
+                    confirmed = 200 <= status < 300 and record_generation(
                         payload.get("deleted")) in {None, reap.generation}
                     if confirmed and reap.route is not None:
                         # The same commit as a client-driven delete of this intent.
@@ -331,7 +331,7 @@ class HeartbeatIngest:
                 if route is None:
                     raise ValueError("inventory snapshot has no assigned route")
                 candidate = route_with_inventory_snapshot(route, item)
-                snapshot = _portable_snapshot_for_route(candidate)
+                snapshot = portable_snapshot_for_route(candidate)
                 # The permanent Registry reference must be durable
                 # before the portable route becomes durable.
                 self.registry_refs.ensure_snapshot_reference(

@@ -250,9 +250,9 @@ class VmInitOptions:
     direct_max_concurrent_startups: int = 8
     direct_idle_park_seconds: float = 0.0
     direct_ram_memory_backing: bool = False
-    direct_reflink_memory_restore: bool = False
     direct_pause_tier_zswap: bool = False
     direct_node_rust_admission: bool = False
+    direct_node_standalone_rust: bool = False
     direct_workspace_initial_grant_mb: int = 0
     environment_registry_url: str = ""
     environment_repository: str = ""
@@ -450,11 +450,63 @@ log_init_phase "buildkit-cache"
 '''
 
 
-def render_vm_init_script(options: VmInitOptions) -> str:
-    validate_vm_init_options(options)
-    if options.role == "store":
-        from .chunk_store_node import store_init_script
-        return store_init_script(options)
+@dataclass(frozen=True)
+class _VmInitRenderContext:
+    options: VmInitOptions
+    work_dir: str
+    agent_bin: str
+    storage_agent_bin: str
+    docker_data_root: str
+    docker_quota_image: str
+    docker_quota_root: str
+    swap_file: str
+    state_dir: str
+    package_cache_dir: str
+    static_runtime_receipt: str
+    cached_agent_runtime_dir: str
+    direct_runsc: str
+    storage_native_backend: str
+    storage_native_backend_socket: str
+    storage_native_service_socket: str
+    storage_native_root: str
+    storage_native_cache_root: str
+    storage_native_backend_config: str
+    storage_native_resize_backend_config: str
+    env_file: str
+    node_service: str
+    storage_backend_service: str
+    storage_service: str
+    authorized_keys_shell: str
+    runtime_role: str
+    runtime_packages_python: str
+    runtime_kernel_modules_python: str
+    runtime_kernel_modules_shell: str
+    storage_publication_args: str
+    telemetry_args: str
+    writable_disk_mb: int
+    direct_agent_command: str
+    node_service_user: str
+    node_service_group: str
+    node_service_supplementary_groups: str
+    node_service_exec_start_pre: str
+    node_service_wants: str
+    node_service_after: str
+    node_service_requires: str
+    noded_setup: str
+    noded_start: str
+    environment_setup: str
+    environment_start: str
+    chunk_store_environment: str
+    buildkit_setup: str
+    buildkit_service_environment: str
+    memory_filesystem_prestart: str
+    storage_runtime_root: str
+    docker_registry_mirrors: list[str]
+    docker_insecure_registries: list[str]
+    nydusd_pin_check: str
+
+
+def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContext:
     work_dir = _clean_posix_path(options.work_dir)
     agent_bin = str(PurePosixPath(work_dir) / "bin" / "sandboxes")
     storage_agent_bin = str(
@@ -583,8 +635,6 @@ def render_vm_init_script(options: VmInitOptions) -> str:
         )
         if options.direct_ram_memory_backing:
             split_memory_flags += " --application-memory-root ${UCLOUD_APPLICATION_MEMORY_ROOT}"
-        if options.direct_reflink_memory_restore:
-            split_memory_flags += " --reflink-memory-restore"
         if options.direct_workspace_initial_grant_mb:
             split_memory_flags += (
                 f" --workspace-initial-grant-mb {options.direct_workspace_initial_grant_mb}"
@@ -656,7 +706,93 @@ def render_vm_init_script(options: VmInitOptions) -> str:
         node_service_after = "network-online.target docker.service"
         node_service_requires = "docker.service"
 
-    if options.role == "sandbox":
+    if options.role == "sandbox" and options.direct_node_standalone_rust:
+        from .environment_bootstrap import SOCKET as ENV_SOCKET, TRUST_FILE as ENV_TRUST_FILE
+        from .standalone_noded_config import DEFAULT_STANDALONE_NODED_CONFIG_PATH
+
+        host = options.node_agent_host
+        listen = f"[{host}]:{options.node_agent_port}" if ":" in host else f"{host}:{options.node_agent_port}"
+        env_backend_socket = ENV_SOCKET if options.environment_registry_url else ""
+        env_trusted_keys = ENV_TRUST_FILE if options.environment_registry_url else ""
+        standalone_cfg_cmd = (
+            "env PYTHONPATH=\"$UCLOUD_AGENT_RUNTIME_DIR/site-packages\" /usr/bin/python3 -m sandboxes.standalone_noded_config"
+            f" --output {shlex.quote(DEFAULT_STANDALONE_NODED_CONFIG_PATH)}"
+            " --job-id \"${UCLOUD_JOB_ID}\""
+            " --node-id \"${UCLOUD_NODE_ID}\""
+            " --node-url \"${UCLOUD_NODE_URL}\""
+            " --deployment-id \"${UCLOUD_DEPLOYMENT_ID}\""
+            " --agent-version \"${UCLOUD_AGENT_VERSION}\""
+            " --init-version \"${UCLOUD_INIT_VERSION}\""
+            " --state-root \"${UCLOUD_STATE_DIR}/direct-runtime\""
+            " --image-cache-root \"${UCLOUD_DIRECT_IMAGE_CACHE_ROOT}\""
+            " --volume-mount-root \"${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}\""
+            " --storage-native-socket \"${UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET}\""
+            " --runsc \"${UCLOUD_DIRECT_RUNSC}\""
+            " --runsc-commit \"${UCLOUD_DIRECT_RUNSC_COMMIT}\""
+            " --init-binary \"${UCLOUD_DIRECT_INIT_BINARY}\""
+            " --managed-init-binary \"${UCLOUD_MANAGED_INIT}\""
+            " --network \"${UCLOUD_DIRECT_NETWORK}\""
+            " --total-vcpu \"${UCLOUD_TOTAL_VCPU}\""
+            " --total-memory-mb \"${UCLOUD_TOTAL_MEMORY_MB}\""
+            " --total-disk-mb \"${UCLOUD_DIRECT_WRITABLE_DISK_MB}\""
+            " --memory-backing-hard-capacity-bytes \"${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}\""
+            + (" --application-memory-root \"${UCLOUD_APPLICATION_MEMORY_ROOT}\"" if options.direct_ram_memory_backing else "")
+            + (f" --workspace-initial-grant-mb {options.direct_workspace_initial_grant_mb}" if options.direct_workspace_initial_grant_mb else "")
+            + " --max-concurrent-startups \"${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}\""
+            " --max-concurrent-restores \"${UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES}\""
+            " --max-concurrent-image-pulls \"${UCLOUD_MAX_CONCURRENT_IMAGE_PULLS}\""
+            " --idle-park-seconds \"${UCLOUD_DIRECT_IDLE_PARK_SECONDS}\""
+            + direct_network_allow_flags
+            + (
+                f" --environment-registry-url {shlex.quote(options.environment_registry_url)}"
+                f" --environment-registry-repository {shlex.quote(options.environment_repository)}"
+                f" --environment-backend-socket {shlex.quote(env_backend_socket)}"
+                f" --trusted-keys-file {shlex.quote(env_trusted_keys)}"
+                if options.environment_registry_url
+                else ""
+            )
+            + (" --environment-rafs" if options.environment_chunk_store_url else "")
+            + " --checkpoint-registry-url \"${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}\""
+            " --checkpoint-registry-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
+            f"{heartbeat_flags}"
+        )
+        noded_requires = "ucloud-storage-native.service"
+        noded_after = "network-online.target ucloud-storage-native.service"
+        if options.environment_registry_url:
+            noded_requires += " ucloud-environment-io.service"
+            noded_after += " ucloud-environment-io.service"
+        noded_setup = f"""echo "Writing standalone Rust ucloud-noded configuration and systemd service"
+$SUDO {standalone_cfg_cmd}
+$SUDO tee {shlex.quote(noded_service)} >/dev/null <<'NODED_SERVICE'
+[Unit]
+Description=UCloud sandbox node daemon (standalone Rust ucloud-noded)
+Wants=network-online.target {noded_requires}
+After={noded_after}
+Requires={noded_requires}
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart={DEFAULT_NODED} --listen {listen} --standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH} --node-control-token-file {shlex.quote(options.node_control_bearer_token_file)}
+LimitNOFILE=65536
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+NODED_SERVICE
+if [ -e {shlex.quote(node_service)} ]; then
+  $SUDO systemctl disable --now ucloud-sandbox-node.service || true
+  $SUDO rm -f {shlex.quote(node_service)}
+fi
+"""
+        noded_start = (
+            "$SUDO systemctl reset-failed ucloud-sandbox-noded.service || true\n"
+            "$SUDO systemctl enable ucloud-sandbox-noded.service\n"
+            "$SUDO systemctl restart ucloud-sandbox-noded.service\n"
+        )
+    elif options.role == "sandbox":
         node_service_wants += " ucloud-sandbox-noded.service"
         node_service_after += " ucloud-sandbox-noded.service"
         host = options.node_agent_host
@@ -746,7 +882,89 @@ fi
         nydusd_pin_check = (
             '    [ "${UCLOUD_BUNDLED_NYDUSD_SHA256:-}" = ' + options.environment_chunk_nydusd_sha256 + ' ] || '
             '{ echo "chunk_store.nydusd pins a nydusd this bundle does not carry" >&2; exit 1; }\n')
-    script = f"""#!/usr/bin/env bash
+    return _VmInitRenderContext(
+        options=options,
+        work_dir=work_dir,
+        agent_bin=agent_bin,
+        storage_agent_bin=storage_agent_bin,
+        docker_data_root=docker_data_root,
+        docker_quota_image=docker_quota_image,
+        docker_quota_root=docker_quota_root,
+        swap_file=swap_file,
+        state_dir=state_dir,
+        package_cache_dir=package_cache_dir,
+        static_runtime_receipt=static_runtime_receipt,
+        cached_agent_runtime_dir=cached_agent_runtime_dir,
+        direct_runsc=direct_runsc,
+        storage_native_backend=storage_native_backend,
+        storage_native_backend_socket=storage_native_backend_socket,
+        storage_native_service_socket=storage_native_service_socket,
+        storage_native_root=storage_native_root,
+        storage_native_cache_root=storage_native_cache_root,
+        storage_native_backend_config=storage_native_backend_config,
+        storage_native_resize_backend_config=storage_native_resize_backend_config,
+        env_file=env_file,
+        node_service=node_service,
+        storage_backend_service=storage_backend_service,
+        storage_service=storage_service,
+        authorized_keys_shell=authorized_keys_shell,
+        runtime_role=runtime_role,
+        runtime_packages_python=runtime_packages_python,
+        runtime_kernel_modules_python=runtime_kernel_modules_python,
+        runtime_kernel_modules_shell=runtime_kernel_modules_shell,
+        storage_publication_args=storage_publication_args,
+        telemetry_args=telemetry_args,
+        writable_disk_mb=writable_disk_mb,
+        direct_agent_command=direct_agent_command,
+        node_service_user=node_service_user,
+        node_service_group=node_service_group,
+        node_service_supplementary_groups=node_service_supplementary_groups,
+        node_service_exec_start_pre=node_service_exec_start_pre,
+        node_service_wants=node_service_wants,
+        node_service_after=node_service_after,
+        node_service_requires=node_service_requires,
+        noded_setup=noded_setup,
+        noded_start=noded_start,
+        environment_setup=environment_setup,
+        environment_start=environment_start,
+        chunk_store_environment=chunk_store_environment,
+        buildkit_setup=buildkit_setup,
+        buildkit_service_environment=buildkit_service_environment,
+        memory_filesystem_prestart=memory_filesystem_prestart,
+        storage_runtime_root=storage_runtime_root,
+        docker_registry_mirrors=docker_registry_mirrors,
+        docker_insecure_registries=docker_insecure_registries,
+        nydusd_pin_check=nydusd_pin_check,
+    )
+
+
+def _render_vm_init_header_and_env(ctx: _VmInitRenderContext) -> str:
+    options = ctx.options
+    work_dir = ctx.work_dir
+    agent_bin = ctx.agent_bin
+    storage_agent_bin = ctx.storage_agent_bin
+    docker_data_root = ctx.docker_data_root
+    docker_quota_image = ctx.docker_quota_image
+    docker_quota_root = ctx.docker_quota_root
+    swap_file = ctx.swap_file
+    state_dir = ctx.state_dir
+    package_cache_dir = ctx.package_cache_dir
+    static_runtime_receipt = ctx.static_runtime_receipt
+    cached_agent_runtime_dir = ctx.cached_agent_runtime_dir
+    direct_runsc = ctx.direct_runsc
+    storage_native_backend = ctx.storage_native_backend
+    storage_native_backend_socket = ctx.storage_native_backend_socket
+    storage_native_service_socket = ctx.storage_native_service_socket
+    storage_native_root = ctx.storage_native_root
+    storage_native_cache_root = ctx.storage_native_cache_root
+    storage_native_backend_config = ctx.storage_native_backend_config
+    storage_native_resize_backend_config = ctx.storage_native_resize_backend_config
+    authorized_keys_shell = ctx.authorized_keys_shell
+    runtime_role = ctx.runtime_role
+    writable_disk_mb = ctx.writable_disk_mb
+    docker_registry_mirrors = ctx.docker_registry_mirrors
+    docker_insecure_registries = ctx.docker_insecure_registries
+    return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -823,7 +1041,6 @@ UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET={shlex.quote(storage_native_service_socket)
 UCLOUD_STORAGE_NATIVE_ROOT={shlex.quote(storage_native_root)}
 UCLOUD_STORAGE_NATIVE_MOUNT_ROOT=$UCLOUD_STORAGE_NATIVE_ROOT/mounts
 UCLOUD_DIRECT_RAM_MEMORY_BACKING={int(options.direct_ram_memory_backing)}
-UCLOUD_DIRECT_REFLINK_MEMORY_RESTORE={int(options.direct_reflink_memory_restore)}
 UCLOUD_DIRECT_PAUSE_TIER_ZSWAP={int(options.direct_pause_tier_zswap)}
 UCLOUD_APPLICATION_MEMORY_ROOT=/run/ucloud-sandboxes/application-memory
 UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES={int(options.total_resources.memory_mb) * 1024**2}
@@ -910,7 +1127,15 @@ if [ -n "$UCLOUD_NODE_CONTROL_BEARER_TOKEN_FILE" ] && [ -n "$UCLOUD_NODE_CONTROL
   $SUDO chmod 600 "$UCLOUD_NODE_CONTROL_BEARER_TOKEN_FILE"
 fi
 log_init_phase "users-and-secrets"
+"""
 
+
+def _render_vm_init_packages_and_runtime(ctx: _VmInitRenderContext) -> str:
+    options = ctx.options
+    runtime_role = ctx.runtime_role
+    runtime_packages_python = ctx.runtime_packages_python
+    runtime_kernel_modules_python = ctx.runtime_kernel_modules_python
+    return f"""
 wait_for_base_image_initialization() {{
   local cloud_init_status
   if ! command -v cloud-init >/dev/null 2>&1; then
@@ -1433,7 +1658,13 @@ else
 fi
 command -v docker >/dev/null 2>&1
 log_init_phase "runtime-bundle"
+"""
 
+
+def _render_vm_init_host_and_storage(ctx: _VmInitRenderContext) -> str:
+    nydusd_pin_check = ctx.nydusd_pin_check
+    runtime_kernel_modules_shell = ctx.runtime_kernel_modules_shell
+    return f"""
 if [ "$UCLOUD_HOST_ALIASES_JSON" != "[]" ]; then
   echo "Installing host aliases"
   export UCLOUD_HOST_ALIASES_JSON
@@ -1906,7 +2137,77 @@ if [ "$UCLOUD_DOCKER_MTU" -gt 0 ] && ip link show docker0 >/dev/null 2>&1; then
 fi
 $SUDO usermod -aG docker "$UCLOUD_SERVICE_USER"
 log_init_phase "docker-daemon"
+"""
 
+
+def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
+    work_dir = ctx.work_dir
+    env_file = ctx.env_file
+    node_service = ctx.node_service
+    storage_backend_service = ctx.storage_backend_service
+    storage_service = ctx.storage_service
+    storage_publication_args = ctx.storage_publication_args
+    telemetry_args = ctx.telemetry_args
+    direct_agent_command = ctx.direct_agent_command
+    node_service_user = ctx.node_service_user
+    node_service_group = ctx.node_service_group
+    node_service_supplementary_groups = ctx.node_service_supplementary_groups
+    node_service_exec_start_pre = ctx.node_service_exec_start_pre
+    node_service_wants = ctx.node_service_wants
+    node_service_after = ctx.node_service_after
+    node_service_requires = ctx.node_service_requires
+    noded_setup = ctx.noded_setup
+    noded_start = ctx.noded_start
+    environment_setup = ctx.environment_setup
+    environment_start = ctx.environment_start
+    chunk_store_environment = ctx.chunk_store_environment
+    buildkit_setup = ctx.buildkit_setup
+    buildkit_service_environment = ctx.buildkit_service_environment
+    memory_filesystem_prestart = ctx.memory_filesystem_prestart
+    storage_runtime_root = ctx.storage_runtime_root
+    standalone_rust = ctx.options.role == "sandbox" and ctx.options.direct_node_standalone_rust
+    node_unit_block = (
+        ""
+        if standalone_rust
+        else f"""echo "Writing node-agent systemd service"
+$SUDO tee {shlex.quote(node_service)} >/dev/null <<NODE_SERVICE
+[Unit]
+Description=UCloud sandbox node agent
+Wants={node_service_wants}
+After={node_service_after}
+Requires={node_service_requires}
+
+[Service]
+Type=simple
+User={node_service_user}
+Group={node_service_group}
+{node_service_supplementary_groups}
+EnvironmentFile={env_file}
+{chunk_store_environment}
+{buildkit_service_environment}
+WorkingDirectory={work_dir}
+{node_service_exec_start_pre}
+ExecStart={direct_agent_command}
+LimitNOFILE=65536
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+NODE_SERVICE
+"""
+    )
+    node_start_block = (
+        ""
+        if standalone_rust
+        else (
+            "$SUDO systemctl reset-failed ucloud-sandbox-node.service || true\n"
+            "$SUDO systemctl enable ucloud-sandbox-node.service\n"
+            "$SUDO systemctl restart ucloud-sandbox-node.service\n"
+        )
+    )
+    health_failed_unit = "ucloud-sandbox-noded.service" if standalone_rust else "ucloud-sandbox-node.service"
+    return f"""
 {buildkit_setup}
 
 echo "Activating bundled sandboxes runtime"
@@ -2084,36 +2385,9 @@ WantedBy=multi-user.target
 STORAGE_SERVICE
 fi
 
-{noded_setup}echo "Writing node-agent systemd service"
-$SUDO tee {shlex.quote(node_service)} >/dev/null <<NODE_SERVICE
-[Unit]
-Description=UCloud sandbox node agent
-Wants={node_service_wants}
-After={node_service_after}
-Requires={node_service_requires}
-
-[Service]
-Type=simple
-User={node_service_user}
-Group={node_service_group}
-{node_service_supplementary_groups}
-EnvironmentFile={env_file}
-{chunk_store_environment}
-{buildkit_service_environment}
-WorkingDirectory={work_dir}
-{node_service_exec_start_pre}
-ExecStart={direct_agent_command}
-LimitNOFILE=65536
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-NODE_SERVICE
-
+{noded_setup}{node_unit_block}
 $SUDO systemctl daemon-reload
 {environment_start}
-$SUDO systemctl reset-failed ucloud-sandbox-node.service || true
 if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   $SUDO systemctl reset-failed ucloud-storage-native-backend.service ucloud-storage-native.service || true
   $SUDO systemctl enable ucloud-storage-native-backend.service
@@ -2121,9 +2395,7 @@ if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   $SUDO systemctl restart ucloud-storage-native-backend.service
   $SUDO systemctl restart ucloud-storage-native.service
 fi
-{noded_start}$SUDO systemctl enable ucloud-sandbox-node.service
-$SUDO systemctl restart ucloud-sandbox-node.service
-NODE_AGENT_READY=0
+{noded_start}{node_start_block}NODE_AGENT_READY=0
 for _ in $(seq 1 100); do
   if curl -fsS "http://127.0.0.1:${{UCLOUD_NODE_AGENT_PORT}}/healthz" >/dev/null; then
     NODE_AGENT_READY=1
@@ -2132,7 +2404,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 if [ "$NODE_AGENT_READY" -ne 1 ]; then
-  $SUDO systemctl status ucloud-sandbox-node.service --no-pager -l || true
+  $SUDO systemctl status {health_failed_unit} --no-pager -l || true
   echo "Node agent did not become healthy after service start" >&2
   exit 1
 fi
@@ -2140,12 +2412,25 @@ fi
 echo "UCloud sandbox node init complete. Waiting for heartbeat readiness in the control plane."
 log_init_phase "systemd-services"
 """
-    return script
 
 
-def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
-    from .environment_bootstrap import validate as validate_environment_bootstrap
-    validate_environment_bootstrap(options)
+def render_vm_init_script(options: VmInitOptions) -> str:
+    validate_vm_init_options(options)
+    if options.role == "store":
+        from .chunk_store_node import store_init_script
+        return store_init_script(options)
+    ctx = _build_vm_init_render_context(options)
+    return "".join(
+        (
+            _render_vm_init_header_and_env(ctx),
+            _render_vm_init_packages_and_runtime(ctx),
+            _render_vm_init_host_and_storage(ctx),
+            _render_vm_init_python_and_services(ctx),
+        )
+    )
+
+
+def _validate_core_vm_init_options(options: VmInitOptions) -> None:
     if not options.job_id:
         raise ValueError("job id is required.")
     if not options.heartbeat_url:
@@ -2165,134 +2450,158 @@ def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
     if options.role not in {"sandbox", "builder", "store"}:
         raise ValueError("node role must be sandbox, builder or store")
     from .chunk_store_node import validate_store_options
+
     validate_store_options(options)
-    for name in ("direct_ram_memory_backing", "direct_reflink_memory_restore",
-                 "direct_pause_tier_zswap", "direct_node_rust_admission"):
+    for name in (
+        "direct_ram_memory_backing",
+        "direct_pause_tier_zswap",
+        "direct_node_rust_admission",
+        "direct_node_standalone_rust",
+    ):
         if not isinstance(getattr(options, name), bool):
             raise ValueError(f"{name} must be a boolean")
-    if options.role != "sandbox" and (options.direct_ram_memory_backing or options.direct_reflink_memory_restore):
+    if options.role != "sandbox" and options.direct_ram_memory_backing:
         raise ValueError("split memory backing is only supported by sandbox workers")
     grant = options.direct_workspace_initial_grant_mb
     if isinstance(grant, bool) or not isinstance(grant, int) or (grant and grant < 512):
         raise ValueError("direct_workspace_initial_grant_mb must be 0 or at least 512")
-    if options.role == "sandbox":
-        if options.storage_native_snapshot_backend != "registry":
-            raise ValueError("split memory backing requires registry checkpoint publication; "
-                             "S3 split checkpoints are unsupported")
-        if not re.fullmatch(r"[0-9a-f]{40}", options.direct_runsc_commit):
-            raise ValueError(
-                "direct runtime requires an exact 40-character runsc commit"
-            )
-        if options.direct_network not in {"none", "sandbox"}:
-            raise ValueError(
-                "direct runtime network must be either 'none' or 'sandbox'."
-            )
-        from .relay_network import parse_network_relays
 
-        parse_network_relays(options.network_relays or {})
-        if options.network_relays and options.direct_network != "sandbox":
-            raise ValueError("network relays require sandbox networking")
-        for endpoint in options.direct_network_allow_tcp:
-            DirectNetworkTcpEgress.parse(endpoint)
-        if options.direct_network == "none" and options.direct_network_allow_tcp:
-            raise ValueError("direct network TCP egress requires sandbox networking.")
-        if options.docker_quota_image_gb < 1:
-            raise ValueError(
-                "direct runtime requires bounded Docker image infrastructure."
-            )
-        if not re.fullmatch(r"https?://[^/\s]+", options.storage_native_registry_url):
-            raise ValueError(
-                "direct runtime requires an HTTP(S) storage-native Registry origin"
-            )
-        if options.storage_native_snapshot_backend not in {"registry", "s3"}:
-            raise ValueError("storage-native snapshot backend must be registry or s3")
-        if options.storage_native_snapshot_backend == "s3":
-            if not re.fullmatch(r"https?://[^\s]+", options.storage_native_s3_endpoint):
-                raise ValueError("storage-native S3 endpoint must be HTTP(S)")
-            if (
-                not options.storage_native_s3_bucket
-                or "/" in options.storage_native_s3_bucket
-                or not options.storage_native_s3_region
-                or not options.storage_native_s3_prefix.strip("/")
-            ):
-                raise ValueError(
-                    "storage-native S3 bucket, region, and prefix are required"
-                )
-            if (
-                not options.storage_native_s3_access_key_id
-                or not options.storage_native_s3_secret_access_key
-            ):
-                raise ValueError("storage-native S3 credentials are required")
+
+def _validate_sandbox_role_storage_options(options: VmInitOptions) -> None:
+    if options.storage_native_snapshot_backend not in {"registry", "s3"}:
+        raise ValueError("storage-native snapshot backend must be registry or s3")
+    if options.storage_native_snapshot_backend == "s3":
+        if not re.fullmatch(r"https?://[^\s]+", options.storage_native_s3_endpoint):
+            raise ValueError("storage-native S3 endpoint must be HTTP(S)")
         if (
-            not options.storage_native_repository
-            or options.storage_native_repository.startswith("/")
-            or options.storage_native_repository.endswith("/")
-            or not re.fullmatch(
-                r"[a-z0-9]+(?:[._/-][a-z0-9]+)*",
-                options.storage_native_repository,
-            )
-        ):
-            raise ValueError("invalid storage-native repository")
-        if options.storage_native_cache_gb < 1:
-            raise ValueError("storage-native cache size must be positive.")
-        if options.storage_native_pool_low_watermark < 0:
-            raise ValueError("storage-native pool low watermark cannot be negative.")
-        if options.storage_native_pool_high_watermark < 1:
-            raise ValueError("storage-native pool high watermark must be positive.")
-        if (
-            options.storage_native_pool_low_watermark
-            > options.storage_native_pool_high_watermark
+            not options.storage_native_s3_bucket
+            or "/" in options.storage_native_s3_bucket
+            or not options.storage_native_s3_region
+            or not options.storage_native_s3_prefix.strip("/")
         ):
             raise ValueError(
-                "storage-native pool low watermark cannot exceed high watermark."
+                "storage-native S3 bucket, region, and prefix are required"
             )
-        if options.storage_native_max_ublk_devices < 0:
-            raise ValueError("storage-native maximum ublk devices cannot be negative.")
         if (
-            options.storage_native_max_ublk_devices > 0
-            and options.storage_native_pool_high_watermark
-            > options.storage_native_max_ublk_devices
+            not options.storage_native_s3_access_key_id
+            or not options.storage_native_s3_secret_access_key
         ):
-            raise ValueError(
-                "storage-native pool high watermark cannot exceed maximum ublk devices."
-            )
-        if options.storage_native_max_concurrent_publications < 1:
-            raise ValueError(
-                "storage-native publication concurrency must be positive."
-            )
-        if (options.storage_native_max_concurrent_prepares < 0
-                or options.storage_native_prepare_concurrency() < 1):
-            raise ValueError("storage-native prepare concurrency must be positive.")
-        if options.direct_disk_headroom_mb < 1:
-            raise ValueError("direct runtime disk headroom must be positive.")
-        guaranteed_mb = (
-            int(options.total_resources.disk_mb)
-            - options.docker_quota_image_gb * 1024
-            - options.swap_gb * 1024
-            - options.storage_native_cache_gb * 1024
-            - options.direct_disk_headroom_mb
+            raise ValueError("storage-native S3 credentials are required")
+    if (
+        not options.storage_native_repository
+        or options.storage_native_repository.startswith("/")
+        or options.storage_native_repository.endswith("/")
+        or not re.fullmatch(
+            r"[a-z0-9]+(?:[._/-][a-z0-9]+)*",
+            options.storage_native_repository,
         )
-        if guaranteed_mb < 1:
-            raise ValueError(
-                "direct runtime physical disk cannot guarantee Docker, swap, "
-                "cache, headroom, and one writable MiB"
-            )
-        if options.direct_max_concurrent_startups < 1:
-            raise ValueError("direct max concurrent startups must be positive.")
-        if options.direct_max_concurrent_restores < 1:
-            raise ValueError("direct max concurrent restores must be positive.")
+    ):
+        raise ValueError("invalid storage-native repository")
+    if options.storage_native_cache_gb < 1:
+        raise ValueError("storage-native cache size must be positive.")
+    if options.storage_native_pool_low_watermark < 0:
+        raise ValueError("storage-native pool low watermark cannot be negative.")
+    if options.storage_native_pool_high_watermark < 1:
+        raise ValueError("storage-native pool high watermark must be positive.")
+    if (
+        options.storage_native_pool_low_watermark
+        > options.storage_native_pool_high_watermark
+    ):
+        raise ValueError(
+            "storage-native pool low watermark cannot exceed high watermark."
+        )
+    if options.storage_native_max_ublk_devices < 0:
+        raise ValueError("storage-native maximum ublk devices cannot be negative.")
+    if (
+        options.storage_native_max_ublk_devices > 0
+        and options.storage_native_pool_high_watermark
+        > options.storage_native_max_ublk_devices
+    ):
+        raise ValueError(
+            "storage-native pool high watermark cannot exceed maximum ublk devices."
+        )
+    if options.storage_native_max_concurrent_publications < 1:
+        raise ValueError(
+            "storage-native publication concurrency must be positive."
+        )
+    if (
+        options.storage_native_max_concurrent_prepares < 0
+        or options.storage_native_prepare_concurrency() < 1
+    ):
+        raise ValueError("storage-native prepare concurrency must be positive.")
+
+
+def _validate_sandbox_role_options(options: VmInitOptions) -> None:
+    if options.storage_native_snapshot_backend != "registry":
+        raise ValueError(
+            "split memory backing requires registry checkpoint publication; "
+            "S3 split checkpoints are unsupported"
+        )
+    if not re.fullmatch(r"[0-9a-f]{40}", options.direct_runsc_commit):
+        raise ValueError(
+            "direct runtime requires an exact 40-character runsc commit"
+        )
+    if options.direct_network not in {"none", "sandbox"}:
+        raise ValueError(
+            "direct runtime network must be either 'none' or 'sandbox'."
+        )
+    from .relay_network import parse_network_relays
+
+    parse_network_relays(options.network_relays or {})
+    if options.network_relays and options.direct_network != "sandbox":
+        raise ValueError("network relays require sandbox networking")
+    for endpoint in options.direct_network_allow_tcp:
+        DirectNetworkTcpEgress.parse(endpoint)
+    if options.direct_network == "none" and options.direct_network_allow_tcp:
+        raise ValueError("direct network TCP egress requires sandbox networking.")
+    if options.docker_quota_image_gb < 1:
+        raise ValueError(
+            "direct runtime requires bounded Docker image infrastructure."
+        )
+    if not re.fullmatch(r"https?://[^/\s]+", options.storage_native_registry_url):
+        raise ValueError(
+            "direct runtime requires an HTTP(S) storage-native Registry origin"
+        )
+    _validate_sandbox_role_storage_options(options)
+    if options.direct_disk_headroom_mb < 1:
+        raise ValueError("direct runtime disk headroom must be positive.")
+    guaranteed_mb = (
+        int(options.total_resources.disk_mb)
+        - options.docker_quota_image_gb * 1024
+        - options.swap_gb * 1024
+        - options.storage_native_cache_gb * 1024
+        - options.direct_disk_headroom_mb
+    )
+    if guaranteed_mb < 1:
+        raise ValueError(
+            "direct runtime physical disk cannot guarantee Docker, swap, "
+            "cache, headroom, and one writable MiB"
+        )
+    if options.direct_max_concurrent_startups < 1:
+        raise ValueError("direct max concurrent startups must be positive.")
+    if options.direct_max_concurrent_restores < 1:
+        raise ValueError("direct max concurrent restores must be positive.")
+
+
+def _validate_vm_init_limits_and_strings(options: VmInitOptions) -> None:
     if options.docker_quota_image_gb < 0:
         raise ValueError("docker quota image size cannot be negative.")
     if options.swap_gb < 0:
         raise ValueError("swap size cannot be negative.")
     if options.max_concurrent_image_pulls < 1:
         raise ValueError("max concurrent image pulls must be positive.")
-    if (type(options.max_finishing_image_builds) is not int
-            or not 0 <= options.max_finishing_image_builds <= 2):
-        raise ValueError("max finishing image builds must be an integer between 0 and 2.")
-    if (type(options.build_execution_timeout_seconds) not in {int, float}
-            or not math.isfinite(options.build_execution_timeout_seconds)
-            or options.build_execution_timeout_seconds <= 0):
+    if (
+        type(options.max_finishing_image_builds) is not int
+        or not 0 <= options.max_finishing_image_builds <= 2
+    ):
+        raise ValueError(
+            "max finishing image builds must be an integer between 0 and 2."
+        )
+    if (
+        type(options.build_execution_timeout_seconds) not in {int, float}
+        or not math.isfinite(options.build_execution_timeout_seconds)
+        or options.build_execution_timeout_seconds <= 0
+    ):
         raise ValueError("build execution timeout must be positive and finite.")
     _validate_service_user(options.service_user)
     for value_name, value in {
@@ -2334,6 +2643,9 @@ def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
     ):
         if not value.strip():
             raise ValueError(f"{name} is required")
+
+
+def _validate_vm_init_lists_and_buildx(options: VmInitOptions) -> None:
     for registry in options.docker_insecure_registries:
         if not registry.strip():
             raise ValueError("docker insecure registry cannot be empty.")
@@ -2360,19 +2672,41 @@ def validate_vm_init_options(options: VmInitOptions) -> None:  # noqa: C901
     _reject_newline("buildx cache registry URL", options.buildx_cache_registry_url)
     if options.buildx_cache_registry_url:
         cache_url = urlsplit(options.buildx_cache_registry_url)
-        if (not options.buildx_cache_ref or cache_url.scheme not in {"http", "https"}
-                or not cache_url.hostname or cache_url.username is not None
-                or cache_url.password is not None or cache_url.path not in {"", "/"}
-                or cache_url.query or cache_url.fragment or any(c.isspace() for c in cache_url.netloc)):
-            raise ValueError("buildx cache registry URL requires a cache ref and an HTTP(S) registry authority")
+        if (
+            not options.buildx_cache_ref
+            or cache_url.scheme not in {"http", "https"}
+            or not cache_url.hostname
+            or cache_url.username is not None
+            or cache_url.password is not None
+            or cache_url.path not in {"", "/"}
+            or cache_url.query
+            or cache_url.fragment
+            or any(c.isspace() for c in cache_url.netloc)
+        ):
+            raise ValueError(
+                "buildx cache registry URL requires a cache ref and an HTTP(S) registry authority"
+            )
         if options.buildx_cache_ref.split("/", 1)[0] != cache_url.netloc:
-            raise ValueError("buildx cache registry URL must match the cache ref registry")
+            raise ValueError(
+                "buildx cache registry URL must match the cache ref registry"
+            )
     for key in options.init_authorized_keys:
         if not key.strip():
             raise ValueError("init authorized keys cannot contain empty keys.")
         _reject_newline("init authorized key", key)
         if "\0" in key:
             raise ValueError("init authorized key cannot contain NUL.")
+
+
+def validate_vm_init_options(options: VmInitOptions) -> None:
+    from .environment_bootstrap import validate as validate_environment_bootstrap
+
+    validate_environment_bootstrap(options)
+    _validate_core_vm_init_options(options)
+    if options.role == "sandbox":
+        _validate_sandbox_role_options(options)
+    _validate_vm_init_limits_and_strings(options)
+    _validate_vm_init_lists_and_buildx(options)
 
 
 def ssh_init_command(

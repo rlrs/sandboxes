@@ -685,6 +685,26 @@ impl SandboxSpec {
         &self.id
     }
 
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    pub fn labels(&self) -> &BTreeMap<String, String> {
+        &self.labels
+    }
+
+    pub fn ttl_seconds(&self) -> Option<i64> {
+        self.ttl_seconds
+    }
+
+    pub fn ssh_info(&self) -> Option<(&str, i64, &str)> {
+        if self.ssh.enabled {
+            self.ssh.host_port.map(|port| (self.ssh.host.as_str(), port, self.ssh.user.as_str()))
+        } else {
+            None
+        }
+    }
+
     pub fn memory_mb(&self) -> Option<i64> {
         self.memory_mb
     }
@@ -699,6 +719,70 @@ impl SandboxSpec {
 
     pub fn managed_process(&self) -> bool {
         self.managed_process
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn required_features(&self) -> &[String] {
+        &self.required_features
+    }
+
+    pub fn working_dir(&self) -> Option<&str> {
+        self.working_dir.as_deref()
+    }
+
+    pub fn security_user(&self) -> Option<&str> {
+        self.security.user.as_deref()
+    }
+
+    pub fn supplementary_groups(&self) -> &[String] {
+        &self.security.supplementary_groups
+    }
+
+    pub fn workspace_path(&self) -> &str {
+        &self.filesystem.workspace_path
+    }
+
+    pub fn management_helper(&self) -> &str {
+        &self.filesystem.management_helper
+    }
+
+    pub fn workspace_is_tmpfs(&self) -> bool {
+        self.filesystem.workspace_storage.as_deref() == Some("tmpfs") || self.filesystem.enforce_disk_quota
+    }
+
+    pub fn enforce_disk_quota(&self) -> bool {
+        self.filesystem.enforce_disk_quota
+    }
+
+    pub fn tmpfs_mb(&self) -> i64 {
+        self.filesystem.tmpfs_mb
+    }
+
+    pub fn run_tmpfs_mb(&self) -> i64 {
+        self.filesystem.run_tmpfs_mb
+    }
+
+    pub fn shm_mb(&self) -> i64 {
+        self.filesystem.shm_mb
+    }
+
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
+    pub fn network_egress(&self) -> &str {
+        if self.network_policy.relay.is_some() { "relay" } else { "direct" }
+    }
+
+    pub fn network_relay(&self) -> Option<&str> {
+        self.network_policy.relay.as_deref()
+    }
+
+    pub fn dns_servers(&self) -> &[String] {
+        &self.dns_servers
     }
 
     /// `to_dict()`.
@@ -848,6 +932,10 @@ impl SandboxSpec {
         }
         Ok(())
     }
+
+    pub fn environment_root(&self) -> Option<&str> {
+        self.environment_root.as_deref()
+    }
 }
 
 /// `str.strip()`: Python's whitespace also includes U+001C..U+001F.
@@ -920,7 +1008,7 @@ fn validate_security_value(name: &str, value: &str) -> SpecResult<()> {
 }
 
 /// guest_paths.validate_guest_path.
-fn validate_guest_path(name: &str, value: &str) -> SpecResult<()> {
+pub(crate) fn validate_guest_path(name: &str, value: &str) -> SpecResult<()> {
     if !value.starts_with('/') {
         return Err(format!("{name} must be an absolute container path."));
     }

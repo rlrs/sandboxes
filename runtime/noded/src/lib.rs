@@ -12,16 +12,25 @@
 
 pub mod admission;
 pub mod agent_rpc;
+pub mod commit_export;
+pub mod control_front;
 pub mod create;
+pub mod ed25519;
+pub mod environment;
 pub mod exec;
 pub mod exec_fence;
 pub mod exec_front;
+pub mod files_front;
 pub mod fsutil;
+pub mod heartbeat;
+pub mod images_front;
 pub mod internal;
 pub mod journal;
+pub mod lifecycle_front;
 pub mod local_wait;
 pub mod memory_backing;
 pub mod network;
+pub mod node_lifecycle;
 pub mod pause;
 pub mod pause_runtime;
 pub mod pause_policy;
@@ -29,8 +38,13 @@ pub mod node_pipeline;
 pub mod pipeline;
 pub mod pyjson;
 pub mod registry;
+pub mod registry_client;
 pub mod runsc;
+pub mod runtime_metrics;
+pub mod sandbox_record;
+pub mod standalone;
 pub mod storage;
+pub mod upload_archive;
 pub mod warden;
 pub mod timings;
 pub mod guest;
@@ -61,8 +75,8 @@ pub type Body = BoxBody<Bytes, hyper::Error>;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The Python agent's Unix socket.
-    pub upstream: PathBuf,
+    /// The Python agent's Unix socket (`None` in standalone Rust mode).
+    pub upstream: Option<PathBuf>,
     /// Client connections served at once; further ones wait in the listen backlog.
     pub max_connections: usize,
     /// A client must send its request headers within this time.
@@ -74,8 +88,17 @@ pub struct Config {
 impl Config {
     pub fn new(upstream: PathBuf) -> Self {
         Config {
-            upstream,
+            upstream: Some(upstream),
             // Held job reads (docs/architecture.md) are a few thousand.
+            max_connections: 16 * 1024,
+            header_read_timeout: Duration::from_secs(30),
+            shutdown_grace: Duration::from_secs(20),
+        }
+    }
+
+    pub fn standalone() -> Self {
+        Config {
+            upstream: None,
             max_connections: 16 * 1024,
             header_read_timeout: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(20),
@@ -130,6 +153,23 @@ fn not_found() -> Response<Body> {
     *response.status_mut() = StatusCode::NOT_FOUND;
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
+}
+
+fn unauthorized() -> Response<Body> {
+    let body = Full::new(Bytes::from_static(b"{\"error\":\"unauthorized\"}")).map_err(|never| match never {}).boxed();
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::UNAUTHORIZED;
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+fn has_valid_bearer<B>(request: &Request<B>, token: &[u8]) -> bool {
+    let supplied = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .map(|v| v.as_bytes())
+        .and_then(|v| v.strip_prefix(b"Bearer "));
+    supplied.is_some_and(|s| s.len() == token.len() && !s.is_empty() && s.iter().zip(token).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0)
 }
 
 /// One client connection's upstream connection, opened on first use and
@@ -205,13 +245,20 @@ impl Upstream {
 /// The daemon's own routes, each optional.
 #[derive(Clone, Default)]
 pub struct Fronts {
+    pub control: Option<Arc<control_front::ControlFront>>,
     pub create: Option<Arc<create::CreateFront>>,
     pub exec: Option<Arc<exec_front::ExecFront>>,
+    pub files: Option<Arc<files_front::FilesFront>>,
+    pub heartbeat: Option<Arc<heartbeat::HeartbeatFront>>,
+    pub images: Option<Arc<images_front::ImagesFront>>,
     pub jobs: Option<Arc<jobs::JobFront>>,
+    pub lifecycle: Option<Arc<lifecycle_front::LifecycleFront>>,
     /// The node, once the agent's configuration loaded it.
     pub node: Option<Arc<std::sync::OnceLock<Arc<node_pipeline::NodePipeline>>>>,
     /// The agent's routes on the internal socket (`--rust-admission`).
     pub internal: Option<Arc<internal::Internal>>,
+    /// Bearer token enforced on unmatched `/v1/*` routes in standalone mode.
+    pub standalone_token: Option<Bytes>,
 }
 
 impl Fronts {
@@ -261,11 +308,17 @@ pub fn start_fronts(upstream: &std::path::Path, token: &str, admission: bool) ->
         None
     };
     Ok(Fronts {
+        control: Some(control_front::ControlFront::new(node.clone(), token)),
         create: Some(Arc::new(create::CreateFront::new(agent, pipeline, token))),
         exec: Some(exec_front::ExecFront::new(node.clone(), token)),
+        files: Some(files_front::FilesFront::new(node.clone(), token)),
+        heartbeat: None,
+        images: None,
         jobs: Some(jobs),
+        lifecycle: None,
         node: Some(node),
         internal,
+        standalone_token: None,
     })
 }
 
@@ -316,12 +369,30 @@ pub async fn serve_with(listener: TcpListener, config: Config, fronts: Fronts, s
             () = &mut shutdown => break,
         };
         let _ = stream.set_nodelay(true);
-        let upstream = Arc::new(Upstream { path: config.upstream.clone(), sender: Mutex::new(None) });
+        let upstream = config
+            .upstream
+            .as_ref()
+            .map(|path| Arc::new(Upstream { path: path.clone(), sender: Mutex::new(None) }));
         let fronts = fronts.clone();
         let service = hyper::service::service_fn(move |request: Request<Incoming>| {
             let upstream = upstream.clone();
             let fronts = fronts.clone();
             async move {
+                let fallback = |req: Request<Body>| {
+                    let upstream = upstream.clone();
+                    let token = fronts.standalone_token.clone();
+                    async move {
+                        if let Some(up) = upstream {
+                            return up.forward(req).await;
+                        }
+                        if let Some(tok) = token {
+                            if req.uri().path().starts_with("/v1/") && !has_valid_bearer(&req, &tok) {
+                                return Ok(unauthorized());
+                            }
+                        }
+                        Ok(not_found())
+                    }
+                };
                 let mut request = request.map(|body| body.boxed());
                 // The agent's internal create endpoints answer the daemon only,
                 // and the session header releases admissions held under it.
@@ -329,24 +400,54 @@ pub async fn serve_with(listener: TcpListener, config: Config, fronts: Fronts, s
                     return Ok(not_found());
                 }
                 request.headers_mut().remove(agent_rpc::SESSION_HEADER);
+                if let Some(front) = fronts.heartbeat.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => fallback(request).await,
+                    };
+                }
+                if let Some(front) = fronts.images.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => fallback(request).await,
+                    };
+                }
+                if let Some(front) = fronts.control.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => fallback(request).await,
+                    };
+                }
+                if let Some(front) = fronts.lifecycle.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => fallback(request).await,
+                    };
+                }
                 if let Some(front) = fronts.jobs.as_ref().filter(|front| front.intercepts(&request)) {
                     return match front.handle(request).await {
                         exec_front::Outcome::Response(response) => Ok(response),
-                        exec_front::Outcome::Forward(request) => upstream.forward(request).await,
+                        exec_front::Outcome::Forward(request) => fallback(request).await,
+                    };
+                }
+                if let Some(front) = fronts.files.as_ref().filter(|front| front.intercepts(&request)) {
+                    return match front.handle(request).await {
+                        exec_front::Outcome::Response(response) => Ok(response),
+                        exec_front::Outcome::Forward(request) => fallback(request).await,
                     };
                 }
                 if let Some(front) = fronts.exec.as_ref().filter(|front| front.intercepts(&request)) {
                     return match front.handle(request).await {
                         exec_front::Outcome::Response(response) => Ok(response),
-                        exec_front::Outcome::Forward(request) => upstream.forward(request).await,
+                        exec_front::Outcome::Forward(request) => fallback(request).await,
                     };
                 }
                 match fronts.create {
                     Some(front) if front.intercepts(&request) => match front.handle(request).await {
                         create::Outcome::Response(response) => Ok(response),
-                        create::Outcome::Forward(request) => upstream.forward(request).await,
+                        create::Outcome::Forward(request) => fallback(request).await,
                     },
-                    _ => upstream.forward(request).await,
+                    _ => fallback(request).await,
                 }
             }
         });

@@ -884,7 +884,6 @@ fn the_real_pause_tier_pauses_an_idle_sandbox() {
         memory_root: root.join("memory"),
         application_memory_root: None,
         network: "none".into(),
-        reflink_memory_restore: false,
         proc_root: root.join("proc"),
         command_timeout: Duration::from_secs(10),
         stop_timeout: Duration::from_secs(1),

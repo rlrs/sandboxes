@@ -1,9 +1,7 @@
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import RLock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -12,7 +10,8 @@ from sandboxes.control_plane import (
     ControlPlaneHandler,
     ProxiedResponse,
 )
-from sandboxes.gateway.node_rpc import _node_transport_error_response
+from sandboxes.gateway.node_rpc import node_transport_error_response
+from sandboxes.gateway.state import GatewayRuntimeState
 from sandboxes.images import ImageRecord, ImageStore
 from sandboxes.models import utc_now
 from tests.gateway_support import gateway_services
@@ -21,9 +20,7 @@ from tests.gateway_support import gateway_services
 class ImagePollingTests(unittest.TestCase):
     def handler(self):
         class Handler(ControlPlaneHandler):
-            image_build_owners = OrderedDict()
-            image_build_owners_lock = RLock()
-            image_build_metrics_seen = OrderedDict()
+            runtime_state = GatewayRuntimeState()
 
         h = object.__new__(Handler)
         h.services = gateway_services()
@@ -244,7 +241,7 @@ class ImagePollingTests(unittest.TestCase):
 
     def test_restarted_owner_does_not_use_old_hint(self):
         h = self.handler()
-        h.image_build_owners["build-id"] = ("b", "b", "old")
+        h.runtime_state.builds.owners["build-id"] = ("b", "b", "old")
         h.services.fleet.ready_heartbeats = lambda: [self.node("a"), self.node("b", "new")]
         calls = []
 
@@ -267,12 +264,12 @@ class ImagePollingTests(unittest.TestCase):
         success = SimpleNamespace(status=200, json=lambda: {"build": running})
         h._proxy_request = Mock(side_effect=[
             success,
-            _node_transport_error_response(TimeoutError("fixture timeout")),
+            node_transport_error_response(TimeoutError("fixture timeout")),
             success,
         ])
 
         h._get_image_build("build-id")
-        self.assertEqual(h.image_build_owners["build-id"], ("owner", "owner", "one"))
+        self.assertEqual(h.runtime_state.builds.owners["build-id"], ("owner", "owner", "one"))
         h._get_image_build("build-id")
         response = h._write_json.call_args
         self.assertEqual(response.kwargs["status"], 504)
@@ -289,7 +286,7 @@ class ImagePollingTests(unittest.TestCase):
                                    (502, 502), (503, 503), (400, 502), (403, 502)]:
             with self.subTest(upstream=upstream):
                 h = self.handler()
-                h.image_build_owners["build-id"] = ("owner", "owner", "one")
+                h.runtime_state.builds.owners["build-id"] = ("owner", "owner", "one")
                 h.services.fleet.ready_heartbeats = lambda: [self.node("owner"), self.node("peer")]
                 h._proxy_request = Mock(return_value=ProxiedResponse(
                     upstream, {}, b'{"error":"private upstream detail","retryable":false}'
@@ -304,7 +301,7 @@ class ImagePollingTests(unittest.TestCase):
 
     def test_missing_owner_heartbeat_is_retryable_without_peer_scan(self):
         h = self.handler()
-        h.image_build_owners["build-id"] = ("owner", "owner", "one")
+        h.runtime_state.builds.owners["build-id"] = ("owner", "owner", "one")
         h.services.fleet.ready_heartbeats = lambda: [self.node("peer")]
         h._proxy_request = Mock()
         h._write_json = Mock()
@@ -315,7 +312,7 @@ class ImagePollingTests(unittest.TestCase):
 
     def test_confirmed_absence_returns_404_after_owner_and_fallback_probes(self):
         h = self.handler()
-        h.image_build_owners["build-id"] = ("owner", "owner", "one")
+        h.runtime_state.builds.owners["build-id"] = ("owner", "owner", "one")
         h.services.fleet.ready_heartbeats = lambda: [self.node("owner"), self.node("peer")]
         h._proxy_request = Mock(return_value=ProxiedResponse(404, {}, b"{}"))
         h._write_json = Mock()
@@ -392,7 +389,7 @@ class ImagePollingTests(unittest.TestCase):
         h._get_image_build("image")
         self.assertEqual(calls, ["http://a", "http://b"])
         self.assertEqual(h._write_json.call_args.args[0]["build"]["build_id"], "b")
-        self.assertNotIn("image", h.image_build_owners)
+        self.assertNotIn("image", h.runtime_state.builds.owners)
 
     def test_unknown_build_does_not_enrich_unrelated_results(self):
         h = self.handler()

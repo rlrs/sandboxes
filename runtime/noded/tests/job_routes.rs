@@ -169,7 +169,7 @@ async fn harness_with(limits: JobLimits) -> Harness {
     let front = JobFront::new(node.clone(), client, TOKEN, limits);
     let tcp = ucloud_noded::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = tcp.local_addr().unwrap();
-    let fronts = ucloud_noded::Fronts { create: None, exec: None, jobs: Some(front.clone()), node: None, internal: None };
+    let fronts = ucloud_noded::Fronts { jobs: Some(front.clone()), ..Default::default() };
     tokio::spawn(ucloud_noded::serve_with(tcp, ucloud_noded::Config::new(socket), fronts, std::future::pending()));
     Harness { address, agent: state, node, front, bundle, _dir: dir }
 }

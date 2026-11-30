@@ -74,7 +74,6 @@ pub struct WardenConfig {
     pub memory_root: PathBuf,
     pub application_memory_root: Option<PathBuf>,
     pub network: String,
-    pub reflink_memory_restore: bool,
     pub proc_root: PathBuf,
     pub command_timeout: Duration,
     pub stop_timeout: Duration,
@@ -115,6 +114,123 @@ impl Warden {
         &self.journal
     }
 
+    pub fn config(&self) -> &WardenConfig {
+        &self.config
+    }
+
+    /// Open a verified pidfd fence against an owned sentry.
+    pub async fn open_sentry_fence(&self, sandbox: &Sandbox, pid: u32, ticks: u64) -> Result<PidFd, WardenError> {
+        let (this, sb) = (self.clone(), sandbox.clone());
+        blocking(move || {
+            runsc::sentry_identity(&this.owner(&sb), pid, Some(ticks))?;
+            let handle = PidFd::open(&this.config.proc_root, pid, ticks)?;
+            runsc::sentry_identity(&this.owner(&sb), pid, Some(ticks))?;
+            Ok(handle)
+        })
+        .await
+    }
+
+    /// Run `runsc checkpoint --hibernate --image-path=<image_path> <container_id>`.
+    pub async fn checkpoint(
+        &self,
+        sandbox: &Sandbox,
+        mode: MemoryMode,
+        image_path: &Path,
+        timeout: Duration,
+    ) -> Result<(), WardenError> {
+        let mut argv = self.common(mode)?;
+        argv.extend([
+            "checkpoint".into(),
+            "--hibernate".into(),
+            format!("--image-path={}", image_path.display()),
+            sandbox.container_id.clone(),
+        ]);
+        runsc::checked(&argv, timeout).await?;
+        Ok(())
+    }
+
+    /// Run `runsc restore --detach --background --start-paused --image-path=... --bundle=... <cid>`,
+    /// verify the paused sentry identity, and return `(pid, ticks)`.
+    pub async fn restore_paused(
+        &self,
+        sandbox: &Sandbox,
+        mode: MemoryMode,
+        image_path: &Path,
+        timeout: Duration,
+    ) -> Result<(u32, u64), WardenError> {
+        let mut argv = self.common(mode)?;
+        argv.extend([
+            "restore".into(),
+            "--detach".into(),
+            "--background".into(),
+            "--start-paused".into(),
+            format!("--image-path={}", image_path.display()),
+            format!("--bundle={}", sandbox.bundle.display()),
+            sandbox.container_id.clone(),
+        ]);
+        runsc::checked(&argv, timeout).await?;
+        let mut state_argv = self.prefix();
+        state_argv.extend(["state".into(), sandbox.container_id.clone()]);
+        let res = runsc::checked(&state_argv, self.config.command_timeout).await?;
+        let (pid, status) = runsc::parse_state(&res.stdout)?;
+        if status != "paused" {
+            return Err(fail(format!("runsc restore candidate was not paused: {status}")));
+        }
+        let (this, sb) = (self.clone(), sandbox.clone());
+        let ticks = blocking(move || {
+            runsc::sentry_identity(&this.owner(&sb), pid, None)
+                .map_err(|_| fail("cannot read restored sentry process identity"))
+        })
+        .await?;
+        Ok((pid, ticks))
+    }
+
+    /// Resume a paused container and run `/bin/true` readiness exec.
+    pub async fn resume_and_verify(
+        &self,
+        sandbox: &Sandbox,
+        expected_pid: u32,
+        expected_ticks: u64,
+    ) -> Result<(), WardenError> {
+        let mut resume_argv = self.prefix();
+        resume_argv.extend(["resume".into(), sandbox.container_id.clone()]);
+        runsc::checked(&resume_argv, self.config.command_timeout).await?;
+
+        let mut state_argv = self.prefix();
+        state_argv.extend(["state".into(), sandbox.container_id.clone()]);
+        let res = runsc::checked(&state_argv, self.config.command_timeout).await?;
+        let (pid, status) = runsc::parse_state(&res.stdout)?;
+        if pid != expected_pid || status != "running" {
+            return Err(fail(format!("runtime did not become running (pid={pid}, status={status})")));
+        }
+        let (this, sb) = (self.clone(), sandbox.clone());
+        blocking(move || {
+            runsc::sentry_identity(&this.owner(&sb), pid, Some(expected_ticks))
+                .map_err(|_| fail("runtime identity changed while resuming"))?;
+            Ok(())
+        })
+        .await?;
+
+        let mut exec_argv = self.prefix();
+        exec_argv.extend(["exec".into(), sandbox.container_id.clone(), "/bin/true".into()]);
+        runsc::checked(&exec_argv, self.config.command_timeout).await?;
+        Ok(())
+    }
+
+    /// Export the container's rootfs upper layer via `runsc tar rootfs-upper --file=<dest> <cid>`.
+    pub async fn tar_rootfs_upper(&self, sandbox: &Sandbox, dest: &Path) -> Result<u64, WardenError> {
+        let mut argv = self.prefix();
+        argv.extend([
+            "tar".into(),
+            "rootfs-upper".into(),
+            format!("--file={}", dest.display()),
+            sandbox.container_id.clone(),
+        ]);
+        runsc::checked(&argv, Duration::from_secs(600)).await?;
+        let meta = std::fs::metadata(dest)?;
+        Ok(meta.len())
+    }
+
     fn prefix(&self) -> Vec<String> {
         vec![self.config.runsc.display().to_string(), format!("--root={}", self.config.runtime_root.display())]
     }
@@ -131,8 +247,6 @@ impl Warden {
                      format!("--application-memory-file-dir={}", root.display())]);
         if mode == MemoryMode::Ram {
             argv.push("--application-memory-ram-backing=true".into());
-        } else if self.config.reflink_memory_restore {
-            argv.push("--application-memory-reflink-restore=true".into());
         }
         argv.push("--allow-connected-on-save=true".into());
         Ok(argv)
@@ -312,6 +426,87 @@ impl Warden {
         } else if checked {
             return Err(fail(format!("runsc cleanup failed: {}", result.stderr)));
         }
+        Ok(())
+    }
+
+    /// Port of `DirectRunscWarden.delete`: fence the sandbox under its warden
+    /// flock, terminate any verified live/candidate sentry, remove runsc state,
+    /// remove the pause marker, and delete the hibernation journal.
+    pub async fn delete(&self, sandbox: &Sandbox) -> Result<(), WardenError> {
+        let _lock = self.lock(sandbox).await?;
+        let journal = self.journal();
+        let Some(record) = journal.load(&sandbox.sandbox_id, sandbox.generation)? else {
+            let _ = std::fs::remove_file(
+                self.config.runtime_root.join("warden-parked").join(format!("{}.sandbox-{}.json", sandbox.sandbox_id, sandbox.generation)),
+            );
+            return Ok(());
+        };
+        let state = record.get("state").and_then(Value::as_str).unwrap_or("");
+        let authority = record.get("authority").and_then(Value::as_str).unwrap_or("");
+        let revision = record.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        let reaped_capture = state == "hibernating" && authority == "pending";
+        let aborted_restore = state == "restoring"
+            && authority == "artifact"
+            && record.get("candidate_pid").and_then(Value::as_u64).is_none();
+        if reaped_capture || aborted_restore {
+            if record.get("sentry_pid").and_then(Value::as_u64).is_some()
+                || record.get("candidate_pid").and_then(Value::as_u64).is_some()
+            {
+                return Err(fail("reaped capture still has a runtime identity"));
+            }
+            self.delete_runtime(sandbox, false).await?;
+        } else if !matches!(state, "running" | "parked" | "recovery_required") {
+            return Err(fail("sandbox transition must be reconciled before deletion"));
+        }
+        if matches!(authority, "live" | "candidate") {
+            let (pid, ticks) = if authority == "live" {
+                (
+                    record.get("sentry_pid").and_then(Value::as_u64),
+                    record.get("sentry_start_time_ticks").and_then(Value::as_u64),
+                )
+            } else {
+                (
+                    record.get("candidate_pid").and_then(Value::as_u64),
+                    record.get("candidate_start_time_ticks").and_then(Value::as_u64),
+                )
+            };
+            let (Some(pid), Some(ticks)) = (pid, ticks) else {
+                return Err(fail("live delete authority lacks a process identity"));
+            };
+            let proc_root = self.config.proc_root.clone();
+            let stop_timeout = self.config.stop_timeout;
+            let owner_runsc = self.config.runsc.clone();
+            let owner_root = self.config.runtime_root.clone();
+            let owner_bundle = sandbox.bundle.clone();
+            let owner_cid = sandbox.container_id.clone();
+            blocking(move || {
+                let owner = SentryOwner {
+                    proc_root: &proc_root,
+                    runsc: &owner_runsc,
+                    runtime_root: &owner_root,
+                    bundle: &owner_bundle,
+                    container_id: &owner_cid,
+                };
+                if runsc::owned_sentry_ticks(&owner, pid as u32, Some(ticks)).is_ok() {
+                    if let Ok(handle) = PidFd::open(&proc_root, pid as u32, ticks) {
+                        handle.terminate(stop_timeout)?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        self.delete_runtime(sandbox, true).await?;
+        let pause_marker = self
+            .config
+            .runtime_root
+            .join("warden-paused")
+            .join(format!("{}.sandbox-{}", sandbox.sandbox_id, sandbox.generation));
+        let _ = std::fs::remove_file(&pause_marker);
+        journal.remove(&sandbox.sandbox_id, sandbox.generation, revision)?;
+        let _ = std::fs::remove_file(
+            self.config.runtime_root.join("warden-parked").join(format!("{}.sandbox-{}.json", sandbox.sandbox_id, sandbox.generation)),
+        );
         Ok(())
     }
 

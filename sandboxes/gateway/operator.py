@@ -21,7 +21,7 @@ from typing import Any, Protocol
 from urllib.parse import unquote
 
 from ..models import is_operator_drained, utc_now
-from .groups import MEMBER_DELETE_CONCURRENCY, _in_context
+from .groups import MEMBER_DELETE_CONCURRENCY, in_context
 
 _DRAIN_PATH = re.compile(r"^/v1/nodes/([^/]+)/drain$")
 
@@ -52,7 +52,7 @@ class OperatorDrains:
             node_id=heartbeat.node_id, job_id=job_id, node_url=heartbeat.node_url or "")
         sandbox_ids = sorted({route.sandbox_id for route in routes})
         with ThreadPoolExecutor(MEMBER_DELETE_CONCURRENCY) as pool:
-            answers = list(pool.map(_in_context(ex._loopback_delete), sandbox_ids))
+            answers = list(pool.map(in_context(ex._loopback_delete), sandbox_ids))
         payload["evicted"] = [
             {"id": sandbox_id, "status_code": status, **({"error": body.get("error")} if status >= 300 else {})}
             for sandbox_id, (status, body) in zip(sandbox_ids, answers)

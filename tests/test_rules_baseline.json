@@ -94,7 +94,7 @@
  },
  "test_control_plane.py": {
   "new": 9,
-  "private": 48,
+  "private": 43,
   "private_patch": 6
  },
  "test_control_state_cache.py": {
@@ -265,8 +265,6 @@
   "test_import": 1
  },
  "test_guest_continuity.py": {
-  "private": 3,
-  "private_patch": 1,
   "test_import": 1
  },
  "test_guest_environment.py": {
@@ -290,10 +288,6 @@
   "clock": 2,
   "private": 10,
   "sleep": 4
- },
- "test_hybrid_memory_admission.py": {
-  "private": 2,
-  "test_import": 1
  },
  "test_image_build_admission.py": {
   "clock": 4,
@@ -332,7 +326,6 @@
  },
  "test_image_roots.py": {
   "private": 5,
-  "private_patch": 1,
   "test_import": 1
  },
  "test_images.py": {
@@ -396,8 +389,6 @@
   "test_import": 2
  },
  "test_memory_backing_mode.py": {
-  "private": 7,
-  "private_patch": 1,
   "test_import": 1
  },
  "test_memory_filesystem.py": {
@@ -412,10 +403,6 @@
  "test_memory_reclamation.py": {
   "test_import": 1
  },
- "test_memory_retention_batch.py": {
-  "private": 7,
-  "test_import": 1
- },
  "test_metrics.py": {
   "clock": 3,
   "private": 4,
@@ -423,8 +410,7 @@
   "test_import": 2
  },
  "test_migration_runtime_eligibility.py": {
-  "new": 1,
-  "private": 4,
+  "private": 2,
   "test_import": 1
  },
  "test_model_relay.py": {
@@ -448,7 +434,7 @@
   "private": 14
  },
  "test_node_http_pools.py": {
-  "private": 5,
+  "private": 3,
   "private_patch": 3
  },
  "test_node_response_errors.py": {
@@ -533,11 +519,6 @@
  "test_reflink_overlap_capacity.py": {
   "test_import": 1
  },
- "test_reflink_retention.py": {
-  "private": 4,
-  "private_patch": 1,
-  "test_import": 2
- },
  "test_registry_blob_mount.py": {
   "private_patch": 7,
   "test_import": 1
@@ -582,10 +563,6 @@
  },
  "test_repack_node_bundle.py": {
   "private": 3,
-  "test_import": 1
- },
- "test_retired_memory_maintenance.py": {
-  "private": 1,
   "test_import": 1
  },
  "test_routing.py": {
@@ -658,8 +635,8 @@
   "test_import": 2
  },
  "test_split_memory_wiring.py": {
-  "private": 4,
-  "test_import": 4
+  "private": 3,
+  "test_import": 3
  },
  "test_split_snapshot_routing.py": {
   "private": 2,
@@ -772,18 +749,18 @@
  },
  "test_wake_batch.py": {
   "new": 1,
-  "private": 6,
+  "private": 4,
   "test_import": 2
  },
  "test_wake_capacity.py": {
   "new": 10,
-  "private": 58,
-  "private_patch": 3,
+  "private": 48,
+  "private_patch": 2,
   "test_import": 2
  },
  "test_wake_owner_admission.py": {
   "new": 3,
-  "private": 8,
+  "private": 7,
   "private_patch": 2,
   "test_import": 1
  },

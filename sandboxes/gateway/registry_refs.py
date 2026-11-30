@@ -57,12 +57,12 @@ class RegistryReferences:
         return ""
 
     def managed_coordinates(self, image_ref: str) -> tuple[str, str] | None:
-        return _managed_registry_image_coordinates(
+        return managed_registry_image_coordinates(
             image_ref, self.registry_url or "", self.registry_worker_url or "")
 
     def requires_digest_identity(self, image: str) -> bool:
         """A managed tag can move under a heartbeat, so only a digest is a hit."""
-        return bool(self.registry_url and _managed_registry_image_coordinates(
+        return bool(self.registry_url and managed_registry_image_coordinates(
             image, self.registry_url, self.registry_worker_url or "") is not None)
 
     def record_image_used(self, image_ref: str) -> None:
@@ -82,7 +82,7 @@ class RegistryReferences:
         if self.managed_coordinates(image_ref) is None:
             return
         try:
-            _persist_registry_image_protection(
+            persist_registry_image_protection(
                 store, image_ref, owner, touch=touch, persistent=False,
                 dependency_resolver=self.dependency_resolver,
             )
@@ -104,7 +104,7 @@ class RegistryReferences:
             if existing is not None and existing.digest != manifest_digest_from_image_ref(image_ref):
                 store.release_owner(owner)
                 store.release_owner(owner + ":environment")
-            _persist_registry_image_protection(
+            persist_registry_image_protection(
                 store, image_ref, owner, touch=True, persistent=True,
                 dependency_resolver=self.dependency_resolver,
             )
@@ -120,7 +120,7 @@ class RegistryReferences:
             return
         if image_ref and self.managed_coordinates(image_ref) is not None:
             try:
-                _persist_registry_image_protection(
+                persist_registry_image_protection(
                     store, image_ref,
                     _registry_route_reference_owner(
                         route, deployment_id=self.deployment_id, route_generation=route.generation),
@@ -141,7 +141,7 @@ class RegistryReferences:
             not push
             or self.usage_store is None
             or not self.registry_url
-            or _managed_registry_image_coordinates(
+            or managed_registry_image_coordinates(
                 spec.tag, self.registry_url, self.registry_worker_url or "") is None
         ):
             return
@@ -201,7 +201,7 @@ class RegistryReferences:
                 store, route, deployment_id=self.deployment_id, keep_route=keep_route)
 
 
-def _portable_snapshot_for_route(route: SandboxRoute) -> StorageNativeMigration:
+def portable_snapshot_for_route(route: SandboxRoute) -> StorageNativeMigration:
     if not is_portable_parked_route(route):
         raise ValueError("sandbox route is not a fully published park")
     snapshot = StorageNativeMigration.from_dict(route.storage_snapshot)
@@ -241,7 +241,7 @@ def _private_registry_image_coordinates(
     return registry_repository_tag_from_image_ref(image_ref)
 
 
-def _managed_registry_image_coordinates(
+def managed_registry_image_coordinates(
     image_ref: str,
     registry_url: str,
     registry_worker_url: str = "",
@@ -261,7 +261,7 @@ def _managed_registry_image_coordinates(
     return registry_repository_tag_from_image_ref(image_ref)
 
 
-def _managed_registry_build_tag(image_id: str, registry_worker_url: str) -> str:
+def managed_registry_build_tag(image_id: str, registry_worker_url: str) -> str:
     """Allocate a stable internal tag without exposing registry naming to clients."""
 
     host = urlparse(registry_worker_url).netloc
@@ -276,7 +276,7 @@ def _managed_registry_build_tag(image_id: str, registry_worker_url: str) -> str:
     return f"{host}/ucloud-managed/{component}-{suffix}:latest"
 
 
-def _managed_registry_worker_reference(
+def managed_registry_worker_reference(
     image_ref: str,
     registry_url: str,
     registry_worker_url: str,
@@ -285,7 +285,7 @@ def _managed_registry_worker_reference(
 
     if not registry_worker_url:
         return image_ref
-    coordinates = _managed_registry_image_coordinates(
+    coordinates = managed_registry_image_coordinates(
         image_ref,
         registry_url,
         registry_worker_url,
@@ -299,7 +299,7 @@ def _managed_registry_worker_reference(
     return image_ref_with_manifest_digest(rewritten, digest) if digest else rewritten
 
 
-def _persist_registry_image_protection(
+def persist_registry_image_protection(
     store: RegistryUsageStore,
     image_ref: str,
     owner: str,
@@ -329,7 +329,7 @@ def _persist_registry_image_protection(
                 dependency_owner = owner + ":environment"
                 if store.get_lease(dependency_repository, dependency_tag, dependency_owner, now=now) is None:
                     dependency_resolver.ensure_reference(dependency_repository, dependency_tag, dependency_digest)
-                _persist_registry_image_protection(
+                persist_registry_image_protection(
                     store, f"{registry_host_from_image_ref(image_ref)}/{dependency_repository}:{dependency_tag}@{dependency_digest}",
                     dependency_owner, touch=touch, persistent=persistent, now=now,
                     ttl_seconds=ttl_seconds, lease_key=lease_key,
@@ -409,7 +409,7 @@ def _registry_route_reference_owner(
         "route_created_at": route.created_at,
         "image": str(route.spec.get("image") or ""),
     }
-    return _registry_operation_lease_owner("sandbox-route", identity)
+    return registry_operation_lease_owner("sandbox-route", identity)
 
 
 def _registry_snapshot_reference_owner(
@@ -417,7 +417,7 @@ def _registry_snapshot_reference_owner(
     *,
     deployment_id: str,
 ) -> str:
-    return _registry_operation_lease_owner(
+    return registry_operation_lease_owner(
         "sandbox-snapshot",
         {
             "version": 1,
@@ -553,7 +553,7 @@ def release_registry_route_references(
     _release_registry_reference_keys(store, references, image_owners=image_owners)
 
 
-def _registry_operation_lease_owner(kind: str, identity: object) -> str:
+def registry_operation_lease_owner(kind: str, identity: object) -> str:
     encoded = json.dumps(
         {"kind": kind, "identity": identity},
         sort_keys=True,

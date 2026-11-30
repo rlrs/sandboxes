@@ -19,9 +19,9 @@ from ..managed_registry import (
 )
 from ..registry_disk import RegistryDiskMonitor, RegistryDiskUsage
 from .exchange import Exchange
-from .fleet import FleetView, _node_metadata
-from .node_rpc import _header_value
-from .registry_refs import _managed_registry_image_coordinates, _managed_registry_worker_reference
+from .fleet import FleetView, node_metadata
+from .node_rpc import header_value
+from .registry_refs import managed_registry_image_coordinates, managed_registry_worker_reference
 
 IMAGE_REFERENCE_KIND_HEADER = "X-UCloud-Image-Reference-Kind"
 MANAGED_REGISTRY_DIGEST_PROTECTION_UNAVAILABLE_ERROR_CODE = (
@@ -128,7 +128,7 @@ class ImageResolution:
 
     def is_managed(self, image_ref: str) -> bool:
         """Whether the reference targets this deployment's managed Registry."""
-        return bool(self.registry_url and _managed_registry_image_coordinates(
+        return bool(self.registry_url and managed_registry_image_coordinates(
             image_ref, self.registry_url, self.registry_worker_url or "") is not None)
 
     def inventory(self, ex: Exchange) -> dict[str, Any]:
@@ -163,7 +163,7 @@ class ImageResolution:
                     complete = False
                     continue
                 raw = dict(record)
-                raw["node"] = _node_metadata(heartbeat)
+                raw["node"] = node_metadata(heartbeat)
                 images.append(raw)
         return ImageInventorySnapshot.from_records(images, complete=complete)
 
@@ -232,7 +232,7 @@ class ImageResolution:
         existing = manifest_digest_from_image_ref(image_ref)
         if not self.registry_url:
             return existing
-        coordinates = _managed_registry_image_coordinates(
+        coordinates = managed_registry_image_coordinates(
             image_ref, self.registry_url, self.registry_worker_url or "",
         )
         if coordinates is None:
@@ -352,7 +352,7 @@ class ImageResolution:
         # Read that exact row before discovering copies across the fleet.
         local = self.image_manager.get_image(image)
         local_matches = []
-        if local is not None and _image_record_available_to_sandboxes(local.to_dict()):
+        if local is not None and image_record_available_to_sandboxes(local.to_dict()):
             local_matches = self.enrich_records(
                 ({**local.to_dict(), "location": "control-plane"},), image_id=image,
             )
@@ -378,7 +378,7 @@ class ImageResolution:
         available = [
             record
             for record in matches
-            if _image_record_available_to_sandboxes(record)
+            if image_record_available_to_sandboxes(record)
             and isinstance(record.get("tag"), str)
             and record.get("tag")
         ]
@@ -415,7 +415,7 @@ class ImageResolution:
     def worker_reference(self, image_ref: str) -> str:
         if not self.registry_url:
             return image_ref
-        return _managed_registry_worker_reference(
+        return managed_registry_worker_reference(
             image_ref, self.registry_url, self.registry_worker_url or "",
         )
 
@@ -455,8 +455,8 @@ def _digest_protection_unavailable(**identity: str) -> dict[str, Any]:
     }
 
 
-def _image_reference_kind_from_headers(headers: Any) -> str:
-    raw = _header_value(headers, IMAGE_REFERENCE_KIND_HEADER).strip().lower()
+def image_reference_kind_from_headers(headers: Any) -> str:
+    raw = header_value(headers, IMAGE_REFERENCE_KIND_HEADER).strip().lower()
     if not raw:
         return "auto"
     if raw not in {"auto", "name", "registry"}:
@@ -486,7 +486,7 @@ def _looks_like_image_id_reference(image: str) -> bool:
     )
 
 
-def _image_record_available_to_sandboxes(record: dict[str, Any]) -> bool:
+def image_record_available_to_sandboxes(record: dict[str, Any]) -> bool:
     return bool(
         record.get("available_to_sandboxes")
         or record.get("pushed")
@@ -499,7 +499,7 @@ def _image_record_requires_registry_manifest(
     registry_url: str,
     registry_worker_url: str = "",
 ) -> bool:
-    if not _image_record_available_to_sandboxes(record):
+    if not image_record_available_to_sandboxes(record):
         return False
     source = str(record.get("source") or "")
     if not source.startswith("build:"):
@@ -521,7 +521,7 @@ def _image_record_summary(record: dict[str, Any]) -> dict[str, Any]:
         "tag": record.get("tag"),
         "source": record.get("source"),
         "pushed": bool(record.get("pushed")),
-        "available_to_sandboxes": _image_record_available_to_sandboxes(record),
+        "available_to_sandboxes": image_record_available_to_sandboxes(record),
     }
     if record.get("manifest_digest"):
         summary["manifest_digest"] = record.get("manifest_digest")

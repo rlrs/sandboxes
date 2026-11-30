@@ -673,12 +673,6 @@ class DirectSandboxService:
                 )
                 continue
             try:
-                # Existing overlap claims are the durable worklist. Physical
-                # trim stays off foreground wake and holds no lifecycle lock.
-                self.warden.reconcile_retired_memory_capacity()
-            except Exception as exc:
-                _LOG.warning("could not retire restored memory capacity: %s", exc)
-            try:
                 self.warden.settle_idle_memory_claims()
             except Exception as exc:
                 _LOG.warning("could not return memory claims to idle: %s", exc)
@@ -1951,10 +1945,6 @@ class DirectSandboxService:
                     current = self._require_registration(sandbox_id)
                     if current.sandbox_generation != generation:
                         raise SandboxConflictError("managed continuation lost incarnation")
-                    sandbox = current.to_direct_sandbox()
-                    lifecycle = self.warden.inspect(sandbox)
-                    if lifecycle is not None and lifecycle.state == HibernationState.PARKED:
-                        self.warden.prepare_restore_memory(sandbox)
             # A capacity refusal is a SandboxStartupBusyError: nothing has been
             # acknowledged or restored yet.
             self.admission.continuation(registration, request_id)
@@ -2627,7 +2617,6 @@ class DirectSandboxService:
         registration = self._require_registration(sandbox_id)
         if registration.sandbox_generation != generation:
             raise DirectWardenError("queued restore generation lost incarnation ownership")
-        self.warden.prepare_restore_memory(registration.to_direct_sandbox())
         cost = self._restore_cost(sandbox_id, generation, requested)
         initial = self.warden.inspect(self._require_registration(sandbox_id).to_direct_sandbox())
         deadline = time.monotonic() + self.admission_wait_seconds
