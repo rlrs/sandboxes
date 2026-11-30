@@ -117,7 +117,12 @@ impl NodeFiles {
     }
 }
 
-fn available_mib() -> Option<u64> {
+fn available_mib(override_file: Option<&std::path::Path>) -> Option<u64> {
+    if let Some(path) = override_file {
+        let bytes = std::fs::read(path).ok()?;
+        let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+        return parsed.get("memory_available_mb").and_then(Value::as_u64);
+    }
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|line| line.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -177,7 +182,7 @@ impl FileNode for NodeFiles {
                 let admission_open = drain.map(|d| d.admission_open).unwrap_or(false);
                 let exec_cfg = &node.config().exec;
                 let memory_floor_ok = !exec_cfg.active_capacity_configured
-                    || available_mib().is_some_and(|mib| mib >= exec_cfg.memory_floor_mib);
+                    || available_mib(node.config().metrics_override_file.as_deref()).is_some_and(|mib| mib >= exec_cfg.memory_floor_mib);
                 let static_helper = reg.spec.managed_process() || reg.spec.management_helper() == "static";
                 FileLookup::Owned(FileTarget {
                     sandbox_id: reg.sandbox_id().to_string(),
@@ -503,6 +508,7 @@ pub struct FilesFront {
     node: Arc<dyn FileNode>,
     token: Bytes,
     read_slots: OnceLock<Arc<Semaphore>>,
+    standalone: bool,
 }
 
 impl FilesFront {
@@ -510,12 +516,53 @@ impl FilesFront {
         Self::with_node(Arc::new(NodeFiles::new(node)), token)
     }
 
+    pub fn standalone(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str) -> Arc<Self> {
+        Arc::new(FilesFront {
+            node: Arc::new(NodeFiles::new(node)),
+            token: Bytes::copy_from_slice(token.as_bytes()),
+            read_slots: OnceLock::new(),
+            standalone: true,
+        })
+    }
+
     pub fn with_node(node: Arc<dyn FileNode>, token: &str) -> Arc<Self> {
         Arc::new(FilesFront {
             node,
             token: Bytes::copy_from_slice(token.as_bytes()),
             read_slots: OnceLock::new(),
+            standalone: false,
         })
+    }
+
+    fn require_live_target(&self, lookup: FileLookup) -> Result<FileTarget, Option<Response<Body>>> {
+        match lookup {
+            FileLookup::Owned(target) if target.running && target.admission_open && target.memory_floor_ok => Ok(target),
+            FileLookup::Owned(target) if self.standalone => {
+                if !target.admission_open {
+                    Err(Some(retryable_503(
+                        "node is draining and not accepting new work",
+                        "node_admission_closed",
+                    )))
+                } else if !target.memory_floor_ok {
+                    Err(Some(retryable_503(
+                        "node memory headroom is below active admission floor",
+                        "node_active_exec_deferred",
+                    )))
+                } else {
+                    Err(Some(json_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": "direct sandbox is not running"}),
+                        &[],
+                    )))
+                }
+            }
+            FileLookup::NotFound if self.standalone => Err(Some(json_response(
+                StatusCode::NOT_FOUND,
+                json!({"error": "sandbox not found"}),
+                &[],
+            ))),
+            _ => Err(None),
+        }
     }
 
     fn read_slots(&self) -> Arc<Semaphore> {
@@ -582,9 +629,10 @@ impl FilesFront {
         if let Err(error) = validate_guest_path("sandbox file path", &container_path) {
             return Outcome::Response(json_response(StatusCode::BAD_REQUEST, json!({"error": error}), &[]));
         }
-        let target = match self.node.lookup(sandbox_id).await {
-            FileLookup::Owned(target) if target.running && target.admission_open && target.memory_floor_ok => target,
-            _ => return Outcome::Forward(request),
+        let target = match self.require_live_target(self.node.lookup(sandbox_id).await) {
+            Ok(target) => target,
+            Err(Some(resp)) => return Outcome::Response(resp),
+            Err(None) => return Outcome::Forward(request),
         };
         let max_bytes = self.node.max_file_body_bytes();
         let argv = if target.static_helper {
@@ -661,9 +709,10 @@ impl FilesFront {
             Ok(size) => size,
             Err((status, msg)) => return Outcome::Response(json_response(status, json!({"error": msg}), &[])),
         };
-        let target = match self.node.lookup(sandbox_id).await {
-            FileLookup::Owned(target) if target.running && target.admission_open && target.memory_floor_ok => target,
-            _ => return Outcome::Forward(request),
+        let target = match self.require_live_target(self.node.lookup(sandbox_id).await) {
+            Ok(target) => target,
+            Err(Some(resp)) => return Outcome::Response(resp),
+            Err(None) => return Outcome::Forward(request),
         };
         if let Some(raw_gen) = request.headers().get(SANDBOX_GENERATION_HEADER) {
             let parsed_gen = raw_gen.to_str().ok().and_then(|s| s.trim().parse::<i64>().ok());

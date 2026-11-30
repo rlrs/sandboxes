@@ -549,6 +549,7 @@ pub struct ImageStore {
     locks: PathBuf,
     backend: EnvironmentBackendClient,
     probe: MountProbe,
+    pub mount_binary: PathBuf,
     index: Mutex<Index>,
 }
 
@@ -563,7 +564,20 @@ impl ImageStore {
         for path in [&root, &images, &locks] {
             ensure_private_dir(path)?;
         }
-        Ok(ImageStore { root, images, locks, backend, probe, index: Mutex::new(Index::default()) })
+        Ok(ImageStore {
+            root,
+            images,
+            locks,
+            backend,
+            probe,
+            mount_binary: PathBuf::from("mount"),
+            index: Mutex::new(Index::default()),
+        })
+    }
+
+    pub fn with_mount_binary(mut self, mount_binary: PathBuf) -> Self {
+        self.mount_binary = mount_binary;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -830,9 +844,10 @@ impl ImageStore {
                 }
                 lowers.push(path);
             }
+            let mount_bin = self.mount_binary.to_string_lossy().into_owned();
             if lowers.len() == 1 {
                 let argv = vec![
-                    "mount".to_string(),
+                    mount_bin,
                     "--bind".to_string(),
                     lowers[0].to_string_lossy().into_owned(),
                     rootfs.to_string_lossy().into_owned(),
@@ -864,7 +879,7 @@ impl ImageStore {
                     "-C".to_string(),
                     parent.to_string_lossy().into_owned(),
                     "LIBMOUNT_FORCE_MOUNT2=always".to_string(),
-                    "mount".to_string(),
+                    mount_bin,
                     "-t".to_string(),
                     "overlay".to_string(),
                     "overlay".to_string(),

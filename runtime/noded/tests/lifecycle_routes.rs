@@ -353,7 +353,7 @@ fn journal_full_hibernate_and_restore_state_machine() {
 
     // Quarantine
     let q = store.quarantine("sb-1", 1, "test reason", 8).unwrap();
-    assert_eq!(q["state"], "recovery_required");
+    assert_eq!(q["state"], "recovery-required");
     assert_eq!(q["recovery_reason"], "test reason");
 
     store.remove("sb-1", 1, 9).unwrap();

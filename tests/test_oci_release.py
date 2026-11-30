@@ -16,6 +16,7 @@ from sandboxes.environment_dependencies import EnvironmentDependencyResolver
 from sandboxes.environment_manifest import EnvironmentManifest
 from sandboxes.gateway.image_resolution import ImageResolution
 from sandboxes.gateway.image_roots import ImageRootsStore, released_lookup
+from sandboxes.image_rootfs import DockerImageConfig
 from sandboxes.managed_registry import (RegistryClient, RegistryRequestError, RegistryUsageStore,
                                                digest_protection_tag)
 from sandboxes.routing import open_routing_store
@@ -177,35 +178,43 @@ class OciReleaseTests(unittest.TestCase):
         self.assertEqual({d for r, d in self.oci.manifests if r == repo}, {leased, other, tagged})
 
     def test_creates_by_tag_and_digest_dispatch_the_root_after_the_manifest_is_deleted(self):
-        self.client.ensure_digest_protection_tag = lambda *_args: None  # The environments repository's.
-        digest, repository = self.oci.push("ucloud-managed/task", "v1", self.source), "ucloud-managed/task"
-        tag_ref, digest_ref = f"{self.oci.host}/{repository}:v1", f"{self.oci.host}/{repository}@{digest}"
-        # The image and its roots live on this test's own registries; only
-        # the legacy image store accepts that image, ignoring its root.
-        with LocalFleet(nodes=1, environments=False, gateway_options={
-                "registry_url": self.oci.url, "registry_usage_file": self.root / "usage.sqlite",
+        with LocalFleet(nodes=1, rafs_capable=True, gateway_options={
+                "registry_usage_file": self.root / "usage.sqlite",
                 "environment_registry": self.registry, "dispatch_environment_roots": True}) as fleet:
-            for ref in (f"{tag_ref}@{digest}", digest_ref):
-                fleet.catalog.add(ref, {"etc/hostname": "task\n"})
-            node, pulled = fleet.nodes[0], []
-            handler = node.server.RequestHandlerClass
-            handler.__bases__[0].capabilities += (ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY)
-            runtime = handler.image_manager.runtime
-            runtime.pulls_environment_roots, pull = True, runtime.pull
-            runtime.pull = lambda image, environment_root=None: pulled.append(environment_root) or pull(image)
+            node = fleet.nodes[0]
+            released_root = fleet.publisher.publish(
+                fleet.catalog.ref("harness/task-released:1"),
+                [{"etc/hostname": "task\n"}],
+                DockerImageConfig(command=("sleep", "infinity")),
+            )
+            oci = fleet.registry
+            repository = "ucloud-managed/task"
+            digest = oci.push(repository, "v1", self.source)
+            tag_ref, digest_ref = f"{oci.host}/{repository}:v1", f"{oci.host}/{repository}@{digest}"
+            fleet.gateway.RequestHandlerClass.services.images.registry_url = oci.url
+            fleet.gateway.RequestHandlerClass.services.registry_refs.registry_url = oci.url
             fleet.heartbeat()
             roots = ImageRootsStore(fleet.root / "gateway" / "image-roots.sqlite3")
-            self.released(roots, repository, digest)
-            summary = release_oci(roots, RegistryClient(self.oci.url), RegistryUsageStore(self.root / "usage.sqlite"),
+            refs = fleet.gateway.RequestHandlerClass.services.registry_refs
+            refs.dependency_resolver = EnvironmentDependencyResolver(
+                fleet.publisher.environments, image_roots=roots
+            )
+            roots.record_converted(repository, digest, config_digest=self.source, old_root=self.old,
+                                   new_root=released_root, wave="3", build_input=False)
+            roots.transition(repository, digest, "switched")
+            roots.transition(repository, digest, "released")
+            summary = release_oci(roots, RegistryClient(oci.url), RegistryUsageStore(self.root / "usage.sqlite"),
                                   "3", catalog_file=self.root / "none.sqlite3",
                                   routing_store=open_routing_store(fleet.routing_file), execute=True)
-            self.assertEqual((summary["released"], self.oci.manifests), (1, {}), summary)
+            self.assertEqual((summary["released"], (repository, digest) in oci.manifests), (1, False), summary)
+            pulls_before = sum(1 for method, path in node.requests if method == "POST" and path == "/v1/images/pull")
             for sandbox_id, image in (("by-tag", tag_ref), ("by-digest", digest_ref)):
                 created = fleet.request("POST", "/v1/sandboxes", token="sandbox", payload={
                     "id": sandbox_id, "image": image, "cpus": 1, "memory_mb": 256, "disk_mb": 1024, "network": "none"})
                 self.assertEqual(created.status, 201, created.body)
                 spec = fleet.route(sandbox_id).spec
-                self.assertEqual((spec["image"].rpartition("@")[2], spec["environment_root"]), (digest, self.new))
-                self.assertEqual(node.registration(sandbox_id).spec.environment_root, self.new)
-            self.assertEqual(pulled, [])  # A create pinned to its dispatched root attaches it itself (0.9.20).
-            self.assertEqual(self.oci.manifests, {})  # No protection tag restored the manifest.
+                self.assertEqual((spec["image"].rpartition("@")[2], spec["environment_root"]), (digest, released_root))
+                self.assertEqual(node.registration(sandbox_id).spec["environment_root"], released_root)
+            pulls_after = sum(1 for method, path in node.requests if method == "POST" and path == "/v1/images/pull")
+            self.assertEqual(pulls_after, pulls_before)  # A create pinned to its dispatched root attaches it itself (0.9.20).
+            self.assertNotIn((repository, digest), oci.manifests)  # No protection tag restored the manifest.

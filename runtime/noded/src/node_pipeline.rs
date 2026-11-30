@@ -223,14 +223,29 @@ impl NodePipeline {
                 Some(Arc::new(manager))
             }
         };
-        let images = ImageStore::new(
+        let proc_root = config.proc_root.clone().unwrap_or_else(|| PathBuf::from("/proc"));
+        let probe = config
+            .mountpoint_binary
+            .clone()
+            .map_or(MountProbe::Kernel, MountProbe::Command);
+        let mut images = ImageStore::new(
             &config.image_cache_root,
             EnvironmentBackendClient::new(&environment.backend_socket),
-            MountProbe::Kernel,
+            probe.clone(),
         )
         .map_err(|error| format!("image store: {error}"))?;
-        let overlays = OverlayManager::new(config.volume_mount_root.clone(), config.bundle_root.clone(), true)
+        if let Some(mount_bin) = &config.mount_binary {
+            images = images.with_mount_binary(mount_bin.clone());
+        }
+        let mut overlays = OverlayManager::new(config.volume_mount_root.clone(), config.bundle_root.clone(), true)
             .map_err(|error| format!("overlays: {error}"))?;
+        overlays.probe = probe;
+        if let Some(mount_bin) = &config.mount_binary {
+            overlays.mount_binary = mount_bin.clone();
+        }
+        if let Some(umount_bin) = &config.umount_binary {
+            overlays.umount_binary = umount_bin.clone();
+        }
         let oci = OciBuilder::new(Some(config.init_binary.clone()), Some(config.managed_init_binary.clone()), network_mode)
             .map_err(|error| format!("OCI: {error}"))?;
         let warden_config = WardenConfig {
@@ -241,7 +256,7 @@ impl NodePipeline {
             memory_root: config.volume_mount_root.clone(),
             application_memory_root: config.application_memory_root.clone(),
             network: config.network.clone(),
-            proc_root: PathBuf::from("/proc"),
+            proc_root: proc_root.clone(),
             command_timeout: Duration::from_secs(60),
             stop_timeout: Duration::from_secs(30),
         };
@@ -264,13 +279,19 @@ impl NodePipeline {
                 let ram_configured = config.application_memory_root.is_some();
                 let observations = Arc::new(NodeObservations::new(memory.clone(), ram_configured));
                 let clock: Arc<dyn crate::pause_policy::Clock> = Arc::new(crate::pause_policy::SystemClock::new());
-                let pressure =
-                    PressureSampler::new(PathBuf::from("/proc"), config.application_memory_root.clone(), clock.clone());
+                let metrics_source: Arc<dyn crate::admission::service::MetricsSource> =
+                    if let Some(path) = &config.metrics_override_file {
+                        Arc::new(crate::admission::sources::FileMetrics(path.clone()))
+                    } else {
+                        let pressure =
+                            PressureSampler::new(proc_root.clone(), config.application_memory_root.clone(), clock.clone());
+                        Arc::new(CachedMetrics::new(Arc::new(pressure)))
+                    };
                 let drain = registry.load_drain().map_err(|error| format!("registry drain: {error}"))?;
                 let sources = Sources {
                     store: registry.clone(),
                     owners: registry.clone(),
-                    metrics: Arc::new(CachedMetrics::new(Arc::new(pressure))),
+                    metrics: metrics_source,
                     observations: observations.clone(),
                     clock,
                 };
@@ -546,7 +567,13 @@ impl NodePipeline {
                     delete_op_id.push(':');
                     delete_op_id.push_str(&reg.migration_id);
                 }
-                let expected_virtual = reg.spec.disk_mb().map(|mb| (mb as u64) * (MIB as u64));
+                let split = !reg.memory_allocation_id.is_empty();
+                let expected_virtual = if split {
+                    reg.spec.disk_mb()
+                } else {
+                    reg.spec.requested_disk_mb().ok().or_else(|| reg.spec.disk_mb())
+                }
+                .map(|mb| (mb as u64) * (MIB as u64));
                 self.storage
                     .delete_volume(&owner, &delete_op_id, reg.quota_project_id, expected_virtual, Map::new())
                     .await
@@ -656,6 +683,25 @@ impl NodePipeline {
         let lease = self.images.lease_resolved(image, root, resolution).await;
         timings.add("image_lease", started);
         Ok(lease?)
+    }
+
+    /// Replay an incomplete registration (`Planned`, `QuotaReady`, or `RootfsReady`)
+    /// during boot/restart reconciliation.
+    pub async fn replay_registration(&self, reg: &Registration) -> Result<bool, CreateError> {
+        let admitted = Admitted {
+            token: String::new(),
+            sandbox_id: reg.sandbox_id().to_string(),
+            generation: reg.sandbox_generation as u64,
+            operation_id: reg.operation_id.clone(),
+            spec: reg.spec.to_dict().clone(),
+            spec_hash: reg.spec_sha256(),
+            requested_resources: Value::Null,
+            split: !reg.memory_allocation_id.is_empty(),
+            initial_claim: None,
+            config_sha256: self.config.config_sha256.clone(),
+        };
+        let mut timings = Timings::default();
+        self.run(&admitted, &mut timings).await
     }
 
     async fn run(&self, admitted: &Admitted, timings: &mut Timings) -> Result<bool, CreateError> {
@@ -845,7 +891,7 @@ impl NodePipeline {
             None => {
                 let rootfs = sandbox.bundle.join("rootfs");
                 // A replay after a reboot finds the overlay unmounted (spec §7).
-                if !crate::image::mount_present(&rootfs, &MountProbe::Kernel).await? {
+                if !crate::image::mount_present(&rootfs, &self.overlays.probe).await? {
                     return Err(unavailable("rootfs_ready overlay is not mounted; the agent must recover it"));
                 }
                 let started = timings.start();

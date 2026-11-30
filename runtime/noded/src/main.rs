@@ -176,7 +176,7 @@ fn main() -> ExitCode {
                 eprintln!("ucloud-noded: cannot install signal handlers");
                 return ExitCode::FAILURE;
             };
-            let standalone = match ucloud_noded::standalone::start_standalone(loaded, &token) {
+            let standalone = match ucloud_noded::standalone::start_standalone(loaded, &token).await {
                 Ok(rt) => rt,
                 Err(error) => {
                     eprintln!("ucloud-noded: standalone startup failed: {error}");

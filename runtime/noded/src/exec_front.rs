@@ -36,6 +36,7 @@ pub struct ExecFront {
     node: Arc<OnceLock<Arc<NodePipeline>>>,
     manager: Arc<ExecManager>,
     token: Bytes,
+    standalone: bool,
 }
 
 fn full(bytes: impl Into<Bytes>) -> Body {
@@ -66,8 +67,13 @@ fn session_route(path: &str) -> Option<(&str, &str)> {
     (!sid.is_empty()).then_some((sid, sub))
 }
 
-/// `MemAvailable` in MiB.
-fn available_mib() -> Option<u64> {
+/// `MemAvailable` in MiB (or `memory_available_mb` from `metrics_override_file` in test harnesses).
+fn available_mib(override_file: Option<&std::path::Path>) -> Option<u64> {
+    if let Some(path) = override_file {
+        let bytes = std::fs::read(path).ok()?;
+        let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+        return parsed.get("memory_available_mb").and_then(Value::as_u64);
+    }
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|line| line.starts_with("MemAvailable:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -106,6 +112,14 @@ impl ExecFront {
     }
 
     pub fn with_limits(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str, limits: ExecLimits) -> Arc<Self> {
+        Self::build(node, token, limits, false)
+    }
+
+    pub fn standalone(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str, limits: ExecLimits) -> Arc<Self> {
+        Self::build(node, token, limits, true)
+    }
+
+    fn build(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str, limits: ExecLimits, standalone: bool) -> Arc<Self> {
         let hook: crate::exec::ActivityHook = Arc::new(|_, guard| {
             if let Some(lease) = guard.downcast_ref::<ActivityLease>() {
                 lease.touch();
@@ -115,6 +129,7 @@ impl ExecFront {
             node,
             manager: ExecManager::new(limits, Some(hook)),
             token: Bytes::copy_from_slice(token.as_bytes()),
+            standalone,
         })
     }
 
@@ -137,7 +152,7 @@ impl ExecFront {
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
         let path = request.uri().path();
         let start = request.method() == Method::POST && path.starts_with("/v1/sandboxes/") && path.ends_with("/exec");
-        let session = session_route(path).is_some_and(|(sid, _)| self.manager.owns(sid));
+        let session = session_route(path).is_some_and(|(sid, _)| self.standalone || self.manager.owns(sid));
         if !(start || session) {
             return false;
         }
@@ -162,6 +177,12 @@ impl ExecFront {
         let method = request.method().clone();
         if let Some((sid, sub)) = session_route(&path) {
             let sid = sid.to_string();
+            if !self.manager.owns(&sid) {
+                if self.standalone {
+                    return Outcome::Response(respond(Reply::new(404, serde_json::json!({"error": "exec session not found"}))));
+                }
+                return Outcome::Forward(request);
+            }
             let reply = match (method, sub) {
                 (Method::GET, "") => self.manager.get(&sid),
                 (Method::GET, "events") => self.manager.events(&sid, &query).await,
@@ -240,13 +261,32 @@ impl ExecFront {
             .await
             .map_err(|_| Decline::Forward("registry worker"))?;
         mark(&mut timings, "registry");
-        let registration = registration
-            .ok()
-            .flatten()
-            .filter(|r| r.phase == Phase::Owned)
-            .ok_or(Decline::Forward("not an owned registration"))?;
+        let registration = match registration.ok().flatten() {
+            Some(r) if r.phase == Phase::Owned => r,
+            Some(r) if self.standalone => {
+                return Err(Decline::Reply(Reply::new(
+                    503,
+                    serde_json::json!({"error": format!("direct sandbox is in phase {}", r.phase.as_str())}),
+                )));
+            }
+            None if self.standalone => {
+                return Err(Decline::Reply(Reply::new(404, serde_json::json!({"error": "sandbox not found"}))));
+            }
+            _ => return Err(Decline::Forward("not an owned registration")),
+        };
         // A drain committed before its answer closes admission for execs too.
         if !drain.map(|drain| drain.admission_open).unwrap_or(false) {
+            if self.standalone {
+                return Err(Decline::Reply(Reply {
+                    status: 503,
+                    body: serde_json::json!({
+                        "error": "node is draining and not accepting new work",
+                        "error_code": "node_admission_closed",
+                        "retryable": true,
+                    }),
+                    headers: vec![("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
+                }));
+            }
             return Err(Decline::Forward("admission closed or unreadable"));
         }
         let fence = ExecFence::new(&config.warden_locks_dir);
@@ -267,10 +307,48 @@ impl ExecFront {
         };
         let marker = config.warden_paused_dir.join(format!("{}.sandbox-{}", sandbox.sandbox_id, sandbox.generation));
         if !running(node, &sandbox) {
+            if self.standalone {
+                let warden = node.warden().clone();
+                let sb = sandbox.clone();
+                let quarantined = tokio::task::spawn_blocking(move || {
+                    let journal = warden.journal();
+                    if let Ok(Some(rec)) = journal.load(&sb.sandbox_id, sb.generation) {
+                        let st = rec.get("state").and_then(Value::as_str).unwrap_or("");
+                        let auth = rec.get("authority").and_then(Value::as_str).unwrap_or("");
+                        let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(0);
+                        if st == "running" && auth == "live" {
+                            let _ = journal.quarantine(&sb.sandbox_id, sb.generation, "sandbox sentry exited unexpectedly", rev);
+                            return "recovery-required".to_string();
+                        }
+                        return st.to_string();
+                    }
+                    "unavailable".to_string()
+                })
+                .await
+                .unwrap_or_else(|_| "unavailable".to_string());
+                let status = if quarantined == "parked" { 409 } else { 503 };
+                return Err(Decline::Reply(Reply::new(
+                    status,
+                    serde_json::json!({"error": format!("direct sandbox is in state {quarantined}")}),
+                )));
+            }
             return Err(Decline::Forward("not running"));
         }
         mark(&mut timings, "running");
-        if config.active_capacity_configured && available_mib().is_none_or(|mib| mib < config.memory_floor_mib) {
+        if config.active_capacity_configured
+            && available_mib(node.config().metrics_override_file.as_deref()).is_none_or(|mib| mib < config.memory_floor_mib)
+        {
+            if self.standalone {
+                return Err(Decline::Reply(Reply {
+                    status: 503,
+                    body: serde_json::json!({
+                        "error": "node memory headroom is below active admission floor",
+                        "error_code": "node_active_exec_deferred",
+                        "retryable": true,
+                    }),
+                    headers: vec![("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
+                }));
+            }
             return Err(Decline::Forward("memory floor"));
         }
         // Python's start fence: the warden flock across the spawn only.
@@ -317,7 +395,7 @@ pub(crate) fn running(node: &NodePipeline, sandbox: &Sandbox) -> bool {
     ) else {
         return false;
     };
-    crate::runsc::start_time_ticks(std::path::Path::new("/proc"), pid as u32).is_ok_and(|now| now == ticks)
+    crate::runsc::start_time_ticks(&node.warden().config().proc_root, pid as u32).is_ok_and(|now| now == ticks)
 }
 
 fn millis(elapsed: Duration) -> f64 {

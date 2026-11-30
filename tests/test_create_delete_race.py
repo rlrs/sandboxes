@@ -40,7 +40,7 @@ class UnownedCreateTests(unittest.TestCase):
 class CreateDeleteRaceTests(unittest.TestCase):
     def race(self, fleet, sandbox_id, create, delete):
         node = fleet.nodes[0]
-        hold = node.rootfs_store.hold("operation_lease")
+        hold = node.environment_backend.hold("ensure")
         with ThreadPoolExecutor(1) as pool:
             created = pool.submit(create)
             self.assertTrue(hold.reached.wait(10), "the create never reached the worker")
@@ -53,7 +53,7 @@ class CreateDeleteRaceTests(unittest.TestCase):
                    message=f"{sandbox_id} is still on the worker with no route")
 
     def test_a_group_deleted_mid_create_leaves_nothing_on_the_worker(self):
-        with LocalFleet(nodes=1, environments=False) as fleet:
+        with LocalFleet(nodes=1) as fleet:
             self.race(
                 fleet, "late-0000",
                 lambda: fleet.request("POST", "/v1/sandboxes:batch", token="sandbox", payload={
@@ -62,7 +62,7 @@ class CreateDeleteRaceTests(unittest.TestCase):
             )
 
     def test_a_sandbox_deleted_mid_create_leaves_nothing_on_the_worker(self):
-        with LocalFleet(nodes=1, environments=False) as fleet:
+        with LocalFleet(nodes=1) as fleet:
             self.race(
                 fleet, "late",
                 lambda: fleet.request("POST", "/v1/sandboxes", token="sandbox",

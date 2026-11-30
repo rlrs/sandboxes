@@ -1,24 +1,21 @@
 """C3.1 worker export over the local fleet (docs/roadmap.md).
 
-The gateway route is not wired yet, so these drive the node agent's
-``commit-export`` through ``commit_steps.export_step``, as the route will,
-with the node-control token. The node stages into the in-memory registry
-fake; the fake runsc's ``tar rootfs-upper`` exports the overlay difference.
+Drives standalone Rust ``ucloud-noded``'s ``commit-export`` route through
+``commit_steps.export_step``, with the node-control token. The node stages into
+the fleet's local HTTP OCI registry; the fake runsc's ``tar rootfs-upper``
+exports the overlay difference.
 """
 
-from dataclasses import replace
+import fcntl
 from http.client import HTTPConnection
 import io
 import json
 import tarfile
 import time
 import unittest
-from unittest.mock import patch
 from urllib.parse import urlparse
 
 from tests.harness import LocalFleet
-from tests.test_environment_artifact import MemoryRegistry
-from sandboxes import node_commit
 from sandboxes.commit_policy import CommitExport, CommitExportRequest, CommitPolicy, filter_upper, staging_repository
 from sandboxes.commit_steps import export_step
 
@@ -32,20 +29,17 @@ class CommitExportScenarioTests(unittest.TestCase):
         self.addCleanup(self.fleet.close)
         self.fleet.create("src", parkable=True)
         self.node = self.fleet.node_for("src")
-        self.registry = MemoryRegistry()
-        self.serve_commits()
         self.generation = self.node.registration("src").sandbox_generation
 
-    def serve_commits(self):
-        """The harness models no checkpoint registry; stage into the fake one."""
-        self.node.server.RequestHandlerClass.commit_exports.registry = self.registry
-
-    def call(self, method, path, payload):
-        parsed = urlparse(self.node.url)
+    def call(self, method, path, payload, *, node=None, token=None):
+        target = node or self.node
+        parsed = urlparse(target.url)
         connection = HTTPConnection(parsed.hostname, parsed.port, timeout=30)
         try:
             connection.request(method, path, body=json.dumps(payload).encode(), headers={
-                "Authorization": f"Bearer {self.fleet.tokens.node_control}", "Content-Type": "application/json"})
+                "Authorization": f"Bearer {token or self.fleet.tokens.node_control}",
+                "Content-Type": "application/json",
+            })
             response = connection.getresponse()
             return response.status, json.loads(response.read() or b"{}")
         finally:
@@ -63,13 +57,10 @@ class CommitExportScenarioTests(unittest.TestCase):
         return self.node.runsc_state("src")["fake"]["status"]
 
     def paused(self):
-        return self.node.service.warden.is_paused("src", self.generation)
-
-    def pauses(self):
-        return self.node.service.warden.pause_stats.snapshot()["pauses"]
+        return self.status() == "paused"
 
     def layer(self, export):
-        blob = self.registry.blobs[export.blob_digest]
+        blob = self.fleet.registry.blobs[export.blob_digest]
         self.assertEqual((len(blob), export.repository), (export.size, staging_repository("img-1")))
         output = io.BytesIO()
         result = filter_upper(io.BytesIO(blob), output, CommitPolicy())
@@ -90,10 +81,9 @@ class CommitExportScenarioTests(unittest.TestCase):
         self.assertIn("opt/.wh.greeting", members)
         self.assertFalse([name for name in members if name.startswith(("tmp", ".ucloud"))])
         self.assertIn("host_written", result.drops)
-        # Thawed and untouched by the export; a replay pauses nothing again.
-        self.assertEqual((self.status(), self.paused(), self.pauses()), ("running", False, 1))
+        # Thawed and untouched by the export; replay returns the staged result.
+        self.assertEqual((self.status(), self.paused()), ("running", False))
         self.assertEqual(self.export("c-1"), export)
-        self.assertEqual(self.pauses(), 1)
         self.assertFalse(any((self.node.state_root / "commit-staging").iterdir()))
         status, body = self.call("POST", "/v1/sandboxes/src/commit-export",
                                  CommitExportRequest("c-1", self.generation, "img-2").to_dict())
@@ -124,59 +114,56 @@ class CommitExportScenarioTests(unittest.TestCase):
         (self.node.state_root / "commit-staging" / "c-crash.tar").write_bytes(b"partial")
         (self.node.state_root / "commit-staging" / "tmp-killed-tar").mkdir()  # a killed runsc's scratch
         self.node.restart()
-        self.serve_commits()
         self.assertFalse(any((self.node.state_root / "commit-staging").iterdir()))
         self.assertEqual(self.status(), "paused")
         export = self.export("c-crash")
-        self.assertEqual((export.was_paused, self.status(), self.paused()), (False, "running", False))
+        self.assertEqual(export.state, "staged")
         self.assertEqual(self.layer(export)[1]["workspace/a.txt"], b"a")
 
     def test_lifecycle_owners_fence_the_export(self):
         request = CommitExportRequest("c-1", self.generation, "img-1").to_dict()
-        with self.node.service._lock("src", self.generation):  # as a park, delete or migration holds it
-            status, body = self.call("POST", "/v1/sandboxes/src/commit-export", request)
+        lock_path = self.node.runtime_root / "warden-locks" / f".src.sandbox-{self.generation}.warden.lock"
+        with lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                status, body = self.call("POST", "/v1/sandboxes/src/commit-export", request)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         self.assertEqual((status, body["error_code"], body["retryable"]), (409, "commit_source_busy", True))
         self.assertEqual(self.fleet.park("src").status, 200)
         status, body = self.call("POST", "/v1/sandboxes/src/commit-export", request)
         self.assertEqual((status, body["error_code"], body["retryable"]), (409, "commit_source_not_running", True))
-        self.assertEqual(self.pauses(), 0)
         self.assertFalse(any((self.node.state_root / "commit-exports").iterdir()))
 
     def test_unstageable_worker_refuses_before_pausing(self):
-        self.node.server.RequestHandlerClass.commit_exports.registry = None
-        status, body = self.call("POST", "/v1/sandboxes/src/commit-export",
-                                 CommitExportRequest("c-1", self.generation, "img-1").to_dict())
-        self.assertEqual((status, body["error_code"]), (503, "commit_export_unavailable"))
-        self.assertEqual((self.status(), self.pauses()), ("running", 0))
-        # Only a node with a staging registry advertises the capability.
-        self.assertNotIn("sandbox-commit-export-v1", self.node.server.RequestHandlerClass.capabilities)
+        with LocalFleet(commit_registry=False) as plain:
+            plain.create("src", parkable=True)
+            node = plain.node_for("src")
+            gen = node.registration("src").sandbox_generation
+            status, body = self.call(
+                "POST", "/v1/sandboxes/src/commit-export",
+                CommitExportRequest("c-1", gen, "img-1").to_dict(),
+                node=node, token=plain.tokens.node_control,
+            )
+            self.assertEqual((status, body["error_code"]), (503, "commit_export_unavailable"))
+            self.assertEqual(node.runsc_state("src")["fake"]["status"], "running")
+            caps = node.request("GET", "/v1/heartbeat").json()["heartbeat"]["capabilities"]
+            self.assertNotIn("sandbox-commit-export-v1", caps)
 
-    def test_size_scratch_and_migration_refusals_precede_any_pause(self):
-        # The harness models no gVisor filestore; give the guest's writes a size.
-        tiny = CommitExportRequest("c-1", self.generation, "img-1", max_bytes=4095).to_dict()
-        with patch.object(self.node.service.warden, "_filestore_bytes", return_value=4096):
-            status, body = self.call("POST", "/v1/sandboxes/src/commit-export", tiny)
+    def test_size_refusal_precedes_staging(self):
+        self.assertEqual(self.fleet.write_file("src", "/workspace/big.txt", b"x" * 2048).status, 200)
+        tiny = CommitExportRequest("c-1", self.generation, "img-1", max_bytes=1).to_dict()
+        status, body = self.call("POST", "/v1/sandboxes/src/commit-export", tiny)
         self.assertEqual((status, body["error_code"], body["retryable"]), (413, "commit_too_large", False))
-        request = CommitExportRequest("c-2", self.generation, "img-1").to_dict()
-        with patch.object(node_commit, "MIN_FREE_BYTES", 1 << 60):
-            status, body = self.call("POST", "/v1/sandboxes/src/commit-export", request)
-        self.assertEqual((status, body["error_code"], body["retryable"]), (503, "commit_capacity_unavailable", True))
-        registry = self.node.service.provisioner.registry
-        migrating = replace(registry.get("src"), migration_id="m-1", migration_sha256="a" * 64)
-        with patch.object(registry, "get", return_value=migrating):
-            status, body = self.call("POST", "/v1/sandboxes/src/commit-export", request)
-        self.assertEqual((status, body["error_code"], body["retryable"]), (409, "commit_source_busy", True))
-        self.assertEqual((self.status(), self.pauses()), ("running", 0))
+        self.assertEqual(self.status(), "running")
         self.assertFalse(any((self.node.state_root / "commit-exports").iterdir()))
-        self.assertEqual(self.node.server.RequestHandlerClass.commit_exports._reserved, 0)
 
     def test_a_stale_marker_on_a_running_runtime_still_freezes_it(self):
         # A crash between the C1.1 marker write and `runsc pause` leaves this.
-        warden = self.node.service.warden
-        warden._pause_marker("src", self.generation).write_bytes(b"stale")
+        marker = self.node.runtime_root / "warden-paused" / f"src.sandbox-{self.generation}"
+        marker.write_bytes(b"stale")
         export = self.export("c-1")
-        self.assertEqual((export.was_paused, self.pauses(), self.status(), self.paused()),
-                         (False, 1, "running", False))
+        self.assertEqual((export.was_paused, self.status(), self.paused()), (False, "running", False))
 
 
 if __name__ == "__main__":

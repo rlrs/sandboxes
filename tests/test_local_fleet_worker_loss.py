@@ -163,7 +163,7 @@ class WorkerLossTests(unittest.TestCase):
             self.assertEqual({item["sandbox_id"]: item["state"] for item in heartbeat["inventory"]},
                              {"resting": "parked"})
             self.assertEqual(heartbeat["reserved_resources"], {"vcpu": 0.0, "memory_mb": 0, "disk_mb": 0})
-            self.assertEqual(set(node.service.provisioner.registry.disk_claims_mb()), {("resting", 1)})
+            self.assertEqual(set(node.disk_claims_mb()), {("resting", 1)})
 
             self.assertEqual(fleet.wake("resting", generation=1).status, 200)
             self.assertEqual(fleet.exec("resting", ["cat", "/workspace/marker"]).stdout, "kept")

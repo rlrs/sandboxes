@@ -401,7 +401,7 @@ pub struct SandboxSpec {
     pub environment_root: Option<String>,
 }
 
-const SPEC_FIELDS: [&str; 22] = [
+const SPEC_FIELDS: [&str; 23] = [
     "command",
     "cpus",
     "disk_mb",
@@ -422,6 +422,7 @@ const SPEC_FIELDS: [&str; 22] = [
     "required_features",
     "security",
     "ssh",
+    "toolkits",
     "ttl_seconds",
     "working_dir",
 ];

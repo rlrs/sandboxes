@@ -180,6 +180,11 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
         },
         max_file_body_bytes: 16 * 1024 * 1024,
         config_sha256: "b".repeat(64),
+        proc_root: None,
+        mount_binary: None,
+        umount_binary: None,
+        mountpoint_binary: None,
+        metrics_override_file: None,
     };
 
     let hb_cfg = HeartbeatConfig {
@@ -212,7 +217,7 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
         reconcile_interval_secs: 1.0,
     };
 
-    let rt = start_standalone(standalone_cfg, TOKEN).expect("standalone startup");
+    let rt = start_standalone(standalone_cfg, TOKEN).await.expect("standalone startup");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

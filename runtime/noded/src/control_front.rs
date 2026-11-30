@@ -137,6 +137,11 @@ impl ControlNode for NodeControl {
                     }
                     let mut record = sandbox_record_json(reg, &state);
                     if state == "parked" {
+                        if let Some(mp) = crate::node_lifecycle::load_parked_managed_process(std::path::Path::new(&reg.bundle)) {
+                            if let Some(obj) = record.as_object_mut() {
+                                obj.insert("managed_process".into(), mp);
+                            }
+                        }
                         if let Some(st) = &standalone {
                             if let Some(pub_snap) = st.lifecycle.published_snapshot(reg.sandbox_id(), reg.sandbox_generation) {
                                 if let Some(obj) = record.as_object_mut() {
@@ -176,6 +181,11 @@ impl ControlNode for NodeControl {
                 let state = registration_state(&node, &reg);
                 let mut record = sandbox_record_json(&reg, &state);
                 if state == "parked" {
+                    if let Some(mp) = crate::node_lifecycle::load_parked_managed_process(std::path::Path::new(&reg.bundle)) {
+                        if let Some(obj) = record.as_object_mut() {
+                            obj.insert("managed_process".into(), mp);
+                        }
+                    }
                     if let Some(pub_snap) = st.lifecycle.published_snapshot(reg.sandbox_id(), reg.sandbox_generation) {
                         if let Some(obj) = record.as_object_mut() {
                             obj.insert("published_snapshot".into(), pub_snap);

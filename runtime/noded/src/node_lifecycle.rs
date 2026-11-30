@@ -31,7 +31,47 @@ use crate::warden::Sandbox;
 
 const COMPLETE_MARKER: &str = "COMPLETE";
 const MANIFEST_NAME: &str = "manifest.json";
+const PARKED_MANAGED_PROCESS_FILE: &str = "managed-process.parked.json";
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub fn clear_parked_managed_process(bundle: &std::path::Path) -> std::io::Result<()> {
+    save_parked_managed_process(bundle, None)
+}
+
+pub fn load_parked_managed_process(bundle: &std::path::Path) -> Option<Value> {
+    let bytes = std::fs::read(bundle.join(PARKED_MANAGED_PROCESS_FILE)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn save_parked_managed_process(bundle: &std::path::Path, record: Option<&Value>) -> std::io::Result<()> {
+    let path = bundle.join(PARKED_MANAGED_PROCESS_FILE);
+    match record {
+        Some(value) => atomic_write(&path, &canonical_json(value)),
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
+fn read_overlay_lowerdir(bundle: &std::path::Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(bundle.join(crate::rootfs::OVERLAY_METADATA)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let raw = value.get("lowerdir").and_then(Value::as_str)?;
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+fn parked_sandbox_record(reg: &Registration) -> Value {
+    let mut record = sandbox_record_json(reg, "parked");
+    if let Some(mp) = load_parked_managed_process(std::path::Path::new(&reg.bundle)) {
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert("managed_process".into(), mp);
+        }
+    }
+    record
+}
 
 #[derive(Clone)]
 pub struct NodeLifecycle {
@@ -161,7 +201,7 @@ impl NodeLifecycle {
         let state = current.get("state").and_then(Value::as_str).unwrap_or("");
         if state == "parked" {
             let mut body = json!({
-                "sandbox": sandbox_record_json(&reg, "parked"),
+                "sandbox": parked_sandbox_record(&reg),
                 "node_epoch": node.config().node_epoch,
             });
             if let Some(epoch) = self.advance_activity_epoch() {
@@ -289,6 +329,29 @@ impl NodeLifecycle {
             .await
             .map_err(|e| unavailable(e.to_string()))?;
 
+        // Snapshot managed-process ledger before unmounting rootfs so parked reads
+        // and heartbeats expose it even across daemon restarts.
+        let parked_managed = if reg.spec.managed_process() {
+            let bundle = sandbox.bundle.clone();
+            let sid = sandbox_id.to_string();
+            tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
+                let record = match crate::jobs::files::StateDir::open(&bundle)
+                    .and_then(|dir| dir.record(&sid, gen_u64))
+                {
+                    Ok(rec) => Some(rec.to_json()),
+                    Err(crate::jobs::files::ReadError::Missing) => None,
+                    Err(err) => return Err(err.to_string()),
+                };
+                save_parked_managed_process(&bundle, record.as_ref()).map_err(|e| e.to_string())?;
+                Ok(record)
+            })
+            .await
+            .map_err(|e| unavailable(format!("managed-process snapshot worker failed: {e}")))?
+            .map_err(unavailable)?
+        } else {
+            None
+        };
+
         // Detach overlay, commit workspace capture, and release the volume.
         node.overlays()
             .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
@@ -330,8 +393,14 @@ impl NodeLifecycle {
                 .await;
         }
 
+        let mut sandbox_payload = sandbox_record_json(&reg, "parked");
+        if let Some(mp) = parked_managed {
+            if let Some(obj) = sandbox_payload.as_object_mut() {
+                obj.insert("managed_process".into(), mp);
+            }
+        }
         let mut body = json!({
-            "sandbox": sandbox_record_json(&reg, "parked"),
+            "sandbox": sandbox_payload,
             "node_epoch": node.config().node_epoch,
         });
         if let Some(epoch) = self.advance_activity_epoch() {
@@ -407,14 +476,20 @@ impl NodeLifecycle {
             .await
             .map_err(|e| LifecycleError::RestoreBusy {
                 message: e.to_string(),
-                sandbox: Some(sandbox_record_json(&reg, "parked")),
+                sandbox: Some(parked_sandbox_record(&reg)),
             })?;
-        let lower_rootfs = node
-            .images()
-            .lease(reg.spec.image(), reg.spec.environment_root())
-            .await
-            .map(|lease| lease.image.rootfs)
-            .unwrap_or_else(|_| node.config().image_cache_root.join(&reg.image_id).join("rootfs"));
+        let lower_rootfs = if let Some(lower) = read_overlay_lowerdir(&sandbox.bundle) {
+            lower
+        } else {
+            node.images()
+                .lease(reg.spec.image(), reg.spec.environment_root())
+                .await
+                .map(|lease| lease.image.rootfs)
+                .unwrap_or_else(|_| {
+                    let digest = reg.image_id.strip_prefix("sha256:").unwrap_or(&reg.image_id);
+                    node.config().image_cache_root.join("images").join(digest).join("rootfs")
+                })
+        };
         if let Err(err) = node
             .overlays()
             .resume_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id(), &lower_rootfs)
@@ -479,7 +554,11 @@ impl NodeLifecycle {
                 let sid = sandbox_id.to_string();
                 let op = operation_id.to_string();
                 let _ = tokio::task::spawn_blocking(move || journal.rollback_restore(&sid, gen_u64, &op, restore_rev)).await;
-                return Err(unavailable(format!("restore failed: {err}")));
+                return Err(LifecycleError::Unavailable {
+                    message: format!("restore failed: {err}"),
+                    lifecycle_state: Some("parked".into()),
+                    sandbox: Some(parked_sandbox_record(&reg)),
+                });
             }
         };
 
@@ -508,14 +587,21 @@ impl NodeLifecycle {
             let sid = sandbox_id.to_string();
             let op = operation_id.to_string();
             let _ = tokio::task::spawn_blocking(move || journal.rollback_restore(&sid, gen_u64, &op, cand_rev)).await;
-            return Err(unavailable(format!("resume verification failed: {err}")));
+            return Err(LifecycleError::Unavailable {
+                message: format!("resume verification failed: {err}"),
+                lifecycle_state: Some("parked".into()),
+                sandbox: Some(parked_sandbox_record(&reg)),
+            });
         }
 
         let journal = warden.journal().clone();
         let sid = sandbox_id.to_string();
         let op = operation_id.to_string();
+        let bundle_clear = sandbox.bundle.clone();
         tokio::task::spawn_blocking(move || {
-            journal.commit_running(&sid, gen_u64, &op, cand_rev, pid as u64, ticks)
+            journal.commit_running(&sid, gen_u64, &op, cand_rev, pid as u64, ticks)?;
+            let _ = save_parked_managed_process(&bundle_clear, None);
+            Ok::<_, crate::journal::JournalError>(())
         })
         .await
         .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
@@ -694,7 +780,7 @@ impl LifecycleNode for NodeLifecycle {
             let node = this.require_node()?;
             let commits = this.commits.clone();
             let node_for_hook = node.clone();
-            let exporter: crate::commit_export::ExportHook = Arc::new(move |sb_id, generation, tar_path, _resume| {
+            let exporter: crate::commit_export::ExportHook = Arc::new(move |sb_id, generation, tar_path, resume| {
                 let reg = node_for_hook
                     .registry()
                     .get(sb_id)
@@ -708,17 +794,71 @@ impl LifecycleNode for NodeLifecycle {
                         false,
                     ));
                 }
+                if !reg.migration_id.is_empty() {
+                    return Err(CommitRefused::new(
+                        "commit_source_busy",
+                        "sandbox is migrating",
+                        StatusCode::CONFLICT,
+                        true,
+                    ));
+                }
                 let sandbox = Self::sandbox_of(&reg);
-                let was_paused = node_for_hook.pause_tier().is_paused(sb_id, generation as u64);
+                let journal_rec = node_for_hook
+                    .warden()
+                    .journal()
+                    .load(sb_id, generation as u64)
+                    .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?;
+                let state = journal_rec
+                    .as_ref()
+                    .and_then(|j| j.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if state != "running" {
+                    return Err(CommitRefused::new(
+                        "commit_source_not_running",
+                        format!("sandbox is in state {state}"),
+                        StatusCode::CONFLICT,
+                        true,
+                    ));
+                }
+                let journal_rec = journal_rec.expect("state checked above");
                 let handle = tokio::runtime::Handle::current();
                 let tar_dest = tar_path.to_path_buf();
-                let size = handle
-                    .block_on(async {
-                        let _lock = node_for_hook.warden().lock(&sandbox).await?;
-                        node_for_hook.warden().tar_rootfs_upper(&sandbox, &tar_dest).await
-                    })
-                    .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?;
-                Ok((was_paused, vec![reg.spec.image().to_string(), reg.rootfs_sha256.clone()], size))
+                let (was_paused, size) = handle.block_on(async {
+                    let Some(lock) = node_for_hook
+                        .warden()
+                        .try_lock(&sandbox)
+                        .await
+                        .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?
+                    else {
+                        return Err(CommitRefused::new(
+                            "commit_source_busy",
+                            "sandbox is busy with another lifecycle operation",
+                            StatusCode::CONFLICT,
+                            true,
+                        ));
+                    };
+                    let was_paused = node_for_hook
+                        .warden()
+                        .inspect_live_sentry(&sandbox)
+                        .await
+                        .is_some_and(|(_, status, _)| status == "paused");
+                    if !was_paused {
+                        node_for_hook
+                            .pause_tier()
+                            .pause_locked(&sandbox, &lock, &journal_rec)
+                            .await
+                            .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?;
+                    }
+                    let export_res = node_for_hook.warden().tar_rootfs_upper(&sandbox, &tar_dest).await;
+                    if resume && !was_paused {
+                        let _ = node_for_hook.pause_tier().thaw_locked(&sandbox, &lock, false).await;
+                    }
+                    let size = export_res
+                        .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?;
+                    Ok((was_paused, size))
+                })?;
+                Ok((was_paused, Vec::new(), size))
             });
             let result = tokio::task::spawn_blocking(move || commits.request(&sid, &raw, exporter))
                 .await

@@ -30,7 +30,6 @@ def stored(fleet: LocalFleet, job_id: str) -> dict:
 class LocalFleetHeartbeatTests(unittest.TestCase):
     def test_node_agents_push_inventory_on_their_interval(self):
         with patch.object(harness, "HEARTBEAT_INTERVAL_SECONDS", 1), LocalFleet(nodes=2) as fleet:
-            self.assertEqual(senders(), 2)
             fleet.create("alpha")
             created = utc_now()
             job_id = fleet.route("alpha").job_id
@@ -48,11 +47,12 @@ class LocalFleetHeartbeatTests(unittest.TestCase):
             node = fleet.nodes[0]
             before = datetime.fromisoformat(stored(fleet, node.job_id)["received_at"])
             node.restart()
-            self.assertEqual(senders(), 1)
             after = datetime.fromisoformat(stored(fleet, node.job_id)["received_at"])
             self.assertGreater(after, before, "the new agent's first heartbeat precedes start()")
             node.stop()
-            self.assertEqual(senders(), 0)
+            stopped_at = datetime.fromisoformat(stored(fleet, node.job_id)["received_at"])
+            time.sleep(0.2)
+            self.assertEqual(datetime.fromisoformat(stored(fleet, node.job_id)["received_at"]), stopped_at)
 
 
 if __name__ == "__main__":

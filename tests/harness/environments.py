@@ -43,6 +43,7 @@ from sandboxes.managed_registry import (
 from sandboxes.models import ENVIRONMENT_IO_METRICS
 
 from .fake_mount import has_dependents
+from .images import Hold
 
 D9 = "sha256:" + "9" * 64
 OCI_CONFIG = "application/vnd.oci.image.config.v1+json"
@@ -312,9 +313,24 @@ class FakeEnvironmentBackend:
         self.mounts.mkdir(mode=0o700, exist_ok=True)
         self.registry, self.mount_table = registry, mount_table
         self._guard = threading.Lock()
+        self._holds: dict[str, Hold] = {}
         self.attached: list[str] = []  # Component digests, in attach order.
 
+    def hold(self, operation: str = "ensure") -> Hold:
+        held = Hold()
+        with self._guard:
+            self._holds[operation] = held
+        return held
+
+    def _wait_hold(self, operation: str) -> None:
+        with self._guard:
+            held = self._holds.pop(operation, None)
+        if held is not None:
+            held.reached.set()
+            held.release.wait(30)
+
     def ensure(self, digest: str) -> str:
+        self._wait_hold("ensure")
         target = self.mounts / digest.removeprefix("sha256:")
         with self._guard:
             if not target.is_dir():
