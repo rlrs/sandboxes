@@ -71,13 +71,15 @@ flowchart LR
 **Sandbox nodes**, set up at boot by
 [vm_init.py](../sandboxes/vm_init.py):
 
-- `ucloud-sandbox-node`, the Python node agent. Its Warden owns every sandbox
-  on the node (OCI bundles, cgroups, `runsc` processes, network namespaces,
-  lifecycle journals, the node registry) and it sends heartbeats.
 - `ucloud-sandbox-noded`, the Rust daemon `ucloud-noded`
   ([runtime/noded](../runtime/noded)), which owns the port, creates, execs
-  and the pause tier, and behind a flag admission (see
-  [below](#the-python-agent-and-ucloud-noded)).
+  and the pause tier, and behind `sandbox.direct_node_standalone_rust`
+  runs standalone (`--standalone-config`) for every worker route without
+  `ucloud-sandbox-node` (see [below](#the-python-agent-and-ucloud-noded)).
+- `ucloud-sandbox-node`, the legacy Python node agent (omitted when
+  `sandbox.direct_node_standalone_rust` is enabled). When running alongside
+  `ucloud-noded`, its Warden handles the remaining lifecycle routes and
+  heartbeats.
 - `ucloud-storage-native`: writable volumes, memory backing, checkpoint
   publication.
 - `ucloud-environment-io`: serves immutable image roots from the chunk store.
@@ -86,8 +88,9 @@ Docker never owns a sandbox. Builders pull and build OCI images with it; on
 sandbox workers it supplies only `docker-init`, its FORWARD DROP policy and the
 quota mount that holds the image cache.
 
-**Builder nodes** run BuildKit for Dockerfile builds that cannot run inside a
-sandbox; the autoscaler starts them on build demand. **The store node** sits
+**Builder nodes** run BuildKit via the standalone
+[builder_agent.py](../sandboxes/builder_agent.py) server for Dockerfile builds
+that cannot run inside a sandbox; the autoscaler starts them on build demand. **The store node** sits
 outside the pool and caches the content-addressed chunk store from object
 storage (workers verify every chunk, so it is untrusted), plus a package
 cache for builds. See [images.md](images.md).
@@ -303,19 +306,26 @@ to the agent's Unix socket; the node registry and the create pipeline
 (unsupported creates, such as relay egress, DNS-named egress and migration
 imports, go to the agent unchanged); execs on running sandboxes and
 managed-job reads, start and signal; and the pause tier: thaw-on-exec, idle
-pauses, paused reclaim, escalation decisions and node-local model waits. One
-slice is still behind a flag, off by default: `sandbox.direct_node_rust_admission`
-moves the transition ledger, slots, growth forecasts and resident sampling.
-The flags of the other slices are retired; deployment files may still name
-them, as true only.
+pauses, paused reclaim, escalation decisions and node-local model waits. Two
+flags remain off by default: `sandbox.direct_node_rust_admission` moves the
+transition ledger, slots, growth forecasts and resident sampling into
+`ucloud-noded`, and `sandbox.direct_node_standalone_rust` launches
+`ucloud-noded --standalone-config` as the sole sandbox worker daemon — owning
+file I/O, archive upload, image pulls (with pure-Rust Ed25519 manifest
+verification), RAM-backed park/wake, snapshot publication, migration,
+commit-export, `/healthz`, `/v1/heartbeat` (including `storage-native` metrics),
+`/v1/drain`, heartbeat pushing, and boot-time/TTL reconciliation with no Python
+node agent process. The flags of the earlier slices are retired; deployment
+files may still name them, as true only.
 
-Always in the Python agent: heartbeats; park, wake, migration and delete
-with their lifecycle locks; the drain row; workspace growth. The processes
-coordinate through the kernel and files, not a lock manager: per-sandbox
-flocks fence execs against parks, and admission claims are tokens bound to
-the agent's session, so a restart of either side cannot leak or double a
-grant. Managed-job state sits in a host-visible bind mount, so noded serves
-job status and logs without entering, thawing or locking the guest.
+When `sandbox.direct_node_standalone_rust` is off, the Python agent still owns
+heartbeats, park/wake/migration/delete with their lifecycle locks, the drain
+row, and workspace growth. In that split mode the processes coordinate through
+the kernel and files, not a lock manager: per-sandbox flocks fence execs
+against parks, and admission claims are tokens bound to the agent's session, so
+a restart of either side cannot leak or double a grant. Managed-job state sits
+in a host-visible bind mount, so noded serves job status and logs without
+entering, thawing or locking the guest.
 
 ## Managed agents and the model relay
 
