@@ -221,7 +221,7 @@ class _ObserverProxyServer(ThreadingHTTPServer):
 
 def _build_observer_proxy(
     port: int,
-    backend_port: int,
+    get_backend_port: Callable[[], int],
     *,
     on_request: Callable[[str, str], None],
     connections: weakref.WeakSet[socket.socket],
@@ -240,6 +240,7 @@ def _build_observer_proxy(
 
         def _forward(self) -> None:
             on_request(self.command, self.path)
+            backend_port = get_backend_port()
             length_header = self.headers.get("Content-Length")
             body = self.rfile.read(int(length_header)) if length_header is not None else None
             headers = {
@@ -510,75 +511,95 @@ class FleetNode:
         """Start standalone Rust ``ucloud-noded`` over this node's durable state."""
         if self.running:
             raise RuntimeError("node daemon is already running")
-        if self.port == 0:
-            self.port = _free_port()
-            self.url = f"http://127.0.0.1:{self.port}"
-        assert self.url is not None
-        self._noded_port = _free_port()
-        self._sync_metrics()
-        config_path = self.root / "noded-standalone.json"
-        token_path = self.root / "node-control-token"
-        trusted_keys_path = self.root / "trusted-keys.json"
-        write_standalone_config(
-            self._agent_config(),
-            node_url=self.url,
-            metrics_override_file=self._metrics_file,
-            config_path=config_path,
-            token_path=token_path,
-            trusted_keys_path=trusted_keys_path,
-        )
-        log_path = self.root / "noded.log"
-        log_handle = log_path.open("ab")
-        try:
-            proc = subprocess.Popen(
-                [
-                    str(noded_binary()),
-                    "--listen", f"127.0.0.1:{self._noded_port}",
-                    "--standalone-config", str(config_path),
-                    "--node-control-token-file", str(token_path),
-                ],
-                stdout=log_handle,
-                stderr=log_handle,
-            )
-        finally:
-            log_handle.close()
-        self._noded_proc = proc
-        self.process = (proc.pid, _process_ticks(proc.pid))
-
-        deadline = time.monotonic() + 30.0
-        while True:
-            if proc.poll() is not None:
-                log = log_path.read_text(encoding="utf-8", errors="replace")
-                self._noded_proc = None
-                self.process = None
-                raise AssertionError(f"ucloud-noded {self.node_id} exited ({proc.returncode}):\n{log[-4000:]}")
-            try:
-                resp = _request(f"http://127.0.0.1:{self._noded_port}", "GET", "/healthz",
-                                self.fleet.tokens.node_control, timeout=1.0)
-                if resp.status == 200:
-                    break
-            except OSError:
-                pass
-            if time.monotonic() > deadline:
-                self._reap_process(signal.SIGKILL)
-                log = log_path.read_text(encoding="utf-8", errors="replace")
-                raise AssertionError(f"ucloud-noded {self.node_id} did not become ready:\n{log[-4000:]}")
-            time.sleep(0.01)
 
         def on_request(method: str, path: str) -> None:
             self._requests.append((method, path))
             self._sync_metrics()
 
+        # Bind the observer proxy first so port 0 is assigned atomically by the
+        # kernel and held while ucloud-noded starts (no TOCTOU port race under
+        # parallel test runs).
         self.server = _build_observer_proxy(
             self.port,
-            self._noded_port,
+            lambda: self._noded_port,
             on_request=on_request,
             connections=self._connections,
             get_heartbeat_override=lambda: self.heartbeat_override,
         )
-        self._thread = _serve(self.server)
-        self._start_metrics_sync()
-        self.post_heartbeat()
+        self.port = int(self.server.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        try:
+            self._sync_metrics()
+            config_path = self.root / "noded-standalone.json"
+            token_path = self.root / "node-control-token"
+            trusted_keys_path = self.root / "trusted-keys.json"
+            write_standalone_config(
+                self._agent_config(),
+                node_url=self.url,
+                metrics_override_file=self._metrics_file,
+                config_path=config_path,
+                token_path=token_path,
+                trusted_keys_path=trusted_keys_path,
+            )
+            log_path = self.root / "noded.log"
+            for attempt in range(5):
+                self._noded_port = _free_port()
+                log_offset = log_path.stat().st_size if log_path.exists() else 0
+                log_handle = log_path.open("ab")
+                try:
+                    proc = subprocess.Popen(
+                        [
+                            str(noded_binary()),
+                            "--listen", f"127.0.0.1:{self._noded_port}",
+                            "--standalone-config", str(config_path),
+                            "--node-control-token-file", str(token_path),
+                        ],
+                        stdout=log_handle,
+                        stderr=log_handle,
+                    )
+                finally:
+                    log_handle.close()
+                self._noded_proc = proc
+                self.process = (proc.pid, _process_ticks(proc.pid))
+
+                deadline = time.monotonic() + 30.0
+                ready = False
+                bind_conflict = False
+                while True:
+                    if proc.poll() is not None:
+                        log = log_path.read_text(encoding="utf-8", errors="replace")
+                        recent = log[log_offset:]
+                        self._noded_proc = None
+                        self.process = None
+                        if attempt < 4 and ("Address already in use" in recent or "AddrInUse" in recent):
+                            bind_conflict = True
+                            break
+                        raise AssertionError(f"ucloud-noded {self.node_id} exited ({proc.returncode}):\n{log[-4000:]}")
+                    try:
+                        resp = _request(f"http://127.0.0.1:{self._noded_port}", "GET", "/healthz",
+                                        self.fleet.tokens.node_control, timeout=1.0)
+                        if resp.status == 200:
+                            ready = True
+                            break
+                    except OSError:
+                        pass
+                    if time.monotonic() > deadline:
+                        self._reap_process(signal.SIGKILL)
+                        log = log_path.read_text(encoding="utf-8", errors="replace")
+                        raise AssertionError(f"ucloud-noded {self.node_id} did not become ready:\n{log[-4000:]}")
+                    time.sleep(0.01)
+                if ready:
+                    break
+                if not bind_conflict:
+                    break
+
+            self._thread = _serve(self.server)
+            self._start_metrics_sync()
+            self.post_heartbeat()
+        except BaseException:
+            self._stop_proxy()
+            self._reap_process(signal.SIGKILL)
+            raise
 
     def _reap_process(self, sig: int) -> None:
         proc, self._noded_proc = self._noded_proc, None
@@ -600,8 +621,8 @@ class FleetNode:
         server, self.server = self.server, None
         if server is None:
             return
-        server.shutdown()
         if self._thread is not None:
+            server.shutdown()
             self._thread.join(timeout=5)
             self._thread = None
         for connection in list(self._connections):
