@@ -91,10 +91,21 @@ class SystemdHelperTests(unittest.TestCase):
         config = DeploymentConfig.default()
         with (
             patch.object(Path, "is_mount", return_value=False),
+            patch.object(Path, "read_text", return_value="1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"),
             self.assertRaisesRegex(
                 RuntimeError,
                 "registry storage is not mounted",
             ),
+        ):
+            require_registry_mount(config)
+
+    def test_registry_mount_accepts_linux_bind_mount_via_mountinfo(self) -> None:
+        config = DeploymentConfig.default()
+        mount_path = str(Path(config.registry_mount_point).resolve())
+        mountinfo = f"99 1 8:1 /var/lib/ucloud-registry-local {mount_path} rw - ext4 /dev/sda1 rw\n"
+        with (
+            patch.object(Path, "is_mount", return_value=False),
+            patch.object(Path, "read_text", return_value=mountinfo),
         ):
             require_registry_mount(config)
 

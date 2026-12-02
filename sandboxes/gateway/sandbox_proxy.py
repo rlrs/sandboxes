@@ -84,6 +84,31 @@ SANDBOX_GENERATION_HEADER = "X-UCloud-Sandbox-Generation"
 SANDBOX_OPERATION_ID_HEADER = "X-UCloud-Sandbox-Operation-Id"
 SANDBOX_TRANSPORT_RESET_HEADER = "X-UCloud-Sandbox-Transport-Reset"
 SANDBOX_TRANSPORT_EPOCH_HEADER = "X-UCloud-Sandbox-Transport-Epoch"
+GATEWAY_FRONT_DOOR_HEADER = "X-UCloud-Gateway-Front-Door"
+GATEWAY_ROUTE_HINT_HEADER = "X-UCloud-Gateway-Route"
+
+
+def gateway_route_hint_headers(ex: Any, route: SandboxRoute | None) -> dict[str, str] | None:
+    """Emit an internal live-route hint only when fronted by ucloud-gatewayd."""
+    headers = getattr(ex, "headers", None)
+    if route is None or headers is None or headers.get(GATEWAY_FRONT_DOOR_HEADER) != "1":
+        return None
+    if (
+        not route.delete_operation_id
+        and route.worker_state == "attached"
+        and (route.state or "").lower() == "running"
+        and route.node_id
+        and route.job_id
+        and route.node_url
+        and route.generation > 0
+    ):
+        return {
+            GATEWAY_ROUTE_HINT_HEADER: (
+                f"{route.sandbox_id}|{route.node_id}|{route.job_id}|"
+                f"{route.generation}|{route.node_url}"
+            )
+        }
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -840,6 +865,14 @@ class SandboxProxy:
             }
             if transport_reset:
                 response_headers[SANDBOX_TRANSPORT_RESET_HEADER] = "true"
+        if (
+            200 <= response.status < 300
+            and ex.command != "DELETE"
+            and lifecycle_action != "park"
+        ):
+            hint = gateway_route_hint_headers(ex, route)
+            if hint:
+                response_headers = {**(response_headers or {}), **hint}
         ex._send_proxied_response(response, extra_headers=response_headers)
 
     def route_sandbox_request_admitted(

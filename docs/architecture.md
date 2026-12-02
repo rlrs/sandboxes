@@ -26,7 +26,6 @@ flowchart LR
   end
   subgraph Node[Sandbox node]
     Noded[ucloud-noded]
-    Agent[Python node agent / Warden]
     Storage[storage-native daemon]
     EnvIO[environment I/O]
     Runsc[runsc sandboxes]
@@ -41,12 +40,11 @@ flowchart LR
   Relay --> PG
   API -->|node-control token| Noded
   Placement -->|node-control token| Noded
-  Noded -->|Unix socket| Agent
-  Agent --> Storage
-  Agent --> Runsc
+  Noded --> Storage
+  Noded --> EnvIO
   Noded --> Runsc
   Runsc --> EnvIO --> Store --> S3
-  Agent -->|heartbeats| API
+  Noded -->|heartbeats| API
   Runsc -->|model calls| Relay
   Relay -->|park / wake| API
   Autoscaler --> Provider

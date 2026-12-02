@@ -222,12 +222,26 @@ impl ExecFront {
         // Python's own answer for anything malformed, tty and post-fence checks.
         let exec = match ExecRequest::parse(&sandbox_id, &bytes, query, prefix) {
             Ok(exec) => exec,
+            Err(err) if self.standalone => return Outcome::Response(respond(err.reply())),
             Err(_) => {
                 forwarded("request");
                 return forward(bytes);
             }
         };
-        if exec.tty || exec.check_direct().is_err() {
+        if let Err(err) = exec.check_direct() {
+            if self.standalone {
+                return Outcome::Response(respond(err.reply()));
+            }
+            forwarded("tty or post-fence checks");
+            return forward(bytes);
+        }
+        if exec.tty {
+            if self.standalone {
+                return Outcome::Response(respond(Reply::new(
+                    400,
+                    serde_json::json!({"error": "interactive tty exec is not supported"}),
+                )));
+            }
             forwarded("tty or post-fence checks");
             return forward(bytes);
         }
