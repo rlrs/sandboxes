@@ -1,0 +1,14 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart telemetry stack
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    state: restarted
+  loop:
+    - ucloud-telemetry-collector
+    - ucloud-telemetry-victoria
+    - ucloud-telemetry-tempo
+    - ucloud-telemetry-grafana

@@ -1,0 +1,9 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart ucloud-sandboxes-nat
+  ansible.builtin.systemd_service:
+    name: ucloud-sandboxes-nat.service
+    state: restarted

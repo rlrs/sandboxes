@@ -1,0 +1,13 @@
+---
+ucloud_data_parent: /var/lib/ucloud-sandboxes
+ucloud_data_root: "{{ ucloud_data_parent }}/state"
+gateway_port: 8090
+gateway_public_host: ""
+gateway_relay_port: 8092
+gateway_grafana_port: 3000
+observability_enabled: true
+gateway_ingress_acme_webroot: /var/lib/ucloud-sandboxes-acme
+gateway_ingress_certbot_venv: /opt/ucloud-sandboxes-certbot
+gateway_ingress_worker_connections: 4096
+gateway_ingress_worker_rlimit_nofile: 65536
+gateway_ingress_cert_name: ""

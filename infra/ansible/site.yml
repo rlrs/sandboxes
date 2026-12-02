@@ -1,0 +1,30 @@
+---
+- name: Converge permanent gateway hosts
+  hosts: gateway
+  become: true
+  roles:
+    - role: common
+      vars:
+        common_ucloud_home: "{{ ucloud_data_parent }}"
+        common_journald_max_use: "{{ gateway_journald_max_use }}"
+        common_sysctl: "{{ gateway_sysctl }}"
+    - role: gateway
+    - role: gateway_nat
+      when: gateway_nat_enabled | bool
+    - role: gateway_ingress
+      when: gateway_ingress_mode == "nginx_tls"
+    - role: observability
+      when: observability_enabled | bool
+    - role: ops
+      when: (ops_backups_enabled | bool) or (ops_watch_enabled | bool)
+
+- name: Converge permanent store hosts
+  hosts: store
+  become: true
+  roles:
+    - role: common
+      vars:
+        common_ucloud_home: "{{ store_ucloud_home }}"
+        common_journald_max_use: "{{ store_journald_max_use }}"
+        common_sysctl: "{{ store_sysctl }}"
+    - role: store

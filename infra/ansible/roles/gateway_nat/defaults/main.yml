@@ -1,0 +1,3 @@
+---
+gateway_private_ip: 10.42.0.2
+gateway_private_subnet_cidr: 10.42.0.0/24

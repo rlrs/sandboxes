@@ -1,0 +1,139 @@
+---
+- name: Install gateway ops scripts into libexec
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../scripts/ops/{{ item }}"
+    dest: "{{ ucloud_libexec_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - backup_gateway_state.py
+    - ops_watch.py
+
+- name: Ensure alerts.env exists without overwriting existing webhooks
+  ansible.builtin.file:
+    path: "{{ ucloud_etc_dir }}/alerts.env"
+    state: touch
+    owner: root
+    group: root
+    mode: "0600"
+    modification_time: preserve
+    access_time: preserve
+
+- name: Ensure backup directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - "{{ ops_backup_dir }}"
+    - "{{ ops_backup_dir }}/gateway"
+    - "{{ ops_backup_dir }}/chunk-index"
+  when: ops_backups_enabled | bool
+
+- name: Install backup systemd services and timers
+  when: ops_backups_enabled | bool
+  block:
+    - name: Render backup-gateway service
+      ansible.builtin.template:
+        src: ucloud-sandbox-backup-gateway.service.j2
+        dest: /etc/systemd/system/ucloud-sandbox-backup-gateway.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Render backup-gateway timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ucloud-sandbox-backup-gateway.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Back up gateway PostgreSQL and state (timer)
+
+          [Timer]
+          OnCalendar=hourly
+          RandomizedDelaySec=300
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      notify: Reload systemd
+
+    - name: Render backup-chunk-index service
+      ansible.builtin.template:
+        src: ucloud-sandbox-backup-chunk-index.service.j2
+        dest: /etc/systemd/system/ucloud-sandbox-backup-chunk-index.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Render backup-chunk-index timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ucloud-sandbox-backup-chunk-index.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Back up the store node's chunk index (timer)
+
+          [Timer]
+          OnCalendar=00/6:20
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      notify: Reload systemd
+
+    - name: Enable and start backup timers
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - ucloud-sandbox-backup-gateway.timer
+        - ucloud-sandbox-backup-chunk-index.timer
+
+- name: Install ops-watch service and timer
+  when: ops_watch_enabled | bool
+  block:
+    - name: Render ops-watch service
+      ansible.builtin.template:
+        src: ucloud-sandbox-ops-watch.service.j2
+        dest: /etc/systemd/system/ucloud-sandbox-ops-watch.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Render ops-watch timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ucloud-sandbox-ops-watch.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Control plane health watch (timer)
+
+          [Timer]
+          OnBootSec=2min
+          OnUnitActiveSec=1min
+          AccuracySec=5s
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      notify: Reload systemd
+
+    - name: Enable and start ops-watch timer
+      ansible.builtin.systemd_service:
+        name: ucloud-sandbox-ops-watch.timer
+        enabled: true
+        state: started

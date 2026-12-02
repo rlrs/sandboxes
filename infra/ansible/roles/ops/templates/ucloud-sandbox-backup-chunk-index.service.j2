@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the store node's chunk index
+RequiresMountsFor={{ ops_backup_requires_mounts_for }}
+After=postgresql.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart={{ ucloud_venv_dir }}/bin/python {{ ucloud_libexec_dir }}/backup_gateway_state.py chunk-index --ssh-user {{ ops_backup_chunk_index_ssh_user }} --dest {{ ops_backup_dir }}/chunk-index --keep {{ ops_backup_chunk_index_keep }}

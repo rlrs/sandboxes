@@ -1,0 +1,17 @@
+[Unit]
+Description=UCloud OpenTelemetry Collector
+After=docker.service network-online.target ucloud-telemetry-tempo.service ucloud-telemetry-victoria.service
+Wants=docker.service network-online.target
+Wants=ucloud-telemetry-tempo.service ucloud-telemetry-victoria.service
+
+[Service]
+Restart=always
+RestartSec=5
+ExecStartPre=-/usr/bin/docker network create ucloud-telemetry
+ExecStartPre=-/usr/bin/docker rm -f ucloud-telemetry-collector
+ExecStart=/usr/bin/docker run --name ucloud-telemetry-collector --network ucloud-telemetry --memory {{ observability_collector_memory }} --cpus {{ observability_collector_cpus }} --cpu-shares 256 --log-driver journald -p {{ observability_private_bind_ip }}:4318:4318 -p 127.0.0.1:13133:13133 -v {{ observability_config_root }}/collector.yaml:/etc/otelcol-contrib/config.yaml:ro {{ observability_collector_image }} --config=/etc/otelcol-contrib/config.yaml
+ExecStop=/usr/bin/docker stop --time 20 ucloud-telemetry-collector
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

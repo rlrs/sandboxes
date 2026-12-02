@@ -226,6 +226,40 @@ class SystemdHelperTests(unittest.TestCase):
         self.assertIn(["systemctl", "disable", "--now", "ucloud-sandbox-snapshot-gc.timer"], commands)
         self.assertEqual(health, ["registry", "gateway", "relay"])
 
+    def test_gateway_reconcile_manages_gatewayd_when_installed(self) -> None:
+        with TemporaryDirectory() as raw_dir:
+            root = Path(raw_dir)
+            binary = root / "ucloud-gatewayd"
+            unit = root / "ucloud-sandbox-gatewayd.service"
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            unit.write_text("[Unit]\n", encoding="utf-8")
+
+            commands: list[list[str]] = []
+            reconcile_gateway_services(
+                config=DeploymentConfig.default("project"),
+                runner=lambda command, *, check, text: commands.append(command)
+                or subprocess.CompletedProcess(command, 0, "", ""),
+                wait_for=lambda _name, _url: None,
+                gatewayd_binary=binary,
+                gatewayd_unit=unit,
+            )
+            self.assertIn(["systemctl", "enable", "ucloud-sandbox-gatewayd.service"], commands)
+            self.assertIn(["systemctl", "restart", "ucloud-sandbox-gatewayd.service"], commands)
+            gw_idx = commands.index(["systemctl", "restart", "ucloud-sandbox-gateway.service"])
+            gd_idx = commands.index(["systemctl", "restart", "ucloud-sandbox-gatewayd.service"])
+            self.assertLess(gw_idx, gd_idx)
+
+            commands_without: list[list[str]] = []
+            reconcile_gateway_services(
+                config=DeploymentConfig.default("project"),
+                runner=lambda command, *, check, text: commands_without.append(command)
+                or subprocess.CompletedProcess(command, 0, "", ""),
+                wait_for=lambda _name, _url: None,
+                gatewayd_binary=root / "missing-gatewayd",
+                gatewayd_unit=unit,
+            )
+            self.assertNotIn(["systemctl", "restart", "ucloud-sandbox-gatewayd.service"], commands_without)
+
 
 if __name__ == "__main__":
     unittest.main()

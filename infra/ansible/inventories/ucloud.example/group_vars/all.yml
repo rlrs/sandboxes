@@ -1,0 +1,26 @@
+---
+# UCloud provider overlay (VMs created via `sandboxes submit-vm`).
+# UCloud handles private worker egress and public TLS links natively.
+
+gateway_nat_enabled: false
+gateway_ingress_mode: none
+gateway_public_host: ""
+gateway_public_url: "https://gateway.example.cloud"
+gateway_public_relay_url: "https://relay.example.cloud"
+
+# Project drive mounted by UCloud at /work/data holds registry + backups.
+gateway_registry_mount: /work/data
+gateway_registry_require_mount: true
+gateway_mounts: []
+store_mounts: []
+
+# UCloud gateway typically has more RAM; tune PG & observability as desired.
+gateway_postgres_shared_buffers: 2GB
+gateway_postgres_effective_cache_size: 8GB
+observability_private_bind_ip: 0.0.0.0
+
+ops_backup_dir: /work/data/backups
+ops_backup_requires_mounts_for: /work/data
+ops_backup_gateway_keep: 24
+ops_backup_chunk_index_keep: 4
+ops_backup_chunk_index_ssh_user: ucloud

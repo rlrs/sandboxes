@@ -34,6 +34,9 @@ REGISTRY_IMAGE = "registry:3.1.1"
 REGISTRY_CONFIG_PATH = "/etc/distribution/config.yml"
 REGISTRY_S3_CHUNK_BYTES = 32 * 1024 * 1024
 REGISTRY_SERVICE = "ucloud-sandbox-registry.service"
+GATEWAYD_SERVICE = "ucloud-sandbox-gatewayd.service"
+GATEWAYD_BINARY = Path("/usr/local/libexec/ucloud-gatewayd")
+GATEWAYD_UNIT = Path("/etc/systemd/system") / GATEWAYD_SERVICE
 CHUNK_INDEX_SERVICE = "ucloud-sandbox-chunk-index.service"
 # flock(1) in the prune unit locks the same file: "<path>.lock".
 REGISTRY_MAINTENANCE_LOCK = Path("/run/lock/ucloud-sandbox-registry-maintenance")
@@ -402,11 +405,23 @@ def reconcile_gateway_services(
     config: DeploymentConfig,
     runner: CommandRunner = subprocess.run,
     wait_for: HealthWaiter = wait_for_http,
+    gatewayd_binary: Path = GATEWAYD_BINARY,
+    gatewayd_unit: Path = GATEWAYD_UNIT,
 ) -> None:
     """Converge the provider-independent gateway service graph once."""
 
     def systemctl(*arguments: str, check: bool = True) -> None:
         runner(["systemctl", *arguments], check=check, text=True)
+
+    gatewayd_present = gatewayd_binary.is_file() and gatewayd_unit.is_file()
+    core_services = (
+        "ucloud-sandbox-placement.service",
+        "ucloud-sandbox-gateway.service",
+        *((GATEWAYD_SERVICE,) if gatewayd_present else ()),
+        "ucloud-sandbox-relay.service",
+        "ucloud-sandbox-autoscaler.service",
+        "ucloud-sandbox-builds.service",  # Exits 78 while sandbox_builds is off.
+    )
 
     systemctl("daemon-reload")
     systemctl("enable", "ucloud-sandbox-registry.service")
@@ -427,13 +442,7 @@ def reconcile_gateway_services(
             "ucloud-sandbox-snapshot-gc.service",
             check=False,
         )
-    for service in (
-        "ucloud-sandbox-placement.service",
-        "ucloud-sandbox-gateway.service",
-        "ucloud-sandbox-relay.service",
-        "ucloud-sandbox-autoscaler.service",
-        "ucloud-sandbox-builds.service",  # Exits 78 while sandbox_builds is off.
-    ):
+    for service in core_services:
         systemctl("enable", service)
     # ucloud-chunk-index (decision 5: on the gateway until C2.6), only once
     # immutable_environments.chunk_store is configured.
@@ -458,13 +467,7 @@ def reconcile_gateway_services(
         wait_for(f"upstream mirror {upstream.registry}", mirror.local_url(upstream) + "/v2/")
     systemctl("restart", "ucloud-sandbox-registry.service")
     wait_for("registry", f"http://127.0.0.1:{config.registry_port}/v2/")
-    for service in (
-        "ucloud-sandbox-placement.service",
-        "ucloud-sandbox-gateway.service",
-        "ucloud-sandbox-relay.service",
-        "ucloud-sandbox-autoscaler.service",
-        "ucloud-sandbox-builds.service",
-    ):
+    for service in core_services:
         systemctl("restart", service)
     wait_for("gateway", f"http://127.0.0.1:{config.gateway_port}/healthz")
     wait_for("relay", f"http://127.0.0.1:{config.relay_port}/healthz")

@@ -1,0 +1,3 @@
+[Service]
+ExecStart=
+ExecStart={{ ucloud_venv_dir }}/bin/sandboxes serve-control-plane --config {{ ucloud_etc_dir }}/deployment.json --host 127.0.0.1 --port {{ gateway_upstream_port }}

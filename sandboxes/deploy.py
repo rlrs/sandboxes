@@ -31,6 +31,7 @@ DEFAULT_INSTALL_ROOT = "/work/ucloud-sandboxes"
 DEFAULT_PROJECT_MOUNT_DIR = "/work/data"
 SYSTEMD_UNIT_NAMES = (
     "ucloud-sandbox-gateway.service",
+    "ucloud-sandbox-gatewayd.service",
     "ucloud-sandbox-placement.service",
     "ucloud-sandbox-relay.service",
     "ucloud-sandbox-registry.service",

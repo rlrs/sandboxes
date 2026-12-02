@@ -1,0 +1,34 @@
+---
+# Fast application release rollout for already-provisioned gateway and store hosts.
+#
+# Usage:
+#   ansible-playbook -i ../../.deploy/prod/inventory.yml upgrade.yml \
+#     -e release_dir=../../dist/releases/0.10.13
+
+- name: Validate release_dir input
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Require release_dir variable
+      ansible.builtin.assert:
+        that:
+          - release_dir is defined
+          - (release_dir | trim | length) > 0
+        fail_msg: "Pass -e release_dir=/path/to/release built by scripts/release/build_release.py"
+
+- name: Roll out gateway release artifacts and reconcile
+  hosts: gateway
+  become: true
+  roles:
+    - role: gateway
+      vars:
+        gateway_upgrade_only: true
+
+- name: Roll out store release artifacts and restart chunk services
+  hosts: store
+  become: true
+  roles:
+    - role: store
+      vars:
+        store_upgrade_only: true

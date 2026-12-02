@@ -1,0 +1,22 @@
+# Copy this file to a gitignored location (e.g. .deploy/prod/hetzner.tfvars)
+# and fill in environment-specific values. Never commit real IPs or keys.
+
+name                       = "ucloud-sandboxes-production"
+foundation_env             = "production"
+location                   = "hel1"
+network_zone               = "eu-central"
+network_cidr               = "10.42.0.0/16"
+subnet_cidr                = "10.42.0.0/24"
+gateway_private_ip         = "10.42.0.2"
+store_private_ip           = "10.42.0.200"
+gateway_server_type        = "cpx32"
+store_server_type          = "cpx32"
+chunk_store_volume_size_gb = 1000
+
+# Restrict port 22 to operator CIDRs (empty list disables public SSH).
+gateway_ssh_source_cidrs = [
+  "203.0.113.10/32",
+]
+
+# Contents of your bootstrap SSH public key (e.g. gateway-init.pub).
+ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEKEYMATERIALREPLACEME operator@example"

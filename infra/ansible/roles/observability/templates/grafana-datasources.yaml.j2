@@ -1,0 +1,37 @@
+apiVersion: 1
+datasources:
+  - name: UCloud Metrics
+    uid: ucloud-metrics
+    type: prometheus
+    access: proxy
+    url: http://ucloud-telemetry-victoria:8428
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 5s
+  - name: UCloud Traces
+    uid: ucloud-traces
+    type: tempo
+    access: proxy
+    url: http://ucloud-telemetry-tempo:3200
+    editable: false
+    jsonData:
+      tracesToMetrics:
+        datasourceUid: ucloud-metrics
+      serviceMap:
+        datasourceUid: ucloud-metrics
+      nodeGraph:
+        enabled: true
+  # Live lists (queued creates, builds) straight from the gateway's API.
+  - name: Gateway
+    uid: ucloud-gateway
+    type: yesoreyeram-infinity-datasource
+    access: proxy
+    url: http://{{ observability_gateway_scrape_target }}
+    editable: false
+    jsonData:
+      allowedHosts: ["http://{{ observability_gateway_scrape_target }}"]
+      httpHeaderName1: Authorization
+    secureJsonData:
+      httpHeaderValue1: "Bearer $__file{/etc/grafana/gateway-token}"

@@ -1,0 +1,11 @@
+---
+- name: Restart postgresql
+  ansible.builtin.systemd_service:
+    name: "postgresql@{{ gateway_postgres_version }}-main"
+    state: restarted
+
+- name: Reconcile gateway services
+  ansible.builtin.command: >-
+    {{ ucloud_venv_dir }}/bin/python -m sandboxes.systemd gateway-reconcile
+    --config {{ ucloud_etc_dir }}/deployment.json
+  changed_when: true

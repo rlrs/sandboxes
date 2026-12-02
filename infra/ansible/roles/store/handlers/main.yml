@@ -1,0 +1,14 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart store services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    state: restarted
+  loop:
+    - ucloud-chunk-index
+    - ucloud-chunk-store
+    - ucloud-chunk-serve
+    - ucloud-package-cache

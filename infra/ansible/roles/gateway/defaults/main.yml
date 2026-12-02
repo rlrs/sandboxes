@@ -1,0 +1,33 @@
+---
+ucloud_user: ucloud
+ucloud_group: ucloud
+ucloud_install_root: /work/ucloud-sandboxes
+ucloud_venv_dir: "{{ ucloud_install_root }}/gateway-venv"
+ucloud_data_parent: /var/lib/ucloud-sandboxes
+ucloud_data_root: "{{ ucloud_data_parent }}/state"
+ucloud_etc_dir: /etc/ucloud-sandboxes
+ucloud_libexec_dir: /usr/local/libexec/ucloud-sandboxes
+ucloud_chunk_tokens_dir: /var/lib/ucloud-chunk-index
+
+gateway_port: 8090
+gateway_upstream_port: 18090
+gateway_enable_gatewayd: true
+gateway_gatewayd_binary: /usr/local/libexec/ucloud-gatewayd
+gateway_gatewayd_heartbeat_ttl: 45s
+gateway_gatewayd_route_cache_ttl: 30s
+gateway_registry_mount: /mnt/ucloud-registry
+gateway_registry_require_mount: true
+gateway_provider_env_file: ""
+gateway_provider_dropin_name: hetzner.conf
+gateway_mounts: []
+gateway_deployment_config_src: ""
+
+gateway_postgres_version: "18"
+gateway_postgres_max_connections: 200
+gateway_postgres_shared_buffers: 1GB
+gateway_postgres_effective_cache_size: 4GB
+gateway_postgres_wal_compression: "on"
+gateway_postgres_checkpoint_timeout: 15min
+gateway_postgres_max_wal_size: 2GB
+
+release_dir: ""

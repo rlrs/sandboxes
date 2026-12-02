@@ -1,0 +1,59 @@
+---
+# Hetzner Cloud overlay for cpx32 (4c / 8 GiB / 160 GiB NVMe) gateway + store.
+# Copy to .deploy/<env>/inventory/group_vars/all.yml and fill in your values.
+
+gateway_nat_enabled: true
+gateway_private_ip: 10.42.0.2
+gateway_private_subnet_cidr: 10.42.0.0/24
+
+gateway_ingress_mode: nginx_tls
+gateway_public_host: 203.0.113.10
+gateway_public_url: "https://203.0.113.10"
+gateway_public_relay_url: "https://203.0.113.10/relay"
+
+gateway_provider_env_file: /etc/ucloud-sandboxes/hetzner.env
+gateway_provider_dropin_name: hetzner.conf
+
+# Local NVMe bind mounts on gateway (avoids separate Hetzner registry volume).
+gateway_registry_require_mount: true
+gateway_mounts:
+  - src: /var/lib/ucloud-registry-local
+    path: /mnt/ucloud-registry
+    fstype: none
+    opts: bind
+    dump: 0
+    passno: 0
+  - src: /mnt/ucloud-registry/backups
+    path: /work/backups
+    fstype: none
+    opts: "bind,nofail,x-systemd.requires-mounts-for=/mnt/ucloud-registry"
+    dump: 0
+    passno: 0
+
+# Persistent 1 TB Hetzner volume + cache/index bind mounts on store.
+# Replace <VOLUME_ID> with `tofu output -raw chunk_store_volume_id`.
+store_mounts:
+  - src: /dev/disk/by-id/scsi-0HC_Volume_<VOLUME_ID>
+    path: /mnt/store-replica
+    fstype: ext4
+    opts: "defaults,discard,nofail"
+    dump: 0
+    passno: 2
+  - src: /mnt/store-replica/cache
+    path: /var/lib/ucloud-chunk-store/cache
+    fstype: none
+    opts: "bind,nofail,x-systemd.requires-mounts-for=/mnt/store-replica"
+    dump: 0
+    passno: 0
+  - src: /mnt/store-replica/index
+    path: /var/lib/ucloud-chunk-index
+    fstype: none
+    opts: "bind,nofail,x-systemd.requires-mounts-for=/mnt/store-replica"
+    dump: 0
+    passno: 0
+
+ops_backup_dir: /work/backups
+ops_backup_requires_mounts_for: /work/backups
+ops_backup_gateway_keep: 4
+ops_backup_chunk_index_keep: 2
+ops_backup_chunk_index_ssh_user: root
