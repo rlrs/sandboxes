@@ -279,7 +279,10 @@ class CreatePlacement:
             self.registry_refs.record_image_used(spec.image)
             root.set_attribute("outcome", "scheduled")
             root.set_attribute("node_id", heartbeat.node_id)
-            ex._send_proxied_response(response)
+            from .sandbox_proxy import gateway_route_hint_headers
+            ex._send_proxied_response(
+                response, extra_headers=gateway_route_hint_headers(ex, confirmed),
+            )
             return None
         rejected = node_create_rejection_reason(response)
         if rejected is not None:

@@ -58,9 +58,11 @@ RETRYABLE_STATUSES = frozenset({405, 408, 429})
 # Bootstraps and chunk maps are named by their digest, so they never change:
 # each process keeps the recently read and written ones (parents of sandbox
 # builds are read for every build on them).
-META_CACHE_BYTES = 256 * 1024 ** 2
-# The index keeps blobs' tail tables (chunk ids, 32 bytes each) the same way.
-TAIL_CACHE_IDS = 2_000_000
+META_CACHE_BYTES = 64 * 1024 ** 2
+# The index keeps blobs' tail tables (chunk ids, 32 bytes each) the same way;
+# bounded so Python object overhead stays under ~40 MiB and leaves host RAM for
+# Linux page cache serving ucloud-chunk-serve reads.
+TAIL_CACHE_IDS = 250_000
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS chunks (id BLOB PRIMARY KEY, pack INTEGER, off INTEGER, clen INTEGER,
     ulen INTEGER, flags INTEGER, condemned INTEGER DEFAULT 0) WITHOUT ROWID;
@@ -360,6 +362,9 @@ class ChunkIndex:
         connection.execute("PRAGMA journal_mode=WAL")
         # A commit reply promises the rows exist; keep them across power loss.
         connection.execute("PRAGMA synchronous=FULL")
+        # Cap per-thread SQLite page cache at 8 MiB so long-lived multi-thread
+        # index servers do not starve the store node's Linux page cache.
+        connection.execute("PRAGMA cache_size=-8000")
         return connection
 
     def _reader(self):
@@ -552,7 +557,7 @@ class ChunkIndexService:
     since builders hold the S3 key.
     """
 
-    def __init__(self, index, store, *, locator_cache=64, store_url=None):
+    def __init__(self, index, store, *, locator_cache=16, store_url=None):
         self.index, self.store, self.store_url = index, store, store_url and store_url.rstrip("/")
         self._maps, self._locators, self._guard = OrderedDict(), OrderedDict(), threading.Lock()
         self._locator_cache = locator_cache

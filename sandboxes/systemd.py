@@ -85,11 +85,25 @@ def run_registry_process(config, *, writer_lock: Path = REGISTRY_WRITER_LOCK,
                       env=registry_process_environment(config, environ=environ)).returncode
 
 
+def _is_mountpoint(mount_point: Path) -> bool:
+    if mount_point.is_mount():
+        return True
+    try:
+        target = str(mount_point.resolve())
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split(" ")
+            if len(parts) >= 5 and parts[4].replace("\\040", " ") == target:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def require_registry_mount(config: DeploymentConfig) -> None:
     if config.registry_store.kind != "filesystem":
         return
     mount_point = Path(config.registry_mount_point)
-    if not mount_point.is_mount():
+    if not _is_mountpoint(mount_point):
         raise RuntimeError(f"registry storage is not mounted at {mount_point}")
 
 
