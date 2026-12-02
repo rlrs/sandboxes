@@ -190,9 +190,6 @@
   "sleep": 7,
   "test_import": 1
  },
- "test_hetzner_foundation.py": {
-  "private": 4
- },
  "test_hibernation.py": {
   "private": 2,
   "private_patch": 1

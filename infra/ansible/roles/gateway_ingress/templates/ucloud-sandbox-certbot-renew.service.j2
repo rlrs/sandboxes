@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew UCloud sandbox gateway TLS certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{ gateway_ingress_certbot_venv }}/bin/certbot renew --quiet --deploy-hook "/usr/bin/systemctl reload nginx.service"

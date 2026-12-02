@@ -1,12 +1,15 @@
 ---
 ucloud_data_parent: /var/lib/ucloud-sandboxes
+ucloud_data_root: "{{ ucloud_data_parent }}/state"
 ucloud_etc_dir: /etc/ucloud-sandboxes
 gateway_private_ip: 10.42.0.2
+gateway_port: 8090
 gateway_public_host: ""
 gateway_public_url: ""
 gateway_grafana_port: 3000
 
 observability_private_bind_ip: "{{ gateway_private_ip }}"
+observability_gateway_scrape_target: "{{ gateway_private_ip }}:{{ gateway_port }}"
 observability_data_root: "{{ ucloud_data_parent }}/telemetry"
 observability_config_root: "{{ ucloud_etc_dir }}/telemetry"
 observability_collector_image: "otel/opentelemetry-collector-contrib:0.153.0"
@@ -20,6 +23,7 @@ observability_victoria_min_free_disk: 20GB
 observability_tempo_image: "grafana/tempo:2.10.7"
 observability_tempo_memory: 768m
 observability_tempo_cpus: "0.60"
+observability_tempo_retention: 72h
 observability_grafana_image: "grafana/grafana:13.2.4"
 observability_grafana_memory: 768m
 observability_grafana_cpus: "1.0"

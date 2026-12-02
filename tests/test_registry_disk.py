@@ -450,8 +450,10 @@ class MaintenanceUnitTests(unittest.TestCase):
             self.assertNotIn("Requires=ucloud-sandbox-registry.service", units[name])
         self.assertIn("ucloud-sandbox-registry-pressure.timer", SYSTEMD_UNIT_NAMES)
         self.assertIn("ucloud-sandbox-registry-pressure.service", REGISTRY_STORAGE_SYSTEMD_UNITS)
-        installer = (Path(__file__).parents[1] / "scripts/ops/install_hetzner_gateway.sh").read_text()
-        self.assertIn("ucloud-sandbox-registry-pressure.timer", installer)
+        gateway_role = (
+            Path(__file__).parents[1] / "infra/ansible/roles/gateway/tasks/main.yml"
+        ).read_text()
+        self.assertIn("ucloud-sandbox-registry-pressure.service", gateway_role)
 
     def test_gateway_reconcile_enables_the_pressure_timer(self) -> None:
         commands: list[list[str]] = []

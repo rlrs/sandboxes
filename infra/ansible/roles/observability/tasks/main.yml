@@ -1,4 +1,10 @@
 ---
+- name: Refuse storing telemetry data on shared network mounts
+  ansible.builtin.assert:
+    that:
+      - not (observability_data_root is match('^(/work/|/mnt/ucloud/)'))
+    fail_msg: "observability_data_root must live on the gateway local disk, not under /work/ or /mnt/ucloud/"
+
 - name: Ensure telemetry data and config directories exist
   ansible.builtin.file:
     path: "{{ item.path }}"
@@ -12,19 +18,84 @@
     - { path: "{{ observability_data_root }}/tempo", mode: "0700" }
     - { path: "{{ observability_data_root }}/grafana", owner: "{{ omit }}", group: "{{ omit }}", mode: "0750" }
     - { path: "{{ observability_config_root }}" }
+    - { path: "{{ observability_config_root }}/grafana" }
+    - { path: "{{ observability_config_root }}/grafana/dashboards" }
+    - { path: "{{ observability_config_root }}/grafana/provisioning" }
+    - { path: "{{ observability_config_root }}/grafana/provisioning/dashboards" }
+    - { path: "{{ observability_config_root }}/grafana/provisioning/datasources" }
 
-- name: Check if observability config files are bootstrapped
-  ansible.builtin.stat:
-    path: "{{ observability_config_root }}/collector.yaml"
-  register: obs_collector_cfg
+- name: Ensure Grafana data directory is owned by container UID 472 on fresh hosts
+  ansible.builtin.command: "chown 472:0 {{ observability_data_root }}/grafana"
+  args:
+    creates: "{{ observability_data_root }}/grafana/grafana.db"
+  changed_when: false
 
-- name: Bootstrap observability config files when missing
-  ansible.builtin.command: >-
-    {{ playbook_dir }}/../../scripts/ops/install_ucloud_observability_stack.sh
-    --private-bind-ip {{ observability_private_bind_ip }}
-    {% if (gateway_public_url | length) > 0 %}--public-url {{ gateway_public_url }}/grafana/{% endif %}
-  when: not obs_collector_cfg.stat.exists
-  changed_when: true
+- name: Sync read-only gateway-token copy for VictoriaMetrics and Grafana
+  ansible.builtin.shell: |
+    set -euo pipefail
+    src="{{ ucloud_data_root }}/gateway-token"
+    changed=0
+    for entry in "{{ observability_config_root }}/gateway-token:0:0" "{{ observability_config_root }}/grafana/gateway-token:472:0"; do
+      dest="${entry%%:*}"
+      ug="${entry#*:}"
+      if [ ! -f "$dest" ] || ! cmp -s "$src" "$dest"; then
+        install -m 0400 "$src" "$dest"
+        chown "$ug" "$dest"
+        changed=1
+      fi
+    done
+    if [ "$changed" -eq 1 ]; then echo CHANGED; fi
+  args:
+    executable: /bin/bash
+  register: telemetry_token_sync
+  changed_when: "'CHANGED' in telemetry_token_sync.stdout"
+  notify: Restart telemetry stack
+
+- name: Ensure Grafana admin credentials file exists without overwriting
+  ansible.builtin.shell: |
+    set -euo pipefail
+    env_file="{{ observability_config_root }}/grafana.env"
+    if [ ! -s "$env_file" ]; then
+      pw="$(openssl rand -base64 24 | tr -d '\n')"
+      (umask 077 && printf 'GF_SECURITY_ADMIN_USER=admin\nGF_SECURITY_ADMIN_PASSWORD=%s\n' "$pw" > "$env_file")
+      chmod 0600 "$env_file"
+      echo CHANGED
+    fi
+  args:
+    executable: /bin/bash
+  register: grafana_env_gen
+  changed_when: "'CHANGED' in grafana_env_gen.stdout"
+
+- name: Render observability service configuration files
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: collector.yaml.j2, dest: "{{ observability_config_root }}/collector.yaml" }
+    - { src: tempo.yaml.j2, dest: "{{ observability_config_root }}/tempo.yaml" }
+    - { src: scrape.yaml.j2, dest: "{{ observability_config_root }}/scrape.yaml" }
+    - { src: grafana-dashboards.yaml.j2, dest: "{{ observability_config_root }}/grafana/provisioning/dashboards/ucloud.yaml" }
+    - { src: grafana-datasources.yaml.j2, dest: "{{ observability_config_root }}/grafana/provisioning/datasources/ucloud.yaml" }
+  notify: Restart telemetry stack
+
+- name: Install Grafana Sandboxes dashboard JSON
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../scripts/ops/grafana/dashboards/sandboxes.json"
+    dest: "{{ observability_config_root }}/grafana/dashboards/sandboxes.json"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install ucloud-observability-report CLI
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../scripts/ops/ucloud_observability_report.py"
+    dest: /usr/local/bin/ucloud-observability-report
+    owner: root
+    group: root
+    mode: "0755"
 
 - name: Render declarative telemetry systemd units with resource caps
   ansible.builtin.template:
@@ -38,7 +109,6 @@
     - ucloud-telemetry-victoria
     - ucloud-telemetry-tempo
     - ucloud-telemetry-grafana
-  when: obs_collector_cfg.stat.exists
   notify:
     - Reload systemd
     - Restart telemetry stack
@@ -53,4 +123,3 @@
     - ucloud-telemetry-victoria
     - ucloud-telemetry-tempo
     - ucloud-telemetry-grafana
-  when: obs_collector_cfg.stat.exists

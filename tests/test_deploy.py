@@ -244,12 +244,18 @@ class DeployTests(unittest.TestCase):
         )
         self.assertNotIn("SNAPSHOT_STORE_KIND=", script)
 
-        hetzner_installer = (
-            Path(__file__).parents[1] / "scripts" / "ops" / "install_hetzner_gateway.sh"
+        gateway_handlers = (
+            Path(__file__).parents[1]
+            / "infra"
+            / "ansible"
+            / "roles"
+            / "gateway"
+            / "handlers"
+            / "main.yml"
         ).read_text(encoding="utf-8")
         self.assertIn(
-            "gateway-reconcile --config",
-            hetzner_installer,
+            "gateway-reconcile",
+            gateway_handlers,
         )
 
     def test_stage_file_atomically_replaces_root_owned_release_artifact(self) -> None:

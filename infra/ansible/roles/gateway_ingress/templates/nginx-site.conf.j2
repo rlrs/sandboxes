@@ -1,0 +1,133 @@
+# The aiohttp relay releases request admission between keep-alive requests.
+# Cache only a small idle pool per nginx worker, below its five-second timeout.
+# The threaded gateway deliberately closes responses and is not pooled here.
+upstream ucloud_model_relay {
+    server 127.0.0.1:{{ gateway_relay_port }};
+    keepalive 8;
+    keepalive_requests 100;
+    keepalive_timeout 1s;
+}
+
+# The model relay is published under /relay/ for inference workers outside
+# the private network. The raw request URI is forwarded without the prefix:
+# nginx must not decode percent-encoded rollout ids in tunnel paths.
+map $request_uri $ucloud_relay_uri {
+    ~^/relay(?<rest>/.*)$ $rest;
+    default /;
+}
+
+map $http_upgrade $ucloud_connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ gateway_public_host }};
+    server_tokens off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root {{ gateway_ingress_acme_webroot }};
+        default_type text/plain;
+    }
+
+    location / {
+        return 308 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name {{ gateway_public_host }};
+    server_tokens off;
+
+    ssl_certificate /etc/letsencrypt/live/{{ gateway_ingress_resolved_cert_name }}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{{ gateway_ingress_resolved_cert_name }}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:UCloudSandboxTLS:10m;
+    ssl_session_tickets off;
+
+    client_max_body_size 256m;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_connect_timeout 10s;
+    proxy_send_timeout 3600s;
+    proxy_read_timeout 3600s;
+
+    location /relay/ {
+        proxy_pass http://ucloud_model_relay$ucloud_relay_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Proxy-Authorization "";
+    }
+{% if observability_enabled | bool %}
+
+    location /grafana/ {
+        proxy_pass http://127.0.0.1:{{ gateway_grafana_port }};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $ucloud_connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location = /_ucloud_grafana_session {
+        internal;
+        proxy_pass http://127.0.0.1:{{ gateway_grafana_port }}/grafana/api/user;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $host;
+        # Grafana marks panel actions' requests with this header and refuses
+        # them on its own API (405), the session check included.
+        proxy_set_header X-Grafana-Action "";
+    }
+
+    # Panel actions send only GET or POST: POST .../undrain is DELETE .../drain.
+    location ~ ^/grafana/ops/v1/nodes/(?<ucloud_ops_job>[^/]+)/undrain$ {
+        if ($http_x_ucloud_ops != 1) {
+            return 403;
+        }
+        auth_request /_ucloud_grafana_session;
+        include /etc/nginx/ucloud-sandboxes-ops-token.conf;
+        proxy_method DELETE;
+        proxy_pass http://127.0.0.1:{{ gateway_port }}/v1/nodes/$ucloud_ops_job/drain;
+        proxy_pass_request_body off;
+        proxy_http_version 1.1;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $host;
+        proxy_set_header Cookie "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location ~ ^/grafana/ops(?<ucloud_ops_path>/v1/(?:nodes/[^/]+/drain|creates|creates:cancel|images/builds|images/builds/[^/]+:cancel))$ {
+        if ($http_x_ucloud_ops != 1) {
+            return 403;
+        }
+        auth_request /_ucloud_grafana_session;
+        include /etc/nginx/ucloud-sandboxes-ops-token.conf;
+        proxy_pass http://127.0.0.1:{{ gateway_port }}$ucloud_ops_path$is_args$args;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Cookie "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+{% endif %}
+
+    location / {
+        proxy_pass http://127.0.0.1:{{ gateway_port }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Proxy-Authorization "";
+    }
+}

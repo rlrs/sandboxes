@@ -82,9 +82,9 @@ class UpstreamMirrorServiceTests(unittest.TestCase):
         self.assertIn("OnCalendar=hourly", units["ucloud-sandbox-upstream-mirror-trim.timer"])
         self.assertIn("ucloud-sandbox-upstream-mirror-trim.timer", SYSTEMD_UNIT_NAMES)
         self.assertIn("ucloud-sandbox-upstream-mirror@.service", REGISTRY_STORAGE_SYSTEMD_UNITS)
-        installer = (ROOT / "scripts/ops/install_hetzner_gateway.sh").read_text()
-        self.assertIn("ucloud-sandbox-upstream-mirror@.service \\\n  ucloud-sandbox-upstream-mirror-trim.service; do", installer)
-        self.assertIn('install -D -m 0600 -o root -g root "$staged_credentials" "$mirror_credentials_file"', installer)
+        gateway_role = (ROOT / "infra/ansible/roles/gateway/tasks/main.yml").read_text()
+        self.assertIn("ucloud-sandbox-upstream-mirror@.service", gateway_role)
+        self.assertIn("ucloud-sandbox-upstream-mirror-trim.service", gateway_role)
 
     def test_proxy_environment_keeps_credentials_out_of_arguments(self):
         config = mirrored()
