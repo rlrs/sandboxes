@@ -1,0 +1,74 @@
+---
+- name: Ensure ucloud group exists
+  ansible.builtin.group:
+    name: "{{ ucloud_group }}"
+    system: true
+    state: present
+
+- name: Ensure ucloud system user exists
+  ansible.builtin.user:
+    name: "{{ ucloud_user }}"
+    group: "{{ ucloud_group }}"
+    home: "{{ common_ucloud_home }}"
+    shell: /usr/sbin/nologin
+    system: true
+    create_home: true
+    state: present
+
+- name: Disable unattended APT upgrades when configured
+  when: disable_unattended_upgrades | bool
+  block:
+    - name: Write APT no-unattended-upgrades policy
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/99zz-ucloud-no-unattended-upgrades
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          APT::Periodic::Enable "0";
+          APT::Periodic::Update-Package-Lists "0";
+          APT::Periodic::Unattended-Upgrade "0";
+
+    - name: Disable and mask unattended APT timers
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: false
+        state: stopped
+        masked: true
+      loop:
+        - apt-daily.timer
+        - apt-daily-upgrade.timer
+      failed_when: false
+
+- name: Ensure journald drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Cap systemd journal disk usage
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/ucloud-limit.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Journal]
+      SystemMaxUse={{ common_journald_max_use }}
+  notify: Restart systemd-journald
+
+- name: Write sysctl configuration files
+  ansible.builtin.copy:
+    dest: "/etc/sysctl.d/{{ item.key }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {% for k, v in item.value.items() %}
+      {{ k }}={{ v }}
+      {% endfor %}
+  loop: "{{ common_sysctl | dict2items }}"
+  when: item.value | length > 0
+  notify: Reload sysctl

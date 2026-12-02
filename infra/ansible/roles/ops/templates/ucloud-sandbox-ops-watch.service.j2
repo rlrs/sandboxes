@@ -1,0 +1,10 @@
+[Unit]
+Description=Control plane health watch
+RequiresMountsFor={{ ops_backup_requires_mounts_for }}
+After=postgresql.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart={{ ucloud_venv_dir }}/bin/python {{ ucloud_libexec_dir }}/ops_watch.py --backups {{ ops_backup_dir }} --public-gateway '{{ gateway_public_url }}' --public-relay '{{ gateway_public_relay_url }}'

@@ -1,0 +1,23 @@
+[Unit]
+Description=UCloud Sandbox Go fast-path gateway front door (ucloud-gatewayd)
+After=network-online.target ucloud-sandbox-gateway.service
+Wants=network-online.target ucloud-sandbox-gateway.service
+
+[Service]
+Type=simple
+User={{ ucloud_user }}
+Group={{ ucloud_group }}
+ExecStart={{ gateway_gatewayd_binary }} \
+  --listen 0.0.0.0:{{ gateway_port }} \
+  --upstream http://127.0.0.1:{{ gateway_upstream_port }} \
+  --gateway-token-file {{ ucloud_data_root }}/gateway-token \
+  --sandbox-api-token-file {{ ucloud_data_root }}/sandbox-api-token \
+  --node-control-token-file {{ ucloud_data_root }}/node-control-token \
+  --heartbeat-ttl {{ gateway_gatewayd_heartbeat_ttl }} \
+  --route-cache-ttl {{ gateway_gatewayd_route_cache_ttl }}
+LimitNOFILE=65536
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

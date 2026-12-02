@@ -134,9 +134,32 @@ sudo python -m sandboxes.systemd gateway-reconcile \
 ```
 
 The one convergence routine for every provider: enables timers and optional
-services by configuration, restarts everything in order and waits for health.
-Run it after any change to the wheel, units or `deployment.json`. Hosts never
-upgrade OS packages unattended; package updates are a deliberate task.
+services by configuration (including `ucloud-sandbox-gatewayd.service` when
+`/usr/local/libexec/ucloud-gatewayd` and its unit are installed), restarts
+everything in order and waits for health. Run it after any change to the wheel,
+units or `deployment.json`. Hosts never upgrade OS packages unattended; package
+updates are a deliberate task.
+
+## Declarative infrastructure
+
+Permanent host infrastructure is split into two layers under `infra/`:
+
+- **Cloud resources (`infra/hetzner/`):** OpenTofu module managing the Hetzner
+  private network, egress route, SSH key, firewalls, protected Primary IPv4s,
+  persistent chunk-store volume, and Gateway/Store VMs (default `cpx32`).
+  UCloud continues provisioning VMs with `sandboxes submit-vm`; future backends
+  add either an OpenTofu module or existing SSH hosts.
+- **Host convergence (`infra/ansible/`):** Provider-agnostic Ansible playbooks
+  (`site.yml`, `upgrade.yml`) and roles (`common`, `gateway`, `store`,
+  `observability`, `ops`, plus optional `gateway_nat` and `gateway_ingress`
+  overlays toggled via inventory vars). Uses only `ansible.builtin.*` modules
+  and keeps environment inventories outside Git under `.deploy/<env>/`.
+- **Release builds (`scripts/release/build_release.py`):** Builds the Python
+  wheel, `ucloud-gatewayd`, and `ucloud-chunk-serve` into one digest-pinned
+  directory consumed by `ansible-playbook upgrade.yml -e release_dir=...`.
+
+See `infra/hetzner/README.md` and `infra/ansible/README.md` for usage and
+example inventories (`hetzner.example`, `ucloud.example`).
 
 ## Releases
 

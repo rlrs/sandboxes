@@ -1,0 +1,38 @@
+---
+- name: Install private worker NAT script
+  ansible.builtin.template:
+    src: ucloud-sandboxes-nat.j2
+    dest: /usr/local/sbin/ucloud-sandboxes-nat
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart ucloud-sandboxes-nat
+
+- name: Install ucloud-sandboxes-nat systemd service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ucloud-sandboxes-nat.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=UCloud Sandboxes private worker NAT
+      After=docker.service network-online.target
+      Wants=docker.service network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/ucloud-sandboxes-nat
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+  notify:
+    - Reload systemd
+    - Restart ucloud-sandboxes-nat
+
+- name: Ensure ucloud-sandboxes-nat is enabled and active
+  ansible.builtin.systemd_service:
+    name: ucloud-sandboxes-nat.service
+    enabled: true
+    state: started

@@ -1,0 +1,45 @@
+---
+- name: Install nginx for TLS ingress
+  ansible.builtin.apt:
+    name:
+      - nginx
+    state: present
+
+- name: Install ingress helper script
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../scripts/ops/configure_hetzner_sdk_ingress.sh"
+    dest: /usr/local/sbin/configure-hetzner-sdk-ingress
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check whether nginx gateway site is already configured
+  ansible.builtin.stat:
+    path: /etc/nginx/sites-enabled/ucloud-sandbox-gateway
+  register: nginx_site_stat
+
+- name: Configure TLS ingress when bootstrapping or explicitly requested
+  ansible.builtin.command: >-
+    /usr/local/sbin/configure-hetzner-sdk-ingress
+    --public-host {{ gateway_public_host }}
+    --relay-port {{ gateway_relay_port }}
+    {% if observability_enabled | bool %}--grafana-port {{ gateway_grafana_port }}{% endif %}
+  when:
+    - (gateway_public_host | length) > 0
+    - (not nginx_site_stat.stat.exists) or (configure_ingress | default(false) | bool)
+  changed_when: true
+
+- name: Validate nginx configuration
+  ansible.builtin.command: nginx -t
+  changed_when: false
+  when: nginx_site_stat.stat.exists
+
+- name: Ensure nginx and certbot renewal timer are enabled and active
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - nginx.service
+    - ucloud-sandbox-certbot-renew.timer
+  when: nginx_site_stat.stat.exists

@@ -1,0 +1,5 @@
+---
+gateway_public_host: ""
+gateway_relay_port: 8092
+gateway_grafana_port: 3000
+observability_enabled: true

@@ -1,0 +1,56 @@
+---
+- name: Ensure telemetry data and config directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode | default('0755') }}"
+  loop:
+    - { path: "{{ observability_data_root }}" }
+    - { path: "{{ observability_data_root }}/victoria-metrics", mode: "0700" }
+    - { path: "{{ observability_data_root }}/tempo", mode: "0700" }
+    - { path: "{{ observability_data_root }}/grafana", owner: "{{ omit }}", group: "{{ omit }}", mode: "0750" }
+    - { path: "{{ observability_config_root }}" }
+
+- name: Check if observability config files are bootstrapped
+  ansible.builtin.stat:
+    path: "{{ observability_config_root }}/collector.yaml"
+  register: obs_collector_cfg
+
+- name: Bootstrap observability config files when missing
+  ansible.builtin.command: >-
+    {{ playbook_dir }}/../../scripts/ops/install_ucloud_observability_stack.sh
+    --private-bind-ip {{ observability_private_bind_ip }}
+    {% if (gateway_public_url | length) > 0 %}--public-url {{ gateway_public_url }}/grafana/{% endif %}
+  when: not obs_collector_cfg.stat.exists
+  changed_when: true
+
+- name: Render declarative telemetry systemd units with resource caps
+  ansible.builtin.template:
+    src: "{{ item }}.service.j2"
+    dest: "/etc/systemd/system/{{ item }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - ucloud-telemetry-collector
+    - ucloud-telemetry-victoria
+    - ucloud-telemetry-tempo
+    - ucloud-telemetry-grafana
+  when: obs_collector_cfg.stat.exists
+  notify:
+    - Reload systemd
+    - Restart telemetry stack
+
+- name: Ensure telemetry services are enabled and running
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    enabled: true
+    state: started
+  loop:
+    - ucloud-telemetry-collector
+    - ucloud-telemetry-victoria
+    - ucloud-telemetry-tempo
+    - ucloud-telemetry-grafana
+  when: obs_collector_cfg.stat.exists

@@ -17,6 +17,12 @@ target/
 # Local secrets and run output
 .env
 .hetzner/
+.deploy/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.retry
 logs/
 inspect-logs/
 

@@ -1,0 +1,5 @@
+[Unit]
+RequiresMountsFor={{ gateway_registry_mount }}
+
+[Service]
+ExecStartPre=/usr/bin/mountpoint -q {{ gateway_registry_mount }}

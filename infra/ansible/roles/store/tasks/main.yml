@@ -1,0 +1,154 @@
+---
+- name: Ensure core store directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode | default('0755') }}"
+  loop:
+    - { path: "{{ ucloud_etc_dir }}" }
+    - { path: "{{ ucloud_libexec_dir }}" }
+    - { path: "{{ ucloud_install_root }}" }
+    - { path: "/var/cache/ucloud-sandboxes" }
+    - { path: "/var/lib/ucloud-package-cache", owner: "{{ ucloud_user }}", group: "{{ ucloud_group }}", mode: "0700" }
+  when: not (store_upgrade_only | default(false) | bool)
+
+- name: Ensure declarative store mount points and fstab entries exist
+  when:
+    - not (store_upgrade_only | default(false) | bool)
+    - store_mounts | length > 0
+  block:
+    - name: Create store mount target directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner | default(omit) }}"
+        group: "{{ item.group | default(omit) }}"
+        mode: "{{ item.mode | default(omit) }}"
+      loop: "{{ store_mounts }}"
+
+    - name: Ensure fstab entries for store mounts
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: "^\\S+\\s+{{ item.path | regex_escape }}\\s+"
+        line: "{{ item.src }} {{ item.path }} {{ item.fstype }} {{ item.opts }} {{ item.dump | default(0) }} {{ item.passno | default(0) }}"
+      loop: "{{ store_mounts }}"
+
+    - name: Check mount state for store mounts
+      ansible.builtin.command: "mountpoint -q {{ item.path }}"
+      loop: "{{ store_mounts }}"
+      register: store_mount_checks
+      changed_when: false
+      failed_when: false
+
+    - name: Mount unmounted store filesystems
+      ansible.builtin.command: "mount {{ item.item.path }}"
+      loop: "{{ store_mount_checks.results }}"
+      when: item.rc != 0
+      changed_when: true
+
+- name: Deploy store release artifacts when release_dir is provided
+  when: (release_dir | default('') | length) > 0
+  block:
+    - name: Check if ucloud-chunk-serve exists in release_dir
+      ansible.builtin.stat:
+        path: "{{ release_dir }}/ucloud-chunk-serve"
+      delegate_to: localhost
+      become: false
+      register: release_chunk_serve
+
+    - name: Install ucloud-chunk-serve binary from release_dir
+      ansible.builtin.copy:
+        src: "{{ release_dir }}/ucloud-chunk-serve"
+        dest: "{{ store_chunk_serve_binary }}"
+        owner: root
+        group: root
+        mode: "0755"
+      when: release_chunk_serve.stat.exists
+      notify: Restart store services
+
+    - name: Locate wheel in release_dir for store python runtime
+      ansible.builtin.find:
+        paths: "{{ release_dir }}"
+        patterns: "*.whl"
+      delegate_to: localhost
+      become: false
+      register: store_release_wheels
+
+    - name: Unpack updated sandboxes package into store install root
+      when: store_release_wheels.files | length > 0
+      block:
+        - name: Copy wheel to store /tmp
+          ansible.builtin.copy:
+            src: "{{ store_release_wheels.files[0].path }}"
+            dest: "/tmp/{{ store_release_wheels.files[0].path | basename }}"
+            mode: "0644"
+
+        - name: Install sandboxes wheel into store site-packages
+          ansible.builtin.command: >-
+            python3 -m pip install --no-deps --upgrade --target {{ ucloud_install_root }}/site-packages
+            /tmp/{{ store_release_wheels.files[0].path | basename }}
+          changed_when: true
+          notify: Restart store services
+
+- name: Render store systemd unit files
+  ansible.builtin.template:
+    src: "{{ item }}.service.j2"
+    dest: "/etc/systemd/system/{{ item }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - ucloud-chunk-index
+    - ucloud-chunk-store
+    - ucloud-chunk-serve
+    - ucloud-package-cache
+  notify:
+    - Reload systemd
+    - Restart store services
+
+- name: Ensure all store services are enabled and running
+  ansible.builtin.systemd_service:
+    name: "{{ item }}.service"
+    enabled: true
+    state: started
+  loop:
+    - ucloud-chunk-index
+    - ucloud-chunk-store
+    - ucloud-chunk-serve
+    - ucloud-package-cache
+
+- name: Verify store chunk-index tokens match gateway (prevents split-brain 401s)
+  when:
+    - store_verify_tokens_match_gateway | bool
+    - not (store_upgrade_only | default(false) | bool)
+    - groups['gateway'] is defined
+    - groups['gateway'] | length > 0
+    - hostvars[groups['gateway'][0]]['gateway_chunk_token_stats'] is defined
+  block:
+    - name: Stat store chunk-index read/write tokens
+      ansible.builtin.stat:
+        path: "{{ ucloud_chunk_tokens_dir }}/{{ item }}"
+        checksum_algorithm: sha256
+      loop:
+        - read.token
+        - write.token
+      register: store_chunk_token_stats
+
+    - name: Assert store and gateway chunk-index tokens have identical SHA-256 checksums
+      ansible.builtin.assert:
+        that:
+          - store_item.stat.exists
+          - gw_item.stat.exists
+          - store_item.stat.checksum == gw_item.stat.checksum
+        fail_msg: >-
+          Chunk-index token mismatch between gateway and store for {{ store_item.item }}!
+          Copy the authoritative token from store to gateway {{ ucloud_chunk_tokens_dir }}/{{ store_item.item }}
+          and restart gateway services.
+      loop: "{{ store_chunk_token_stats.results | zip(hostvars[groups['gateway'][0]]['gateway_chunk_token_stats']['results']) | list }}"
+      loop_control:
+        label: "{{ store_item.item }}"
+      vars:
+        store_item: "{{ item[0] }}"
+        gw_item: "{{ item[1] }}"

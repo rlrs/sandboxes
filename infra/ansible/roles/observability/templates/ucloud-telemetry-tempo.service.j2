@@ -1,0 +1,17 @@
+[Unit]
+Description=UCloud Tempo trace store
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+RequiresMountsFor={{ observability_data_root }}
+
+[Service]
+Restart=always
+RestartSec=5
+ExecStartPre=-/usr/bin/docker network create ucloud-telemetry
+ExecStartPre=-/usr/bin/docker rm -f ucloud-telemetry-tempo
+ExecStart=/usr/bin/docker run --name ucloud-telemetry-tempo --network ucloud-telemetry --memory {{ observability_tempo_memory }} --cpus {{ observability_tempo_cpus }} --cpu-shares 256 --user 0:0 --log-driver journald -p 127.0.0.1:3200:3200 -v {{ observability_config_root }}/tempo.yaml:/etc/tempo.yaml:ro -v {{ observability_data_root }}/tempo:/var/tempo {{ observability_tempo_image }} -config.file=/etc/tempo.yaml
+ExecStop=/usr/bin/docker stop --time 30 ucloud-telemetry-tempo
+TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target

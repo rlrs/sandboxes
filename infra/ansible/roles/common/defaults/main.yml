@@ -1,0 +1,28 @@
+---
+ucloud_user: ucloud
+ucloud_group: ucloud
+ucloud_install_root: /work/ucloud-sandboxes
+ucloud_venv_dir: "{{ ucloud_install_root }}/gateway-venv"
+ucloud_data_parent: /var/lib/ucloud-sandboxes
+ucloud_data_root: "{{ ucloud_data_parent }}/state"
+ucloud_etc_dir: /etc/ucloud-sandboxes
+ucloud_libexec_dir: /usr/local/libexec/ucloud-sandboxes
+ucloud_chunk_tokens_dir: /var/lib/ucloud-chunk-index
+
+disable_unattended_upgrades: true
+gateway_journald_max_use: 1G
+store_journald_max_use: 512M
+gateway_nat_enabled: false
+gateway_ingress_mode: none
+observability_enabled: true
+ops_backups_enabled: true
+ops_watch_enabled: true
+
+gateway_sysctl:
+  90-ucloud-sandboxes-gateway.conf:
+    net.ipv4.ip_forward: "{{ 1 if (gateway_nat_enabled | bool) else 0 }}"
+store_sysctl:
+  90-ucloud-chunk-store.conf:
+    net.core.somaxconn: 4096
+
+store_ucloud_home: /home/ucloud

@@ -1,0 +1,287 @@
+---
+- name: Install required gateway OS packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - docker.io
+      - nftables
+      - openssl
+      - "postgresql-{{ gateway_postgres_version }}"
+      - python3-venv
+      - rsync
+      - sqlite3
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: not (gateway_upgrade_only | default(false) | bool)
+
+- name: Ensure docker service is enabled and started
+  ansible.builtin.systemd_service:
+    name: docker
+    enabled: true
+    state: started
+  when: not (gateway_upgrade_only | default(false) | bool)
+
+- name: Ensure core gateway directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default('root') }}"
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode | default('0755') }}"
+  loop:
+    - { path: "{{ ucloud_install_root }}" }
+    - { path: "{{ ucloud_install_root }}/release" }
+    - { path: "{{ ucloud_etc_dir }}" }
+    - { path: "{{ ucloud_libexec_dir }}" }
+    - { path: "{{ ucloud_data_parent }}", owner: "{{ ucloud_user }}", group: "{{ ucloud_group }}", mode: "0750" }
+    - { path: "{{ ucloud_data_root }}", owner: "{{ ucloud_user }}", group: "{{ ucloud_group }}", mode: "0700" }
+    - { path: "{{ ucloud_data_root }}/ssh", owner: "{{ ucloud_user }}", group: "{{ ucloud_group }}", mode: "0700" }
+    - { path: "{{ ucloud_chunk_tokens_dir }}", owner: "{{ ucloud_user }}", group: "{{ ucloud_group }}", mode: "0700" }
+  when: not (gateway_upgrade_only | default(false) | bool)
+
+- name: Ensure declarative gateway mount points and fstab entries exist
+  when:
+    - not (gateway_upgrade_only | default(false) | bool)
+    - gateway_mounts | length > 0
+  block:
+    - name: Create mount target directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner | default(omit) }}"
+        group: "{{ item.group | default(omit) }}"
+        mode: "{{ item.mode | default(omit) }}"
+      loop: "{{ gateway_mounts }}"
+
+    - name: Create local bind-mount source directories when applicable
+      ansible.builtin.file:
+        path: "{{ item.src }}"
+        state: directory
+        owner: "{{ item.owner | default(omit) }}"
+        group: "{{ item.group | default(omit) }}"
+        mode: "{{ item.mode | default(omit) }}"
+      loop: "{{ gateway_mounts }}"
+      when: item.fstype == "none"
+
+    - name: Ensure fstab entries for gateway mounts
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: "^\\S+\\s+{{ item.path | regex_escape }}\\s+"
+        line: "{{ item.src }} {{ item.path }} {{ item.fstype }} {{ item.opts }} {{ item.dump | default(0) }} {{ item.passno | default(0) }}"
+      loop: "{{ gateway_mounts }}"
+      register: gateway_fstab
+
+    - name: Check mount state for gateway mounts
+      ansible.builtin.command: "mountpoint -q {{ item.path }}"
+      loop: "{{ gateway_mounts }}"
+      register: gateway_mount_checks
+      changed_when: false
+      failed_when: false
+
+    - name: Mount unmounted gateway filesystems
+      ansible.builtin.command: "mount {{ item.item.path }}"
+      loop: "{{ gateway_mount_checks.results }}"
+      when: item.rc != 0
+      changed_when: true
+
+- name: Configure PostgreSQL tuning for gateway host sizing
+  ansible.builtin.template:
+    src: ucloud.conf.j2
+    dest: "/etc/postgresql/{{ gateway_postgres_version }}/main/conf.d/ucloud.conf"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+  when: not (gateway_upgrade_only | default(false) | bool)
+  notify: Restart postgresql
+
+- name: Ensure PostgreSQL service is enabled and cluster is running
+  ansible.builtin.systemd_service:
+    name: postgresql
+    enabled: true
+    state: started
+  when: not (gateway_upgrade_only | default(false) | bool)
+
+- name: Ensure PostgreSQL main cluster is running
+  ansible.builtin.systemd_service:
+    name: "postgresql@{{ gateway_postgres_version }}-main"
+    state: started
+  when: not (gateway_upgrade_only | default(false) | bool)
+
+- name: Install deployment.json when provided by inventory
+  ansible.builtin.copy:
+    src: "{{ gateway_deployment_config_src }}"
+    dest: "{{ ucloud_etc_dir }}/deployment.json"
+    owner: root
+    group: root
+    mode: "0644"
+  when: (gateway_deployment_config_src | default('') | length) > 0
+  notify: Reconcile gateway services
+
+- name: Ensure gateway virtual environment exists
+  ansible.builtin.command: "python3 -m venv {{ ucloud_venv_dir }}"
+  args:
+    creates: "{{ ucloud_venv_dir }}/bin/python"
+  when: not (gateway_upgrade_only | default(false) | bool)
+
+- name: Deploy release artifacts when release_dir is provided
+  when: (release_dir | default('') | length) > 0
+  block:
+    - name: Locate wheel in release_dir
+      ansible.builtin.find:
+        paths: "{{ release_dir }}"
+        patterns: "*.whl"
+      delegate_to: localhost
+      become: false
+      register: release_wheels
+
+    - name: Stage wheel on gateway
+      ansible.builtin.copy:
+        src: "{{ release_wheels.files[0].path }}"
+        dest: "/tmp/{{ release_wheels.files[0].path | basename }}"
+        mode: "0644"
+      when: release_wheels.files | length > 0
+      register: staged_wheel
+
+    - name: Install sandboxes wheel into gateway venv
+      ansible.builtin.command: >-
+        {{ ucloud_venv_dir }}/bin/pip install --disable-pip-version-check --force-reinstall
+        /tmp/{{ release_wheels.files[0].path | basename }}[postgres]
+      when: release_wheels.files | length > 0
+      changed_when: true
+      notify: Reconcile gateway services
+
+    - name: Check if ucloud-gatewayd exists in release_dir
+      ansible.builtin.stat:
+        path: "{{ release_dir }}/ucloud-gatewayd"
+      delegate_to: localhost
+      become: false
+      register: release_gatewayd
+
+    - name: Install ucloud-gatewayd binary from release_dir
+      ansible.builtin.copy:
+        src: "{{ release_dir }}/ucloud-gatewayd"
+        dest: "{{ gateway_gatewayd_binary }}"
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - gateway_enable_gatewayd | bool
+        - release_gatewayd.stat.exists
+      notify: Reconcile gateway services
+
+- name: Ensure gateway authentication tokens exist without overwriting
+  ansible.builtin.shell: |
+    set -euo pipefail
+    token_path="{{ ucloud_data_root }}/{{ item }}"
+    if [ ! -s "$token_path" ]; then
+      (umask 077 && openssl rand -hex 32 > "$token_path")
+      chown {{ ucloud_user }}:{{ ucloud_group }} "$token_path"
+      chmod 0600 "$token_path"
+      echo CHANGED
+    fi
+  args:
+    executable: /bin/bash
+  loop:
+    - gateway-token
+    - sandbox-api-token
+    - heartbeat-token
+    - node-control-token
+    - relay-sandbox-token
+    - relay-worker-token
+  register: token_gen
+  changed_when: "'CHANGED' in token_gen.stdout"
+  when: not (gateway_upgrade_only | default(false) | bool)
+
+- name: Install ucloud-sandbox-gatewayd systemd unit when enabled
+  ansible.builtin.template:
+    src: ucloud-sandbox-gatewayd.service.j2
+    dest: /etc/systemd/system/ucloud-sandbox-gatewayd.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: gateway_enable_gatewayd | bool
+  notify: Reconcile gateway services
+
+- name: Ensure gateway systemd drop-in directories exist
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.d"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - ucloud-sandbox-gateway.service
+    - ucloud-sandbox-autoscaler.service
+    - ucloud-sandbox-registry.service
+    - ucloud-sandbox-registry-gc.service
+    - ucloud-sandbox-registry-pressure.service
+    - ucloud-sandbox-upstream-mirror@.service
+    - ucloud-sandbox-upstream-mirror-trim.service
+
+- name: Configure Python gateway upstream bind drop-in when gatewayd is enabled
+  ansible.builtin.template:
+    src: gatewayd-upstream.conf.j2
+    dest: /etc/systemd/system/ucloud-sandbox-gateway.service.d/gatewayd-upstream.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: gateway_enable_gatewayd | bool
+  notify: Reconcile gateway services
+
+- name: Remove gatewayd upstream drop-in when gatewayd is disabled
+  ansible.builtin.file:
+    path: /etc/systemd/system/ucloud-sandbox-gateway.service.d/gatewayd-upstream.conf
+    state: absent
+  when: not (gateway_enable_gatewayd | bool)
+  notify: Reconcile gateway services
+
+- name: Configure provider environment drop-in for autoscaler
+  ansible.builtin.template:
+    src: provider.conf.j2
+    dest: "/etc/systemd/system/ucloud-sandbox-autoscaler.service.d/{{ gateway_provider_dropin_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: (gateway_provider_env_file | default('') | length) > 0
+  notify: Reconcile gateway services
+
+- name: Configure registry mount drop-ins when filesystem registry requires mount
+  ansible.builtin.template:
+    src: registry-volume.conf.j2
+    dest: "/etc/systemd/system/{{ item }}.d/volume.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - ucloud-sandbox-registry.service
+    - ucloud-sandbox-registry-gc.service
+    - ucloud-sandbox-registry-pressure.service
+    - ucloud-sandbox-upstream-mirror@.service
+    - ucloud-sandbox-upstream-mirror-trim.service
+  when: gateway_registry_require_mount | bool
+  notify: Reconcile gateway services
+
+- name: Remove registry mount drop-ins when not required
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.d/volume.conf"
+    state: absent
+  loop:
+    - ucloud-sandbox-registry.service
+    - ucloud-sandbox-registry-gc.service
+    - ucloud-sandbox-registry-pressure.service
+    - ucloud-sandbox-upstream-mirror@.service
+    - ucloud-sandbox-upstream-mirror-trim.service
+  when: not (gateway_registry_require_mount | bool)
+  notify: Reconcile gateway services
+
+- name: Record chunk-index read/write token checksums on gateway for store verification
+  ansible.builtin.stat:
+    path: "{{ ucloud_chunk_tokens_dir }}/{{ item }}"
+    checksum_algorithm: sha256
+  loop:
+    - read.token
+    - write.token
+  register: gateway_chunk_token_stats
+  when: not (gateway_upgrade_only | default(false) | bool)

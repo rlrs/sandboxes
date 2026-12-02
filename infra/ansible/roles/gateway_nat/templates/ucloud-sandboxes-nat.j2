@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+public_if="$(ip -4 route show default | awk 'NR == 1 {print $5}')"
+private_if="$(ip -o -4 address show | awk '$4 ~ /^{{ gateway_private_ip | replace(".", "\\.") }}\// {print $2; exit}')"
+if [[ -z "$public_if" || -z "$private_if" ]]; then
+  echo "could not resolve public/private interfaces for {{ gateway_private_ip }}" >&2
+  exit 1
+fi
+nft delete table inet ucloud_sandboxes_nat 2>/dev/null || true
+nft -f - <<NFT
+table inet ucloud_sandboxes_nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname "$public_if" ip saddr {{ gateway_private_subnet_cidr }} masquerade
+  }
+}
+NFT
+
+# Docker owns the iptables-nft FORWARD base chain and gives it a DROP policy.
+# Allow private worker forwarding through Docker's documented user chain.
+iptables -N UCLOUD-SANDBOXES 2>/dev/null || true
+iptables -F UCLOUD-SANDBOXES
+iptables -A UCLOUD-SANDBOXES \
+  -i "$private_if" -o "$public_if" -s {{ gateway_private_subnet_cidr }} -j ACCEPT
+iptables -A UCLOUD-SANDBOXES \
+  -i "$public_if" -o "$private_if" -d {{ gateway_private_subnet_cidr }} \
+  -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A UCLOUD-SANDBOXES -j RETURN
+if ! iptables -C DOCKER-USER -j UCLOUD-SANDBOXES 2>/dev/null; then
+  iptables -I DOCKER-USER 1 -j UCLOUD-SANDBOXES
+fi

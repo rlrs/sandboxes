@@ -1,0 +1,17 @@
+[Unit]
+Description=UCloud VictoriaMetrics store
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+RequiresMountsFor={{ observability_data_root }}
+
+[Service]
+Restart=always
+RestartSec=5
+ExecStartPre=-/usr/bin/docker network create ucloud-telemetry
+ExecStartPre=-/usr/bin/docker rm -f ucloud-telemetry-victoria
+ExecStart=/usr/bin/docker run --name ucloud-telemetry-victoria --network ucloud-telemetry --memory {{ observability_victoria_memory }} --cpus {{ observability_victoria_cpus }} --cpu-shares 256 --user 0:0 --log-driver journald -p 127.0.0.1:8428:8428 -v {{ observability_data_root }}/victoria-metrics:/victoria-metrics-data -v {{ observability_config_root }}/scrape.yaml:/etc/victoria/scrape.yaml:ro -v {{ observability_config_root }}/gateway-token:/etc/victoria/gateway-token:ro {{ observability_victoria_image }} -promscrape.config=/etc/victoria/scrape.yaml -storageDataPath=/victoria-metrics-data -retentionPeriod={{ observability_victoria_retention }} -storage.minFreeDiskSpaceBytes={{ observability_victoria_min_free_disk }} -memory.allowedPercent=50 -selfScrapeInterval=10s
+ExecStop=/usr/bin/docker stop --time 30 ucloud-telemetry-victoria
+TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target

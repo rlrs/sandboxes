@@ -1,0 +1,18 @@
+[Unit]
+Description=UCloud Grafana observability UI
+After=docker.service network-online.target ucloud-telemetry-tempo.service ucloud-telemetry-victoria.service
+Wants=docker.service network-online.target
+Wants=ucloud-telemetry-tempo.service ucloud-telemetry-victoria.service
+RequiresMountsFor={{ observability_data_root }}
+
+[Service]
+Restart=always
+RestartSec=5
+ExecStartPre=-/usr/bin/docker network create ucloud-telemetry
+ExecStartPre=-/usr/bin/docker rm -f ucloud-telemetry-grafana
+ExecStart=/usr/bin/docker run --name ucloud-telemetry-grafana --network ucloud-telemetry --memory {{ observability_grafana_memory }} --cpus {{ observability_grafana_cpus }} --cpu-shares 256 --log-driver journald --env-file {{ observability_config_root }}/grafana.env -e GF_AUTH_ANONYMOUS_ENABLED=false -e GF_USERS_ALLOW_SIGN_UP=false -e GF_ANALYTICS_REPORTING_ENABLED=false -e GF_ANALYTICS_CHECK_FOR_UPDATES=false -e GF_PLUGINS_PREINSTALL_SYNC=yesoreyeram-infinity-datasource@4.1.1 -e GF_PLUGINS_PREINSTALL_AUTO_UPDATE=false {% if (gateway_public_host | length) > 0 %}-e GF_SERVER_DOMAIN={{ gateway_public_host }} -e GF_SERVER_ROOT_URL=https://{{ gateway_public_host }}/grafana/ -e GF_SERVER_SERVE_FROM_SUB_PATH=true {% endif %}-e GF_SECURITY_COOKIE_SECURE=true -e GF_SECURITY_COOKIE_SAMESITE=strict -p 127.0.0.1:{{ gateway_grafana_port }}:3000 -v {{ observability_data_root }}/grafana:/var/lib/grafana -v {{ observability_config_root }}/grafana/provisioning:/etc/grafana/provisioning:ro -v {{ observability_config_root }}/grafana/dashboards:/var/lib/grafana/dashboards:ro -v {{ observability_config_root }}/grafana/gateway-token:/etc/grafana/gateway-token:ro {{ observability_grafana_image }}
+ExecStop=/usr/bin/docker stop --time 20 ucloud-telemetry-grafana
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

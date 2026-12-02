@@ -1,0 +1,15 @@
+---
+ucloud_install_root: /work/ucloud-sandboxes
+ucloud_venv_dir: "{{ ucloud_install_root }}/gateway-venv"
+ucloud_etc_dir: /etc/ucloud-sandboxes
+ucloud_libexec_dir: /usr/local/libexec/ucloud-sandboxes
+gateway_public_url: ""
+gateway_public_relay_url: ""
+
+ops_backups_enabled: true
+ops_watch_enabled: true
+ops_backup_dir: /work/backups
+ops_backup_requires_mounts_for: "{{ ops_backup_dir }}"
+ops_backup_gateway_keep: 4
+ops_backup_chunk_index_keep: 2
+ops_backup_chunk_index_ssh_user: root
