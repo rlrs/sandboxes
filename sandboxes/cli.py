@@ -319,6 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_config_args(serve)
     serve.add_argument("--host", default="0.0.0.0", help="Bind host.")
+    serve.add_argument("--port", type=int, default=None, help="Override bind port (defaults to config gateway_port).")
     serve.add_argument("--placement-worker", action="store_true", help="Run the private durable placement executor.")
     serve.add_argument("--check-placement-enabled", action="store_true", help=argparse.SUPPRESS)
     add_environment_registry_args(serve)
@@ -955,9 +956,10 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
         attributes={"service.instance.id": f"{socket.gethostname()}-"
                     + ("placement" if placement_role else f"gateway-{replica}")},
     )
+    listen_port = config.gateway_port + 1 if placement_role else (args.port if args.port is not None else config.gateway_port)
     server = build_server(
         '127.0.0.1' if placement_role else args.host,
-        config.gateway_port+1 if placement_role else config.gateway_port,
+        listen_port,
         config.control_state_file(),
         routing_file=config.routing_file(),
         gateway_bearer_token=read_required_token_file(
