@@ -4,7 +4,6 @@
 Produces one self-contained output directory containing:
   - sandboxes-<version>-py3-none-any.whl
   - ucloud-gatewayd (static Linux Go binary from runtime/gatewayd)
-  - ucloud-chunk-serve (static Linux Go binary from runtime/chunk_serve)
   - ucloud-stored (static Linux Go binary from runtime/stored)
   - manifest.json (version, git sha, SHA-256 digests)
 """
@@ -85,7 +84,6 @@ def build_release(
         }
         for name, rel_dir in (
             ("ucloud-gatewayd", "runtime/gatewayd"),
-            ("ucloud-chunk-serve", "runtime/chunk_serve"),
             ("ucloud-stored", "runtime/stored"),
         ):
             target = out / name

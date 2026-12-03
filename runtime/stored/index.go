@@ -1,7 +1,6 @@
 package main
 
 import (
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -11,16 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	_ "modernc.org/sqlite"
 )
 
@@ -31,9 +29,6 @@ const (
 	reserveKnown        = byte(1)
 	reserveBusy         = byte(2)
 	maxIndexJSON        = 1 << 20
-	metaCacheBytes      = 64 << 20
-	tailCacheIDs        = 250000
-	slowRequestLog      = 10 * time.Second
 )
 
 const indexSchema = `
@@ -56,77 +51,12 @@ var (
 	errUnknownRoot   = errors.New("component is not registered")
 	errMissingChunks = errors.New("chunks are unknown or condemned")
 	errBadInput      = errors.New("invalid request")
-	rootLocatorRe    = regexp.MustCompile(`^/v1/roots/(sha256:[0-9a-f]{64})/locator$`)
 )
 
-// --- Weighted LRU cache (matching chunk_index._ByteCache) ---
-
-type lruCache[K comparable, V any] struct {
-	mu    sync.Mutex
-	limit int64
-	size  int64
-	order *list.List
-	byKey map[K]*list.Element
-}
-
-type lruItem[K comparable, V any] struct {
-	key    K
-	val    V
-	weight int64
-}
-
-func newLRUCache[K comparable, V any](limit int64) *lruCache[K, V] {
-	return &lruCache[K, V]{
-		limit: limit,
-		order: list.New(),
-		byKey: map[K]*list.Element{},
-	}
-}
-
-func (c *lruCache[K, V]) get(key K) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem := c.byKey[key]; elem != nil {
-		c.order.MoveToBack(elem)
-		return elem.Value.(*lruItem[K, V]).val, true
-	}
-	var zero V
-	return zero, false
-}
-
-func (c *lruCache[K, V]) put(key K, val V, weight int64) {
-	if weight > c.limit {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem := c.byKey[key]; elem != nil {
-		item := elem.Value.(*lruItem[K, V])
-		c.size += weight - item.weight
-		item.val = val
-		item.weight = weight
-		c.order.MoveToBack(elem)
-	} else {
-		elem = c.order.PushBack(&lruItem[K, V]{key: key, val: val, weight: weight})
-		c.byKey[key] = elem
-		c.size += weight
-	}
-	for c.size > c.limit && c.order.Len() > 0 {
-		front := c.order.Front()
-		item := front.Value.(*lruItem[K, V])
-		c.order.Remove(front)
-		delete(c.byKey, item.key)
-		c.size -= item.weight
-	}
-}
-
-// --- SQLite ChunkIndex ---
-
-type chunkLocation struct {
-	packDigest string
-	offset     int64
-	clen       int64
-	flags      uint8
+type chunkLoc struct {
+	packDigest   string
+	offset, clen uint32
+	flags        uint8
 }
 
 type commitPack struct {
@@ -136,13 +66,12 @@ type commitPack struct {
 }
 
 type commitLayer struct {
-	diffID    string
-	converter string
-	bootstrap string
+	DiffID    string `json:"diff_id"`
+	Converter string `json:"converter"`
+	Bootstrap string `json:"bootstrap"`
 }
 
 type chunkIndexDB struct {
-	path    string
 	writeMu sync.Mutex
 	writer  *sql.DB
 	reader  *sql.DB
@@ -153,34 +82,47 @@ func openChunkIndexDB(path string) (*chunkIndexDB, error) {
 		return nil, err
 	}
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-8000)&_pragma=busy_timeout(30000)", path)
-	writer, err := sql.Open("sqlite", dsn)
+	w, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	writer.SetMaxOpenConns(1)
-	if _, err := writer.Exec(indexSchema); err != nil {
-		writer.Close()
+	w.SetMaxOpenConns(1)
+	if _, err := w.Exec(indexSchema); err != nil {
+		w.Close()
 		return nil, err
 	}
-	reader, err := sql.Open("sqlite", dsn)
+	r, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		writer.Close()
+		w.Close()
 		return nil, err
 	}
-	reader.SetMaxOpenConns(16)
-	return &chunkIndexDB{path: path, writer: writer, reader: reader}, nil
+	r.SetMaxOpenConns(16)
+	return &chunkIndexDB{writer: w, reader: r}, nil
 }
 
 func (db *chunkIndexDB) Close() error {
-	e1 := db.reader.Close()
-	e2 := db.writer.Close()
+	e1, e2 := db.reader.Close(), db.writer.Close()
 	if e1 != nil {
 		return e1
 	}
 	return e2
 }
 
-func uniqueChunkIDs(ids [][32]byte) [][32]byte {
+func (db *chunkIndexDB) withTx(fn func() error) error {
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	if _, err := db.writer.Exec("BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		_, _ = db.writer.Exec("ROLLBACK")
+		return err
+	}
+	_, err := db.writer.Exec("COMMIT")
+	return err
+}
+
+func uniqueIDs(ids [][32]byte) [][32]byte {
 	seen := make(map[[32]byte]struct{}, len(ids))
 	out := make([][32]byte, 0, len(ids))
 	for _, id := range ids {
@@ -192,152 +134,116 @@ func uniqueChunkIDs(ids [][32]byte) [][32]byte {
 	return out
 }
 
-func placeholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	return strings.Repeat("?,", n-1) + "?"
-}
-
-func (db *chunkIndexDB) locate(ids [][32]byte) ([]*chunkLocation, error) {
-	uniq := uniqueChunkIDs(ids)
-	found := make(map[[32]byte]*chunkLocation, len(uniq))
-	for start := 0; start < len(uniq); start += 900 {
-		batch := uniq[start:min(start+900, len(uniq))]
+func queryBatched(conn *sql.DB, tmpl string, ids [][32]byte, scan func(*sql.Rows) error) error {
+	for start := 0; start < len(ids); start += 900 {
+		batch := ids[start:min(start+900, len(ids))]
 		args := make([]any, len(batch))
 		for i, id := range batch {
 			args[i] = id[:]
 		}
-		q := "SELECT c.id, p.digest, c.off, c.clen, c.flags, c.condemned FROM chunks c " +
-			"JOIN packs p ON p.pack = c.pack WHERE c.id IN (" + placeholders(len(batch)) + ")"
-		rows, err := db.reader.Query(q, args...)
+		ph := strings.Repeat("?,", len(batch)-1) + "?"
+		rows, err := conn.Query(fmt.Sprintf(tmpl, ph), args...)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for rows.Next() {
-			var rawID, rawDigest []byte
-			var off, clen int64
-			var flags uint8
-			var condemned int
-			if err := rows.Scan(&rawID, &rawDigest, &off, &clen, &flags, &condemned); err != nil {
+			if err := scan(rows); err != nil {
 				rows.Close()
-				return nil, err
-			}
-			if condemned != 0 || len(rawID) != 32 {
-				continue
-			}
-			var k [32]byte
-			copy(k[:], rawID)
-			found[k] = &chunkLocation{
-				packDigest: hex.EncodeToString(rawDigest),
-				offset:     off,
-				clen:       clen,
-				flags:      flags,
+				return err
 			}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return err
+		}
 	}
-	out := make([]*chunkLocation, len(ids))
+	return nil
+}
+
+func (db *chunkIndexDB) locate(ids [][32]byte) ([]*chunkLoc, error) {
+	found := map[[32]byte]*chunkLoc{}
+	err := queryBatched(db.reader,
+		"SELECT c.id, p.digest, c.off, c.clen, c.flags, c.condemned FROM chunks c JOIN packs p ON p.pack = c.pack WHERE c.id IN (%s)",
+		uniqueIDs(ids), func(rows *sql.Rows) error {
+			var idB, digB []byte
+			var off, clen uint32
+			var flags uint8
+			var cond int
+			if err := rows.Scan(&idB, &digB, &off, &clen, &flags, &cond); err != nil {
+				return err
+			}
+			if cond == 0 && len(idB) == 32 {
+				var k [32]byte
+				copy(k[:], idB)
+				found[k] = &chunkLoc{hex.EncodeToString(digB), off, clen, flags}
+			}
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*chunkLoc, len(ids))
 	for i, id := range ids {
 		out[i] = found[id]
 	}
 	return out, nil
 }
 
-func (db *chunkIndexDB) reserve(ids [][32]byte, owner string, now int64, seconds int64) ([]byte, error) {
-	uniq := uniqueChunkIDs(ids)
+func (db *chunkIndexDB) reserve(ids [][32]byte, owner string, now, seconds int64) ([]byte, error) {
+	uniq := uniqueIDs(ids)
 	states := make(map[[32]byte]byte, len(uniq))
-
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-
-	if _, err := db.writer.Exec("BEGIN IMMEDIATE"); err != nil {
-		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = db.writer.Exec("ROLLBACK")
-		}
-	}()
-
-	known := map[[32]byte]int{}
-	heldOwner := map[[32]byte]string{}
-	heldUntil := map[[32]byte]int64{}
-
-	for start := 0; start < len(uniq); start += 900 {
-		batch := uniq[start:min(start+900, len(uniq))]
-		args := make([]any, len(batch))
-		for i, id := range batch {
-			args[i] = id[:]
-		}
-		ph := placeholders(len(batch))
-		rows, err := db.writer.Query("SELECT id, condemned FROM chunks WHERE id IN ("+ph+")", args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var rawID []byte
-			var cond int
-			if err := rows.Scan(&rawID, &cond); err != nil {
-				rows.Close()
-				return nil, err
+	err := db.withTx(func() error {
+		known := map[[32]byte]int{}
+		if err := queryBatched(db.writer, "SELECT id, condemned FROM chunks WHERE id IN (%s)", uniq, func(r *sql.Rows) error {
+			var b []byte
+			var c int
+			if err := r.Scan(&b, &c); err != nil {
+				return err
 			}
-			var k [32]byte
-			copy(k[:], rawID)
-			known[k] = cond
+			known[[32]byte(b)] = c
+			return nil
+		}); err != nil {
+			return err
 		}
-		rows.Close()
-
-		r2, err := db.writer.Query("SELECT id, owner, until FROM reservations WHERE id IN ("+ph+")", args...)
-		if err != nil {
-			return nil, err
+		type hold struct {
+			owner string
+			until int64
 		}
-		for r2.Next() {
-			var rawID []byte
-			var own string
-			var until int64
-			if err := r2.Scan(&rawID, &own, &until); err != nil {
-				r2.Close()
-				return nil, err
+		held := map[[32]byte]hold{}
+		if err := queryBatched(db.writer, "SELECT id, owner, until FROM reservations WHERE id IN (%s)", uniq, func(r *sql.Rows) error {
+			var b []byte
+			var h hold
+			if err := r.Scan(&b, &h.owner, &h.until); err != nil {
+				return err
 			}
-			var k [32]byte
-			copy(k[:], rawID)
-			heldOwner[k] = own
-			heldUntil[k] = until
+			held[[32]byte(b)] = h
+			return nil
+		}); err != nil {
+			return err
 		}
-		r2.Close()
-	}
-
-	stmt, err := db.writer.Prepare(
-		"INSERT INTO reservations (id, owner, until) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE " +
-			"SET owner = excluded.owner, until = excluded.until")
+		stmt, err := db.writer.Prepare("INSERT INTO reservations (id, owner, until) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, until = excluded.until")
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, id := range uniq {
+			if c, ok := known[id]; ok && c == 0 {
+				states[id] = reserveKnown
+			} else if h, ok := held[id]; ok && h.owner != owner && h.until > now {
+				states[id] = reserveBusy
+			} else {
+				states[id] = reserveReserved
+				if _, err := stmt.Exec(id[:], owner, now+seconds); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-
-	for _, id := range uniq {
-		if cond, ok := known[id]; ok && cond == 0 {
-			states[id] = reserveKnown
-		} else if until, ok := heldUntil[id]; ok && heldOwner[id] != owner && until > now {
-			states[id] = reserveBusy
-		} else {
-			states[id] = reserveReserved
-			if _, err := stmt.Exec(id[:], owner, now+seconds); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if _, err := db.writer.Exec("COMMIT"); err != nil {
-		return nil, err
-	}
-	committed = true
-
 	out := make([]byte, len(ids))
 	for i, id := range ids {
 		out[i] = states[id]
@@ -346,458 +252,321 @@ func (db *chunkIndexDB) reserve(ids [][32]byte, owner string, now int64, seconds
 }
 
 func (db *chunkIndexDB) claimLayer(diffID, converter, owner string, now, seconds int64) (map[string]any, error) {
-	hexDigest, err := requireDigest(diffID)
+	hexD, err := requireDigest(diffID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadInput, err)
 	}
-	key, _ := hex.DecodeString(hexDigest)
-
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-
-	if _, err := db.writer.Exec("BEGIN IMMEDIATE"); err != nil {
-		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = db.writer.Exec("ROLLBACK")
+	key, _ := hex.DecodeString(hexD)
+	var result map[string]any
+	err = db.withTx(func() error {
+		var boot []byte
+		var until sql.NullInt64
+		var cur sql.NullString
+		err := db.writer.QueryRow("SELECT bootstrap, claimed_until, owner FROM layers WHERE diff_id = ? AND converter = ?", key, converter).Scan(&boot, &until, &cur)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-	}()
-
-	var bootstrap []byte
-	var claimedUntil sql.NullInt64
-	var curOwner sql.NullString
-	err = db.writer.QueryRow(
-		"SELECT bootstrap, claimed_until, owner FROM layers WHERE diff_id = ? AND converter = ?",
-		key, converter,
-	).Scan(&bootstrap, &claimedUntil, &curOwner)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	if err == nil && len(bootstrap) > 0 {
-		if _, err := db.writer.Exec("COMMIT"); err != nil {
-			return nil, err
+		if err == nil && len(boot) > 0 {
+			result = map[string]any{"state": "complete", "bootstrap": "sha256:" + hex.EncodeToString(boot)}
+			return nil
 		}
-		committed = true
-		return map[string]any{"state": "complete", "bootstrap": "sha256:" + hex.EncodeToString(bootstrap)}, nil
-	}
-	if err == nil && claimedUntil.Valid && claimedUntil.Int64 > now && curOwner.String != owner {
-		if _, err := db.writer.Exec("COMMIT"); err != nil {
-			return nil, err
+		if err == nil && until.Valid && until.Int64 > now && cur.String != owner {
+			result = map[string]any{"state": "busy", "retry_after": min(int64(30), until.Int64-now)}
+			return nil
 		}
-		committed = true
-		retryAfter := min(int64(30), claimedUntil.Int64-now)
-		return map[string]any{"state": "busy", "retry_after": retryAfter}, nil
-	}
-	if _, err := db.writer.Exec(
-		"INSERT INTO layers (diff_id, converter, created, claimed_until, owner) VALUES (?, ?, ?, ?, ?) "+
-			"ON CONFLICT(diff_id, converter) DO UPDATE SET claimed_until = excluded.claimed_until, owner = excluded.owner",
-		key, converter, now, now+seconds, owner,
-	); err != nil {
-		return nil, err
-	}
-	if _, err := db.writer.Exec("COMMIT"); err != nil {
-		return nil, err
-	}
-	committed = true
-	return map[string]any{"state": "claimed"}, nil
+		if _, err := db.writer.Exec(
+			"INSERT INTO layers (diff_id, converter, created, claimed_until, owner) VALUES (?, ?, ?, ?, ?) "+
+				"ON CONFLICT(diff_id, converter) DO UPDATE SET claimed_until = excluded.claimed_until, owner = excluded.owner",
+			key, converter, now, now+seconds, owner,
+		); err != nil {
+			return err
+		}
+		result = map[string]any{"state": "claimed"}
+		return nil
+	})
+	return result, err
 }
 
 func (db *chunkIndexDB) commit(packs []commitPack, layer *commitLayer, now int64, supersede map[[32]byte]struct{}) (int64, error) {
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-
-	if _, err := db.writer.Exec("BEGIN IMMEDIATE"); err != nil {
-		return 0, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = db.writer.Exec("ROLLBACK")
-		}
-	}()
-
-	insChunk, err := db.writer.Prepare(
-		"INSERT INTO chunks (id, pack, off, clen, ulen, flags) VALUES (?, ?, ?, ?, ?, ?) " +
-			"ON CONFLICT(id) DO UPDATE SET pack = excluded.pack, off = excluded.off, clen = excluded.clen, " +
-			"ulen = excluded.ulen, flags = excluded.flags, condemned = 0 WHERE chunks.condemned != 0")
-	if err != nil {
-		return 0, err
-	}
-	defer insChunk.Close()
-
-	supChunk, err := db.writer.Prepare(
-		"UPDATE chunks SET pack = ?, off = ?, clen = ?, ulen = ?, flags = ?, condemned = 0 WHERE id = ?")
-	if err != nil {
-		return 0, err
-	}
-	defer supChunk.Close()
-
-	delRes, err := db.writer.Prepare("DELETE FROM reservations WHERE id = ?")
-	if err != nil {
-		return 0, err
-	}
-	defer delRes.Close()
-
 	var inserted int64
-	for _, p := range packs {
-		dBytes, _ := hex.DecodeString(p.digest)
-		if _, err := db.writer.Exec(
-			"INSERT OR IGNORE INTO packs (digest, bytes, chunks, created, state) VALUES (?, ?, ?, ?, 'live')",
-			dBytes, p.size, len(p.entries), now,
-		); err != nil {
-			return 0, err
+	err := db.withTx(func() error {
+		ins, err := db.writer.Prepare(
+			"INSERT INTO chunks (id, pack, off, clen, ulen, flags) VALUES (?, ?, ?, ?, ?, ?) " +
+				"ON CONFLICT(id) DO UPDATE SET pack = excluded.pack, off = excluded.off, clen = excluded.clen, " +
+				"ulen = excluded.ulen, flags = excluded.flags, condemned = 0 WHERE chunks.condemned != 0")
+		if err != nil {
+			return err
 		}
-		var packID int64
-		if err := db.writer.QueryRow("SELECT pack FROM packs WHERE digest = ?", dBytes).Scan(&packID); err != nil {
-			return 0, err
-		}
-		for _, e := range p.entries {
-			res, err := insChunk.Exec(e.id[:], packID, e.offset, e.clen, e.ulen, e.flags)
-			if err != nil {
-				return 0, err
+		defer ins.Close()
+		sup, _ := db.writer.Prepare("UPDATE chunks SET pack = ?, off = ?, clen = ?, ulen = ?, flags = ?, condemned = 0 WHERE id = ?")
+		defer sup.Close()
+		del, _ := db.writer.Prepare("DELETE FROM reservations WHERE id = ?")
+		defer del.Close()
+
+		for _, p := range packs {
+			dB, _ := hex.DecodeString(p.digest)
+			if _, err := db.writer.Exec("INSERT OR IGNORE INTO packs (digest, bytes, chunks, created, state) VALUES (?, ?, ?, ?, 'live')", dB, p.size, len(p.entries), now); err != nil {
+				return err
 			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				inserted += n
+			var packID int64
+			if err := db.writer.QueryRow("SELECT pack FROM packs WHERE digest = ?", dB).Scan(&packID); err != nil {
+				return err
 			}
-			if _, ok := supersede[e.id]; ok {
-				if _, err := supChunk.Exec(packID, e.offset, e.clen, e.ulen, e.flags, e.id[:]); err != nil {
-					return 0, err
+			for _, e := range p.entries {
+				res, err := ins.Exec(e.ID[:], packID, e.Offset, e.Clen, e.Ulen, e.Flags)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					inserted += n
+				}
+				if _, ok := supersede[e.ID]; ok {
+					if _, err := sup.Exec(packID, e.Offset, e.Clen, e.Ulen, e.Flags, e.ID[:]); err != nil {
+						return err
+					}
+				}
+				if _, err := del.Exec(e.ID[:]); err != nil {
+					return err
 				}
 			}
-			if _, err := delRes.Exec(e.id[:]); err != nil {
-				return 0, err
+		}
+		if _, err := db.writer.Exec("DELETE FROM reservations WHERE until <= ?", now); err != nil {
+			return err
+		}
+		if layer != nil {
+			diffH, err := requireDigest(layer.DiffID)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errBadInput, err)
 			}
+			bootH, err := requireDigest(layer.Bootstrap)
+			if err != nil {
+				return fmt.Errorf("%w: %v", errBadInput, err)
+			}
+			dB, _ := hex.DecodeString(diffH)
+			bB, _ := hex.DecodeString(bootH)
+			_, err = db.writer.Exec(
+				"INSERT INTO layers (diff_id, converter, bootstrap, created, claimed_until) VALUES (?, ?, ?, ?, 0) "+
+					"ON CONFLICT(diff_id, converter) DO UPDATE SET bootstrap = excluded.bootstrap, claimed_until = 0",
+				dB, layer.Converter, bB, now,
+			)
+			return err
 		}
-	}
-	if _, err := db.writer.Exec("DELETE FROM reservations WHERE until <= ?", now); err != nil {
-		return 0, err
-	}
-	if layer != nil {
-		diffHex, err := requireDigest(layer.diffID)
-		if err != nil {
-			return 0, fmt.Errorf("%w: %v", errBadInput, err)
-		}
-		bootHex, err := requireDigest(layer.bootstrap)
-		if err != nil {
-			return 0, fmt.Errorf("%w: %v", errBadInput, err)
-		}
-		diffB, _ := hex.DecodeString(diffHex)
-		bootB, _ := hex.DecodeString(bootHex)
-		if _, err := db.writer.Exec(
-			"INSERT INTO layers (diff_id, converter, bootstrap, created, claimed_until) VALUES (?, ?, ?, ?, 0) "+
-				"ON CONFLICT(diff_id, converter) DO UPDATE SET bootstrap = excluded.bootstrap, claimed_until = 0",
-			diffB, layer.converter, bootB, now,
-		); err != nil {
-			return 0, err
-		}
-	}
-	if _, err := db.writer.Exec("COMMIT"); err != nil {
-		return 0, err
-	}
-	committed = true
-	return inserted, nil
+		return nil
+	})
+	return inserted, err
 }
 
-func (db *chunkIndexDB) register(component, chunkMapDigest, bootstrapDigest string, ids [][32]byte, now int64) (int64, error) {
-	compHex, err := requireDigest(component)
+func (db *chunkIndexDB) register(component, cmDigest, bootDigest string, ids [][32]byte, now int64) (int64, error) {
+	cH, err := requireDigest(component)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", errBadInput, err)
 	}
-	cmHex, err := requireDigest(chunkMapDigest)
+	mH, err := requireDigest(cmDigest)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", errBadInput, err)
 	}
-	bootHex, err := requireDigest(bootstrapDigest)
+	bH, err := requireDigest(bootDigest)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", errBadInput, err)
 	}
-	compB, _ := hex.DecodeString(compHex)
-	cmB, _ := hex.DecodeString(cmHex)
-	bootB, _ := hex.DecodeString(bootHex)
-	uniq := uniqueChunkIDs(ids)
+	cB, _ := hex.DecodeString(cH)
+	mB, _ := hex.DecodeString(mH)
+	bB, _ := hex.DecodeString(bH)
+	uniq := uniqueIDs(ids)
 
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-
-	if _, err := db.writer.Exec("BEGIN IMMEDIATE"); err != nil {
-		return 0, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = db.writer.Exec("ROLLBACK")
-		}
-	}()
-
-	var existingMap []byte
-	var existingEpoch int64
-	err = db.writer.QueryRow("SELECT chunk_map, epoch FROM roots WHERE component = ?", compB).Scan(&existingMap, &existingEpoch)
-	if err == nil {
-		if hex.EncodeToString(existingMap) != cmHex {
-			return 0, fmt.Errorf("%w: component is registered with another chunk map", errBadInput)
-		}
-		if _, err := db.writer.Exec("COMMIT"); err != nil {
-			return 0, err
-		}
-		committed = true
-		return existingEpoch, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-
-	type rowInfo struct {
-		pack      int64
-		clen      int64
-		condemned int
-	}
-	found := make(map[[32]byte]rowInfo, len(uniq))
-	for start := 0; start < len(uniq); start += 900 {
-		batch := uniq[start:min(start+900, len(uniq))]
-		args := make([]any, len(batch))
-		for i, id := range batch {
-			args[i] = id[:]
-		}
-		rows, err := db.writer.Query("SELECT id, pack, clen, condemned FROM chunks WHERE id IN ("+placeholders(len(batch))+")", args...)
-		if err != nil {
-			return 0, err
-		}
-		for rows.Next() {
-			var rawID []byte
-			var info rowInfo
-			if err := rows.Scan(&rawID, &info.pack, &info.clen, &info.condemned); err != nil {
-				rows.Close()
-				return 0, err
+	var epoch int64
+	err = db.withTx(func() error {
+		var existMap []byte
+		err := db.writer.QueryRow("SELECT chunk_map, epoch FROM roots WHERE component = ?", cB).Scan(&existMap, &epoch)
+		if err == nil {
+			if hex.EncodeToString(existMap) != mH {
+				return fmt.Errorf("%w: component is registered with another chunk map", errBadInput)
 			}
-			var k [32]byte
-			copy(k[:], rawID)
-			found[k] = info
+			return nil
 		}
-		rows.Close()
-	}
-	missing := 0
-	usage := map[int64]int64{}
-	for _, id := range uniq {
-		info, ok := found[id]
-		if !ok || info.condemned != 0 {
-			missing++
-			continue
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-		usage[info.pack] += info.clen
-	}
-	if missing > 0 {
-		return 0, fmt.Errorf("%w: %d chunks of this map are unknown or condemned; reconvert", errMissingChunks, missing)
-	}
-	if _, err := db.writer.Exec("INSERT INTO roots VALUES (?, ?, ?, ?, 1)", compB, cmB, bootB, now); err != nil {
-		return 0, err
-	}
-	stmt, err := db.writer.Prepare("INSERT INTO root_packs VALUES (?, ?, ?)")
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	for packID, sz := range usage {
-		if _, err := stmt.Exec(compB, packID, sz); err != nil {
-			return 0, err
+		type info struct {
+			pack, clen int64
+			cond       int
 		}
-	}
-	if _, err := db.writer.Exec("COMMIT"); err != nil {
-		return 0, err
-	}
-	committed = true
-	return 1, nil
+		found := map[[32]byte]info{}
+		if err := queryBatched(db.writer, "SELECT id, pack, clen, condemned FROM chunks WHERE id IN (%s)", uniq, func(r *sql.Rows) error {
+			var b []byte
+			var in info
+			if err := r.Scan(&b, &in.pack, &in.clen, &in.cond); err != nil {
+				return err
+			}
+			found[[32]byte(b)] = in
+			return nil
+		}); err != nil {
+			return err
+		}
+		usage, missing := map[int64]int64{}, 0
+		for _, id := range uniq {
+			if in, ok := found[id]; !ok || in.cond != 0 {
+				missing++
+			} else {
+				usage[in.pack] += in.clen
+			}
+		}
+		if missing > 0 {
+			return fmt.Errorf("%w: %d chunks unknown or condemned", errMissingChunks, missing)
+		}
+		if _, err := db.writer.Exec("INSERT INTO roots VALUES (?, ?, ?, ?, 1)", cB, mB, bB, now); err != nil {
+			return err
+		}
+		stmt, _ := db.writer.Prepare("INSERT INTO root_packs VALUES (?, ?, ?)")
+		defer stmt.Close()
+		for p, sz := range usage {
+			if _, err := stmt.Exec(cB, p, sz); err != nil {
+				return err
+			}
+		}
+		epoch = 1
+		return nil
+	})
+	return epoch, err
 }
 
-func (db *chunkIndexDB) root(component string) (chunkMapDigest, bootstrapDigest string, epoch int64, ok bool, err error) {
-	compHex, err := requireDigest(component)
+func (db *chunkIndexDB) root(component string) (string, string, int64, bool, error) {
+	cH, err := requireDigest(component)
 	if err != nil {
 		return "", "", 0, false, fmt.Errorf("%w: %v", errBadInput, err)
 	}
-	compB, _ := hex.DecodeString(compHex)
-	var cmB, bootB []byte
-	err = db.reader.QueryRow("SELECT chunk_map, bootstrap, epoch FROM roots WHERE component = ?", compB).Scan(&cmB, &bootB, &epoch)
+	cB, _ := hex.DecodeString(cH)
+	var mB, bB []byte
+	var epoch int64
+	err = db.reader.QueryRow("SELECT chunk_map, bootstrap, epoch FROM roots WHERE component = ?", cB).Scan(&mB, &bB, &epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", 0, false, nil
 	}
-	if err != nil {
-		return "", "", 0, false, err
-	}
-	return "sha256:" + hex.EncodeToString(cmB), "sha256:" + hex.EncodeToString(bootB), epoch, true, nil
+	return "sha256:" + hex.EncodeToString(mB), "sha256:" + hex.EncodeToString(bB), epoch, err == nil, err
 }
 
-func (db *chunkIndexDB) getStoredLocator(component string, epoch int64) ([]byte, bool, error) {
-	compHex, err := requireDigest(component)
+func (db *chunkIndexDB) storedLocator(component string, epoch int64, payload []byte) ([]byte, bool, error) {
+	cH, err := requireDigest(component)
 	if err != nil {
 		return nil, false, err
 	}
-	compB, _ := hex.DecodeString(compHex)
-	var payload []byte
-	err = db.reader.QueryRow("SELECT payload FROM locators WHERE component = ? AND epoch = ?", compB, epoch).Scan(&payload)
+	cB, _ := hex.DecodeString(cH)
+	if payload != nil {
+		db.writeMu.Lock()
+		_, err = db.writer.Exec("INSERT OR REPLACE INTO locators VALUES (?, ?, ?)", cB, epoch, payload)
+		db.writeMu.Unlock()
+		return payload, err == nil, err
+	}
+	var out []byte
+	err = db.reader.QueryRow("SELECT payload FROM locators WHERE component = ? AND epoch = ?", cB, epoch).Scan(&out)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	return payload, true, nil
-}
-
-func (db *chunkIndexDB) putStoredLocator(component string, epoch int64, payload []byte) error {
-	compHex, err := requireDigest(component)
-	if err != nil {
-		return err
-	}
-	compB, _ := hex.DecodeString(compHex)
-	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-	_, err = db.writer.Exec("INSERT OR REPLACE INTO locators VALUES (?, ?, ?)", compB, epoch, payload)
-	return err
+	return out, err == nil, err
 }
 
 // --- ChunkIndexService ---
 
-type locatorCacheEntry struct {
+type cachedLocator struct {
 	expires time.Time
 	payload []byte
 }
 
 type chunkIndexService struct {
 	db         *chunkIndexDB
-	s3         s3Backend
+	s3         *s3Store
 	prefix     string
 	storeURL   string
 	urlSeconds int
 
-	metaCache    *lruCache[string, []byte]
-	mapsCache    *lruCache[string, *parsedChunkMap]
-	locatorCache *lruCache[string, locatorCacheEntry]
-	tailsCache   *lruCache[string, [][32]byte]
-	layoutsCache *lruCache[string, bool]
+	maps     *lru.Cache[string, [][32]byte]
+	locators *lru.Cache[string, cachedLocator]
+	tails    *lru.Cache[string, [][32]byte]
+	layouts  *lru.Cache[string, bool]
 }
 
-func newChunkIndexService(db *chunkIndexDB, s3 s3Backend, prefix, storeURL string, urlSeconds int) *chunkIndexService {
-	if urlSeconds <= 0 {
-		urlSeconds = 86400
-	}
+func newChunkIndexService(db *chunkIndexDB, s3 *s3Store, prefix, storeURL string, urlSeconds int) *chunkIndexService {
+	maps, _ := lru.New[string, [][32]byte](16)
+	locs, _ := lru.New[string, cachedLocator](16)
+	tails, _ := lru.New[string, [][32]byte](256)
+	layouts, _ := lru.New[string, bool](1 << 16)
 	return &chunkIndexService{
-		db:           db,
-		s3:           s3,
-		prefix:       strings.Trim(prefix, "/"),
-		storeURL:     strings.TrimRight(storeURL, "/"),
-		urlSeconds:   urlSeconds,
-		metaCache:    newLRUCache[string, []byte](metaCacheBytes),
-		mapsCache:    newLRUCache[string, *parsedChunkMap](16),
-		locatorCache: newLRUCache[string, locatorCacheEntry](16),
-		tailsCache:   newLRUCache[string, [][32]byte](tailCacheIDs * 32),
-		layoutsCache: newLRUCache[string, bool](1 << 16),
+		db: db, s3: s3, prefix: strings.Trim(prefix, "/"), storeURL: strings.TrimRight(storeURL, "/"),
+		urlSeconds: max(3600, urlSeconds), maps: maps, locators: locs, tails: tails, layouts: layouts,
 	}
 }
 
 func (s *chunkIndexService) workerURL(key string) string {
 	if s.storeURL == "" {
-		return s.s3.PresignGet(key, s.urlSeconds)
+		return s.s3.presignGet(key, s.urlSeconds)
 	}
-	rel := key
-	if s.prefix != "" {
-		rel = strings.TrimPrefix(key, s.prefix+"/")
-	}
-	return s.storeURL + "/v1/objects/" + rel
+	return s.storeURL + "/v1/objects/" + strings.TrimPrefix(key, s.prefix+"/")
 }
 
-func (s *chunkIndexService) getImmutable(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
-	if cached, ok := s.metaCache.get(key); ok && int64(len(cached)) <= maxBytes {
-		return cached, nil
+func (s *chunkIndexService) chunkMapIDs(ctx context.Context, digest string, size int64) ([][32]byte, error) {
+	if ids, ok := s.maps.Get(digest); ok {
+		return ids, nil
 	}
-	data, err := s.s3.Get(ctx, key, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	s.metaCache.put(key, data, int64(len(data)))
-	return data, nil
-}
-
-func (s *chunkIndexService) chunkMap(ctx context.Context, digest string, expectedSize int64) (*parsedChunkMap, error) {
-	if cached, ok := s.mapsCache.get(digest); ok {
-		return cached, nil
-	}
-	hexD, err := requireDigest(digest)
+	h, err := requireDigest(digest)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadInput, err)
 	}
 	limit := int64(maxChunkMapBytes)
-	if expectedSize > 0 {
-		limit = expectedSize
+	if size > 0 {
+		limit = size
 	}
-	payload, err := s.getImmutable(ctx, chunkMapKey(s.prefix, hexD), limit)
+	raw, err := s.s3.get(ctx, prefixedKey(s.prefix, objectKey(h, "map")), limit)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(payload)
-	if (expectedSize > 0 && int64(len(payload)) != expectedSize) || ("sha256:"+hex.EncodeToString(sum[:])) != digest {
+	sum := sha256.Sum256(raw)
+	if (size > 0 && int64(len(raw)) != size) || "sha256:"+hex.EncodeToString(sum[:]) != digest {
 		return nil, fmt.Errorf("%w: chunk map identity mismatch", errBadInput)
 	}
-	parsed, err := decodeChunkMap(payload)
+	ids, err := decodeChunkMapIDs(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadInput, err)
 	}
-	s.mapsCache.put(digest, parsed, 1)
-	return parsed, nil
+	s.maps.Add(digest, ids)
+	return ids, nil
 }
 
 func (s *chunkIndexService) packEntries(ctx context.Context, digest string, size int64) ([]packEntry, error) {
-	key := packKey(s.prefix, digest)
-	actual, exists, err := s.s3.Stat(ctx, key)
-	if err != nil {
+	key := prefixedKey(s.prefix, objectKey(digest, "pack"))
+	if actual, ok, err := s.s3.stat(ctx, key); err != nil {
 		return nil, err
-	}
-	if !exists || actual != size {
+	} else if !ok || actual != size {
 		return nil, fmt.Errorf("%w: pack is not durable in the object store", errBadInput)
 	}
-	readLen := min(size, int64(256*1024))
-	tail, err := s.s3.GetRange(ctx, key, 0, readLen, true)
+	tail, err := s.s3.getRange(ctx, key, 0, min(size, int64(256*1024)), true)
 	if err != nil {
 		return nil, err
 	}
 	entries, need, err := parsePackTail(tail, size)
+	if err == nil && entries == nil {
+		if tail, err = s.s3.getRange(ctx, key, 0, need, true); err == nil {
+			entries, _, err = parsePackTail(tail, size)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadInput, err)
-	}
-	if entries == nil {
-		tail, err = s.s3.GetRange(ctx, key, 0, need, true)
-		if err != nil {
-			return nil, err
-		}
-		entries, _, err = parsePackTail(tail, size)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errBadInput, err)
-		}
 	}
 	return entries, nil
 }
 
-func (s *chunkIndexService) blobTails(ctx context.Context, bootstrapDigest string) ([]struct {
+func (s *chunkIndexService) blobTails(ctx context.Context, bootDigest string) ([]struct {
 	blobID string
 	ids    [][32]byte
 }, error) {
-	bootHex, err := requireDigest(bootstrapDigest)
+	h, err := requireDigest(bootDigest)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadInput, err)
 	}
-	compressed, err := s.getImmutable(ctx, bootstrapKey(s.prefix, bootHex), maxBootstrapBytes)
+	zst, err := s.s3.get(ctx, prefixedKey(s.prefix, objectKey(h, "boot")), maxBootstrapBytes)
 	if err != nil {
 		return nil, err
 	}
-	bootstrap, err := zstdDecompressBounded(compressed, maxBootstrapBytes)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errBadInput, err)
-	}
-	sum := sha256.Sum256(bootstrap)
-	if "sha256:"+hex.EncodeToString(sum[:]) != bootstrapDigest {
-		return nil, fmt.Errorf("%w: bootstrap identity mismatch", errBadInput)
-	}
-	devices, err := parseBootstrapDevices(bootstrap)
+	devices, err := parseBootstrapDevicesZstd(zst, bootDigest)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadInput, err)
 	}
@@ -806,35 +575,30 @@ func (s *chunkIndexService) blobTails(ctx context.Context, bootstrapDigest strin
 		ids    [][32]byte
 	}
 	for _, blobID := range devices {
-		if cached, ok := s.tailsCache.get(blobID); ok {
+		if ids, ok := s.tails.Get(blobID); ok {
 			out = append(out, struct {
 				blobID string
 				ids    [][32]byte
-			}{blobID: blobID, ids: cached})
+			}{blobID, ids})
 			continue
 		}
-		key := tailKey(s.prefix, blobID)
-		sz, exists, err := s.s3.Stat(ctx, key)
+		key := prefixedKey(s.prefix, objectKey(blobID, "tail"))
+		sz, ok, err := s.s3.stat(ctx, key)
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
+		if !ok {
 			continue
 		}
 		if sz > maxTailBytes {
-			return nil, fmt.Errorf("%w: nydus blob tail exceeds its bound", errBadInput)
+			return nil, fmt.Errorf("%w: nydus blob tail exceeds bound", errBadInput)
 		}
-		hdrLen := min(sz, int64(tailHeaderSize))
-		hdr, err := s.s3.GetRange(ctx, key, 0, hdrLen, false)
+		hdr, err := s.s3.getRange(ctx, key, 0, min(sz, int64(tailHeaderSize)), false)
 		if err != nil {
 			return nil, err
 		}
-		if len(hdr) < tailHeaderSize {
-			return nil, fmt.Errorf("%w: invalid nydus blob tail", errBadInput)
-		}
 		count := int64(binary.LittleEndian.Uint32(hdr[8:]))
-		tableLen := min(sz, tailHeaderSize+count*tailEntrySize)
-		table, err := s.s3.GetRange(ctx, key, 0, tableLen, false)
+		table, err := s.s3.getRange(ctx, key, 0, min(sz, tailHeaderSize+count*tailEntrySize), false)
 		if err != nil {
 			return nil, err
 		}
@@ -844,63 +608,60 @@ func (s *chunkIndexService) blobTails(ctx context.Context, bootstrapDigest strin
 		}
 		ids := make([][32]byte, len(chunks))
 		for i, ch := range chunks {
-			ids[i] = ch.id
+			ids[i] = ch.ID
 		}
-		s.tailsCache.put(blobID, ids, 32*max(int64(1), int64(len(ids))))
+		s.tails.Add(blobID, ids)
 		out = append(out, struct {
 			blobID string
 			ids    [][32]byte
-		}{blobID: blobID, ids: ids})
+		}{blobID, ids})
 	}
 	return out, nil
 }
 
-// locateRaw implements indexLocator for in-process VirtualBlobs fallback.
 func (s *chunkIndexService) locateRaw(ids [][32]byte) ([]string, []locatedChunk, error) {
 	rows, err := s.db.locate(ids)
 	if err != nil {
 		return nil, nil, err
 	}
-	packs := make([]string, 0)
+	var packs []string
 	pos := map[string]uint32{}
 	entries := make([]locatedChunk, len(rows))
 	missing := 0
-	for i, row := range rows {
-		if row == nil {
+	for i, r := range rows {
+		if r == nil {
 			missing++
 			continue
 		}
-		pIdx, ok := pos[row.packDigest]
+		idx, ok := pos[r.packDigest]
 		if !ok {
-			pIdx = uint32(len(packs))
-			pos[row.packDigest] = pIdx
-			packs = append(packs, row.packDigest)
+			idx = uint32(len(packs))
+			pos[r.packDigest] = idx
+			packs = append(packs, r.packDigest)
 		}
-		entries[i] = locatedChunk{pack: pIdx, offset: row.offset, clen: row.clen, flags: row.flags}
+		entries[i] = locatedChunk{idx, r.offset, r.clen, r.flags}
 	}
 	if missing > 0 {
-		return nil, nil, fmt.Errorf("%w: %d chunks are unknown or condemned", errMissingChunks, missing)
+		return nil, nil, fmt.Errorf("%w: %d chunks unknown or condemned", errMissingChunks, missing)
 	}
 	return packs, entries, nil
 }
 
-func (s *chunkIndexService) locateEncoded(ids [][32]byte, meta map[string]string, epoch int64, useWorkerURL bool) ([]byte, error) {
+func (s *chunkIndexService) locateEncoded(ids [][32]byte, meta map[string]string, epoch int64, worker bool) ([]byte, error) {
 	packs, entries, err := s.locateRaw(ids)
 	if err != nil {
 		return nil, err
 	}
-	packTable := make([][2]string, len(packs))
-	for i, digest := range packs {
-		key := packKey(s.prefix, digest)
-		var u string
-		if useWorkerURL {
-			u = s.workerURL(key)
+	table := make([][2]string, len(packs))
+	for i, d := range packs {
+		k := prefixedKey(s.prefix, objectKey(d, "pack"))
+		if worker {
+			table[i] = [2]string{d, s.workerURL(k)}
 		} else {
-			u = s.s3.PresignGet(key, s.urlSeconds)
+			table[i] = [2]string{d, s.s3.presignGet(k, s.urlSeconds)}
 		}
-		packTable[i] = [2]string{digest, u}
 	}
-	return encodeLocator(epoch, packTable, entries, meta)
+	return encodeLocator(epoch, table, entries, meta)
 }
 
 func (s *chunkIndexService) locator(ctx context.Context, component string) ([]byte, error) {
@@ -911,365 +672,308 @@ func (s *chunkIndexService) locator(ctx context.Context, component string) ([]by
 	if !ok {
 		return nil, errUnknownRoot
 	}
-	cacheKey := fmt.Sprintf("%s:%d", component, epoch)
-	if cached, hit := s.locatorCache.get(cacheKey); hit && (cached.expires.IsZero() || time.Now().Before(cached.expires)) {
-		return cached.payload, nil
+	ck := fmt.Sprintf("%s:%d", component, epoch)
+	if c, hit := s.locators.Get(ck); hit && (c.expires.IsZero() || time.Now().Before(c.expires)) {
+		return c.payload, nil
 	}
-	cmHex := cmDigest[7:]
-	bootHex := bootDigest[7:]
-	compHex := component[7:]
 	meta := map[string]string{
-		"bootstrap": s.workerURL(bootstrapKey(s.prefix, bootHex)),
-		"chunk_map": s.workerURL(chunkMapKey(s.prefix, cmHex)),
+		"bootstrap": s.workerURL(prefixedKey(s.prefix, objectKey(bootDigest[7:], "boot"))),
+		"chunk_map": s.workerURL(prefixedKey(s.prefix, objectKey(cmDigest[7:], "map"))),
 	}
 	var encoded []byte
 	var storedKey string
 	if s.storeURL != "" {
-		storedKey = locatorKey(s.prefix, compHex, epoch)
-		if local, found, lerr := s.db.getStoredLocator(component, epoch); lerr == nil && found {
+		storedKey = prefixedKey(s.prefix, fmt.Sprintf("meta/%s.%d.loc", component[7:], epoch))
+		if local, found, _ := s.db.storedLocator(component, epoch, nil); found {
 			encoded = local
-		} else if sz, exists, serr := s.s3.Stat(ctx, storedKey); serr == nil && exists {
-			if data, gerr := s.s3.Get(ctx, storedKey, sz); gerr == nil {
-				_ = s.db.putStoredLocator(component, epoch, data)
+		} else if sz, exists, err := s.s3.stat(ctx, storedKey); err == nil && exists {
+			if data, gerr := s.s3.get(ctx, storedKey, sz); gerr == nil {
+				_, _, _ = s.db.storedLocator(component, epoch, data)
 				encoded = data
 			}
 		}
 	}
 	if encoded == nil {
-		cm, err := s.chunkMap(ctx, cmDigest, 0)
+		ids, err := s.chunkMapIDs(ctx, cmDigest, 0)
 		if err != nil {
 			return nil, err
 		}
-		encoded, err = s.locateEncoded(cm.ids, meta, epoch, true)
-		if err != nil {
+		if encoded, err = s.locateEncoded(ids, meta, epoch, true); err != nil {
 			return nil, err
 		}
 		if storedKey != "" {
-			if _, err := s.s3.PutBytes(ctx, storedKey, encoded); err != nil {
+			if _, err := s.s3.putBytes(ctx, storedKey, encoded); err != nil {
 				return nil, err
 			}
-			if err := s.db.putStoredLocator(component, epoch, encoded); err != nil {
-				return nil, err
-			}
+			_, _, _ = s.db.storedLocator(component, epoch, encoded)
 		}
 	}
 	var exp time.Time
 	if s.storeURL == "" {
 		exp = time.Now().Add(time.Duration(s.urlSeconds/2) * time.Second)
 	}
-	s.locatorCache.put(cacheKey, locatorCacheEntry{expires: exp, payload: encoded}, 1)
+	s.locators.Add(ck, cachedLocator{exp, encoded})
 	return encoded, nil
 }
 
-// --- Index HTTP Handler ---
+// --- Index HTTP Handler (Go 1.22 ServeMux) ---
 
-type indexHTTPHandler struct {
-	svc  *chunkIndexService
-	auth tokenAuth
-}
-
-func parseChunkIDsBody(body []byte) ([][32]byte, error) {
-	if len(body)%32 != 0 || len(body)/32 > maxMapEntries {
-		return nil, fmt.Errorf("%w: chunk id batch must be whole 32-byte ids", errBadInput)
-	}
-	n := len(body) / 32
-	ids := make([][32]byte, n)
-	for i := 0; i < n; i++ {
-		copy(ids[i][:], body[i*32:(i+1)*32])
-	}
-	return ids, nil
-}
-
-func (h *indexHTTPHandler) writeError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, errMissingChunks):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-	case errors.Is(err, errUnknownRoot):
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-	case errors.Is(err, errBadInput):
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-	default:
-		log.Printf("chunk index request failed: %v", err)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "object store unavailable"})
-	}
-}
-
-func (h *indexHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	started := time.Now()
-	defer func() {
-		if elapsed := time.Since(started); elapsed > slowRequestLog {
-			log.Printf("slow chunk index %s %s: %.1fs", r.Method, r.URL.Path, elapsed.Seconds())
+func newIndexHandler(svc *chunkIndexService, auth tokenAuth) http.Handler {
+	writeErr := func(w http.ResponseWriter, err error) {
+		switch {
+		case errors.Is(err, errMissingChunks):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		case errors.Is(err, errUnknownRoot):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		case errors.Is(err, errBadInput):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "object store unavailable"})
 		}
-	}()
-
-	path := r.URL.Path
-	if r.Method == http.MethodGet {
-		if path == "/healthz" {
-			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-			return
+	}
+	readBody := func(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+		if r.ContentLength > limit {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request exceeds bound"})
+			return nil, false
 		}
-		m := rootLocatorRe.FindStringSubmatch(path)
-		if m == nil || r.URL.RawQuery != "" {
+		b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+		if err != nil || int64(len(b)) > limit {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request exceeds bound"})
+			return nil, false
+		}
+		return b, true
+	}
+	parseIDs := func(b []byte) ([][32]byte, error) {
+		if len(b)%32 != 0 || len(b)/32 > maxMapEntries {
+			return nil, fmt.Errorf("%w: chunk id batch must be whole 32-byte ids", errBadInput)
+		}
+		ids := make([][32]byte, len(b)/32)
+		for i := range ids {
+			copy(ids[i][:], b[i*32:])
+		}
+		return ids, nil
+	}
+	writeBin := func(w http.ResponseWriter, b []byte) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}
+	reqWrite := func(fn http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !auth.isWrite(r) {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+			fn(w, r)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("GET /v1/roots/{component}/locator", func(w http.ResponseWriter, r *http.Request) {
+		comp := r.PathValue("component")
+		if _, err := requireDigest(comp); err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown endpoint"})
 			return
 		}
-		if !h.auth.isRead(r) {
+		if !auth.isRead(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
-		payload, err := h.svc.locator(r.Context(), m[1])
+		b, err := svc.locator(r.Context(), comp)
 		if err != nil {
-			h.writeError(w, err)
+			writeErr(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
-		return
-	}
-
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown endpoint"})
-		return
-	}
-	if !h.auth.isWrite(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-		return
-	}
-	if r.URL.RawQuery != "" && path != "/v1/chunks/reserve" {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown endpoint"})
-		return
-	}
-
-	var limit int64
-	switch path {
-	case "/v1/chunks/locate", "/v1/chunks/reserve":
-		limit = 32 * maxMapEntries
-	case "/v1/chunks/commit", "/v1/layers/claim", "/v1/roots/register":
-		limit = maxIndexJSON
-	default:
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown endpoint"})
-		return
-	}
-	if r.ContentLength > limit {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "chunk index request exceeds its bound"})
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if err != nil || int64(len(body)) > limit {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "chunk index request exceeds its bound"})
-		return
-	}
-
-	switch path {
-	case "/v1/chunks/locate":
-		ids, err := parseChunkIDsBody(body)
-		if err != nil {
-			h.writeError(w, err)
+		writeBin(w, b)
+	})
+	mux.HandleFunc("POST /v1/chunks/locate", reqWrite(func(w http.ResponseWriter, r *http.Request) {
+		b, ok := readBody(w, r, 32*maxMapEntries)
+		if !ok {
 			return
 		}
-		payload, err := h.svc.locateEncoded(ids, nil, 0, false)
+		ids, err := parseIDs(b)
 		if err != nil {
-			h.writeError(w, err)
+			writeErr(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
-
-	case "/v1/chunks/reserve":
+		out, err := svc.locateEncoded(ids, nil, 0, false)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeBin(w, out)
+	}))
+	mux.HandleFunc("POST /v1/chunks/reserve", reqWrite(func(w http.ResponseWriter, r *http.Request) {
 		owners := r.URL.Query()["owner"]
-		if len(owners) != 1 || !isPrintableNonEmpty(owners[0], 256) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reserve needs one valid owner"})
+		if len(owners) != 1 || owners[0] == "" || len(owners[0]) > 256 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reserve needs one owner"})
 			return
 		}
-		ids, err := parseChunkIDsBody(body)
+		b, ok := readBody(w, r, 32*maxMapEntries)
+		if !ok {
+			return
+		}
+		ids, err := parseIDs(b)
 		if err != nil {
-			h.writeError(w, err)
+			writeErr(w, err)
 			return
 		}
-		states, err := h.svc.db.reserve(ids, owners[0], time.Now().Unix(), chunkReserveSeconds)
+		states, err := svc.db.reserve(ids, owners[0], time.Now().Unix(), chunkReserveSeconds)
 		if err != nil {
-			h.writeError(w, err)
+			writeErr(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.Itoa(len(states)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(states)
-
-	case "/v1/chunks/commit":
-		h.handleCommit(w, r, body)
-
-	case "/v1/layers/claim":
-		h.handleClaim(w, body)
-
-	case "/v1/roots/register":
-		h.handleRegister(w, r, body)
-	}
-}
-
-func (h *indexHTTPHandler) handleCommit(w http.ResponseWriter, r *http.Request, body []byte) {
-	var req struct {
-		Packs []struct {
-			Digest string `json:"digest"`
-			Size   int64  `json:"size"`
-		} `json:"packs"`
-		Layer *struct {
+		writeBin(w, states)
+	}))
+	mux.HandleFunc("POST /v1/layers/claim", reqWrite(func(w http.ResponseWriter, r *http.Request) {
+		b, ok := readBody(w, r, maxIndexJSON)
+		if !ok {
+			return
+		}
+		var req struct {
 			DiffID    string `json:"diff_id"`
 			Converter string `json:"converter"`
-			Bootstrap string `json:"bootstrap"`
-		} `json:"layer"`
-		Supersede []string `json:"supersede"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil || req.Packs == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid commit payload"})
-		return
-	}
-	if len(req.Supersede) > maxMapEntries {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid supersede list"})
-		return
-	}
-	packs := make([]commitPack, 0, len(req.Packs))
-	for _, p := range req.Packs {
-		digest, err := requireHex64(p.Digest)
-		if err != nil || p.Size <= 0 || p.Size > maxPackBytes {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pack size or digest"})
+			Owner     string `json:"owner"`
+		}
+		if json.Unmarshal(b, &req) != nil || req.Converter == "" || req.Owner == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid layer claim"})
 			return
 		}
-		entries, err := h.svc.packEntries(r.Context(), digest, p.Size)
+		res, err := svc.db.claimLayer(req.DiffID, req.Converter, req.Owner, time.Now().Unix(), layerClaimSeconds)
 		if err != nil {
-			h.writeError(w, err)
+			writeErr(w, err)
 			return
 		}
-		packs = append(packs, commitPack{digest: digest, size: p.Size, entries: entries})
-	}
-	var layer *commitLayer
-	if req.Layer != nil {
-		if !isPrintableNonEmpty(req.Layer.Converter, 256) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid layer converter identity"})
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("POST /v1/chunks/commit", reqWrite(func(w http.ResponseWriter, r *http.Request) {
+		b, ok := readBody(w, r, maxIndexJSON)
+		if !ok {
 			return
 		}
-		bootHex, err := requireDigest(req.Layer.Bootstrap)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		var req struct {
+			Packs []struct {
+				Digest string `json:"digest"`
+				Size   int64  `json:"size"`
+			} `json:"packs"`
+			Layer     *commitLayer `json:"layer"`
+			Supersede []string     `json:"supersede"`
+		}
+		if json.Unmarshal(b, &req) != nil || req.Packs == nil || len(req.Supersede) > maxMapEntries {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid commit payload"})
 			return
 		}
-		if _, exists, err := h.svc.s3.Stat(r.Context(), bootstrapKey(h.svc.prefix, bootHex)); err != nil {
-			h.writeError(w, err)
-			return
-		} else if !exists {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "layer bootstrap is not durable in the object store"})
-			return
-		}
-		layer = &commitLayer{diffID: req.Layer.DiffID, converter: req.Layer.Converter, bootstrap: req.Layer.Bootstrap}
-	}
-	sup := make(map[[32]byte]struct{}, len(req.Supersede))
-	for _, s := range req.Supersede {
-		hStr, err := requireHex64(s)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		raw, _ := hex.DecodeString(hStr)
-		var k [32]byte
-		copy(k[:], raw)
-		sup[k] = struct{}{}
-	}
-	inserted, err := h.svc.db.commit(packs, layer, time.Now().Unix(), sup)
-	if err != nil {
-		h.writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]int64{"chunks_inserted": inserted})
-}
-
-func (h *indexHTTPHandler) handleClaim(w http.ResponseWriter, body []byte) {
-	var req struct {
-		DiffID    string `json:"diff_id"`
-		Converter string `json:"converter"`
-		Owner     string `json:"owner"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil ||
-		!isPrintableNonEmpty(req.Converter, 256) || !isPrintableNonEmpty(req.Owner, 256) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid layer claim payload"})
-		return
-	}
-	res, err := h.svc.db.claimLayer(req.DiffID, req.Converter, req.Owner, time.Now().Unix(), layerClaimSeconds)
-	if err != nil {
-		h.writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (h *indexHTTPHandler) handleRegister(w http.ResponseWriter, r *http.Request, body []byte) {
-	var req struct {
-		Component string `json:"component"`
-		Bootstrap string `json:"bootstrap"`
-		ChunkMap  struct {
-			Digest string `json:"digest"`
-			Size   int64  `json:"size"`
-		} `json:"chunk_map"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil || req.Component == "" || req.Bootstrap == "" || req.ChunkMap.Digest == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid register payload"})
-		return
-	}
-	if _, err := requireDigest(req.Bootstrap); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	cm, err := h.svc.chunkMap(r.Context(), req.ChunkMap.Digest, req.ChunkMap.Size)
-	if err != nil {
-		h.writeError(w, err)
-		return
-	}
-	tails, err := h.svc.blobTails(r.Context(), req.Bootstrap)
-	if err != nil {
-		h.writeError(w, err)
-		return
-	}
-	allIDs := make([][32]byte, 0, len(cm.ids))
-	allIDs = append(allIDs, cm.ids...)
-	for _, t := range tails {
-		allIDs = append(allIDs, t.ids...)
-	}
-	epoch, err := h.svc.db.register(req.Component, req.ChunkMap.Digest, req.Bootstrap, allIDs, time.Now().Unix())
-	if err != nil {
-		h.writeError(w, err)
-		return
-	}
-	if h.svc.storeURL != "" {
-		for _, t := range tails {
-			if _, ok := h.svc.layoutsCache.get(t.blobID); ok {
-				continue
-			}
-			lKey := blobLayoutKey(h.svc.prefix, t.blobID)
-			_, exists, err := h.svc.s3.Stat(r.Context(), lKey)
-			if err != nil {
-				h.writeError(w, err)
+		packs := make([]commitPack, 0, len(req.Packs))
+		for _, p := range req.Packs {
+			if !hex64Re.MatchString(p.Digest) || p.Size <= 0 || p.Size > maxPackBytes {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pack"})
 				return
 			}
-			if !exists {
-				encoded, err := h.svc.locateEncoded(t.ids, nil, 0, true)
-				if err != nil {
-					h.writeError(w, err)
-					return
-				}
-				if _, err := h.svc.s3.PutBytes(r.Context(), lKey, encoded); err != nil {
-					h.writeError(w, err)
-					return
-				}
+			entries, err := svc.packEntries(r.Context(), p.Digest, p.Size)
+			if err != nil {
+				writeErr(w, err)
+				return
 			}
-			h.svc.layoutsCache.put(t.blobID, true, 1)
+			packs = append(packs, commitPack{p.Digest, p.Size, entries})
 		}
-		if _, err := h.svc.locator(r.Context(), req.Component); err != nil {
-			h.writeError(w, err)
+		if req.Layer != nil {
+			bootH, err := requireDigest(req.Layer.Bootstrap)
+			if err != nil {
+				writeErr(w, fmt.Errorf("%w: %v", errBadInput, err))
+				return
+			}
+			if _, exists, err := svc.s3.stat(r.Context(), prefixedKey(svc.prefix, objectKey(bootH, "boot"))); err != nil {
+				writeErr(w, err)
+				return
+			} else if !exists {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "layer bootstrap is not durable"})
+				return
+			}
+		}
+		sup := make(map[[32]byte]struct{}, len(req.Supersede))
+		for _, s := range req.Supersede {
+			if !hex64Re.MatchString(s) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid supersede digest"})
+				return
+			}
+			raw, _ := hex.DecodeString(s)
+			sup[[32]byte(raw)] = struct{}{}
+		}
+		n, err := svc.db.commit(packs, req.Layer, time.Now().Unix(), sup)
+		if err != nil {
+			writeErr(w, err)
 			return
 		}
-	}
-	writeJSON(w, http.StatusOK, map[string]int64{"epoch": epoch})
+		writeJSON(w, http.StatusOK, map[string]int64{"chunks_inserted": n})
+	}))
+	mux.HandleFunc("POST /v1/roots/register", reqWrite(func(w http.ResponseWriter, r *http.Request) {
+		b, ok := readBody(w, r, maxIndexJSON)
+		if !ok {
+			return
+		}
+		var req struct {
+			Component string `json:"component"`
+			Bootstrap string `json:"bootstrap"`
+			ChunkMap  struct {
+				Digest string `json:"digest"`
+				Size   int64  `json:"size"`
+			} `json:"chunk_map"`
+		}
+		if json.Unmarshal(b, &req) != nil || req.Component == "" || req.Bootstrap == "" || req.ChunkMap.Digest == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid register payload"})
+			return
+		}
+		ids, err := svc.chunkMapIDs(r.Context(), req.ChunkMap.Digest, req.ChunkMap.Size)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		tails, err := svc.blobTails(r.Context(), req.Bootstrap)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		all := append([][32]byte(nil), ids...)
+		for _, t := range tails {
+			all = append(all, t.ids...)
+		}
+		epoch, err := svc.db.register(req.Component, req.ChunkMap.Digest, req.Bootstrap, all, time.Now().Unix())
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if svc.storeURL != "" {
+			for _, t := range tails {
+				if _, ok := svc.layouts.Get(t.blobID); ok {
+					continue
+				}
+				k := prefixedKey(svc.prefix, objectKey(t.blobID, "layout"))
+				if _, exists, err := svc.s3.stat(r.Context(), k); err != nil {
+					writeErr(w, err)
+					return
+				} else if !exists {
+					enc, err := svc.locateEncoded(t.ids, nil, 0, true)
+					if err != nil {
+						writeErr(w, err)
+						return
+					}
+					if _, err := svc.s3.putBytes(r.Context(), k, enc); err != nil {
+						writeErr(w, err)
+						return
+					}
+				}
+				svc.layouts.Add(t.blobID, true)
+			}
+			if _, err := svc.locator(r.Context(), req.Component); err != nil {
+				writeErr(w, err)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"epoch": epoch})
+	}))
+	return mux
 }

@@ -44,15 +44,10 @@
   "private": 2,
   "test_import": 1
  },
- "test_chunk_serve.py": {
-  "sleep": 2
- },
  "test_chunk_store_node.py": {
-  "clock": 8,
-  "private": 15,
+  "private": 4,
   "private_patch": 1,
-  "sleep": 4,
-  "test_import": 4
+  "test_import": 3
  },
  "test_cli.py": {
   "private": 12,
@@ -307,7 +302,7 @@
   "private_patch": 2
  },
  "test_nydusd_spike.py": {
-  "private": 5,
+  "private": 3,
   "private_patch": 1
  },
  "test_oci_release.py": {
@@ -316,11 +311,6 @@
  "test_overload_maintenance.py": {
   "clock": 4,
   "private": 10,
-  "sleep": 2
- },
- "test_package_cache.py": {
-  "clock": 2,
-  "private": 1,
   "sleep": 2
  },
  "test_placement_completion_reads.py": {

@@ -5,11 +5,5 @@
 
 - name: Restart store services
   ansible.builtin.systemd_service:
-    name: "{{ item }}.service"
+    name: ucloud-stored.service
     state: restarted
-  loop: >-
-    {{
-      ['ucloud-stored']
-      if (store_use_unified_daemon | default(false) | bool)
-      else ['ucloud-chunk-index', 'ucloud-chunk-store', 'ucloud-chunk-serve', 'ucloud-package-cache']
-    }}

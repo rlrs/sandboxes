@@ -80,7 +80,6 @@ class DeclarativeInfraInvariantTests(unittest.TestCase):
         self.assertIn("ucloud-sandbox-upstream-mirror@.service", gw_tasks)
         self.assertIn("ucloud-sandbox-upstream-mirror-trim.service", gw_tasks)
         self.assertIn("ucloud-stored.service", store_tasks)
-        self.assertIn("store_use_unified_daemon", store_tasks)
         self.assertIn("store_item.stat.checksum == gw_item.stat.checksum", store_tasks)
 
 

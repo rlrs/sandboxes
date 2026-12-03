@@ -1,41 +1,194 @@
-// Command ucloud-stored is the unified Store node daemon: it serves the chunk
-// store (resident sendfile reads + hedged S3 extent fills + virtual nydusd
-// blobs + replica mirroring), the SQLite chunk index (when serve_index is set),
-// and the build package cache + GitHub git fetch proxy (when package_cache is
-// configured), all inside one static Go binary.
+// Command ucloud-stored is the unified Store node daemon: chunk store (sendfile
+// reads + hedged S3 extent fills + virtual nydusd blobs + replica mirror),
+// SQLite chunk index, and HTTP package cache + GitHub git proxy in one binary.
 package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
-func newHTTPServer(handler http.Handler) *http.Server {
-	return &http.Server{
+const exitNotConfigured = 78
+
+var (
+	hex64Re  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	digestRe = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
+)
+
+type chunkStoreConfig struct {
+	Endpoint           string           `json:"endpoint"`
+	Bucket             string           `json:"bucket"`
+	Region             string           `json:"region"`
+	Prefix             string           `json:"prefix"`
+	AccessKeyIDEnv     string           `json:"access_key_id_env"`
+	SecretAccessKeyEnv string           `json:"secret_access_key_env"`
+	ForcePathStyle     bool             `json:"force_path_style"`
+	IndexURL           string           `json:"index_url"`
+	IndexListen        string           `json:"index_listen"`
+	IndexDatabase      string           `json:"index_database"`
+	ReadTokenFile      string           `json:"read_token_file"`
+	WriteTokenFile     string           `json:"write_token_file"`
+	URLTTLSeconds      int              `json:"url_ttl_seconds"`
+	StoreNode          *storeNodeConfig `json:"store_node"`
+	Nydusd             json.RawMessage  `json:"nydusd"`
+}
+
+type storeNodeConfig struct {
+	URL           string              `json:"url"`
+	Listen        string              `json:"listen"`
+	CacheDir      string              `json:"cache_dir"`
+	CacheBytes    int64               `json:"cache_bytes"`
+	ExtentBytes   int64               `json:"extent_bytes"`
+	S3Concurrency int                 `json:"s3_concurrency"`
+	ServeIndex    bool                `json:"serve_index"`
+	Replica       bool                `json:"replica"`
+	MirrorSeconds int                 `json:"mirror_seconds"`
+	PackageCache  *packageCacheConfig `json:"package_cache"`
+}
+
+type packageCacheConfig struct {
+	Listen          string            `json:"listen"`
+	URL             string            `json:"url"`
+	CacheDir        string            `json:"cache_dir"`
+	MaxBytes        int64             `json:"max_bytes"`
+	Upstreams       map[string]string `json:"upstreams"`
+	IndexSeconds    *int              `json:"index_seconds"`
+	GitHubTokenFile string            `json:"github_token_file"`
+}
+
+func (p *packageCacheConfig) indexTTL() time.Duration {
+	if p.IndexSeconds == nil {
+		return 600 * time.Second
+	}
+	return time.Duration(*p.IndexSeconds) * time.Second
+}
+
+func loadConfig(path string) (*chunkStoreConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg chunkStoreConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("chunk store config: %w", err)
+	}
+	cfg.Prefix = strings.Trim(cfg.Prefix, "/")
+	if cfg.URLTTLSeconds == 0 {
+		cfg.URLTTLSeconds = 86400
+	}
+	if n := cfg.StoreNode; n != nil {
+		n.URL = strings.TrimRight(n.URL, "/")
+		if n.S3Concurrency == 0 {
+			n.S3Concurrency = 64
+		}
+		if n.MirrorSeconds == 0 {
+			n.MirrorSeconds = 600
+		}
+		if n.ExtentBytes < 1<<20 || n.ExtentBytes > 64<<20 || n.ExtentBytes&(n.ExtentBytes-1) != 0 {
+			return nil, errors.New("store_node.extent_bytes must be a power of two in [1, 64] MiB")
+		}
+		if n.CacheBytes < 1<<20 || !filepath.IsAbs(n.CacheDir) {
+			return nil, errors.New("store_node cache_dir must be absolute and cache_bytes >= 1 MiB")
+		}
+	}
+	return &cfg, nil
+}
+
+func readToken(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	uid := info.Sys().(*syscall.Stat_t).Uid
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || (uid != 0 && int(uid) != os.Geteuid()) {
+		return nil, errors.New("chunk index token files must be owner-only regular files")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil {
+		return nil, err
+	}
+	tok := strings.TrimSpace(string(raw))
+	if len(tok) < 32 || len(tok) > 4096 {
+		return nil, errors.New("chunk index token has an invalid length")
+	}
+	return []byte(tok), nil
+}
+
+type tokenAuth struct{ read, write []byte }
+
+func newTokenAuth(r, w []byte) (tokenAuth, error) {
+	if len(r) == 0 || len(w) == 0 || subtle.ConstantTimeCompare(r, w) == 1 {
+		return tokenAuth{}, errors.New("the chunk store needs distinct read and write tokens")
+	}
+	return tokenAuth{read: r, write: w}, nil
+}
+
+func (a tokenAuth) isWrite(r *http.Request) bool {
+	got := []byte(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	return subtle.ConstantTimeCompare(got, a.write) == 1
+}
+
+func (a tokenAuth) isRead(r *http.Request) bool {
+	got := []byte(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	return subtle.ConstantTimeCompare(got, a.read) == 1 || subtle.ConstantTimeCompare(got, a.write) == 1
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	raw, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json")
+	if status >= 400 {
+		w.Header().Set("Connection", "close")
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+func startServer(addr string, handler http.Handler, label string) (*http.Server, net.Listener) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("listen %s (%s): %v", label, addr, err)
+	}
+	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
-		ErrorLog:          log.New(os.Stderr, "", log.LstdFlags),
 	}
+	log.Printf("ucloud-stored: %s listening on %s", label, ln.Addr())
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("%s server: %v", label, err)
+		}
+	}()
+	return srv, ln
 }
 
 func main() {
 	configPath := flag.String("config", "", "path to chunk-store.json")
-	storeListen := flag.String("store-listen", "", "override store_node.listen")
-	indexListen := flag.String("index-listen", "", "override index_listen")
-	pkgListen := flag.String("package-cache-listen", "", "override store_node.package_cache.listen")
 	flag.Parse()
-
 	if *configPath == "" {
 		log.Fatal("--config is required")
 	}
@@ -46,9 +199,6 @@ func main() {
 	if cfg.StoreNode == nil {
 		fmt.Println("immutable_environments.chunk_store.store_node is not configured")
 		os.Exit(exitNotConfigured)
-	}
-	if err := cfg.validate(); err != nil {
-		log.Fatal(err)
 	}
 	readTok, err := readToken(cfg.ReadTokenFile)
 	if err != nil {
@@ -62,66 +212,40 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ak, sk, err := cfg.credentials()
-	if err != nil {
-		log.Fatal(err)
+	ak, sk := os.Getenv(cfg.AccessKeyIDEnv), os.Getenv(cfg.SecretAccessKeyEnv)
+	if ak == "" || sk == "" {
+		log.Fatalf("chunk store credentials are missing: %s / %s", cfg.AccessKeyIDEnv, cfg.SecretAccessKeyEnv)
 	}
-	signer, err := newS3Signer(cfg.Endpoint, cfg.Bucket, cfg.Region, ak, sk, cfg.ForcePathStyle)
-	if err != nil {
-		log.Fatal(err)
-	}
-	s3 := newHTTPS3Client(signer, cfg.Prefix, cfg.StoreNode.S3Concurrency, cfg.URLTTLSeconds)
 
+	s3c := newS3Store(cfg.Endpoint, cfg.Bucket, cfg.Region, ak, sk, cfg.ForcePathStyle, cfg.Prefix, cfg.StoreNode.S3Concurrency, cfg.URLTTLSeconds)
 	cache, err := openExtentCache(cfg.StoreNode.CacheDir, cfg.StoreNode.CacheBytes, cfg.StoreNode.ExtentBytes, cfg.StoreNode.Replica)
 	if err != nil {
 		log.Fatal(err)
 	}
-	node := newChunkStoreNode(cache, s3, cfg.StoreNode.ExtentBytes, cfg.StoreNode.S3Concurrency)
+	node := newChunkStoreNode(cache, s3c, cfg.StoreNode.ExtentBytes, cfg.StoreNode.S3Concurrency)
 
-	var (
-		servers  []*http.Server
-		closers  []func()
-		indexSvc *chunkIndexService
-	)
+	var servers []*http.Server
+	var closers []func()
+	var idxSvc *chunkIndexService
 
-	// 1. Optional SQLite chunk index server (when store_node.serve_index is true).
 	if cfg.StoreNode.ServeIndex {
 		db, err := openChunkIndexDB(cfg.IndexDatabase)
 		if err != nil {
 			log.Fatal(err)
 		}
 		closers = append(closers, func() { _ = db.Close() })
-		indexSvc = newChunkIndexService(db, s3, cfg.Prefix, cfg.StoreNode.URL, cfg.URLTTLSeconds)
-		addr := cfg.IndexListen
-		if *indexListen != "" {
-			addr = *indexListen
-		}
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			log.Fatalf("listen index %s: %v", addr, err)
-		}
-		srv := newHTTPServer(&indexHTTPHandler{svc: indexSvc, auth: auth})
+		idxSvc = newChunkIndexService(db, s3c, cfg.Prefix, cfg.StoreNode.URL, cfg.URLTTLSeconds)
+		srv, _ := startServer(cfg.IndexListen, newIndexHandler(idxSvc, auth), "chunk-index")
 		servers = append(servers, srv)
-		log.Printf("ucloud-stored: chunk-index listening on %s (db=%s)", ln.Addr(), cfg.IndexDatabase)
-		go func() {
-			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				log.Fatalf("chunk-index server: %v", err)
-			}
-		}()
 	}
 
-	// 2. Main chunk store server (extents + S3 fills + virtual blobs).
 	var blobs *virtualBlobs
-	if cfg.virtualBlobsEnabled() {
+	if s := strings.TrimSpace(string(cfg.Nydusd)); len(s) > 0 && s != "null" {
 		var loc indexLocator
-		if indexSvc != nil {
-			loc = indexSvc
+		if idxSvc != nil {
+			loc = idxSvc
 		} else if cfg.IndexURL != "" {
-			loc = &remoteIndexLocator{
-				baseURL: cfg.IndexURL,
-				token:   string(writeTok),
-				client:  &http.Client{Timeout: 60 * time.Second},
-			}
+			loc = &remoteIndexLocator{baseURL: cfg.IndexURL, token: string(writeTok), client: &http.Client{Timeout: 60 * time.Second}}
 		}
 		blobs = newVirtualBlobs(node, loc)
 	}
@@ -131,62 +255,27 @@ func main() {
 		mirror.start()
 		closers = append(closers, mirror.stop)
 	}
-	sAddr := cfg.StoreNode.Listen
-	if *storeListen != "" {
-		sAddr = *storeListen
-	}
-	sLn, err := net.Listen("tcp", sAddr)
-	if err != nil {
-		log.Fatalf("listen store %s: %v", sAddr, err)
-	}
-	storeSrv := newHTTPServer(&storeHTTPHandler{node: node, blobs: blobs, auth: auth})
-	servers = append(servers, storeSrv)
-	log.Printf("ucloud-stored: chunk-store listening on %s (%d extents in %s, replica=%v)",
-		sLn.Addr(), cache.count(), cfg.StoreNode.CacheDir, cfg.StoreNode.Replica)
-	go func() {
-		if err := storeSrv.Serve(sLn); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("chunk-store server: %v", err)
-		}
-	}()
+	srv, _ := startServer(cfg.StoreNode.Listen, newStoreHandler(node, blobs, auth), "chunk-store")
+	servers = append(servers, srv)
 
-	// 3. Optional build package cache + GitHub git fetch proxy.
 	if pcCfg := cfg.StoreNode.PackageCache; pcCfg != nil {
 		pc, err := newPackageCache(pcCfg)
 		if err != nil {
 			log.Fatal(err)
 		}
-		pAddr := pcCfg.Listen
-		if *pkgListen != "" {
-			pAddr = *pkgListen
-		}
-		pLn, err := net.Listen("tcp", pAddr)
-		if err != nil {
-			log.Fatalf("listen package-cache %s: %v", pAddr, err)
-		}
-		pkgSrv := newHTTPServer(pc)
-		servers = append(servers, pkgSrv)
-		log.Printf("ucloud-stored: package-cache listening on %s (cache=%s)", pLn.Addr(), pcCfg.CacheDir)
-		go func() {
-			if err := pkgSrv.Serve(pLn); err != nil && err != http.ErrServerClosed {
-				log.Fatalf("package-cache server: %v", err)
-			}
-		}()
+		srv, _ := startServer(pcCfg.Listen, pc, "package-cache")
+		servers = append(servers, srv)
 	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigCh
-	log.Printf("ucloud-stored: received %v, shutting down", sig)
-
+	log.Printf("ucloud-stored: received %v, shutting down", <-sigCh)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
-	for _, srv := range servers {
+	for _, s := range servers {
 		wg.Add(1)
-		go func(s *http.Server) {
-			defer wg.Done()
-			_ = s.Shutdown(ctx)
-		}(srv)
+		go func(srv *http.Server) { defer wg.Done(); _ = srv.Shutdown(ctx) }(s)
 	}
 	wg.Wait()
 	for _, fn := range closers {
