@@ -67,6 +67,40 @@ under [Open decisions](#open-decisions).
 - **Resource-phase hints, client half:** the SDK still ships `update_resource_phase` and
   verifiers-ucloud `resource_phase_hints`; drop them in their next releases.
 
+## Simplification and verification
+
+Structural cuts to shrink the codebase and daemon count while keeping all core
+features and high-concurrency performance:
+
+- **Cut A — Post-Wave-C3 dead Python sweep (done):** Deleted unreachable Python worker
+  modules (`upload_archive.py`, `runtime_process.py`, `upload_spool.py`, `local_wait.py`,
+  `guest_identity.py`) and stripped dead Python-worker checkpoint/migration/coordinator
+  code from `hibernation.py`, `storage_native_migration.py`, and `sandbox.py`.
+- **Cut B — Single-binary Go Store node (`ucloud-stored`):** Expand `runtime/chunk_serve`
+  to handle S3 miss fills/writes (`chunk_store_node.py`), SQLite chunk index
+  (`chunk_index.py`), and HTTP package cache (`package_cache.py`) in one static Go binary,
+  removing Python and 3 extra services from the Store VM.
+- **Cut C — Remove Python storage-native middleman on workers:** Absorb volume/snapshot
+  orchestration from `storage_native_daemon.py` into Rust `ucloud-noded` (talking directly
+  to `uvm-ublk-daemon`), eliminating a 4k-LOC Python daemon and IPC hop per worker.
+- **Adopt standard libraries over hand-rolled plumbing:**
+  - *Python gateway:* Replace hand-rolled HTTP routing/validation (`http_server.py`,
+    `control_plane.py`, `gateway/request_parsing.py`) with a standard router + Pydantic
+    (or `aiohttp.web`); `ucloud-gatewayd` already carries the hot data plane.
+  - *Rust `runtime/noded`:* Adopt `axum`, `reqwest`/`oci-client`, and `tar`/`flate2` to
+    replace hand-rolled raw-`hyper` routing, OCI client (`oci.rs`), and archive plumbing
+    (`files_front.rs`, `upload_archive.rs`).
+  - *Single-source wire schema:* Derive/share `SandboxSpec` and request schemas across
+    Python and Rust instead of maintaining twin validators (`sandbox.py` vs
+    `runtime/noded/src/registry/spec.rs`).
+- **Verification-backed minimal core (`routing.py`, `policy.py`, `node_lifecycle.rs`):**
+  - Model-check the sandbox lifecycle & generation-fencing state machine in Rust
+    `stateright` (or TLA+) so scattered ad-hoc defensive guards and reapers collapse into
+    one proven transition table.
+  - Add Hypothesis stateful (`RuleBasedStateMachine`) tests over `routing.py` and
+    deterministic fault-injection simulation on `LocalFleet` (dropped/reordered RPCs,
+    worker crashes mid-park, PG serialization conflicts).
+
 ## Open decisions
 
 - **Second store node (deferred):** removes the ~1.5 h cache-refill window after a loss, at a monthly cost; revisit only if that refill window violates training SLOs.

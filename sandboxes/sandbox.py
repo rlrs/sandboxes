@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 import hashlib
@@ -11,8 +10,7 @@ import re
 import ipaddress
 import subprocess
 import tempfile
-from threading import Condition, RLock
-from typing import Any, Iterator, Protocol
+from typing import Any, Protocol
 
 from .network_policy import SandboxNetworkPolicy
 from .hibernation import hibernation_disk_reservation_mb
@@ -100,91 +98,8 @@ class SandboxAdmissionClosedError(RuntimeError):
     pass
 
 
-class SandboxCapacityUnavailableError(RuntimeError):
-    """The node cannot currently admit the requested sandbox resources."""
-
-
-class SandboxExecAdmissionDeferredError(SandboxCapacityUnavailableError):
-    """Capacity deferred an exec before its command could be dispatched."""
-
-
-class SandboxRestoreBusyError(SandboxCapacityUnavailableError):
-    """Restore admission rejected the request before any restore or tool work."""
-
-
-class SandboxStartupBusyError(SandboxCapacityUnavailableError):
-    """Startup or lifecycle admission rejected work before execution."""
-
-
-class SandboxSnapshotPublicationPendingError(RuntimeError):
-    """A parked sandbox cannot wake until its durable publication completes."""
-
-
-class SandboxDeleteBusyError(RuntimeError):
-    """A durable delete is waiting for a memory publication reader to drain."""
-
-
 class SandboxFileTooLargeError(ValueError):
     """A sandbox file exceeded the configured download response limit."""
-
-
-class SandboxBusyError(SandboxConflictError):
-    """The sandbox has activity that cannot cross a lifecycle transition."""
-
-
-class WarmParkDeferred(RuntimeError):
-    """A park found no capture space; the sandbox stays as it was (park_deferred)."""
-
-    def __init__(self, seconds):
-        super().__init__("relay park deferred for warm retention")
-        self.seconds = seconds
-
-
-@dataclass(frozen=True)
-class SandboxOperation:
-    operation_id: str
-    generation: int
-    kind: str
-    spec_hash: str
-
-    @classmethod
-    def from_dict(cls, raw: object) -> "SandboxOperation":
-        if not isinstance(raw, dict):
-            raise ValueError("_ucloud_operation must be a JSON object")
-        if set(raw) != {"generation", "kind", "operation_id", "spec_hash"}:
-            raise ValueError("_ucloud_operation has an invalid schema")
-        operation_id = raw.get("operation_id")
-        kind = raw.get("kind")
-        spec_hash = raw.get("spec_hash")
-        generation = raw.get("generation")
-        if isinstance(generation, bool) or not isinstance(generation, int):
-            raise ValueError("operation generation must be an integer")
-        if generation <= 0:
-            raise ValueError("operation generation must be positive")
-        if not isinstance(operation_id, str) or not operation_id.strip():
-            raise ValueError("operation_id is required")
-        operation_id = operation_id.strip()
-        if not OPERATION_ID_RE.fullmatch(operation_id):
-            raise ValueError("operation_id contains unsupported characters")
-        if not isinstance(kind, str):
-            raise ValueError("operation kind must be a string")
-        if kind != "create":
-            raise ValueError("operation kind must be create")
-        if not isinstance(spec_hash, str) or not spec_hash:
-            raise ValueError("operation spec_hash is required")
-        return cls(
-            operation_id=operation_id,
-            generation=generation,
-            kind=kind,
-            spec_hash=spec_hash,
-        )
-
-    def validate_spec(self, spec: "SandboxSpec") -> None:
-        expected = sandbox_spec_fingerprint(spec)
-        if self.spec_hash != expected:
-            raise ValueError(
-                f"operation spec_hash does not match sandbox spec: {self.spec_hash} != {expected}"
-            )
 
 
 @dataclass(frozen=True)
@@ -890,16 +805,6 @@ class SandboxActivitySnapshot:
     active_sandbox_creates: int = 0
 
 
-def compose_activity_revision(
-    *,
-    durable_revision: int,
-    transient_revision: int,
-) -> int:
-    """Combine the durable and transient addends of the node activity clock."""
-
-    return durable_revision + transient_revision
-
-
 @dataclass(frozen=True)
 class NodeDrainSnapshot:
     activity: SandboxActivitySnapshot
@@ -927,98 +832,6 @@ class CommandResult:
     stderr: str = ""
     stdout_bytes: bytes = b""
     stderr_bytes: bytes = b""
-
-
-class SandboxLifecycleCoordinator:
-    """Coordinates exec/file activity with park, wake, migration, and delete."""
-
-    def __init__(self) -> None:
-        self._condition = Condition(RLock())
-        self._shared: dict[str, int] = {}
-        self._exclusive: set[str] = set()
-
-    def is_idle(self, sandbox_id: str) -> bool:
-        """An observation for optional cache reclaim, never lifecycle authority."""
-        with self._condition:
-            return sandbox_id not in self._exclusive and not self._shared.get(sandbox_id, 0)
-
-    def acquire_shared(
-        self,
-        sandbox_id: str,
-        *,
-        join_transition: bool = False,
-        transition_timeout_seconds: float | None = None,
-    ) -> None:
-        with self._condition:
-            if join_transition and not self._condition.wait_for(
-                lambda: sandbox_id not in self._exclusive,
-                timeout=transition_timeout_seconds,
-            ):
-                raise SandboxBusyError(
-                    f"timed out waiting for sandbox lifecycle transition: {sandbox_id}"
-                )
-            if sandbox_id in self._exclusive:
-                raise SandboxBusyError(
-                    f"sandbox lifecycle transition is in progress: {sandbox_id}"
-                )
-            self._shared[sandbox_id] = self._shared.get(sandbox_id, 0) + 1
-
-    def release_shared(self, sandbox_id: str) -> None:
-        with self._condition:
-            count = self._shared.get(sandbox_id, 0)
-            if count <= 1:
-                self._shared.pop(sandbox_id, None)
-            else:
-                self._shared[sandbox_id] = count - 1
-            self._condition.notify_all()
-
-    @contextmanager
-    def shared(self, sandbox_id: str) -> Iterator[None]:
-        self.acquire_shared(sandbox_id)
-        try:
-            yield
-        finally:
-            self.release_shared(sandbox_id)
-
-    @contextmanager
-    def exclusive(
-        self,
-        *sandbox_ids: str,
-        allow_shared: bool = False,
-        join_transition: bool = False,
-        transition_timeout_seconds: float | None = None,
-    ) -> Iterator[None]:
-        ids = tuple(sorted(set(sandbox_ids)))
-        with self._condition:
-            if join_transition:
-                completed = self._condition.wait_for(
-                    lambda: (
-                        not any(sandbox_id in self._exclusive for sandbox_id in ids)
-                    ),
-                    timeout=transition_timeout_seconds,
-                )
-                if not completed:
-                    raise SandboxBusyError(
-                        "timed out waiting for sandbox lifecycle transition: "
-                        + ", ".join(ids)
-                    )
-            conflicts = [
-                sandbox_id
-                for sandbox_id in ids
-                if sandbox_id in self._exclusive
-                or (not allow_shared and self._shared.get(sandbox_id, 0) > 0)
-            ]
-            if conflicts:
-                raise SandboxBusyError(
-                    "sandbox has active exec/file activity: " + ", ".join(conflicts)
-                )
-            self._exclusive.update(ids)
-        try:
-            yield
-        finally:
-            with self._condition:
-                self._exclusive.difference_update(ids)
-                self._condition.notify_all()
 
 
 class CommandExecutor(Protocol):
@@ -1068,77 +881,6 @@ def linux_host_default_filesystem() -> SandboxFilesystemSpec:
         tmpfs_mb=256,
         run_tmpfs_mb=64,
     )
-
-
-def linux_host_entrypoint_script() -> str:
-    return r"""set -eu
-
-prepare_paths() {
-  old_ifs="$IFS"
-  IFS=:
-  set -f
-  for path in ${UCLOUD_SANDBOX_LINUX_HOST_PATHS:-}; do
-    [ -n "$path" ] || continue
-    if [ ! -d "$path" ]; then
-      mkdir -p -- "$path" || { echo "cannot prepare sandbox directory: $path" >&2; exit 1; }
-    fi
-  done
-  set +f
-  IFS="$old_ifs"
-}
-
-start_cron() {
-  [ "${UCLOUD_SANDBOX_ENABLE_CRON:-0}" = "1" ] || return 0
-  if command -v cron >/dev/null 2>&1; then
-    cron
-  elif command -v crond >/dev/null 2>&1; then
-    crond
-  else
-    echo "cron was requested but neither cron nor crond is installed" >&2
-    exit 1
-  fi
-}
-
-start_sshd() {
-  [ "${UCLOUD_SANDBOX_ENABLE_SSHD:-0}" = "1" ] || return 0
-  user="${UCLOUD_SANDBOX_SSH_USER:-root}"
-  home_dir="$(getent passwd "$user" | awk -F: '{print $6}')"
-  [ -n "$home_dir" ] || { echo "SSH user has no home: $user" >&2; exit 1; }
-  mkdir -p "$home_dir/.ssh" /run/sshd
-  if [ -n "${UCLOUD_SANDBOX_SSH_AUTHORIZED_KEYS:-}" ]; then
-    printf '%s\n' "$UCLOUD_SANDBOX_SSH_AUTHORIZED_KEYS" > "$home_dir/.ssh/authorized_keys"
-    chmod 700 "$home_dir/.ssh"
-    chmod 600 "$home_dir/.ssh/authorized_keys"
-    chown "$user" "$home_dir/.ssh" "$home_dir/.ssh/authorized_keys"
-  fi
-  ssh-keygen -A
-  if command -v sshd >/dev/null 2>&1; then
-    sshd_path="$(command -v sshd)"
-  elif [ -x /usr/sbin/sshd ]; then
-    sshd_path=/usr/sbin/sshd
-  else
-    echo "sshd was requested but is not installed" >&2
-    exit 1
-  fi
-  "$sshd_path" -t
-  "$sshd_path" -p "${UCLOUD_SANDBOX_SSH_PORT:-22}"
-}
-
-prepare_paths
-start_cron
-start_sshd
-
-if [ "$#" -gt 0 ]; then
-  exec "$@"
-fi
-
-[ "${UCLOUD_SANDBOX_KEEP_ALIVE:-1}" = "1" ] || exit 0
-trap 'exit 0' INT TERM
-while :; do
-  sleep 3600 &
-  wait "$!" || true
-done
-"""
 
 
 def sandbox_spec_fingerprint(spec: SandboxSpec) -> str:

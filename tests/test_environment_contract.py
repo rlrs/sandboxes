@@ -1,10 +1,7 @@
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 
 from sandboxes.environment_contract import describe_environment
 from sandboxes.sandbox import SandboxSpec
-from sandboxes.guest_identity import resolve_groups
 
 
 class EnvironmentContractTests(unittest.TestCase):
@@ -76,22 +73,6 @@ class EnvironmentContractTests(unittest.TestCase):
             ).validate()
         with self.assertRaises(ValueError):
             self.spec(filesystem={"shm_mb": 0}).validate()
-
-    def test_explicit_groups_are_image_local_and_deduplicated(self):
-        with TemporaryDirectory() as raw:
-            root = Path(raw)
-            (root / "etc").mkdir()
-            (root / "etc/group").write_text("build:x:789:coder\nother:x:456:coder\n")
-            self.assertEqual(resolve_groups(root, ("build", "789", "42")), (789, 42))
-            self.assertEqual(resolve_groups(root, ()), ())
-            with self.assertRaises(ValueError):
-                resolve_groups(root, ("missing",))
-            with self.assertRaises(ValueError):
-                resolve_groups(root, ("4294967295",))
-            (root / "etc/group").unlink()
-            (root / "etc/group").symlink_to("/etc/group")
-            with self.assertRaises(ValueError):
-                resolve_groups(root, ("build",))
 
     def test_dns_validation_rejects_invalid_addresses(self):
         spec = self.spec(dns_servers=["9.9.9.9"])

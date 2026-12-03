@@ -1,26 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
-import os
-from pathlib import Path
-import re
-import stat
-import tempfile
 from typing import Any
 
 from .checkpoint_components import MemoryBackingRef, WorkspaceCaptureRef
 from .checkpoint_registry import CheckpointReference, MemoryArtifactPublication, OCI_INDEX, MAX_HEADER
 from .relay_network import NETWORK_CIDR
 from .hibernation import (
+    HIBERNATION_COMPLETE_NAME,
+    HIBERNATION_MANIFEST_NAME,
     HibernationArtifactFile,
-    HibernationArtifactStore,
-    HibernationValidationError,
     HibernationManifest,
     HibernationRuntimeFingerprint,
-    LocalHibernationArtifactFile,
     _validate_artifact_inventory,
     _validate_digest,
     _validate_digest_or_empty,
@@ -274,14 +268,14 @@ class StorageNativeMigration:
                 raise ValueError("split migration components do not share one identity")
             expected_files = {file.name: file.logical_bytes for file in self.manifest.files}
             actual_files = {file.name: file.logical_bytes for file in self.memory_publication.files
-                            if file.name not in {HibernationArtifactStore.MANIFEST_NAME, HibernationArtifactStore.COMPLETE_NAME}}
+                            if file.name not in {HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME}}
             if actual_files != expected_files or not {
-                HibernationArtifactStore.MANIFEST_NAME, HibernationArtifactStore.COMPLETE_NAME
+                HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME
             } <= {file.name for file in self.memory_publication.files}:
                 raise ValueError("split migration memory inventory is incomplete")
             if (sum(file.logical_bytes for file in self.memory_publication.files) > self.manifest.memory.quota_bytes
                     or any(file.logical_bytes > MAX_HEADER for file in self.memory_publication.files
-                           if file.name in {HibernationArtifactStore.MANIFEST_NAME, HibernationArtifactStore.COMPLETE_NAME})):
+                           if file.name in {HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME})):
                 raise ValueError("split migration memory inventory exceeds its quota")
         elif (self.manifest.schema != STORAGE_NATIVE_RUNTIME_SCHEMA
               or self.memory_publication is not None or self.checkpoint_publication is not None):
@@ -329,237 +323,3 @@ class StorageNativeMigration:
             memory_publication=MemoryArtifactPublication.from_dict(raw["memory_publication"]) if split else None,
             checkpoint_publication=CheckpointReference.from_dict(raw["checkpoint_publication"]) if split else None,
         )
-
-
-class StorageNativeMigrationStore:
-    """Crash-durable small metadata records for prepared/staged migrations."""
-
-    def __init__(self, root: Path) -> None:
-        if not root.is_absolute():
-            raise ValueError("storage-native migration root must be absolute")
-        self.root = root
-
-    def save(
-        self,
-        migration_id: str,
-        migration: StorageNativeMigration,
-    ) -> StorageNativeMigration:
-        target = self._path(migration_id)
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if target.exists():
-            existing = self.load(migration_id)
-            if existing.sha256 != migration.sha256:
-                raise StorageNativeMigrationError(
-                    "migration metadata already has another snapshot identity"
-                )
-            return existing
-        return self._write(target, migration)
-
-    @staticmethod
-    def _publication_id(sandbox_id: str, generation: int) -> str:
-        _validate_safe_id("sandbox id", sandbox_id)
-        _validate_positive_int("sandbox generation", generation)
-        return "published:" + hashlib.sha256(f"{sandbox_id}:{generation}".encode("ascii")).hexdigest()
-
-    def load_publication(self, sandbox_id: str, generation: int) -> StorageNativeMigration:
-        return self.load(self._publication_id(sandbox_id, generation))
-
-    def save_publication(self, migration: StorageNativeMigration) -> StorageNativeMigration:
-        """Replace the incarnation's one complete publication under its lifecycle fence.
-
-        This is a restart cache, never execution authority or a remote GC lease.
-        Its manifest must still match the current parked generation on every use.
-        """
-        identity = self._publication_id(migration.manifest.sandbox_id, migration.manifest.sandbox_generation)
-        return self._write(self._path(identity), migration)
-
-    def discard_publication(self, sandbox_id: str, generation: int) -> None:
-        self.discard(self._publication_id(sandbox_id, generation))
-
-    def _write(self, target: Path, migration: StorageNativeMigration) -> StorageNativeMigration:
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        payload = _canonical_json(migration.to_dict()) + b"\n"
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.",
-            dir=target.parent,
-        )
-        temporary = Path(temporary_name)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            temporary.replace(target)
-            self._fsync_directory(target.parent)
-        except Exception:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-            temporary.unlink(missing_ok=True)
-            raise
-        return migration
-
-    def load(self, migration_id: str) -> StorageNativeMigration:
-        path = self._path(migration_id)
-        try:
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                raise StorageNativeMigrationError(
-                    "storage-native migration metadata is not a regular file"
-                )
-            payload = path.read_bytes()
-            if len(payload) > 1024 * 1024:
-                raise StorageNativeMigrationError(
-                    "storage-native migration metadata is too large"
-                )
-            return StorageNativeMigration.from_dict(json.loads(payload.decode("ascii")))
-        except StorageNativeMigrationError:
-            raise
-        except (
-            FileNotFoundError,
-            OSError,
-            UnicodeDecodeError,
-            json.JSONDecodeError,
-            TypeError,
-            ValueError,
-        ) as exc:
-            raise StorageNativeMigrationError(
-                "storage-native migration metadata is unavailable"
-            ) from exc
-
-    def discard(self, migration_id: str) -> None:
-        path = self._path(migration_id)
-        path.unlink(missing_ok=True)
-        if path.parent.exists():
-            self._fsync_directory(path.parent)
-
-    def rebind_mounted_snapshot(
-        self,
-        migration: StorageNativeMigration,
-        *,
-        expected_runtime: HibernationRuntimeFingerprint,
-        artifact_store: HibernationArtifactStore,
-        writable_incarnation: Path,
-    ) -> HibernationManifest:
-        manifest, _changed = self.rebind_mounted_snapshot_with_status(
-            migration,
-            expected_runtime=expected_runtime,
-            artifact_store=artifact_store,
-            writable_incarnation=writable_incarnation,
-        )
-        return manifest
-
-    def rebind_mounted_snapshot_with_status(
-        self,
-        migration: StorageNativeMigration,
-        *,
-        expected_runtime: HibernationRuntimeFingerprint,
-        artifact_store: HibernationArtifactStore,
-        writable_incarnation: Path,
-    ) -> tuple[HibernationManifest, bool]:
-        """Replace source-local file identities after mounting a remote snapshot."""
-
-        portable = migration.manifest
-        if portable.runtime != expected_runtime:
-            raise HibernationValidationError(
-                "storage-native snapshot does not match the required runtime"
-            )
-        expected_incarnation = (
-            f"{portable.sandbox_id}.sandbox-{portable.sandbox_generation}"
-        )
-        if (
-            not writable_incarnation.is_absolute()
-            or writable_incarnation.name != expected_incarnation
-            or writable_incarnation.parent != artifact_store.root
-        ):
-            raise StorageNativeMigrationError(
-                "storage-native destination is not the sandbox quota incarnation"
-            )
-        generation = writable_incarnation / (
-            f"hibernate-{portable.hibernation_generation}"
-        )
-        published = artifact_store.load_published_metadata(
-            sandbox_id=portable.sandbox_id,
-            sandbox_generation=portable.sandbox_generation,
-            hibernation_generation=portable.hibernation_generation,
-        )
-        observed_files = tuple(
-            LocalHibernationArtifactFile.from_path(
-                generation / item.name,
-                role=item.role,
-            )
-            for item in portable.files
-        )
-        for expected, actual in zip(portable.files, observed_files):
-            if actual.artifact.logical_bytes != expected.logical_bytes:
-                raise StorageNativeMigrationError(
-                    f"migrated artifact size changed: {actual.artifact.name}"
-                )
-        local_files = observed_files
-        if not artifact_store.require_stable_device:
-            published_files = {item.artifact.name: item for item in published.files}
-            try:
-                local_files = tuple(
-                    replace(
-                        observed,
-                        device=published_files[observed.artifact.name].device,
-                    )
-                    for observed in observed_files
-                )
-            except KeyError as exc:
-                raise StorageNativeMigrationError(
-                    "mounted snapshot artifact inventory changed"
-                ) from exc
-        local_manifest = HibernationManifest(
-            sandbox_id=portable.sandbox_id,
-            sandbox_generation=portable.sandbox_generation,
-            hibernation_generation=portable.hibernation_generation,
-            operation_id=portable.park_operation_id,
-            spec_sha256=portable.spec_sha256,
-            container_id=hashlib.sha256(
-                (f"{portable.sandbox_id}:" f"{portable.sandbox_generation}").encode(
-                    "utf-8"
-                )
-            ).hexdigest(),
-            created_ns=portable.captured_ns,
-            runtime=portable.runtime,
-            files=local_files,
-            managed_process_sha256=portable.managed_process_sha256,
-            version=3 if portable.schema == SPLIT_RUNTIME_SCHEMA else 2,
-            workspace=portable.workspace,
-            memory=portable.memory,
-        )
-        if published.metadata_sha256 == local_manifest.metadata_sha256:
-            local_manifest.validate_files(
-                generation,
-                require_stable_device=artifact_store.require_stable_device,
-            )
-            return local_manifest, False
-        if published.metadata_sha256 != portable.source_manifest_sha256:
-            raise StorageNativeMigrationError(
-                "mounted snapshot has another hibernation manifest identity"
-            )
-        # COMPLETE is removed first so a crash cannot advertise a manifest
-        # whose source-local inode/device identities no longer authenticate.
-        (generation / artifact_store.COMPLETE_NAME).unlink()
-        (generation / artifact_store.MANIFEST_NAME).unlink()
-        self._fsync_directory(generation)
-        return artifact_store.publish_complete(local_manifest), True
-
-    def _path(self, migration_id: str) -> Path:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", migration_id):
-            raise ValueError("migration id contains unsupported characters")
-        return self.root / f"{migration_id}.json"
-
-    @staticmethod
-    def _fsync_directory(path: Path) -> None:
-        descriptor = os.open(
-            path,
-            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0),
-        )
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
