@@ -7,6 +7,8 @@ ucloud_libexec_dir: /usr/local/libexec/ucloud-sandboxes
 ucloud_chunk_tokens_dir: /var/lib/ucloud-chunk-index
 
 store_mounts: []
+store_use_unified_daemon: false
+store_stored_binary: "{{ ucloud_libexec_dir }}/ucloud-stored"
 store_chunk_serve_binary: "{{ ucloud_libexec_dir }}/ucloud-chunk-serve"
 store_chunk_serve_upstream: 127.0.0.1:5191
 store_chunk_config_path: "{{ ucloud_etc_dir }}/chunk-store.json"
