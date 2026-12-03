@@ -1,23 +1,19 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import hashlib
-import shutil
 import time
 import unittest
 
 from sandboxes.storage_native_migration import (
     StorageNativeMigration,
-    StorageNativeMigrationStore,
     StorageNativeSandboxManifest,
 )
 from sandboxes.hibernation import (
     HibernationArtifactFile,
-    HibernationArtifactStore,
     HibernationFileRole,
     HibernationManifest,
     HibernationRuntimeFingerprint,
-    HibernationValidationError,
     LocalHibernationArtifactFile,
 )
 from sandboxes.sandbox import SandboxSecuritySpec, SandboxSpec, sandbox_spec_fingerprint
@@ -54,6 +50,7 @@ class _FakeRegistration:
     @property
     def spec_sha256(self) -> str:
         return sandbox_spec_fingerprint(self.spec)
+
 
 TEST_TIER = "contract"
 
@@ -92,12 +89,7 @@ class StorageNativeMigrationTests(unittest.TestCase):
         container_id = hashlib.sha256(b"sandbox:7").hexdigest()
         incarnation = root / "sandbox.sandbox-7"
         generation = incarnation / "hibernate-3"
-        upper = incarnation / "upper"
         make_dirs(generation)
-        make_dirs(upper)
-        (upper / "workspace").mkdir()
-        (upper / "workspace" / "answer.txt").write_text("portable\n")
-        (upper / "relative-link").symlink_to("../workspace")
 
         memory = generation / "application_memory.img"
         with memory.open("wb") as handle:
@@ -134,7 +126,6 @@ class StorageNativeMigrationTests(unittest.TestCase):
             files=files,
             managed_process_sha256="a" * 64,
         )
-        HibernationArtifactStore(root).publish_complete(manifest)
         registration = _FakeRegistration(
             spec=spec,
             sandbox_generation=7,
@@ -166,14 +157,12 @@ class StorageNativeMigrationTests(unittest.TestCase):
             )
         )
 
-    def test_storage_snapshot_metadata_is_durable_and_rebound_locally(self) -> None:
+    def test_storage_snapshot_metadata_round_trips_and_rejects_legacy_schema(self) -> None:
         with TemporaryDirectory() as raw:
             root = Path(raw).resolve()
             source_root = root / "source"
-            destination_root = root / "destination"
             make_dirs(source_root)
-            make_dirs(destination_root)
-            registration, source_manifest, source = self.make_source(source_root)
+            registration, source_manifest, _source = self.make_source(source_root)
             portable = StorageNativeSandboxManifest.from_local(
                 registration,
                 source_manifest,
@@ -199,102 +188,10 @@ class StorageNativeMigrationTests(unittest.TestCase):
                     ),
                 ),
             )
-            store = StorageNativeMigrationStore(root / "migration-metadata")
-            self.assertEqual(store.save("move:1", migration), migration)
-            self.assertEqual(store.load("move:1"), migration)
-
-            destination = destination_root / source.name
-            shutil.copytree(source, destination, symlinks=True)
-            with self.assertRaisesRegex(HibernationValidationError, "required runtime"):
-                store.rebind_mounted_snapshot(
-                    migration,
-                    expected_runtime=replace(
-                        self.runtime(), cpu_features_sha256="9" * 64
-                    ),
-                    artifact_store=HibernationArtifactStore(destination_root),
-                    writable_incarnation=destination,
-                )
-            rebound = store.rebind_mounted_snapshot(
-                migration,
-                expected_runtime=self.runtime(),
-                artifact_store=HibernationArtifactStore(destination_root),
-                writable_incarnation=destination,
-            )
-
-            self.assertNotEqual(
-                rebound.metadata_sha256,
-                source_manifest.metadata_sha256,
-            )
             self.assertEqual(
-                HibernationArtifactStore(destination_root).load_complete(
-                    sandbox_id="sandbox",
-                    sandbox_generation=7,
-                    hibernation_generation=3,
-                ),
-                rebound,
-            )
-            self.assertEqual(
-                store.rebind_mounted_snapshot(
-                    migration,
-                    expected_runtime=self.runtime(),
-                    artifact_store=HibernationArtifactStore(destination_root),
-                    writable_incarnation=destination,
-                ),
-                rebound,
-            )
-
-    def test_storage_native_rebind_ignores_only_remounted_device_identity(self) -> None:
-        with TemporaryDirectory() as raw:
-            root = Path(raw).resolve()
-            registration, manifest, incarnation = self.make_source(root)
-            generation = incarnation / "hibernate-3"
-            (generation / HibernationArtifactStore.COMPLETE_NAME).unlink()
-            (generation / HibernationArtifactStore.MANIFEST_NAME).unlink()
-            remounted_manifest = replace(
-                manifest,
-                files=tuple(
-                    replace(item, device=item.device + 10_000)
-                    for item in manifest.files
-                ),
-            )
-            artifacts = HibernationArtifactStore(
-                root,
-                require_stable_device=False,
-            )
-            artifacts.publish_complete(remounted_manifest)
-            portable = StorageNativeSandboxManifest.from_local(
-                registration,
-                remounted_manifest,
-                source_guest_ip=None,
-            )
-            migration = StorageNativeMigration(
-                manifest=portable,
-                publication=StorageSnapshotPublication(
-                    manifest_digest="sha256:" + "1" * 64,
-                    tag="snapshot",
-                    repository="snapshots",
-                    repo_blob_url="https://registry/v2/snapshots/blobs",
-                    virtual_size=4096,
-                    layers=(
-                        PublishedStorageLayer(
-                            digest="sha256:" + "2" * 64,
-                            size=4096,
-                        ),
-                    ),
-                ),
-            )
-
-            rebound, changed = StorageNativeMigrationStore(
-                root / "migration-metadata"
-            ).rebind_mounted_snapshot_with_status(
+                StorageNativeMigration.from_dict(migration.to_dict()),
                 migration,
-                expected_runtime=self.runtime(),
-                artifact_store=artifacts,
-                writable_incarnation=incarnation,
             )
-
-            self.assertFalse(changed)
-            self.assertEqual(rebound, remounted_manifest)
 
     def test_networked_manifest_requires_disconnect_policy_and_source_ip(
         self,

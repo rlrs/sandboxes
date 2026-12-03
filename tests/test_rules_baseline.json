@@ -190,10 +190,6 @@
   "sleep": 7,
   "test_import": 1
  },
- "test_hibernation.py": {
-  "private": 2,
-  "private_patch": 1
- },
  "test_http_server.py": {
   "clock": 2,
   "private": 10,
