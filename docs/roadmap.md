@@ -96,13 +96,22 @@ features and high-concurrency performance:
   - *Single-source wire schema:* Derive/share `SandboxSpec` and request schemas across
     Python and Rust instead of maintaining twin validators (`sandbox.py` vs
     `runtime/noded/src/registry/spec.rs`).
-- **Verification-backed minimal core (`routing.py`, `policy.py`, `node_lifecycle.rs`):**
-  - Model-check the sandbox lifecycle & generation-fencing state machine in Rust
-    `stateright` (or TLA+) so scattered ad-hoc defensive guards and reapers collapse into
-    one proven transition table.
-  - Add Hypothesis stateful (`RuleBasedStateMachine`) tests over `routing.py` and
-    deterministic fault-injection simulation on `LocalFleet` (dropped/reordered RPCs,
-    worker crashes mid-park, PG serialization conflicts).
+- **Verification-backed minimal core (`routing.py`, `policy.py`, `node_lifecycle.rs`, `storage/`):**
+  - *VF-1 — Storage-native exhaustive verification (done):* Extracted single-source-of-truth
+    pure transition & reconciliation table (`runtime/noded/src/storage/transitions.rs`) used by
+    both `StorageEngine` and a zero-dep exhaustive BFS model checker (`storage/verify.rs`)
+    proving P3/P5/P6 (exclusive ownership, publication supersession, capacity/device caps,
+    and universal crash-recovery liveness across all 15 states), plus an 8-state real-SQLite
+    mid-transition crash matrix and AWS SigV4 golden vectors (caught and fixed a latent
+    `Releasing` reconciliation bug on `Published` volumes).
+  - *VF-2 — Distributed Gateway ↔ Worker protocol model checker:* Exhaustive actor/network
+    model checker (2 workers + Gateway + S3 + unreliable/reordering network + crash/reboot)
+    proving P1, P2, P4, P6 with witness-trace replay against `routing_transitions.py`.
+  - *VF-3 — PostgreSQL `RoutingStore` + S3 GC stateful property suite:* Hypothesis
+    `RuleBasedStateMachine` over real PostgreSQL `routing.py`, `lifecycle_commit.py`, and
+    `storage_native_s3_gc.py`.
+  - *VF-4 — Autoscaler & drain safety (P7) + simplification pass:* Exhaustive/property
+    verification of `policy.py` and removal of redundant defensive guards.
 
 ## Open decisions
 

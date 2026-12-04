@@ -19,6 +19,9 @@ use super::compaction::{LocalCheckpointCompactor, PublishedLocalCache, local_lay
 use super::host::StorageHost;
 use super::journal::{ReserveOutcome, StorageJournal};
 use super::publisher::{PublishedLayer, SnapshotPublication, SnapshotPublisher};
+use super::transitions::{
+    ReconcileDecision, TransitionKind, action_supersedes_publication, reconcile_decision,
+};
 use super::ublk::{UblkBackend, UblkDevice, UblkDeviceOwner};
 use super::{
     EmbeddedStorageConfig, StorageError, VolumeOwner, VolumeRecord, VolumeState, canonical_json,
@@ -439,16 +442,11 @@ impl StorageEngine {
         granted_size: Option<u64>,
     ) -> Result<VolumeRecord, StorageError> {
         let mut slot = self.acquire_device_slot()?;
-        static ERROR_ONLY: &[VolumeState] = &[VolumeState::Error];
         let mut record = match self.begin_transition(
             owner,
             operation_id,
             expected_revision,
-            "RecoverInterruptedCreate",
-            ERROR_ONLY,
-            VolumeState::Creating,
-            true,
-            false,
+            TransitionKind::RecoverInterruptedCreate,
         )? {
             ReserveOutcome::Replayed(rec) => return Ok(rec),
             ReserveOutcome::Reserved(rec) => rec,
@@ -629,21 +627,18 @@ impl StorageEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn begin_transition(
         &self,
         owner: &VolumeOwner,
         operation_id: &str,
         expected_revision: i64,
-        kind: &str,
-        allowed_states: &'static [VolumeState],
-        next_state: VolumeState,
-        reserve_capacity: bool,
-        complete: bool,
+        kind: TransitionKind,
     ) -> Result<ReserveOutcome, StorageError> {
+        let op_name = kind.op_name();
+        let reserve_capacity = kind.reserves_capacity();
         let req = json!({
             "expected_revision": expected_revision,
-            "kind": kind,
+            "kind": op_name,
             "operation_id": operation_id,
             "sandbox_generation": owner.sandbox_generation,
             "sandbox_id": owner.sandbox_id,
@@ -652,14 +647,14 @@ impl StorageEngine {
         self.journal.begin_transition(
             req,
             operation_id.to_string(),
-            kind.to_string(),
+            op_name.to_string(),
             owner.clone(),
             expected_revision,
-            allowed_states,
-            next_state,
+            kind.allowed_source_states(),
+            kind.pending_state(),
             reserve_capacity,
             if reserve_capacity { self.config.hard_capacity_bytes } else { 0 },
-            complete,
+            kind.is_atomic(),
         )
     }
 
@@ -691,17 +686,8 @@ impl StorageEngine {
         expected_revision: i64,
         capture: bool,
     ) -> Result<VolumeRecord, StorageError> {
-        static MOUNTED_ONLY: &[VolumeState] = &[VolumeState::Mounted];
-        let pending = match self.begin_transition(
-            owner,
-            operation_id,
-            expected_revision,
-            if capture { "PrepareCapture" } else { "FreezeAndSeal" },
-            MOUNTED_ONLY,
-            if capture { VolumeState::PreparingCapture } else { VolumeState::Sealing },
-            false,
-            false,
-        )? {
+        let kind = if capture { TransitionKind::PrepareCapture } else { TransitionKind::FreezeAndSeal };
+        let pending = match self.begin_transition(owner, operation_id, expected_revision, kind)? {
             ReserveOutcome::Replayed(rec) => {
                 if capture && rec.operation_id != operation_id {
                     return Err(StorageError::Conflict("capture preparation was superseded".into()));
@@ -803,17 +789,8 @@ impl StorageEngine {
         expected_revision: i64,
         commit: bool,
     ) -> Result<VolumeRecord, StorageError> {
-        static CAPTURE_ONLY: &[VolumeState] = &[VolumeState::CapturePrepared];
-        match self.begin_transition(
-            owner,
-            operation_id,
-            expected_revision,
-            if commit { "CommitCapture" } else { "AbortCapture" },
-            CAPTURE_ONLY,
-            if commit { VolumeState::Sealed } else { VolumeState::Mounted },
-            false,
-            true,
-        )? {
+        let kind = if commit { TransitionKind::CommitCapture } else { TransitionKind::AbortCapture };
+        match self.begin_transition(owner, operation_id, expected_revision, kind)? {
             ReserveOutcome::Replayed(rec) => {
                 if rec.operation_id != operation_id {
                     return Err(StorageError::Conflict("capture decision was superseded".into()));
@@ -863,16 +840,11 @@ impl StorageEngine {
         expected_revision: i64,
     ) -> Result<VolumeRecord, StorageError> {
         let mut slot = self.acquire_device_slot()?;
-        static ALLOWED: &[VolumeState] = &[VolumeState::Released, VolumeState::Published];
         let mut pending = match self.begin_transition(
             owner,
             operation_id,
             expected_revision,
-            "MountSnapshotCow",
-            ALLOWED,
-            VolumeState::Acquiring,
-            true,
-            false,
+            TransitionKind::MountSnapshotCow,
         )? {
             ReserveOutcome::Replayed(rec) => return Ok(rec),
             ReserveOutcome::Reserved(rec) => rec,
@@ -1000,20 +972,12 @@ impl StorageEngine {
             }
             _ => false,
         };
-        static MOUNTED_ONLY: &[VolumeState] = &[VolumeState::Mounted];
-        static MOUNTED_OR_ERROR: &[VolumeState] = &[VolumeState::Mounted, VolumeState::Error];
-        let allowed = if recover_mount { MOUNTED_OR_ERROR } else { MOUNTED_ONLY };
-
-        let mut pending = match self.begin_transition(
-            owner,
-            operation_id,
-            expected_revision,
-            "DiscardMountedCow",
-            allowed,
-            VolumeState::Releasing,
-            false,
-            false,
-        )? {
+        let kind = if recover_mount {
+            TransitionKind::DiscardFailedMount
+        } else {
+            TransitionKind::DiscardMountedCow
+        };
+        let mut pending = match self.begin_transition(owner, operation_id, expected_revision, kind)? {
             ReserveOutcome::Replayed(rec) => return Ok(rec),
             ReserveOutcome::Reserved(rec) => rec,
         };
@@ -1036,11 +1000,7 @@ impl StorageEngine {
             } else if let Some(dev_id) = pending.device_id {
                 self.release_backend_device(dev_id)?;
             }
-            pending.state = if !pending.published_layers.is_empty() {
-                VolumeState::Published
-            } else {
-                VolumeState::Released
-            };
+            pending.state = kind.success_state(!pending.published_layers.is_empty());
             pending.device_owner_id.clear();
             pending.device_id = None;
             pending.device_path.clear();
@@ -1075,16 +1035,11 @@ impl StorageEngine {
         operation_id: &str,
         expected_revision: i64,
     ) -> Result<VolumeRecord, StorageError> {
-        static SEALED_ONLY: &[VolumeState] = &[VolumeState::Sealed];
         let mut pending = match self.begin_transition(
             owner,
             operation_id,
             expected_revision,
-            "ReleaseRuntime",
-            SEALED_ONLY,
-            VolumeState::Releasing,
-            false,
-            false,
+            TransitionKind::ReleaseRuntime,
         )? {
             ReserveOutcome::Replayed(rec) => return Ok(rec),
             ReserveOutcome::Reserved(rec) => rec,
@@ -1146,16 +1101,11 @@ impl StorageEngine {
         let Some(publisher) = &self.publisher else {
             return Err(StorageError::Conflict("durable snapshot publication is not configured".into()));
         };
-        static RELEASED_ONLY: &[VolumeState] = &[VolumeState::Released];
         let mut pending = match self.begin_transition(
             owner,
             operation_id,
             expected_revision,
-            "PublishSnapshot",
-            RELEASED_ONLY,
-            VolumeState::Publishing,
-            false,
-            false,
+            TransitionKind::PublishSnapshot,
         )? {
             ReserveOutcome::Replayed(rec) => return Ok(rec),
             ReserveOutcome::Reserved(rec) => rec,
@@ -1265,23 +1215,11 @@ impl StorageEngine {
         operation_id: &str,
         expected_revision: i64,
     ) -> Result<VolumeRecord, StorageError> {
-        static ALLOWED: &[VolumeState] = &[
-            VolumeState::Mounted,
-            VolumeState::CapturePrepared,
-            VolumeState::Sealed,
-            VolumeState::Released,
-            VolumeState::Published,
-            VolumeState::Error,
-        ];
         let pending = match self.begin_transition(
             owner,
             operation_id,
             expected_revision,
-            "DeleteVolume",
-            ALLOWED,
-            VolumeState::Deleting,
-            false,
-            false,
+            TransitionKind::DeleteVolume,
         )? {
             ReserveOutcome::Replayed(rec) => return Ok(rec),
             ReserveOutcome::Reserved(rec) => rec,
@@ -1408,7 +1346,7 @@ impl StorageEngine {
                 ));
             }
         }
-        if matches!(action, "mount" | "discard" | "delete") && record.state == VolumeState::Publishing {
+        if action_supersedes_publication(action) && record.state == VolumeState::Publishing {
             record = self.journal.supersede_publication(owner.clone())?;
         }
         if let Some(ref pub_meta) = parsed_pub {
@@ -1550,26 +1488,20 @@ impl StorageEngine {
                 record.device_id == Some(o.device_id) && live_devices.contains(&o.device_id)
             });
 
-            if matches!(
+            match reconcile_decision(
                 record.state,
-                VolumeState::Mounted
-                    | VolumeState::Acquiring
-                    | VolumeState::Sealing
-                    | VolumeState::PreparingCapture
-                    | VolumeState::CapturePrepared
-                    | VolumeState::Sealed
-            ) && !owner_matches
-            {
-                let updated = self.journal.mark_reconcile_error(
-                    record,
-                    "journaled block device ownership is missing or mismatched",
-                )?;
-                errors.push(json!({"record": updated.to_json_value()}));
-                continue;
-            }
-
-            match record.state {
-                VolumeState::Creating => {
+                owner_matches,
+                !record.sealed_layer_paths.is_empty(),
+                !record.published_layers.is_empty(),
+            ) {
+                ReconcileDecision::MarkMissingDeviceError => {
+                    let updated = self.journal.mark_reconcile_error(
+                        record,
+                        "journaled block device ownership is missing or mismatched",
+                    )?;
+                    errors.push(json!({"record": updated.to_json_value()}));
+                }
+                ReconcileDecision::AbortCreating => {
                     let _ = self.best_effort_release(&record, false);
                     let updated = self.journal.mark_reconcile_error(
                         record,
@@ -1577,7 +1509,7 @@ impl StorageEngine {
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
-                VolumeState::Importing => {
+                ReconcileDecision::AbortImporting => {
                     if let Ok(vr) = self.volume_root(&record.volume_id) {
                         if vr.is_dir() {
                             let _ = fs::remove_dir_all(&vr);
@@ -1590,7 +1522,7 @@ impl StorageEngine {
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
-                VolumeState::Acquiring => {
+                ReconcileDecision::AbortAcquiring => {
                     let _ = self.best_effort_release(&record, false);
                     let updated = self.journal.mark_reconcile_error(
                         record,
@@ -1598,17 +1530,17 @@ impl StorageEngine {
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
-                VolumeState::Sealing | VolumeState::PreparingCapture => {
+                ReconcileDecision::AbortSealing => {
                     let updated = self.journal.mark_reconcile_error(
                         record,
                         "seal was interrupted and cannot be replayed safely",
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
-                VolumeState::Releasing => {
+                ReconcileDecision::FinishReleasing(settled_state) => {
                     let _ = self.best_effort_release(&record, false);
                     let mut updated = record;
-                    updated.state = VolumeState::Released;
+                    updated.state = settled_state;
                     updated.device_owner_id.clear();
                     updated.device_id = None;
                     updated.device_path.clear();
@@ -1616,7 +1548,7 @@ impl StorageEngine {
                     updated.updated_ns = now_ns();
                     self.journal.finish(updated)?;
                 }
-                VolumeState::Publishing => {
+                ReconcileDecision::RollbackPublishing => {
                     let updated = self.journal.fail_transition(
                         record,
                         VolumeState::Released,
@@ -1624,11 +1556,11 @@ impl StorageEngine {
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
-                VolumeState::Published => {
+                ReconcileDecision::PrunePublishedCache => {
                     let cached: Vec<PathBuf> = record.cached_layer_paths.iter().map(PathBuf::from).collect();
                     self.remove_local_layers(&cached);
                 }
-                VolumeState::Deleting => {
+                ReconcileDecision::ResumeDeleting => {
                     match self.complete_delete(record.clone()) {
                         Ok(_) => {}
                         Err(DeleteFailure::Pending(reason)) => {
@@ -1648,7 +1580,7 @@ impl StorageEngine {
                         }
                     }
                 }
-                _ => {}
+                ReconcileDecision::Keep => {}
             }
         }
 

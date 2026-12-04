@@ -11,10 +11,13 @@ pub mod fake;
 pub mod host;
 pub mod journal;
 pub mod publisher;
+pub mod transitions;
 pub mod ublk;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verify;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
