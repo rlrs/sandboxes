@@ -203,7 +203,8 @@ def store_init_script(options):
     if node.serve_index:
         units["ucloud-chunk-index.service"] = _unit(
             "UCloud chunk store index on the store node",
-            f"/opt/ucloud-sandboxes/bin/sandboxes serve-chunk-index --chunk-store-config {STORE_CONFIG}", user, mounts,
+            f"{options.work_dir.rstrip('/')}/bin/sandboxes serve-chunk-index --chunk-store-config {STORE_CONFIG}",
+            user, mounts,
         )
     unit_lines = [
         f"printf %s {b64(text)} | base64 -d | $SUDO tee /etc/systemd/system/{name} >/dev/null"

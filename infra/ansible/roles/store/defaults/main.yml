@@ -3,7 +3,7 @@ ucloud_user: ucloud
 ucloud_group: ucloud
 ucloud_etc_dir: /etc/ucloud-sandboxes
 ucloud_libexec_dir: /usr/local/libexec/ucloud-sandboxes
-ucloud_install_root: /opt/ucloud-sandboxes
+ucloud_install_root: /work/ucloud-sandboxes
 ucloud_chunk_tokens_dir: /var/lib/ucloud-chunk-index
 
 store_mounts: []
