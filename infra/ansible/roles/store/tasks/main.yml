@@ -86,9 +86,18 @@
             mode: "0644"
 
         - name: Install sandboxes wheel into store site-packages
-          ansible.builtin.command: >-
-            python3 -m pip install --no-deps --upgrade --target {{ ucloud_install_root }}/site-packages
-            /tmp/{{ store_release_wheels.files[0].path | basename }}
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - >-
+                import glob, pathlib, shutil, sys, zipfile;
+                dst = pathlib.Path(sys.argv[1]); whl = sys.argv[2];
+                shutil.rmtree(dst / 'sandboxes', ignore_errors=True);
+                [shutil.rmtree(p, ignore_errors=True) for p in glob.glob(str(dst / 'sandboxes-*.dist-info'))];
+                zipfile.ZipFile(whl).extractall(dst)
+              - "{{ ucloud_install_root }}/chunk-store-runtime/site-packages"
+              - "/tmp/{{ store_release_wheels.files[0].path | basename }}"
           changed_when: true
           notify: Restart store services
 
