@@ -52,7 +52,7 @@ class SplitMemoryWiringTests(unittest.TestCase):
         self.assertIn("${UCLOUD_STORAGE_NATIVE_REPOSITORY}", split)
         self.assertIn("-m sandboxes.memory_filesystem", split)
         self.assertIn("ExecStartPre=/usr/bin/env PYTHONPATH=", split)
-        self.assertIn("--runtime-root ${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime", split)
+        self.assertIn('--storage-runtime-root "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"', split)
         # Formatting is restricted to a newly-created owned image by the
         # dedicated provisioner, never inline shell device commands.
         self.assertEqual(split.count("mkfs"), builder.count("mkfs"))
@@ -73,7 +73,11 @@ class SplitMemoryWiringTests(unittest.TestCase):
                 "--state-root", "/tmp/state",
                 "--image-cache-root", "/tmp/images",
                 "--volume-mount-root", "/tmp/mounts",
-                "--storage-native-socket", "/tmp/native.sock",
+                "--storage-backend-socket", "/tmp/backend.sock",
+                "--storage-backend-global-config", "/tmp/backend.json",
+                "--storage-journal-path", "/tmp/journal.sqlite",
+                "--storage-runtime-root", "/tmp/mounts/.runtime",
+                "--storage-hard-capacity-bytes", "123456",
                 "--runsc", "/tmp/runsc",
                 "--runsc-commit", "a" * 40,
                 "--init-binary", "/tmp/init",

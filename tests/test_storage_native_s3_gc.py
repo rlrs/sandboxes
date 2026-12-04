@@ -1,39 +1,115 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 from hypothesis import given, settings, strategies as st
 
-from tests.test_storage_native_s3 import FakeExporter, FakeS3
-from sandboxes.storage_native_s3 import S3SnapshotPublisher
+from sandboxes.storage_native_s3 import S3ObjectStat
 from sandboxes.storage_native_s3_gc import (
     S3SnapshotGcPlan,
     _unreferenced_marker_for_target,
     execute_s3_snapshot_gc,
     plan_s3_snapshot_gc,
 )
-from sandboxes.storage_native_registry import PublishedStorageLayer
+from sandboxes.storage_native_registry import (
+    OCI_CONFIG_MEDIA_TYPE,
+    OCI_MANIFEST_MEDIA_TYPE,
+    OCI_OVERLAYBD_LAYER_MEDIA_TYPE,
+    SNAPSHOT_SCHEMA,
+    PublishedStorageLayer,
+    StorageSnapshotPublication,
+)
 
 
-def _publish_live_snapshot(root: Path, s3: FakeS3):
-    source = (root / "delta.commit").resolve()
-    source.write_bytes(b"live")
-    return S3SnapshotPublisher(
-        endpoint="https://fsn1.example",
-        bucket="sandbox-bucket",
-        region="fsn1",
-        prefix="production",
-        credential_process="/bin/false",
-        stream_socket_root=root,
-        upload_chunk_bytes=5 * 1024 * 1024,
-        client_factory=lambda: s3,
-    ).publish(
-        exporter=FakeExporter({source: b"live"}),
-        source_layer_paths=(source,),
+def _sha256(payload: bytes) -> str:
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+class FakeS3:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.modified_at: dict[str, float] = {}
+
+    def stat(self, key: str) -> S3ObjectStat | None:
+        payload = self.objects.get(key)
+        return (
+            None
+            if payload is None
+            else S3ObjectStat(
+                size=len(payload), modified_at=self.modified_at.get(key, 0.0)
+            )
+        )
+
+    def put_bytes(self, key: str, payload: bytes, *, sha256: str) -> None:
+        if _sha256(payload) != sha256:
+            raise ValueError("bad digest")
+        self.objects[key] = payload
+
+    def get_bytes(self, key: str, *, max_bytes: int) -> bytes:
+        payload = self.objects[key]
+        if len(payload) > max_bytes:
+            raise ValueError("too large")
+        return payload
+
+    def delete(self, key: str) -> None:
+        self.objects.pop(key, None)
+
+    def list_objects(self, prefix: str):
+        return tuple(
+            (key, self.stat(key))
+            for key in sorted(self.objects)
+            if key.startswith(prefix) and self.stat(key) is not None
+        )
+
+
+def _publish_live_snapshot(root: Path, s3: FakeS3, *, payload: bytes = b"live") -> StorageSnapshotPublication:
+    _ = root
+    prefix = "production"
+    layer_digest = _sha256(payload)
+    layer = PublishedStorageLayer(digest=layer_digest, size=len(payload))
+    s3.objects[f"{prefix}/managed-layers/{layer_digest}"] = payload
+    config = json.dumps(
+        {"schema": SNAPSHOT_SCHEMA, "virtualSize": 4096, "layers": [layer.to_dict()]},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    config_digest = _sha256(config)
+    s3.objects[f"{prefix}/metadata/{config_digest}.json"] = config
+    manifest = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
+            "config": {
+                "mediaType": OCI_CONFIG_MEDIA_TYPE,
+                "digest": config_digest,
+                "size": len(config),
+            },
+            "layers": [
+                {
+                    "mediaType": OCI_OVERLAYBD_LAYER_MEDIA_TYPE,
+                    "digest": layer_digest,
+                    "size": len(payload),
+                }
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    manifest_digest = _sha256(manifest)
+    s3.objects[f"{prefix}/manifests/{manifest_digest}.json"] = manifest
+    return StorageSnapshotPublication(
+        manifest_digest=manifest_digest,
+        tag=f"ucloud-storage-v1-{config_digest.removeprefix('sha256:')}",
+        repository=f"sandbox-bucket/{prefix}",
+        repo_blob_url=f"s3://sandbox-bucket/{prefix}/managed-layers",
         virtual_size=4096,
+        layers=(layer,),
+        backend="s3",
     )
 
 

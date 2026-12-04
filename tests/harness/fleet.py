@@ -52,12 +52,14 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from typing import Callable, Iterator
 import unittest
 from urllib.parse import quote, urlparse
@@ -68,12 +70,6 @@ from sandboxes import routing
 from sandboxes.agent import fetch_node_agent_heartbeat, post_heartbeat_with_headers
 from sandboxes.control_plane import build_server
 from sandboxes.models import NodeRuntimeMetrics
-from sandboxes.storage_native_daemon import (
-    StorageNativeNodeClient,
-    StorageNativeNodeConfig,
-    StorageNativeNodeServer,
-    StorageNativeNodeService,
-)
 
 from . import faults
 from .assembly import (
@@ -88,8 +84,91 @@ from .assembly import (
 from .environments import EnvironmentBackendService, EnvironmentPublisher, FakeEnvironmentBackend, FakeOciRegistry
 from .fake_runsc import kill_exec_groups
 from .images import ImageCatalog
-from .storage import FakeBlockBackend, FakeStorageHost
 from ..support import POSTGRES_DSN, POSTGRES_SKIP_REASON, create_routing_file, drop_routing_schema, wait_until
+
+
+class _FileReached:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def wait(self, timeout: float = 15.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._path.exists():
+                return True
+            time.sleep(0.01)
+        return self._path.exists()
+
+
+class _FileRelease:
+    def __init__(self, hold_file: Path, reached_file: Path) -> None:
+        self._hold_file = hold_file
+        self._reached_file = reached_file
+
+    def set(self) -> None:
+        self._hold_file.unlink(missing_ok=True)
+        self._reached_file.unlink(missing_ok=True)
+
+
+class _StorageHoldHost:
+    """File-based fault-injection hold gate for embedded Rust FakeDirectoryStorage."""
+
+    def __init__(self, hold_dir: Path) -> None:
+        self._hold_dir = hold_dir
+
+    def hold(self, operation: str) -> SimpleNamespace:
+        self._hold_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        hold_file = self._hold_dir / f"{operation}.hold"
+        reached_file = self._hold_dir / f"{operation}.reached"
+        reached_file.unlink(missing_ok=True)
+        hold_file.write_text("1", encoding="ascii")
+        return SimpleNamespace(
+            reached=_FileReached(reached_file),
+            release=_FileRelease(hold_file, reached_file),
+        )
+
+    def release_holds(self) -> None:
+        if not self._hold_dir.is_dir():
+            return
+        for path in self._hold_dir.iterdir():
+            path.unlink(missing_ok=True)
+
+
+class _JournalDevicesView:
+    """Read-only view of active devices from embedded Rust FakeDirectoryStorage."""
+
+    def __init__(self, state_path: Path, journal_path: Path) -> None:
+        self._state_path = state_path
+        self._journal_path = journal_path
+
+    @property
+    def devices(self) -> dict[int, SimpleNamespace]:
+        if self._state_path.exists():
+            try:
+                raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+                return {
+                    int(dev_id): SimpleNamespace(volume_root=Path(dev["volume_root"]))
+                    for dev_id, dev in (raw.get("devices") or {}).items()
+                }
+            except (OSError, ValueError, KeyError):
+                pass
+        if not self._journal_path.exists():
+            return {}
+        try:
+            conn = sqlite3.connect(f"file:{self._journal_path}?mode=ro", uri=True)
+            try:
+                rows = conn.execute("SELECT record_json FROM volumes WHERE state != 'deleted'").fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return {}
+        out: dict[int, SimpleNamespace] = {}
+        for (raw,) in rows:
+            rec = json.loads(raw)
+            dev_id = rec.get("device_id")
+            if dev_id is not None:
+                out[int(dev_id)] = SimpleNamespace(volume_root=Path(rec["runtime_dir"]).parent)
+        return out
 
 HARNESS = Path(__file__).resolve().parent
 PYTHON = Path(os.path.realpath(sys.executable))
@@ -342,11 +421,10 @@ class FleetNode:
         self._noded_port: int = 0
         self.process: tuple[int, int | None] | None = None
         self._thread: threading.Thread | None = None
-        self._storage_server: StorageNativeNodeServer | None = None
-        self._storage_thread: threading.Thread | None = None
         self._socket_dir: Path | None = None
-        self.storage_backend: FakeBlockBackend | None = None
-        self.storage_host: FakeStorageHost | None = None
+        self.storage_root = self.root / "storage"
+        self.storage_backend: _JournalDevicesView | None = None
+        self.storage_host: _StorageHoldHost | None = None
         self.environment_backend: FakeEnvironmentBackend | None = None
         self.environment_socket: Path | None = None
         self._environment_service: EnvironmentBackendService | None = None
@@ -439,45 +517,14 @@ class FleetNode:
         return self._socket_dir / name
 
     def _start_storage(self) -> None:
-        storage_root = self.root / "storage"
-        storage_root.mkdir(mode=0o700, exist_ok=True)
-        global_config = storage_root / "global.json"
-        global_config.write_text("{}\n", encoding="ascii")
-        runtime_root = storage_root / "runtime"
-        backend = self.storage_backend = FakeBlockBackend(runtime_root)
-        service = StorageNativeNodeService(
-            StorageNativeNodeConfig(
-                journal_path=storage_root / "journal.sqlite",
-                runtime_root=runtime_root,
-                mount_root=self.volumes,
-                hard_capacity_bytes=1 << 40,
-            ),
-            backend=backend,
-            global_config_path=global_config,
-            host=(host := FakeStorageHost(backend)),
+        self.storage_root.mkdir(mode=0o700, exist_ok=True)
+        (self.storage_root / "holds").mkdir(mode=0o700, exist_ok=True)
+        (self.storage_root / "global.json").write_text("{}\n", encoding="ascii")
+        self.storage_backend = _JournalDevicesView(
+            self.storage_root / "runtime" / ".fake-state.json",
+            self.storage_root / "journal.sqlite",
         )
-        self.storage_host = host
-        self.storage_socket = self._socket_path(storage_root, "storage.sock")
-        self._storage_server = StorageNativeNodeServer(
-            self.storage_socket, service, require_root_peer=False
-        )
-        self._storage_thread = threading.Thread(
-            target=self._storage_server.serve_forever, daemon=True
-        )
-        self._storage_thread.start()
-        StorageNativeNodeClient(self.storage_socket, timeout_seconds=5).wait_ready(
-            timeout_seconds=10
-        )
-        unix_server = self._storage_server._server
-        report = unix_server.handle_error
-
-        def handle_error(request, address) -> None:
-            # A crashed node agent drops its connection mid-reply. The daemon
-            # survives that by design; it is not worth a traceback.
-            if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
-                report(request, address)
-
-        unix_server.handle_error = handle_error
+        self.storage_host = _StorageHoldHost(self.storage_root / "holds")
 
     def _agent_config(self) -> NodeAgentConfig:
         assert self.fleet.registry is not None and self.fleet.publisher is not None
@@ -485,7 +532,7 @@ class FleetNode:
         return NodeAgentConfig(
             bin=str(self.bin), proc_root=str(self.proc_root), state_root=str(self.state_root),
             volumes=str(self.volumes), runtime_root=str(self.runtime_root),
-            storage_socket=str(self.storage_socket), init_binary=str(self.fleet.init_binary),
+            storage_root=str(self.storage_root), init_binary=str(self.fleet.init_binary),
             job_id=self.job_id, node_id=self.node_id, deployment_id=self.fleet.deployment_id,
             node_control_token=self.fleet.tokens.node_control, node_epoch=self.boot_id.hex,
             port=self.port, url=self.url, admission_wait_seconds=self.fleet.admission_wait_seconds,
@@ -672,33 +719,11 @@ class FleetNode:
             self.stop()
         finally:
             self.reap_containers()
-            if self._storage_server is not None:
-                self._stop_storage()
             if self._environment_service is not None:
                 self._environment_service.close()
                 self._environment_service = None
             if self._socket_dir is not None:
                 shutil.rmtree(self._socket_dir, ignore_errors=True)
-
-    def _stop_storage(self) -> None:
-        """Stop the storage server without waiting out its 0.5 s accept poll.
-
-        ``shutdown`` is only noticed between requests, so cheap feature reads
-        wake the loop until it exits.
-        """
-        assert self._storage_server is not None
-        stopper = threading.Thread(target=self._storage_server.shutdown, daemon=True)
-        stopper.start()
-        client = StorageNativeNodeClient(self.storage_socket, timeout_seconds=0.1)
-        deadline = time.monotonic() + 5
-        while stopper.is_alive() and time.monotonic() < deadline:
-            try:
-                client.get_features()
-            except Exception:
-                pass  # The server stopped and closed its socket.
-            stopper.join(timeout=0.01)
-        if self._storage_thread is not None:
-            self._storage_thread.join(timeout=5)
 
     def reap_containers(self) -> None:
         """Kill every exec group and fake sentry this node ever started.

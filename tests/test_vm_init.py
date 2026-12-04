@@ -534,13 +534,13 @@ else:
         self.assertNotIn("UCLOUD_STATE_DIR=/work/ucloud-sandboxes/state", script)
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES=64", script)
         self.assertIn(
-            "--max-ublk-devices ${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}",
+            '--storage-max-ublk-devices "${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}"',
             script,
         )
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS=4", script)
         self.assertIn(
-            "--max-concurrent-publications "
-            "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}",
+            "--storage-snapshot-max-concurrent-publications "
+            '"${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}"',
             script,
         )
         self.assertIn("UCLOUD_DIRECT_IDLE_PARK_SECONDS=60.0", script)
@@ -554,7 +554,7 @@ else:
         # Unset, the prepare bound follows the node's create target.
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES=32", script)
         self.assertIn(
-            "--max-concurrent-prepares ${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}",
+            '--storage-max-concurrent-prepares "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}"',
             script,
         )
         # The backend prewarms, and the daemon reports, the same pool bounds.
@@ -566,8 +566,8 @@ else:
             script,
         )
         self.assertIn(
-            "--device-pool-low-watermark ${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK} "
-            "--device-pool-high-watermark ${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}",
+            '--storage-device-pool-low-watermark "${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}" '
+            '--storage-device-pool-high-watermark "${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}"',
             script,
         )
         script = render_vm_init_script(self._options(

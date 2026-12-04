@@ -330,6 +330,8 @@ impl NodePipeline {
             }
             service
         });
+        let storage = StorageClient::open(config.storage.clone())
+            .map_err(|err| format!("open embedded storage engine: {err}"))?;
         // Last, once nothing can fail: a failed open is retried, and a pool
         // left running would hold the ownership flock against the next one.
         // The daemon owns the pool; the agent leaves state["pool"] alone.
@@ -341,7 +343,7 @@ impl NodePipeline {
             pause,
             pause_runtime,
             admission,
-            storage: StorageClient::new(&config.storage_native_socket),
+            storage,
             config,
             agent,
             resolver,

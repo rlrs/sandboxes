@@ -22,7 +22,7 @@ from .environment_config import (DEFAULT_DEVICE_BUDGET_PERCENT, NYDUSD_FEATURES,
                                  PINNED_NYDUS_COMMIT)
 from .gvisor_distribution import GVISOR_COMMIT, GVISOR_SIDECARS
 from .heartbeat_sender import DEFAULT_HEARTBEAT_INTERVAL_SECONDS
-from .storage_native_publication import DEFAULT_MAX_CONCURRENT_PUBLICATIONS
+from .storage_native_registry import DEFAULT_MAX_CONCURRENT_PUBLICATIONS
 
 
 DEFAULT_WORK_DIR = "/work/ucloud-sandboxes"
@@ -667,6 +667,44 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         from .environment_bootstrap import SOCKET as ENV_SOCKET, TRUST_FILE as ENV_TRUST_FILE
         from .standalone_noded_config import DEFAULT_STANDALONE_NODED_CONFIG_PATH
 
+        storage_runtime_root = "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"
+        memory_filesystem_prestart = (
+            "ExecStartPre=/usr/bin/env PYTHONPATH=$UCLOUD_AGENT_RUNTIME_DIR/site-packages /usr/bin/python3"
+            " -m sandboxes.memory_filesystem --mount-root $UCLOUD_STORAGE_NATIVE_MOUNT_ROOT"
+            " --hard-capacity-bytes $UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES\n"
+        )
+        if options.direct_ram_memory_backing:
+            memory_filesystem_prestart = memory_filesystem_prestart.rstrip("\n") + (
+                " --ram-root $UCLOUD_APPLICATION_MEMORY_ROOT"
+                " --ram-capacity-bytes $UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES --ram-swappable\n"
+            )
+        storage_cfg_flags = (
+            " --storage-backend-socket \"${UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET}\""
+            " --storage-backend-global-config \"${UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG}\""
+            " --storage-journal-path \"${UCLOUD_STORAGE_NATIVE_ROOT}/journal.sqlite\""
+            f" --storage-runtime-root \"{storage_runtime_root}\""
+            " --storage-hard-capacity-bytes \"${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}\""
+            " --storage-device-pool-enabled"
+            " --storage-device-pool-low-watermark \"${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}\""
+            " --storage-device-pool-high-watermark \"${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}\""
+            " --storage-max-ublk-devices \"${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}\""
+            " --storage-max-concurrent-prepares \"${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}\""
+            f" --storage-compact-after-layers {DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_LAYERS}"
+            f" --storage-compact-after-bytes {DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_BYTES}"
+            " --storage-snapshot-backend \"${UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND}\""
+            " --storage-snapshot-max-concurrent-publications \"${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}\""
+            " --storage-snapshot-registry-url \"${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}\""
+            " --storage-snapshot-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
+            + (
+                " --storage-snapshot-s3-endpoint \"${UCLOUD_STORAGE_NATIVE_S3_ENDPOINT}\""
+                " --storage-snapshot-s3-bucket \"${UCLOUD_STORAGE_NATIVE_S3_BUCKET}\""
+                " --storage-snapshot-s3-region \"${UCLOUD_STORAGE_NATIVE_S3_REGION}\""
+                " --storage-snapshot-s3-prefix \"${UCLOUD_STORAGE_NATIVE_S3_PREFIX}\""
+                " --storage-snapshot-s3-credential-process \"${UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS}\""
+                if options.storage_native_snapshot_backend == "s3"
+                else ""
+            )
+        )
         host = options.node_agent_host
         listen = f"[{host}]:{options.node_agent_port}" if ":" in host else f"{host}:{options.node_agent_port}"
         env_backend_socket = ENV_SOCKET if options.environment_registry_url else ""
@@ -683,7 +721,7 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
             " --state-root \"${UCLOUD_STATE_DIR}/direct-runtime\""
             " --image-cache-root \"${UCLOUD_DIRECT_IMAGE_CACHE_ROOT}\""
             " --volume-mount-root \"${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}\""
-            " --storage-native-socket \"${UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET}\""
+            f"{storage_cfg_flags}"
             " --runsc \"${UCLOUD_DIRECT_RUNSC}\""
             " --runsc-commit \"${UCLOUD_DIRECT_RUNSC_COMMIT}\""
             " --init-binary \"${UCLOUD_DIRECT_INIT_BINARY}\""
@@ -713,14 +751,14 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
             " --checkpoint-registry-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
             f"{heartbeat_flags}"
         )
-        noded_requires = "ucloud-storage-native.service"
-        noded_after = "network-online.target ucloud-storage-native.service"
+        noded_requires = "ucloud-storage-native-backend.service"
+        noded_after = "network-online.target ucloud-storage-native-backend.service"
         if options.environment_registry_url:
             noded_requires += " ucloud-environment-io.service"
             noded_after += " ucloud-environment-io.service"
         noded_setup = f"""echo "Writing standalone Rust ucloud-noded configuration and systemd service"
 $SUDO {standalone_cfg_cmd}
-$SUDO tee {shlex.quote(noded_service)} >/dev/null <<'NODED_SERVICE'
+$SUDO tee {shlex.quote(noded_service)} >/dev/null <<NODED_SERVICE
 [Unit]
 Description=UCloud sandbox node daemon (standalone Rust ucloud-noded)
 Wants=network-online.target {noded_requires}
@@ -731,7 +769,9 @@ Requires={noded_requires}
 Type=simple
 User=root
 Group=root
-ExecStart={DEFAULT_NODED} --listen {listen} --standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH} --node-control-token-file {shlex.quote(options.node_control_bearer_token_file)}
+EnvironmentFile={env_file}
+WorkingDirectory={work_dir}
+{memory_filesystem_prestart}ExecStart={DEFAULT_NODED} --listen {listen} --standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH} --node-control-token-file {shlex.quote(options.node_control_bearer_token_file)}
 LimitNOFILE=65536
 Restart=always
 RestartSec=1
@@ -743,6 +783,10 @@ if [ -e {shlex.quote(node_service)} ]; then
   $SUDO systemctl disable --now ucloud-sandbox-node.service || true
   $SUDO rm -f {shlex.quote(node_service)}
 fi
+if [ -e {shlex.quote(storage_service)} ]; then
+  $SUDO systemctl disable --now ucloud-storage-native.service || true
+  $SUDO rm -f {shlex.quote(storage_service)}
+fi
 """
         noded_start = (
             "$SUDO systemctl reset-failed ucloud-sandbox-noded.service || true\n"
@@ -750,6 +794,8 @@ fi
             "$SUDO systemctl restart ucloud-sandbox-noded.service\n"
         )
     else:
+        storage_runtime_root = "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"
+        memory_filesystem_prestart = ""
         noded_setup = f"""if [ -e {shlex.quote(noded_service)} ]; then
   $SUDO systemctl disable --now ucloud-sandbox-noded.service || true
   $SUDO rm -f {shlex.quote(noded_service)}
@@ -781,17 +827,6 @@ fi
         'Environment="HOME=$UCLOUD_BUILDX_HOME" "DOCKER_CONFIG=$UCLOUD_BUILDX_HOME/.docker"'
         if buildkit_setup else ""
     )
-    memory_filesystem_prestart = (
-        "ExecStartPre=/usr/bin/env PYTHONPATH=$UCLOUD_AGENT_RUNTIME_DIR/site-packages /usr/bin/python3"
-        " -m sandboxes.memory_filesystem --mount-root $UCLOUD_STORAGE_NATIVE_MOUNT_ROOT"
-        " --hard-capacity-bytes $UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES\n"
-    )
-    if options.direct_ram_memory_backing:
-        memory_filesystem_prestart = memory_filesystem_prestart.rstrip("\n") + (
-            " --ram-root $UCLOUD_APPLICATION_MEMORY_ROOT"
-            " --ram-capacity-bytes $UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES --ram-swappable\n"
-        )
-    storage_runtime_root = "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"
     mirrors = _registry_mirrors(options)
     # Docker's daemon (and its embedded builder) mirrors only Docker Hub and
     # falls back to it; the mirrors are plain HTTP, hence insecure-registries.
@@ -2067,9 +2102,6 @@ def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
     env_file = ctx.env_file
     node_service = ctx.node_service
     storage_backend_service = ctx.storage_backend_service
-    storage_service = ctx.storage_service
-    storage_publication_args = ctx.storage_publication_args
-    telemetry_args = ctx.telemetry_args
     direct_agent_command = ctx.direct_agent_command
     node_service_user = ctx.node_service_user
     node_service_group = ctx.node_service_group
@@ -2085,8 +2117,6 @@ def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
     chunk_store_environment = ctx.chunk_store_environment
     buildkit_setup = ctx.buildkit_setup
     buildkit_service_environment = ctx.buildkit_service_environment
-    memory_filesystem_prestart = ctx.memory_filesystem_prestart
-    storage_runtime_root = ctx.storage_runtime_root
     standalone_rust = ctx.options.role == "sandbox"
     node_unit_block = (
         ""
@@ -2151,11 +2181,7 @@ printf '#!/bin/sh\nexec env PYTHONPATH=%q /usr/bin/python3 -m sandboxes.cli "$@"
   "$UCLOUD_AGENT_RUNTIME_DIR/site-packages" > "$UCLOUD_AGENT_LAUNCHER"
 $SUDO install -m 0755 -o "$UCLOUD_SERVICE_USER" -g "$UCLOUD_SERVICE_GROUP" "$UCLOUD_AGENT_LAUNCHER" "$UCLOUD_AGENT_BIN"
 rm -f "$UCLOUD_AGENT_LAUNCHER"
-UCLOUD_STORAGE_AGENT_LAUNCHER="$(mktemp)"
-printf '#!/bin/sh\nexec env PYTHONPATH=%q /usr/bin/python3 -m sandboxes.storage_native_service "$@"\n' \
-  "$UCLOUD_AGENT_RUNTIME_DIR/site-packages" > "$UCLOUD_STORAGE_AGENT_LAUNCHER"
-$SUDO install -m 0755 -o root -g root "$UCLOUD_STORAGE_AGENT_LAUNCHER" "$UCLOUD_STORAGE_AGENT_BIN"
-rm -f "$UCLOUD_STORAGE_AGENT_LAUNCHER"
+$SUDO rm -f "$UCLOUD_STORAGE_AGENT_BIN"
 if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   # The memory filesystem requires a private /run/ucloud-sandboxes. After a
   # reboot, storage-native's RuntimeDirectory would create it 0755 first and
@@ -2263,7 +2289,7 @@ UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES=$UCLOUD_APPLICATION_MEMORY_CAPACITY_BYT
 NODE_ENV
 
 if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
-  echo "Writing storage-native backend and service units"
+  echo "Writing storage-native backend unit"
   $SUDO tee {shlex.quote(storage_backend_service)} >/dev/null <<STORAGE_BACKEND_SERVICE
 [Unit]
 Description=UCloud storage-native ublk backend
@@ -2284,38 +2310,15 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 STORAGE_BACKEND_SERVICE
-
-  $SUDO tee {shlex.quote(storage_service)} >/dev/null <<STORAGE_SERVICE
-[Unit]
-Description=UCloud storage-native node service
-Wants=network-online.target
-After=network-online.target ucloud-storage-native-backend.service
-Requires=ucloud-storage-native-backend.service
-
-[Service]
-Type=simple
-User=root
-Group=root
-EnvironmentFile={env_file}
-WorkingDirectory={work_dir}
-{memory_filesystem_prestart}ExecStart=${{UCLOUD_STORAGE_AGENT_BIN}} --socket ${{UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET}} --backend-socket ${{UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET}} --backend-global-config ${{UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG}} --journal ${{UCLOUD_STORAGE_NATIVE_ROOT}}/journal.sqlite --runtime-root {storage_runtime_root} --mount-root ${{UCLOUD_STORAGE_NATIVE_ROOT}}/mounts --hard-capacity-bytes ${{UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}}{storage_publication_args} --max-concurrent-publications ${{UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}} --max-concurrent-prepares ${{UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}} --snapshot-compact-after-layers {DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_LAYERS} --snapshot-compact-after-bytes {DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_BYTES} --device-pool-enabled --device-pool-low-watermark ${{UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}} --device-pool-high-watermark ${{UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}} --max-ublk-devices ${{UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}}{telemetry_args} --deployment-id ${{UCLOUD_DEPLOYMENT_ID}} --node-id ${{UCLOUD_NODE_ID}}
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-STORAGE_SERVICE
 fi
 
 {noded_setup}{node_unit_block}
 $SUDO systemctl daemon-reload
 {environment_start}
 if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
-  $SUDO systemctl reset-failed ucloud-storage-native-backend.service ucloud-storage-native.service || true
+  $SUDO systemctl reset-failed ucloud-storage-native-backend.service || true
   $SUDO systemctl enable ucloud-storage-native-backend.service
-  $SUDO systemctl enable ucloud-storage-native.service
   $SUDO systemctl restart ucloud-storage-native-backend.service
-  $SUDO systemctl restart ucloud-storage-native.service
 fi
 {noded_start}{node_start_block}NODE_AGENT_READY=0
 for _ in $(seq 1 100); do
