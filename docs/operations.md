@@ -13,7 +13,7 @@ automation; Hetzner Cloud is a supported alternative.
 | --- | --- | --- | --- |
 | Gateway VM | Operator (`submit-vm --role gateway`) | Gateway API, placement worker, model relay, private registry and its timers, autoscaler, build service, PostgreSQL 18, observability stack | `data_root`, PostgreSQL, `/etc/ucloud-sandboxes` |
 | Store node | Operator, then `init-vm --role store` or Ansible `store` role | Pure-stdlib Go `ucloud-stored` (chunk store, virtual nydusd blobs, package cache + GitHub git proxy) and optional `ucloud-chunk-index` | Chunk-index database and replica cache; S3 holds the permanent copy |
-| Sandbox workers | Autoscaler | Standalone Rust `ucloud-noded`, storage-native service, environment-io service | None |
+| Sandbox workers | Autoscaler | Standalone Rust `ucloud-noded` (with embedded storage-native engine), `ucloud-storage-native-backend` (ublk), environment-io service | None |
 | Builders | Autoscaler | `serve-builder-agent`, Docker, Buildx | None |
 
 Registry blobs, backups and release kits live on the project drive

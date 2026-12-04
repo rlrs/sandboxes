@@ -42,12 +42,14 @@ fn default_admission_wait_seconds() -> f64 {
     30.0
 }
 
+use crate::storage::EmbeddedStorageConfig;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateConfig {
     pub state_root: PathBuf,
     pub image_cache_root: PathBuf,
     pub volume_mount_root: PathBuf,
-    pub storage_native_socket: PathBuf,
+    pub storage: EmbeddedStorageConfig,
     pub runsc: PathBuf,
     pub runtime_root: PathBuf,
     pub bundle_root: PathBuf,

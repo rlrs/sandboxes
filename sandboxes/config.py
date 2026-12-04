@@ -13,7 +13,7 @@ from .providers import (
     default_provider_configuration,
     validate_provider_configuration,
 )
-from .storage_native_publication import DEFAULT_MAX_CONCURRENT_PUBLICATIONS
+from .storage_native_registry import DEFAULT_MAX_CONCURRENT_PUBLICATIONS
 from .telemetry import TelemetrySettings
 from .environment_config import EnvironmentDeploymentConfig
 

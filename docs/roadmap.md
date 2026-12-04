@@ -81,9 +81,11 @@ features and high-concurrency performance:
   `package_cache`, `git_proxy`) with one zero-dependency pure-stdlib Go binary
   (`runtime/stored`, `ucloud-stored.service`), leaving low-QPS `chunk_index` in
   one language (`sandboxes/chunk_index.py`).
-- **Cut C — Remove Python storage-native middleman on workers:** Absorb volume/snapshot
-  orchestration from `storage_native_daemon.py` into Rust `ucloud-noded` (talking directly
-  to `uvm-ublk-daemon`), eliminating a 4k-LOC Python daemon and IPC hop per worker.
+- **Cut C — Remove Python storage-native middleman on workers (done):** Absorbed
+  volume/snapshot orchestration, SQLite WAL v4 journal, local compaction/cache, and
+  S3 + OCI Registry snapshot publishers directly into Rust `ucloud-noded`
+  (`runtime/noded/src/storage/`, talking directly to `uvm-ublk-daemon`), eliminating
+  `ucloud-storage-native.service` and ~6.5k LOC of privileged Python worker code.
 - **Adopt standard libraries over hand-rolled plumbing:**
   - *Python gateway:* Replace hand-rolled HTTP routing/validation (`http_server.py`,
     `control_plane.py`, `gateway/request_parsing.py`) with a standard router + Pydantic

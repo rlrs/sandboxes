@@ -120,7 +120,33 @@ def build_standalone_noded_config(
     state_root: str,
     image_cache_root: str,
     volume_mount_root: str,
-    storage_native_socket: str,
+    storage_backend_socket: str,
+    storage_backend_global_config: str,
+    storage_journal_path: str,
+    storage_runtime_root: str,
+    storage_hard_capacity_bytes: int,
+    storage_mode: str = "real",
+    storage_upper_mode: str = "hybridLogStructured",
+    storage_max_concurrent_operations: int = 8,
+    storage_max_concurrent_prepares: int = 32,
+    storage_max_ublk_devices: int = 0,
+    storage_device_pool_enabled: bool = True,
+    storage_device_pool_low_watermark: int = 64,
+    storage_device_pool_high_watermark: int = 64,
+    storage_compact_after_layers: int = 8,
+    storage_compact_after_bytes: int = 4 * 1024 * 1024 * 1024,
+    storage_published_local_cache_bytes: int = 4 * 1024 * 1024 * 1024,
+    storage_trim_before_seal_bytes: int = 256 * 1024 * 1024,
+    storage_snapshot_backend: str = "",
+    storage_snapshot_max_concurrent_publications: int = 4,
+    storage_snapshot_registry_url: str = "",
+    storage_snapshot_repository: str = "",
+    storage_snapshot_s3_endpoint: str = "",
+    storage_snapshot_s3_bucket: str = "",
+    storage_snapshot_s3_region: str = "",
+    storage_snapshot_s3_prefix: str = "",
+    storage_snapshot_s3_credential_process: str = "",
+    storage_publication_stream_root: str = "/run/ucloud/storage-native-publication",
     runsc: str,
     runsc_commit: str = "",
     init_binary: str,
@@ -245,11 +271,49 @@ def build_standalone_noded_config(
     if checkpoint_registry_url:
         capabilities.append(COMMIT_EXPORT_CAPABILITY)
 
+    snapshot_cfg: dict[str, Any] | None = None
+    if storage_snapshot_backend:
+        snapshot_cfg = {
+            "backend": storage_snapshot_backend,
+            "max_concurrent_publications": int(storage_snapshot_max_concurrent_publications),
+            "s3_endpoint_url": storage_snapshot_s3_endpoint,
+            "s3_bucket": storage_snapshot_s3_bucket,
+            "s3_region": storage_snapshot_s3_region,
+            "s3_prefix": storage_snapshot_s3_prefix,
+            "s3_credential_process": storage_snapshot_s3_credential_process,
+            "registry_url": storage_snapshot_registry_url,
+            "registry_repository": storage_snapshot_repository,
+        }
+
+    storage_cfg: dict[str, Any] = {
+        "mode": storage_mode,
+        "backend_socket": storage_backend_socket,
+        "global_config_path": storage_backend_global_config,
+        "journal_path": storage_journal_path,
+        "runtime_root": storage_runtime_root,
+        "mount_root": volume_mount_root,
+        "hard_capacity_bytes": int(storage_hard_capacity_bytes),
+        "upper_mode": storage_upper_mode,
+        "max_concurrent_operations": int(storage_max_concurrent_operations),
+        "max_concurrent_prepares": int(storage_max_concurrent_prepares),
+        "max_ublk_devices": int(storage_max_ublk_devices),
+        "device_pool_enabled": bool(storage_device_pool_enabled),
+        "device_pool_low_watermark": int(storage_device_pool_low_watermark),
+        "device_pool_high_watermark": int(storage_device_pool_high_watermark),
+        "snapshot_compaction_max_layers": int(storage_compact_after_layers),
+        "snapshot_compaction_max_delta_bytes": int(storage_compact_after_bytes),
+        "local_compaction_enabled": True,
+        "published_local_cache_bytes": int(storage_published_local_cache_bytes),
+        "trim_before_seal_bytes": int(storage_trim_before_seal_bytes),
+        "publication_stream_root": storage_publication_stream_root or None,
+        "snapshot": snapshot_cfg,
+    }
+
     create_cfg: dict[str, Any] = {
         "state_root": state_root,
         "image_cache_root": image_cache_root,
         "volume_mount_root": volume_mount_root,
-        "storage_native_socket": storage_native_socket,
+        "storage": storage_cfg,
         "runsc": runsc,
         "runtime_root": runtime_root,
         "bundle_root": bundle_root,
@@ -361,7 +425,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-root", required=True)
     parser.add_argument("--image-cache-root", required=True)
     parser.add_argument("--volume-mount-root", required=True)
-    parser.add_argument("--storage-native-socket", required=True)
+    parser.add_argument("--storage-backend-socket", required=True)
+    parser.add_argument("--storage-backend-global-config", required=True)
+    parser.add_argument("--storage-journal-path", required=True)
+    parser.add_argument("--storage-runtime-root", required=True)
+    parser.add_argument("--storage-hard-capacity-bytes", type=int, required=True)
+    parser.add_argument("--storage-upper-mode", default="hybridLogStructured")
+    parser.add_argument("--storage-max-concurrent-operations", type=int, default=8)
+    parser.add_argument("--storage-max-concurrent-prepares", type=int, default=32)
+    parser.add_argument("--storage-max-ublk-devices", type=int, default=0)
+    parser.add_argument("--storage-device-pool-enabled", action="store_true")
+    parser.add_argument("--storage-device-pool-low-watermark", type=int, default=64)
+    parser.add_argument("--storage-device-pool-high-watermark", type=int, default=64)
+    parser.add_argument("--storage-compact-after-layers", type=int, default=8)
+    parser.add_argument("--storage-compact-after-bytes", type=int, default=4 * 1024 * 1024 * 1024)
+    parser.add_argument("--storage-published-local-cache-bytes", type=int, default=4 * 1024 * 1024 * 1024)
+    parser.add_argument("--storage-trim-before-seal-bytes", type=int, default=256 * 1024 * 1024)
+    parser.add_argument("--storage-snapshot-backend", default="")
+    parser.add_argument("--storage-snapshot-max-concurrent-publications", type=int, default=4)
+    parser.add_argument("--storage-snapshot-registry-url", default="")
+    parser.add_argument("--storage-snapshot-repository", default="")
+    parser.add_argument("--storage-snapshot-s3-endpoint", default="")
+    parser.add_argument("--storage-snapshot-s3-bucket", default="")
+    parser.add_argument("--storage-snapshot-s3-region", default="")
+    parser.add_argument("--storage-snapshot-s3-prefix", default="")
+    parser.add_argument("--storage-snapshot-s3-credential-process", default="")
     parser.add_argument("--runsc", required=True)
     parser.add_argument("--runsc-commit", default="")
     parser.add_argument("--init-binary", required=True)
@@ -416,7 +504,31 @@ def main(argv: list[str] | None = None) -> int:
         state_root=args.state_root,
         image_cache_root=args.image_cache_root,
         volume_mount_root=args.volume_mount_root,
-        storage_native_socket=args.storage_native_socket,
+        storage_backend_socket=args.storage_backend_socket,
+        storage_backend_global_config=args.storage_backend_global_config,
+        storage_journal_path=args.storage_journal_path,
+        storage_runtime_root=args.storage_runtime_root,
+        storage_hard_capacity_bytes=args.storage_hard_capacity_bytes,
+        storage_upper_mode=args.storage_upper_mode,
+        storage_max_concurrent_operations=args.storage_max_concurrent_operations,
+        storage_max_concurrent_prepares=args.storage_max_concurrent_prepares,
+        storage_max_ublk_devices=args.storage_max_ublk_devices,
+        storage_device_pool_enabled=args.storage_device_pool_enabled,
+        storage_device_pool_low_watermark=args.storage_device_pool_low_watermark,
+        storage_device_pool_high_watermark=args.storage_device_pool_high_watermark,
+        storage_compact_after_layers=args.storage_compact_after_layers,
+        storage_compact_after_bytes=args.storage_compact_after_bytes,
+        storage_published_local_cache_bytes=args.storage_published_local_cache_bytes,
+        storage_trim_before_seal_bytes=args.storage_trim_before_seal_bytes,
+        storage_snapshot_backend=args.storage_snapshot_backend,
+        storage_snapshot_max_concurrent_publications=args.storage_snapshot_max_concurrent_publications,
+        storage_snapshot_registry_url=args.storage_snapshot_registry_url,
+        storage_snapshot_repository=args.storage_snapshot_repository,
+        storage_snapshot_s3_endpoint=args.storage_snapshot_s3_endpoint,
+        storage_snapshot_s3_bucket=args.storage_snapshot_s3_bucket,
+        storage_snapshot_s3_region=args.storage_snapshot_s3_region,
+        storage_snapshot_s3_prefix=args.storage_snapshot_s3_prefix,
+        storage_snapshot_s3_credential_process=args.storage_snapshot_s3_credential_process,
         runsc=args.runsc,
         runsc_commit=args.runsc_commit,
         init_binary=args.init_binary,

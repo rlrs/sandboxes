@@ -1,18 +1,13 @@
 """Cross-component regressions for lifecycle, persistence and storage boundaries."""
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
-import time
 import unittest
 from unittest.mock import patch
 
 from tests import test_control_plane as gateway_fixtures
-from tests import test_storage_native_daemon as storage_fixtures
-from tests import test_storage_native_s3 as s3_fixtures
 from tests import test_storage_native_s3_gc as gc_fixtures
 from sandboxes.images import (
     DockerImageRuntime,
@@ -23,216 +18,22 @@ from sandboxes.images import (
 )
 from sandboxes.models import SandboxInventoryEntry, utc_now
 from sandboxes.sandbox import CommandResult
-from sandboxes.storage_native_daemon import (
-    StorageNativeNodeClient,
-    StorageVolumeState,
-    _StorageNativeUnixServer,
-)
 from sandboxes.storage_native_migration import StorageNativeMigration
 from sandboxes.storage_native_s3_gc import (
     plan_s3_snapshot_gc,
     execute_s3_snapshot_gc,
 )
-from sandboxes.telemetry import Telemetry
 from tests.support import reopen_routing_store, routing_store_for
 
 TEST_TIER = "contract"
 
 
 class StorageBoundaryTests(unittest.TestCase):
-    def test_reconciliation_waits_for_inflight_create(self):
-        with TemporaryDirectory() as directory:
-            service, backend, _ = (
-                storage_fixtures.StorageNativeNodeServiceTests()._service(
-                    Path(directory).resolve()
-                )
-            )
-            pending, resume, reconciling = (
-                threading.Event(),
-                threading.Event(),
-                threading.Event(),
-            )
-            original = service.journal.finish
-
-            def finish(record):
-                pending.set()
-                self.assertTrue(resume.wait(5))
-                return original(record)
-
-            def reconcile():
-                reconciling.set()
-                return service.reconcile()
-
-            with patch.object(service.journal, "finish", side_effect=finish):
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    creation = pool.submit(
-                        service.create_volume,
-                        sandbox_id="s",
-                        sandbox_generation=1,
-                        volume_id="v",
-                        operation_id="create:v",
-                        virtual_size=4096,
-                    )
-                    try:
-                        self.assertTrue(pending.wait(5))
-                        recovery = pool.submit(reconcile)
-                        self.assertTrue(reconciling.wait(5))
-                        # The maintenance request must not interpret CREATING as
-                        # an interrupted operation while its worker is live.
-                        time.sleep(0.05)
-                        self.assertFalse(recovery.done())
-                    finally:
-                        resume.set()
-                    record = creation.result(timeout=5)
-                    self.assertEqual(recovery.result(timeout=5)["terminal_records"], [])
-            self.assertEqual(
-                service.journal.load("v").state, StorageVolumeState.MOUNTED
-            )
-            self.assertIn(record.device_id, backend.live)
-
-    def test_creation_waits_for_reconciliation_snapshot(self):
-        with TemporaryDirectory() as directory:
-            service, backend, _ = (
-                storage_fixtures.StorageNativeNodeServiceTests()._service(
-                    Path(directory).resolve()
-                )
-            )
-            captured, resume, creating = (
-                threading.Event(),
-                threading.Event(),
-                threading.Event(),
-            )
-            original = service.journal.list
-
-            def snapshot():
-                records = original()
-                captured.set()
-                self.assertTrue(resume.wait(5))
-                return records
-
-            def create():
-                creating.set()
-                return service.create_volume(
-                    sandbox_id="s",
-                    sandbox_generation=1,
-                    volume_id="v",
-                    operation_id="create:v",
-                    virtual_size=4096,
-                )
-
-            with patch.object(service.journal, "list", side_effect=snapshot):
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    recovery = pool.submit(service.reconcile)
-                    try:
-                        self.assertTrue(captured.wait(5))
-                        creation = pool.submit(create)
-                        self.assertTrue(creating.wait(5))
-                        time.sleep(0.05)
-                        self.assertFalse(creation.done())
-                    finally:
-                        resume.set()
-                    self.assertEqual(
-                        recovery.result(timeout=5)["deleted_orphan_device_ids"], []
-                    )
-                    record = creation.result(timeout=5)
-            self.assertIn(record.device_id, backend.live)
-
-    def test_live_inventory_pages_and_retains_deleted_replay_records(self):
-        with TemporaryDirectory(prefix="ucr-", dir="/tmp") as directory:
-            root = Path(directory).resolve()
-            service, _, _ = storage_fixtures.StorageNativeNodeServiceTests()._service(
-                root
-            )
-            record = service.create_volume(
-                sandbox_id="s",
-                sandbox_generation=1,
-                volume_id="v",
-                operation_id="create:v",
-                virtual_size=4096,
-            )
-            deleted = service.delete_volume(
-                sandbox_id="s",
-                sandbox_generation=1,
-                volume_id="v",
-                operation_id="delete:v",
-                expected_revision=record.revision,
-            )
-            with service.journal._connect() as conn:
-                for i in range(2000):
-                    service.journal._upsert_record(
-                        conn,
-                        replace(
-                            deleted,
-                            volume_id=f"dead-{i:04}",
-                            sandbox_id=f"s-{i}",
-                            accounting_id=i + 2,
-                        ),
-                    )
-                for i in range(260):
-                    service.journal._upsert_record(
-                        conn,
-                        replace(
-                            record,
-                            volume_id=f"live-{i:04}",
-                            sandbox_id=f"live-{i}",
-                            accounting_id=i + 3000,
-                        ),
-                    )
-            server = _StorageNativeUnixServer(
-                root / "s.sock",
-                service,
-                require_root_peer=False,
-                telemetry=Telemetry.disabled("test"),
-            )
-            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-            thread.start()
-            try:
-                client = StorageNativeNodeClient(root / "s.sock")
-                with patch.object(client, "_call", wraps=client._call) as calls:
-                    inventory = client.list_volumes()
-                self.assertGreater(calls.call_count, 2)
-                self.assertEqual(
-                    [r.volume_id for r in inventory],
-                    [f"live-{i:04}" for i in range(260)],
-                )
-                self.assertEqual(
-                    client.get_volume("v").state, StorageVolumeState.DELETED
-                )
-                self.assertEqual(len(service.journal.list()), 2261)
-            finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(5)
-
     def test_wake_retires_restore_authority_but_keeps_remote_layers_live(self):
         with TemporaryDirectory(prefix="ucg-", dir="/tmp") as directory:
             root = Path(directory).resolve()
-            s3 = s3_fixtures.FakeS3()
+            s3 = gc_fixtures.FakeS3()
             publication = gc_fixtures._publish_live_snapshot(root, s3)
-            service, _, _ = storage_fixtures.StorageNativeNodeServiceTests()._service(
-                root, publisher=True
-            )
-            imported = service.acquire_snapshot(
-                sandbox_id="s",
-                sandbox_generation=1,
-                volume_id="v",
-                operation_id="import:v",
-                publication_raw=publication.to_dict(),
-            )
-            mounted = service.mount_snapshot_cow(
-                sandbox_id="s",
-                sandbox_generation=1,
-                volume_id="v",
-                operation_id="mount:v",
-                expected_revision=imported.revision,
-            )
-            self.assertTrue(mounted.published_layers)
-            self.assertEqual(
-                json.loads(Path(mounted.source_image_config).read_text())[
-                    "repoBlobUrl"
-                ],
-                publication.repo_blob_url,
-            )
             migration = replace(
                 gateway_fixtures._portable_snapshot("s"), publication=publication
             )
@@ -254,12 +55,23 @@ class StorageBoundaryTests(unittest.TestCase):
             )
             from sandboxes.lifecycle_commit import LifecycleCommitter, SnapshotReferences
             from sandboxes.models import NodeHeartbeat
-            committer = LifecycleCommitter(store,
-                heartbeat=lambda _: NodeHeartbeat(node_id="node", job_id="job",
-                    node_url="http://node", deployment_id="test", updated_at=utc_now(),
-                    active_sandboxes=0, node_epoch="boot", activity_epoch=10),
-                snapshots=SnapshotReferences(protect=lambda route: None,
-                    release=lambda route, **kwargs: None))
+            committer = LifecycleCommitter(
+                store,
+                heartbeat=lambda _: NodeHeartbeat(
+                    node_id="node",
+                    job_id="job",
+                    node_url="http://node",
+                    deployment_id="test",
+                    updated_at=utc_now(),
+                    active_sandboxes=0,
+                    node_epoch="boot",
+                    activity_epoch=10,
+                ),
+                snapshots=SnapshotReferences(
+                    protect=lambda route: None,
+                    release=lambda route, **kwargs: None,
+                ),
+            )
             running = committer.wake(route, {"node_epoch": "boot", "activity_epoch": 11}).route
             self.assertEqual(running.state, "running")
             self.assertEqual(running.storage_snapshot, {})

@@ -52,9 +52,12 @@ class StandaloneNodedConfigTest(unittest.TestCase):
         self.assertIn(f"--standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH}", script)
         self.assertIn("sandboxes.standalone_noded_config", script)
         self.assertIn("systemctl disable --now ucloud-sandbox-node.service", script)
+        self.assertIn("systemctl disable --now ucloud-storage-native.service", script)
         self.assertNotIn("serve-direct-node-agent", script)
         self.assertNotIn("--upstream-unix", script)
         self.assertNotIn("systemctl enable ucloud-sandbox-node.service", script)
+        self.assertNotIn("systemctl enable ucloud-storage-native.service", script)
+        self.assertNotIn("sandboxes.storage_native_service", script)
 
     def test_standalone_config_schema_matches_rust_noded_config_loader(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -69,7 +72,14 @@ class StandaloneNodedConfigTest(unittest.TestCase):
                 state_root=str(root / "state"),
                 image_cache_root=str(root / "images"),
                 volume_mount_root=str(root / "volumes"),
-                storage_native_socket=str(root / "storage.sock"),
+                storage_backend_socket=str(root / "backend.sock"),
+                storage_backend_global_config=str(root / "backend.json"),
+                storage_journal_path=str(root / "journal.sqlite"),
+                storage_runtime_root=str(root / "volumes" / ".runtime"),
+                storage_hard_capacity_bytes=50 * 1024**3,
+                storage_snapshot_backend="registry",
+                storage_snapshot_registry_url="http://127.0.0.1:5000",
+                storage_snapshot_repository="snapshots",
                 runsc="/usr/bin/true",
                 init_binary="/usr/bin/true",
                 managed_init_binary="/usr/bin/true",

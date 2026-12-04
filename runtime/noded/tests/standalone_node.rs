@@ -118,11 +118,14 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
 
     let (gw_addr, pushed_hbs) = start_mock_gateway().await;
 
+    let mut storage_cfg = ucloud_noded::storage::EmbeddedStorageConfig::fake_in(&root.join("storage"));
+    storage_cfg.mount_root = volume_mount_root.clone();
+
     let create_cfg = CreateConfig {
         state_root: state_root.clone(),
         image_cache_root,
         volume_mount_root: volume_mount_root.clone(),
-        storage_native_socket: root.join("storage.sock"),
+        storage: storage_cfg,
         runsc: PathBuf::from("/usr/bin/true"),
         runtime_root: runtime_root.clone(),
         bundle_root,

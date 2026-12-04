@@ -144,7 +144,7 @@ class StartupScalingTests(unittest.TestCase):
         # node starts sandboxes, unless the deployment sets its own bound.
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES=3", script)
         self.assertIn(
-            "--max-concurrent-prepares ${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}",
+            '--storage-max-concurrent-prepares "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}"',
             script,
         )
         config = replace(

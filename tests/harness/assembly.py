@@ -122,7 +122,7 @@ class NodeAgentConfig:
     state_root: str
     volumes: str
     runtime_root: str
-    storage_socket: str
+    storage_root: str
     init_binary: str
     job_id: str
     node_id: str
@@ -232,11 +232,25 @@ def write_standalone_config(
         capabilities.append(ENVIRONMENT_RAFS_CAPABILITY)
     if config.checkpoint_registry_url and config.checkpoint_registry_repository:
         capabilities.append(COMMIT_EXPORT_CAPABILITY)
+    storage_root = Path(config.storage_root)
     create_block = {
         "state_root": str(state_root),
         "image_cache_root": str(state_root / "image-cache"),
         "volume_mount_root": config.volumes,
-        "storage_native_socket": config.storage_socket,
+        "storage": {
+            "mode": "fake_directory",
+            "global_config_path": str(storage_root / "global.json"),
+            "journal_path": str(storage_root / "journal.sqlite"),
+            "runtime_root": str(storage_root / "runtime"),
+            "mount_root": config.volumes,
+            "hard_capacity_bytes": 1 << 40,
+            "local_compaction_enabled": False,
+            "published_local_cache_bytes": 0,
+            "trim_before_seal_bytes": 0,
+            "device_release_wait_ms": 0,
+            "device_reclaim_wait_ms": 0,
+            "hold_dir": str(storage_root / "holds"),
+        },
         "runsc": str(bin_dir / "runsc"),
         "runtime_root": config.runtime_root,
         "bundle_root": str(state_root / "bundles"),

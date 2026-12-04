@@ -25,8 +25,8 @@ flowchart LR
     PG[(PostgreSQL: routes, queue, relay)]
   end
   subgraph Node[Sandbox node]
-    Noded[ucloud-noded]
-    Storage[storage-native daemon]
+    Noded[ucloud-noded + embedded storage]
+    Ublk[uvm-ublk-daemon]
     EnvIO[environment I/O]
     Runsc[runsc sandboxes]
   end
@@ -40,7 +40,7 @@ flowchart LR
   Relay --> PG
   API -->|node-control token| Noded
   Placement -->|node-control token| Noded
-  Noded --> Storage
+  Noded --> Ublk
   Noded --> EnvIO
   Noded --> Runsc
   Runsc --> EnvIO --> Store --> S3
@@ -71,9 +71,10 @@ flowchart LR
 
 - `ucloud-sandbox-noded`, the standalone Rust daemon `ucloud-noded`
   ([runtime/noded](../runtime/noded)), launched with `--standalone-config`
-  as the sole sandbox worker daemon (see [below](#ucloud-noded)).
-- `ucloud-storage-native`: writable volumes, memory backing, checkpoint
-  publication.
+  as the sole sandbox worker daemon (including embedded storage-native volume
+  lifecycle, SQLite WAL v4 journal, local compaction/cache, and S3/OCI snapshot
+  publishers; see [below](#ucloud-noded)).
+- `ucloud-storage-native-backend`: the native `uvm-ublk-daemon` block backend.
 - `ucloud-environment-io`: serves immutable image roots from the chunk store.
 
 Docker never owns a sandbox. Builders pull and build OCI images with it; on
