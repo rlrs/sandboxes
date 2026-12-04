@@ -1,14 +1,13 @@
 ---
 ucloud_user: ucloud
 ucloud_group: ucloud
-ucloud_install_root: /work/ucloud-sandboxes
 ucloud_etc_dir: /etc/ucloud-sandboxes
 ucloud_libexec_dir: /usr/local/libexec/ucloud-sandboxes
+ucloud_install_root: /opt/ucloud-sandboxes
 ucloud_chunk_tokens_dir: /var/lib/ucloud-chunk-index
 
 store_mounts: []
-store_chunk_serve_binary: "{{ ucloud_libexec_dir }}/ucloud-chunk-serve"
-store_chunk_serve_upstream: 127.0.0.1:5191
+store_stored_binary: "{{ ucloud_libexec_dir }}/ucloud-stored"
 store_chunk_config_path: "{{ ucloud_etc_dir }}/chunk-store.json"
 store_chunk_env_path: "{{ ucloud_etc_dir }}/chunk-store.env"
 store_verify_tokens_match_gateway: true

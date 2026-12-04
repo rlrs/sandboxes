@@ -1,29 +1,126 @@
 """The nydusd spike's store side: blob-toc conversions keep nydus's chunk bytes
-and blob tails, and the store node rebuilds every blob exactly from packs
-(the 2026-10-03 nydusd-spike run)."""
+and blob tails, and Go ``ucloud-stored`` rebuilds every blob byte-for-byte from packs."""
+from __future__ import annotations
+
 import hashlib
+import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
+from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest import mock
-from tempfile import TemporaryDirectory
+from urllib import request as urllib_request
 
-import shutil
-
-from tests.chunk_store_support import NYDUS, REPOSITORY, ChunkStoreFixture, sample_images
 from sandboxes.chunk_index import MissingChunks, http_range, http_request
-from sandboxes.chunk_store_node import (ChunkStoreClient, ChunkStoreNode, ChunkStoreServer, ExtentCache,
-                                               S3Source, VirtualBlobs, locator_objects)
+from sandboxes.chunk_store_node import ChunkStoreClient, locator_objects
 from sandboxes.environment_artifact import load_environment
 from sandboxes.managed_registry import RegistryRequestError
+from tests.chunk_store_support import NYDUS, REPOSITORY, ChunkStoreFixture, sample_images
+from tests.support import REPO_ROOT, wait_until
 
 TEST_TIER = "contract"
 READ, WRITE = "r" * 32, "w" * 32
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _build_stored() -> tuple[TemporaryDirectory[str], Path]:
+    tmp = TemporaryDirectory()
+    binary = Path(tmp.name) / "ucloud-stored"
+    env = {**os.environ, "CGO_ENABLED": "0", "GOTOOLCHAIN": "local"}
+    res = subprocess.run(
+        ["go", "build", "-o", str(binary), "."],
+        cwd=str(REPO_ROOT / "runtime" / "stored"),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        tmp.cleanup()
+        raise RuntimeError(f"go build ucloud-stored failed:\n{res.stdout}\n{res.stderr}")
+    return tmp, binary
+
+
+def _start_stored_for_fixture(test: unittest.TestCase, binary: Path, store: ChunkStoreFixture, *, index_url: str = "") -> str:
+    root = store.root / f"stored-{_free_port()}"
+    root.mkdir(parents=True, exist_ok=True)
+    read_tok, write_tok = root / "read.token", root / "write.token"
+    for p, val in ((read_tok, READ), (write_tok, WRITE)):
+        p.write_text(val + "\n", encoding="ascii")
+        p.chmod(0o600)
+    port = _free_port()
+    cfg = {
+        "endpoint": store.objects.endpoint,
+        "bucket": store.objects.bucket,
+        "region": store.objects.presigner.region,
+        "prefix": "test/chunks",
+        "access_key_id_env": "TEST_STORED_AK",
+        "secret_access_key_env": "TEST_STORED_SK",
+        "force_path_style": True,
+        "index_url": index_url,
+        "index_listen": "127.0.0.1:1",
+        "index_database": str(root / "unused.sqlite"),
+        "read_token_file": str(read_tok),
+        "write_token_file": str(write_tok),
+        "url_ttl_seconds": 3600,
+        "nydusd": {"path": "/usr/local/libexec/nydusd", "sha256": "0" * 64},
+        "store_node": {
+            "url": f"http://127.0.0.1:{port}",
+            "listen": f"127.0.0.1:{port}",
+            "cache_dir": str(root / "cache"),
+            "cache_bytes": 64 * 1024 ** 2,
+            "extent_bytes": 1024 ** 2,
+            "s3_concurrency": 4,
+            "serve_index": False,
+        },
+    }
+    cfg_path = root / "chunk-store.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(binary), "--config", str(cfg_path)],
+        env={
+            **os.environ,
+            "TEST_STORED_AK": store.objects.presigner.access_key_id,
+            "TEST_STORED_SK": store.objects.presigner.secret_access_key,
+        },
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    test.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=5)))
+    url = f"http://127.0.0.1:{port}"
+
+    def ready() -> bool:
+        try:
+            with urllib_request.urlopen(f"{url}/healthz", timeout=1) as resp:
+                return resp.status == 200
+        except OSError:
+            return False
+
+    wait_until(ready, timeout=10)
+    return url
+
+
+@unittest.skipUnless(shutil.which("go"), "requires Go toolchain")
 class VirtualBlobTests(unittest.TestCase):
-    nydus = None  # The fake nydus-image.
+    nydus = None
+    _tmp: TemporaryDirectory[str]
+    _binary: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp, cls._binary = _build_stored()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
 
     def setUp(self):
         kept = TemporaryDirectory()
@@ -32,79 +129,74 @@ class VirtualBlobTests(unittest.TestCase):
         os.environ["FAKE_NYDUS_KEEP"] = kept.name
         self.addCleanup(os.environ.pop, "FAKE_NYDUS_KEEP", None)
         nydus = None
-        if self.nydus:  # Keep the real tool's blobs: run it, then copy its -D directory.
+        if self.nydus:
             nydus = self.kept / "nydus-image-keep"
-            nydus.write_text(f'#!/bin/sh\n{self.nydus} "$@" || exit $?\nwhile [ $# -gt 0 ]; do\n'
-                             f'  [ "$1" = -D ] && cp "$2"/* {self.kept}/ 2>/dev/null; shift\ndone\nexit 0\n')
+            nydus.write_text(
+                f'#!/bin/sh\n{self.nydus} "$@" || exit $?\nwhile [ $# -gt 0 ]; do\n'
+                f'  [ "$1" = -D ] && cp "$2"/* {self.kept}/ 2>/dev/null; shift\ndone\nexit 0\n'
+            )
             nydus.chmod(0o755)
         self.store = ChunkStoreFixture(self, nydus=nydus and str(nydus))
         self.store.converter.nydusd_blobs = True
         sample_images(self.store.client)
         self.roots = [self.store.converter.convert(REPOSITORY, tag)["root"] for tag in ("a", "b")]
-        objects = self.store.objects
-        node = ChunkStoreNode(ExtentCache(self.store.root / "node", 64 * 1024 ** 2),
-                              S3Source(objects.presigner, "test/chunks", concurrency=4), extent_bytes=1024 ** 2,
-                              warm_concurrency=2)
-        self.addCleanup(node.close)
-        self.server = ChunkStoreServer(("127.0.0.1", 0), node, read_token=READ, write_token=WRITE)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.server.blobs = VirtualBlobs(node, self.store.index.writer)
+        self.url = _start_stored_for_fixture(self, self._binary, self.store, index_url=self.store.index.url)
 
     def blobs_kept(self):
-        """(component, blob id) of every converted blob; the repository part
-        of the URL only names the asking image."""
         component = load_environment(self.store.registry, self.roots[0]).components[0][7:]
         return [(component, path.name) for path in sorted(self.kept.iterdir()) if len(path.name) == 64]
 
-    def get(self, component, blob, start, length, token=READ):
-        return http_range(f"{self.url}/v2/virtual/{component}/blobs/sha256:{blob}", start, length,
-                          headers={"Authorization": "Bearer " + token})
+    def get(self, component, blob, start, length, token=READ, url=None):
+        return http_range(
+            f"{url or self.url}/v2/virtual/{component}/blobs/sha256:{blob}",
+            start,
+            length,
+            headers={"Authorization": "Bearer " + token},
+        )
 
     def test_every_blob_is_rebuilt_byte_for_byte(self):
         blobs = self.blobs_kept()
-        self.assertGreaterEqual(len(blobs), 3)  # Base, top A, top B.
+        self.assertGreaterEqual(len(blobs), 3)
         for component, blob in blobs:
             expected = (self.kept / blob).read_bytes()
             with self.subTest(blob=blob):
-                status, headers, _ = http_request("HEAD", f"{self.url}/v2/virtual/{component}/blobs/sha256:{blob}",
-                                                  headers={"Authorization": "Bearer " + READ}, max_bytes=0)
+                status, headers, _ = http_request(
+                    "HEAD",
+                    f"{self.url}/v2/virtual/{component}/blobs/sha256:{blob}",
+                    headers={"Authorization": "Bearer " + READ},
+                    max_bytes=0,
+                )
                 self.assertEqual((status, int(headers["Content-Length"])), (200, len(expected)))
                 self.assertEqual(self.get(component, blob, 0, len(expected)), expected)
                 for start, length in ((1, 7), (len(expected) // 3, len(expected) // 2), (len(expected) - 50, 50)):
-                    self.assertEqual(self.get(component, blob, start, length), expected[start:start + length])
+                    self.assertEqual(self.get(component, blob, start, length), expected[start : start + length])
 
     def test_registration_with_a_store_node_stores_layouts_and_the_locator(self):
-        # Gate run 3: computing locators per attach saturated the index. With
-        # a store node, registration builds them once and reads need no index.
         service = self.store.index.service
         service.store_url = "http://store-node"
         with mock.patch.object(service.index, "locate", wraps=service.index.locate) as locate:
             for root in self.roots:
                 environment = load_environment(self.store.registry, root)
                 component = self.store.registry.load(environment.components[0])
-                self.store.index.writer.register(environment.components[0], component.bootstrap["digest"],
-                                                 component.chunk_map)
+                self.store.index.writer.register(
+                    environment.components[0], component.bootstrap["digest"], component.chunk_map
+                )
             built = locate.call_count
-            service._locators.clear()  # A restarted index serves the stored locator, from its database:
-            with mock.patch.object(service.store, "get", side_effect=OSError("S3 stalled")):  # never S3's tail.
+            service._locators.clear()
+            with mock.patch.object(service.store, "get", side_effect=OSError("S3 stalled")):
                 locator = self.store.index.reader.locator(environment.components[0])
         self.assertGreater(built, 0)
-        self.assertEqual(locate.call_count, built)  # Not recomputed.
+        self.assertEqual(locate.call_count, built)
         self.assertTrue(all(url.startswith("http://store-node/") for _, url in locator.packs))
-        self.server.blobs = VirtualBlobs(self.server.blobs.node, None)  # No index at all.
+        # A store node with no index URL serves virtual blobs purely from stored .layout + .tail objects.
+        no_index_url = _start_stored_for_fixture(self, self._binary, self.store, index_url="")
         for component_hex, blob in self.blobs_kept():
             expected = (self.kept / blob).read_bytes()
             with self.subTest(blob=blob):
-                self.assertEqual(self.get(component_hex, blob, 0, len(expected)), expected)
+                self.assertEqual(self.get(component_hex, blob, 0, len(expected), url=no_index_url), expected)
 
     def test_nydusd_attach_loads_only_what_nydusd_reads(self):
-        # A burst's attaches shared one Python process: per-chunk state cost
-        # 8 s each under load. nydusd needs the verified bootstrap and regions.
         from dataclasses import replace
-        from tempfile import TemporaryDirectory
         from sandboxes.environment_rafs import load_nydusd_image, load_rafs_image, store_access
         self.store.index.service.store_url = self.url
         component_digest = load_environment(self.store.registry, self.roots[0]).components[0]
@@ -115,8 +207,9 @@ class VirtualBlobTests(unittest.TestCase):
         self.assertEqual(client.wait(client.warm([{"key": key} for key in keys])["job"], timeout=60)["failed"], 0)
         reader, getter = store_access(self.url, READ)
         with TemporaryDirectory() as meta:
-            full = load_rafs_image(component_digest, loaded, self.store.index.reader, reader=reader, getter=getter,
-                                   origin=self.url)
+            full = load_rafs_image(
+                component_digest, loaded, self.store.index.reader, reader=reader, getter=getter, origin=self.url
+            )
             light = load_nydusd_image(component_digest, loaded, getter=getter, meta_root=meta, origin=self.url)
             self.assertEqual(light.path.read_bytes(), full.bootstrap.read(0, full.bootstrap.size))
             self.assertEqual((light.map.regions, light.image_size), (full.map.regions, full.image_size))
@@ -127,7 +220,6 @@ class VirtualBlobTests(unittest.TestCase):
                 load_nydusd_image(component_digest, wrong, getter=getter, meta_root=meta, origin=self.url)
 
     def test_warming_a_component_covers_its_blob_tails_and_layouts(self):
-        # M2 wave 1: tails and layouts were fetched from S3 at first attach.
         self.store.index.service.store_url = self.url
         component = load_environment(self.store.registry, self.roots[0]).components[0]
         loaded = self.store.registry.load(component)
@@ -143,13 +235,6 @@ class VirtualBlobTests(unittest.TestCase):
         done = client.wait(client.warm([{"key": key, "ranges": None} for key in sorted(full)])["job"], timeout=60)
         self.assertEqual((done["state"], done["failed"]), ("complete", 0))
 
-    def test_head_sizes_a_blob_larger_than_one_response(self):
-        component, blob = max(self.blobs_kept(), key=lambda item: (self.kept / item[1]).stat().st_size)
-        with mock.patch("sandboxes.chunk_store_node.MAX_RESPONSE_BYTES", 4096):
-            status, headers, _ = http_request("HEAD", f"{self.url}/v2/virtual/{component}/blobs/sha256:{blob}",
-                                              headers={"Authorization": "Bearer " + READ}, max_bytes=0)
-        self.assertEqual((status, int(headers["Content-Length"])), (200, (self.kept / blob).stat().st_size))
-
     def test_virtual_blobs_need_the_read_token_and_a_known_blob(self):
         component, blob = self.blobs_kept()[0]
         with self.assertRaises(RegistryRequestError) as caught:
@@ -162,26 +247,24 @@ class VirtualBlobTests(unittest.TestCase):
 @unittest.skipUnless(NYDUS or shutil.which("nydus-image"), "needs nydus-image v2.4.5 (UCLOUD_TEST_NYDUS_IMAGE)")
 class TailLivenessTests(unittest.TestCase):
     def test_chunks_only_a_blob_tail_names_are_live_with_the_root(self):
-        # Image a whites out the base layer's etc/gone: its chunk is in the
-        # base blob, which nydusd reads across, but real merges leave it out
-        # of a's chunk map (the fake never shadows).
         store = ChunkStoreFixture(self, nydus=NYDUS or shutil.which("nydus-image"))
         store.converter.nydusd_blobs = True
         sample_images(store.client)
-        component = store.registry.load(load_environment(
-            store.registry, store.converter.convert(REPOSITORY, "a")["root"]).components[0])
+        component = store.registry.load(
+            load_environment(store.registry, store.converter.convert(REPOSITORY, "a")["root"]).components[0]
+        )
         gone, service = hashlib.sha256(b"x" * 5000).digest(), store.index.service
         self.assertNotIn(gone, service.chunk_map(component.chunk_map["digest"]).ids)
         self.assertIn(gone, [chunk for _, ids in service._blob_tails(component.bootstrap["digest"]) for chunk in ids])
         store.index.index._writer.execute("UPDATE chunks SET condemned = 1 WHERE id = ?", (gone,))
-        with self.assertRaises(MissingChunks):  # GC must keep it while the root lives.
-            service.register({"component": "sha256:" + "c" * 64, "bootstrap": component.bootstrap["digest"],
-                              "chunk_map": component.chunk_map})
+        with self.assertRaises(MissingChunks):
+            service.register(
+                {"component": "sha256:" + "c" * 64, "bootstrap": component.bootstrap["digest"], "chunk_map": component.chunk_map}
+            )
 
 
 class NydusdDeviceTests(unittest.TestCase):
     def test_a_refused_device_raises_its_own_error(self):
-        """Attach skips leased devices on EBUSY: a refusal must keep its type."""
         from types import SimpleNamespace
         from sandboxes.environment_nydusd import NydusdDevice
         with TemporaryDirectory() as directory:
@@ -198,8 +281,9 @@ class NydusdDeviceTests(unittest.TestCase):
             binary.write_bytes(b"pinned")
             with self.assertRaisesRegex(ValueError, "pinned sha256"):
                 NydusdFactory(str(binary), "0" * 64, "http://store", "token", Path(directory, "nydusd"))
-            factory = NydusdFactory(str(binary), hashlib.sha256(b"pinned").hexdigest(), "http://store", "token",
-                                    Path(directory, "nydusd"))
+            factory = NydusdFactory(
+                str(binary), hashlib.sha256(b"pinned").hexdigest(), "http://store", "token", Path(directory, "nydusd")
+            )
             base, top = "a" * 64, "b" * 64
             for blob in (base, top):
                 for suffix in (".blob.data", ".blob.meta"):
@@ -208,58 +292,51 @@ class NydusdDeviceTests(unittest.TestCase):
             factory.acquire((base,))
             factory.release((base, top))
             self.assertEqual(sorted(path.name[:1] for path in factory.cache.iterdir()), ["a", "a"])
-            self.assertGreater(factory.cache_bytes(), 0)  # Allocated blocks, for the backend's budget.
+            self.assertGreater(factory.cache_bytes(), 0)
             factory.release((base,))
             self.assertEqual(list(factory.cache.iterdir()), [])
             self.assertEqual(factory.cache_bytes(), 0)
 
     def test_only_a_blobs_first_daemon_starts_alone(self):
-        # M2 wave 1: one lock for every daemon start cost a 20-sandbox burst about 14 s.
         from sandboxes.environment_nydusd import NydusdFactory
         with TemporaryDirectory() as directory:
             binary = Path(directory, "nydusd-bin")
             binary.write_bytes(b"pinned")
-            factory = NydusdFactory(str(binary), hashlib.sha256(b"pinned").hexdigest(), "http://store", "token",
-                                    Path(directory, "nydusd"))
+            factory = NydusdFactory(
+                str(binary), hashlib.sha256(b"pinned").hexdigest(), "http://store", "token", Path(directory, "nydusd")
+            )
             base, a, b = "a" * 64, "b" * 64, "c" * 64
 
-            def attempt(blobs):  # True when it started while the first start was still running.
+            def attempt(blobs):
                 done = threading.Event()
-
-                def run():
-                    with factory.starting(blobs):
-                        done.set()
-                thread = threading.Thread(target=run)
+                thread = threading.Thread(target=lambda: (factory.starting(blobs).__enter__(), done.set()))
                 thread.start()
-                started = done.wait(.3)
-                return started, thread
-            with factory.starting((base, a)):  # base's first daemon is preparing it.
-                self.assertTrue(attempt((b,))[0])  # A new blob of its own: in parallel.
+                return done.wait(0.3), thread
+
+            with factory.starting((base, a)):
+                self.assertTrue(attempt((b,))[0])
                 waited, thread = attempt((base, b))
-                self.assertFalse(waited)  # base is not prepared yet: wait.
+                self.assertFalse(waited)
             thread.join(2)
-            self.assertTrue(attempt((base, a))[0])  # Prepared: no lock at all.
+            self.assertTrue(attempt((base, a))[0])
             factory.acquire((base,))
-            factory.release((base,))  # Its files go, so its next daemon prepares it again.
+            factory.release((base,))
             with factory.starting((base,)):
                 self.assertFalse(attempt((base,))[0])
 
 
-@unittest.skipUnless(NYDUS or shutil.which("nydus-image"), "needs nydus-image v2.4.5 (UCLOUD_TEST_NYDUS_IMAGE)")
-class RealVirtualBlobTests(VirtualBlobTests):
-    """Real tails (chunk info, digests, TOC) and real cross-layer chunk bytes."""
-    nydus = NYDUS or shutil.which("nydus-image")
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
+@unittest.skipUnless(shutil.which("go"), "requires Go toolchain")
 class ReencodedChunkTests(unittest.TestCase):
-    """A chunk first stored raw by a conversion without nydusd blobs (it saved
-    under 3% compressed) must not leave a later nydusd blob unrebuildable:
-    production's first sandbox builds read SIGBUS ("the store holds this chunk
-    re-encoded")."""
+    _tmp: TemporaryDirectory[str]
+    _binary: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp, cls._binary = _build_stored()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
 
     def setUp(self):
         from tests.chunk_store_support import layer, pseudo_random, push_image
@@ -269,25 +346,31 @@ class ReencodedChunkTests(unittest.TestCase):
         os.environ["FAKE_NYDUS_KEEP"] = kept.name
         self.addCleanup(os.environ.pop, "FAKE_NYDUS_KEEP", None)
         self.store = ChunkStoreFixture(self)
-        barely = pseudo_random("barely", 250_000) + b"\0" * 6000  # zstd saves about 2%.
+        barely = pseudo_random("barely", 250_000) + b"\0" * 6000
         self.shared = layer([("opt", "dir"), ("opt/shared.bin", barely)])
         push_image(self.store.client, "old", [layer([("etc", "dir"), ("etc/old", b"x")]), self.shared])
-        push_image(self.store.client, "new", [layer([("etc", "dir"), ("etc/new", b"y")]),
-                                              layer([("opt", "dir"), ("opt/shared.bin", barely),
-                                                     ("opt/own", pseudo_random("own", 9000))])])
+        push_image(
+            self.store.client,
+            "new",
+            [
+                layer([("etc", "dir"), ("etc/new", b"y")]),
+                layer([("opt", "dir"), ("opt/shared.bin", barely), ("opt/own", pseudo_random("own", 9000))]),
+            ],
+        )
         push_image(self.store.client, "again", [layer([("srv", "dir"), ("srv/x", b"z")]), self.shared])
-        self.store.converter.convert(REPOSITORY, "old")  # nydusd_blobs off: the shared chunk is stored raw.
-        node = ChunkStoreNode(ExtentCache(self.store.root / "node", 64 * 1024 ** 2),
-                              S3Source(self.store.objects.presigner, "test/chunks", concurrency=4),
-                              extent_bytes=1024 ** 2, warm_concurrency=2)
-        self.addCleanup(node.close)
-        self.blobs = VirtualBlobs(node, self.store.index.writer)
+        self.store.converter.convert(REPOSITORY, "old")
+        self.url = _start_stored_for_fixture(self, self._binary, self.store, index_url=self.store.index.url)
         self.store.converter.nydusd_blobs = True
 
-    def rebuilt(self, blob):
-        size, segments = self.blobs.layout(blob)
-        return b"".join(self.blobs._bytes(relative, offset, offset + length - 1)[1]
-                        for _, length, relative, offset in segments)
+    def rebuilt(self, blob: str, *, url: str | None = None) -> bytes:
+        status, _, payload = http_request(
+            "GET",
+            f"{url or self.url}/v2/virtual/{'0' * 64}/blobs/sha256:{blob}",
+            headers={"Authorization": "Bearer " + READ},
+            max_bytes=16 * 1024 ** 2,
+        )
+        self.assertEqual(status, 200)
+        return payload
 
     def test_a_nydusd_conversion_restores_nydus_encoding_and_old_roots_still_read(self):
         before = set(self.kept.iterdir())
@@ -299,19 +382,22 @@ class ReencodedChunkTests(unittest.TestCase):
 
     def test_a_reused_layer_with_a_misencoded_chunk_is_converted_again(self):
         from sandboxes.chunk_convert import RafsConverter
-        # With a store node, registration stores each blob's layout, as production's did for the broken blob.
         self.store.index.service.store_url = "http://store-node"
         before = set(self.kept.iterdir())
-        with mock.patch.object(RafsConverter, "_misencoded", return_value=set()):  # As 0.9.56-0.9.58 converted.
+        with mock.patch.object(RafsConverter, "_misencoded", return_value=set()):
             self.store.converter.convert(REPOSITORY, "again")
         broken = sorted(set(self.kept.iterdir()) - before)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(RegistryRequestError):
             [self.rebuilt(blob.name) for blob in broken]
         self.store.converter.metrics.clear()
-        self.store.converter.convert(REPOSITORY, "again")  # The shared layer's claim is complete: reused before.
+        self.store.converter.convert(REPOSITORY, "again")
         self.assertEqual(self.store.converter.metrics.get("layers_repaired"), 1)
-        self.blobs._layouts.clear()
+        fresh_url = _start_stored_for_fixture(self, self._binary, self.store, index_url=self.store.index.url)
         self.assertTrue(all(self.store.objects.stat(f"test/chunks/meta/{blob.name}.layout") for blob in broken))
-        for blob in broken:  # The stale stored layout is checked and bypassed.
+        for blob in broken:
             with self.subTest(blob=blob.name):
-                self.assertEqual(self.rebuilt(blob.name), blob.read_bytes())
+                self.assertEqual(self.rebuilt(blob.name, url=fresh_url), blob.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

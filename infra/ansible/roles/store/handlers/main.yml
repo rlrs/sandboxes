@@ -9,6 +9,4 @@
     state: restarted
   loop:
     - ucloud-chunk-index
-    - ucloud-chunk-store
-    - ucloud-chunk-serve
-    - ucloud-package-cache
+    - ucloud-stored

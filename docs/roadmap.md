@@ -76,10 +76,11 @@ features and high-concurrency performance:
   modules (`upload_archive.py`, `runtime_process.py`, `upload_spool.py`, `local_wait.py`,
   `guest_identity.py`) and stripped dead Python-worker checkpoint/migration/coordinator
   code from `hibernation.py`, `storage_native_migration.py`, and `sandbox.py`.
-- **Cut B — Single-binary Go Store node (`ucloud-stored`):** Expand `runtime/chunk_serve`
-  to handle S3 miss fills/writes (`chunk_store_node.py`), SQLite chunk index
-  (`chunk_index.py`), and HTTP package cache (`package_cache.py`) in one static Go binary,
-  removing Python and 3 extra services from the Store VM.
+- **Cut B — Zero-dep Go Store hot-path daemon (`ucloud-stored`, done):** Replaced
+  `runtime/chunk_serve/` and the 3 Python Store servers (`chunk_store_node`,
+  `package_cache`, `git_proxy`) with one zero-dependency pure-stdlib Go binary
+  (`runtime/stored`, `ucloud-stored.service`), leaving low-QPS `chunk_index` in
+  one language (`sandboxes/chunk_index.py`).
 - **Cut C — Remove Python storage-native middleman on workers:** Absorb volume/snapshot
   orchestration from `storage_native_daemon.py` into Rust `ucloud-noded` (talking directly
   to `uvm-ublk-daemon`), eliminating a 4k-LOC Python daemon and IPC hop per worker.

@@ -1,15 +1,15 @@
 [Unit]
-Description=UCloud chunk store node (chunk_store.store_node)
+Description=UCloud store hot-path daemon (chunk store, virtual blobs, package cache)
 Wants=network-online.target
 After=network-online.target
-RequiresMountsFor=/var/lib/ucloud-chunk-store/cache /var/lib/ucloud-chunk-index
+RequiresMountsFor=/var/lib/ucloud-chunk-store/cache
 
 [Service]
 Type=simple
 User={{ ucloud_user }}
 Group={{ ucloud_group }}
 EnvironmentFile={{ store_chunk_env_path }}
-ExecStart={{ ucloud_install_root }}/bin/sandboxes serve-chunk-store --chunk-store-config {{ store_chunk_config_path }}
+ExecStart={{ store_stored_binary }} --config {{ store_chunk_config_path }}
 Restart=always
 RestartSec=2
 # Exit 78: not configured to run here; stay stopped.

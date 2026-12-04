@@ -80,7 +80,7 @@ if command -v go >/dev/null 2>&1; then
     )
   fi
   (
-    cd runtime/chunk_serve
+    cd runtime/stored
     CGO_ENABLED=0 GOTOOLCHAIN=local go vet ./...
     CGO_ENABLED=0 GOTOOLCHAIN=local go test ./...
   )
