@@ -92,17 +92,8 @@ class _ObjectHandler(BaseHTTPRequestHandler):
         query = {name: values[0] for name, values in parse_qs(parsed.query).items()}
         try:
             signed_at = calendar.timegm(time.strptime(query["X-Amz-Date"], "%Y%m%dT%H%M%SZ"))
-            expires = int(query["X-Amz-Expires"])
-            if "x-id" in query:
-                valid = (
-                    query.get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256"
-                    and query.get("X-Amz-Credential", "").startswith(self.store.presigner.access_key_id + "/")
-                    and len(query.get("X-Amz-Signature", "")) == 64
-                    and time.time() <= signed_at + expires
-                )
-            else:
-                expected = self.store.presigner.url(key, expires=expires, now=signed_at)
-                valid = expected.endswith(parsed.query) and time.time() <= signed_at + expires
+            expected = self.store.presigner.url(key, expires=int(query["X-Amz-Expires"]), now=signed_at)
+            valid = expected.endswith(parsed.query) and time.time() <= signed_at + int(query["X-Amz-Expires"])
         except (KeyError, ValueError):
             valid = False
         if not valid or key not in self.store.objects:

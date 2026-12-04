@@ -1,0 +1,22 @@
+[Unit]
+Description=UCloud chunk store index on the store node
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/ucloud-chunk-store/cache /var/lib/ucloud-chunk-index
+
+[Service]
+Type=simple
+User={{ ucloud_user }}
+Group={{ ucloud_group }}
+EnvironmentFile={{ store_chunk_env_path }}
+ExecStart={{ ucloud_install_root }}/bin/sandboxes serve-chunk-index --chunk-store-config {{ store_chunk_config_path }}
+Restart=always
+RestartSec=2
+# Exit 78: not configured to run here; stay stopped.
+SuccessExitStatus=78
+RestartPreventExitStatus=78
+LimitNOFILE=262144
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target

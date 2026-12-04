@@ -18,20 +18,129 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	lru "github.com/hashicorp/golang-lru/v2"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
-	maxResponseBytes = 256 << 20
-	layoutsCached    = 4096
+	maxResponseBytes  = 256 << 20
+	layoutsCached     = 4096
+	maxWarmJobs       = 64
+	maxPackBytes      = 64 << 20
+	maxMapEntries     = 1 << 20
+	maxClen           = 256*1024 + 4096
+	maxLocatorJSON    = 16 << 20
+	packHeaderSize    = 16
+	tailHeaderSize    = 12 // <8sI
+	tailEntrySize     = 45 // <QI32s?
+	locatorHeaderSize = 24 // <8sQII
+	locatorEntrySize  = 13 // <IIIB
 )
 
 var (
+	tailMagic     = [8]byte{'U', 'C', 'T', 'A', 'I', 'L', 0, 1}
+	locatorMagic  = [8]byte{'U', 'C', 'L', 'O', 'C', 0, 0, 1}
+	objectKeyRe   = regexp.MustCompile(`^packs/([0-9a-f]{2})/([0-9a-f]{64})\.pack$|^meta/([0-9a-f]{64})\.(boot\.zst|map|tail|layout)$`)
+	metaKinds     = map[string]string{"boot.zst": "boot", "map": "map", "tail": "tail", "layout": "layout"}
+	errNotObject  = errors.New("not a chunk store object")
 	virtualBlobRe = regexp.MustCompile(`^/v2/virtual/([0-9a-f]{64})/blobs/sha256:([0-9a-f]{64})$`)
 	byteRangeRe   = regexp.MustCompile(`^bytes=([0-9]{0,15})-([0-9]{0,15})$`)
 )
+
+func objectIdentity(rel string) (string, string, error) {
+	m := objectKeyRe.FindStringSubmatch(rel)
+	if m == nil || (m[1] != "" && m[1] != m[2][:2]) {
+		return "", "", errNotObject
+	}
+	if m[2] != "" {
+		return m[2], "pack", nil
+	}
+	return m[3], metaKinds[m[4]], nil
+}
+
+func objectKey(digest, kind string) string {
+	switch kind {
+	case "pack":
+		return fmt.Sprintf("packs/%s/%s.pack", digest[:2], digest)
+	case "boot":
+		return fmt.Sprintf("meta/%s.boot.zst", digest)
+	default:
+		return fmt.Sprintf("meta/%s.%s", digest, kind)
+	}
+}
+
+func prefixedKey(prefix, rel string) string {
+	if prefix == "" {
+		return rel
+	}
+	return prefix + "/" + rel
+}
+
+type tailEntry struct {
+	Offset     uint64
+	Size       uint32
+	ID         [32]byte
+	Compressed uint8
+}
+
+func decodeTailTable(payload []byte) ([]tailEntry, int64, error) {
+	if len(payload) < tailHeaderSize || [8]byte(payload[:8]) != tailMagic {
+		return nil, 0, errors.New("invalid nydus blob tail")
+	}
+	count := int64(binary.LittleEndian.Uint32(payload[8:]))
+	tableEnd := tailHeaderSize + count*tailEntrySize
+	if count > maxMapEntries || int64(len(payload)) < tableEnd {
+		return nil, 0, errors.New("invalid nydus blob tail")
+	}
+	entries := make([]tailEntry, count)
+	_ = binary.Read(bytes.NewReader(payload[tailHeaderSize:tableEnd]), binary.LittleEndian, entries)
+	var end uint64
+	for _, e := range entries {
+		if e.Offset != end {
+			return nil, 0, errors.New("a blob's chunks do not fill it from 0")
+		}
+		end = e.Offset + uint64(e.Size)
+	}
+	return entries, tableEnd, nil
+}
+
+type locatedChunk struct {
+	Pack   uint32
+	Offset uint32
+	Clen   uint32
+	Flags  uint8
+}
+
+func decodeLocator(payload []byte) ([]string, []locatedChunk, bool) {
+	if len(payload) < locatorHeaderSize || [8]byte(payload[:8]) != locatorMagic {
+		return nil, nil, false
+	}
+	count, jSize := int64(binary.LittleEndian.Uint32(payload[16:])), int64(binary.LittleEndian.Uint32(payload[20:]))
+	body := locatorHeaderSize + jSize
+	if jSize > maxLocatorJSON || count > maxMapEntries || int64(len(payload)) != body+count*locatorEntrySize {
+		return nil, nil, false
+	}
+	var doc struct {
+		Packs [][2]string `json:"packs"`
+	}
+	if json.Unmarshal(payload[locatorHeaderSize:body], &doc) != nil {
+		return nil, nil, false
+	}
+	packs, seen := make([]string, len(doc.Packs)), make(map[string]bool, len(doc.Packs))
+	for i, p := range doc.Packs {
+		if !hex64Re.MatchString(p[0]) || seen[p[0]] {
+			return nil, nil, false
+		}
+		packs[i], seen[p[0]] = p[0], true
+	}
+	entries := make([]locatedChunk, count)
+	_ = binary.Read(bytes.NewReader(payload[body:]), binary.LittleEndian, entries)
+	for _, c := range entries {
+		if int(c.Pack) >= len(packs) || c.Offset < packHeaderSize || c.Clen == 0 || c.Clen > maxClen ||
+			uint64(c.Offset)+uint64(c.Clen) > maxPackBytes || c.Flags > 1 {
+			return nil, nil, false
+		}
+	}
+	return packs, entries, true
+}
 
 type parsedRange struct {
 	present, suffix bool
@@ -112,10 +221,11 @@ type chunkStoreNode struct {
 	extentBytes int64
 	bgSlots     chan struct{}
 	warmSlots   chan struct{}
-	fills       singleflight.Group
+	fills       flightGroup[*extentEntry]
 
 	mu       sync.Mutex
-	jobs     *lru.Cache[int64, *warmJob]
+	jobs     map[int64]*warmJob
+	jobOrder []int64
 	nextJob  int64
 	counters map[string]int64
 	inflight atomic.Int64
@@ -127,11 +237,10 @@ type chunkStoreNode struct {
 }
 
 func newChunkStoreNode(cache *extentCache, s3 *s3Store, extentBytes int64, conc int) *chunkStoreNode {
-	jobs, _ := lru.New[int64, *warmJob](64)
 	return &chunkStoreNode{
 		cache: cache, s3: s3, extentBytes: extentBytes,
 		bgSlots: make(chan struct{}, max(1, conc/2)), warmSlots: make(chan struct{}, max(1, conc/4)),
-		jobs:     jobs,
+		jobs:     map[int64]*warmJob{},
 		counters: map[string]int64{"requests": 0, "hits": 0, "misses": 0, "coalesced": 0, "bytes_served": 0, "errors": 0, "fills": 0, "fill_rejects": 0, "warm_jobs": 0},
 		fillWait: newSamples(2048), serveRead: newSamples(2048), serveSend: newSamples(2048),
 		started: time.Now(),
@@ -142,7 +251,7 @@ func (n *chunkStoreNode) inc(k string, d int64) { n.mu.Lock(); n.counters[k] += 
 
 func (n *chunkStoreNode) ensureExtent(ctx context.Context, id extentID, background bool) (*extentEntry, error) {
 	key := fmt.Sprintf("%s.%s.%d", id.digest, id.kind, id.index)
-	v, err, shared := n.fills.Do(key, func() (any, error) {
+	e, err, shared := n.fills.Do(key, func() (*extentEntry, error) {
 		if existing := n.cache.get(id); existing != nil {
 			return existing, nil
 		}
@@ -177,21 +286,18 @@ func (n *chunkStoreNode) ensureExtent(ctx context.Context, id extentID, backgrou
 			_ = os.Remove(tmpPath)
 			return nil, err
 		}
-		e, err := n.cache.install(id, tmpPath, sz, objTotal, sha)
+		installed, err := n.cache.install(id, tmpPath, sz, objTotal, sha)
 		if err != nil {
 			_ = os.Remove(tmpPath)
 			return nil, err
 		}
 		n.inc("fills", 1)
-		return e, nil
+		return installed, nil
 	})
 	if shared {
 		n.inc("coalesced", 1)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return v.(*extentEntry), nil
+	return e, err
 }
 
 func (n *chunkStoreNode) readObject(ctx context.Context, rel string, req parsedRange, bg bool) (int64, int64, int64, []piece, error) {
@@ -334,7 +440,12 @@ func (n *chunkStoreNode) startWarm(items []warmItem, conc int) *warmJob {
 	n.mu.Lock()
 	n.nextJob++
 	job := &warmJob{id: n.nextJob, items: items, concurrency: conc, started: time.Now(), state: "running"}
-	n.jobs.Add(job.id, job)
+	n.jobs[job.id] = job
+	n.jobOrder = append(n.jobOrder, job.id)
+	if len(n.jobOrder) > maxWarmJobs {
+		delete(n.jobs, n.jobOrder[0])
+		n.jobOrder = n.jobOrder[1:]
+	}
 	n.counters["warm_jobs"]++
 	n.mu.Unlock()
 	go n.runWarm(job)
@@ -449,14 +560,12 @@ func (n *chunkStoreNode) metrics() map[string]any {
 		out[k] = v
 	}
 	active := 0
-	for _, k := range n.jobs.Keys() {
-		if j, ok := n.jobs.Peek(k); ok {
-			j.mu.Lock()
-			if j.state == "running" {
-				active++
-			}
-			j.mu.Unlock()
+	for _, j := range n.jobs {
+		j.mu.Lock()
+		if j.state == "running" {
+			active++
 		}
+		j.mu.Unlock()
 	}
 	n.mu.Unlock()
 	cs := n.cache.stats()
@@ -593,10 +702,6 @@ type blobLayout struct {
 	segments []blobSegment
 }
 
-type indexLocator interface {
-	locateRaw(ids [][32]byte) ([]string, []locatedChunk, error)
-}
-
 type remoteIndexLocator struct {
 	baseURL, token string
 	client         *http.Client
@@ -627,13 +732,12 @@ func (r *remoteIndexLocator) locateRaw(ids [][32]byte) ([]string, []locatedChunk
 
 type virtualBlobs struct {
 	node    *chunkStoreNode
-	locator indexLocator
-	cache   *lru.Cache[string, *blobLayout]
+	locator *remoteIndexLocator
+	cache   *lruCache[string, *blobLayout]
 }
 
-func newVirtualBlobs(node *chunkStoreNode, loc indexLocator) *virtualBlobs {
-	c, _ := lru.New[string, *blobLayout](layoutsCached)
-	return &virtualBlobs{node: node, locator: loc, cache: c}
+func newVirtualBlobs(node *chunkStoreNode, loc *remoteIndexLocator) *virtualBlobs {
+	return &virtualBlobs{node: node, locator: loc, cache: newLRUCache[string, *blobLayout](layoutsCached)}
 }
 
 func (v *virtualBlobs) getLayout(ctx context.Context, blobID string) (*blobLayout, error) {
@@ -854,7 +958,7 @@ func newStoreHandler(node *chunkStoreNode, blobs *virtualBlobs, auth tokenAuth) 
 			return
 		}
 		node.mu.Lock()
-		job, ok := node.jobs.Get(id)
+		job, ok := node.jobs[id]
 		node.mu.Unlock()
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no job"})

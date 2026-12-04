@@ -1,16 +1,18 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -18,11 +20,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 const (
@@ -31,6 +28,7 @@ const (
 	hedgeMin           = 150 * time.Millisecond
 	hedgeMax           = 2 * time.Second
 	maxHedges          = 2
+	emptySHA256        = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 )
 
 var (
@@ -115,63 +113,54 @@ type s3ObjectInfo struct {
 	Size int64
 }
 
-// s3Store wraps aws-sdk-go-v2/service/s3 plus hedged ranged extent fills.
+// s3Store implements pure-stdlib AWS SigV4 ranged GET (with adaptive hedging) and ListObjectsV2.
 type s3Store struct {
-	bucket     string
-	prefix     string
-	urlSeconds int
-	client     *s3.Client
-	presigner  *s3.PresignClient
-	httpClient *http.Client
-	slots      chan struct{}
-	ttfb       *samples
-	latency    *samples
+	scheme, host   string
+	bucket, region string
+	ak, sk, prefix string
+	pathStyle      bool
+	urlSeconds     int
+	httpClient     *http.Client
+	slots          chan struct{}
+	ttfb, latency  *samples
 
 	mu       sync.Mutex
 	counters map[string]int64
 }
 
-func newS3Store(endpoint, bucket, region, ak, sk string, pathStyle bool, prefix string, conc, urlSeconds int) *s3Store {
+func newS3Store(endpoint, bucket, region, ak, sk string, pathStyle bool, prefix string, conc, urlSeconds int) (*s3Store, error) {
+	u, err := url.Parse(strings.TrimRight(endpoint, "/"))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("invalid S3 endpoint %q", endpoint)
+	}
 	if conc < 1 {
 		conc = 64
 	}
-	hc := &http.Client{
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			MaxIdleConns:          conc * 4,
-			MaxIdleConnsPerHost:   conc * 2,
-			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: attemptReadTimeout,
-			DisableCompression:    true,
-		},
+	host := u.Host
+	if !pathStyle {
+		host = bucket + "." + host
 	}
-	client := s3.New(s3.Options{
-		Region:           region,
-		BaseEndpoint:     aws.String(strings.TrimRight(endpoint, "/")),
-		UsePathStyle:     pathStyle,
-		Credentials:      credentials.NewStaticCredentialsProvider(ak, sk, ""),
-		HTTPClient:       hc,
-		RetryMaxAttempts: 5,
-	})
 	return &s3Store{
-		bucket:     bucket,
-		prefix:     strings.Trim(prefix, "/"),
-		urlSeconds: urlSeconds,
-		client:     client,
-		presigner:  s3.NewPresignClient(client),
-		httpClient: hc,
-		slots:      make(chan struct{}, conc),
-		ttfb:       newSamples(2048),
-		latency:    newSamples(2048),
-		counters:   map[string]int64{"requests": 0, "bytes": 0, "errors": 0, "retries": 0, "hedged": 0, "hedge_wins": 0},
-	}
+		scheme: u.Scheme, host: host, bucket: bucket, region: region,
+		ak: ak, sk: sk, prefix: strings.Trim(prefix, "/"), pathStyle: pathStyle, urlSeconds: urlSeconds,
+		httpClient: &http.Client{
+			Transport: &http.Transport{
+				DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				MaxIdleConns:          conc * 4,
+				MaxIdleConnsPerHost:   conc * 2,
+				IdleConnTimeout:       90 * time.Second,
+				ResponseHeaderTimeout: attemptReadTimeout,
+				DisableCompression:    true,
+			},
+		},
+		slots:    make(chan struct{}, conc),
+		ttfb:     newSamples(2048),
+		latency:  newSamples(2048),
+		counters: map[string]int64{"requests": 0, "bytes": 0, "errors": 0, "retries": 0, "hedged": 0, "hedge_wins": 0},
+	}, nil
 }
 
-func (s *s3Store) inc(k string, n int64) {
-	s.mu.Lock()
-	s.counters[k] += n
-	s.mu.Unlock()
-}
+func (s *s3Store) inc(k string, n int64) { s.mu.Lock(); s.counters[k] += n; s.mu.Unlock() }
 
 func (s *s3Store) stats() map[string]any {
 	s.mu.Lock()
@@ -184,110 +173,135 @@ func (s *s3Store) stats() map[string]any {
 	return out
 }
 
-func isHTTPStatus(err error, code int) bool {
-	var re *smithyhttp.ResponseError
-	return errors.As(err, &re) && re.HTTPStatusCode() == code
+func awsEscape(s string, keepSlash bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || (keepSlash && c == '/') {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
 }
 
-func (s *s3Store) presignGet(key string, expires int) string {
+func hmacSHA256(key []byte, data string) []byte {
+	h := hmac.New(sha256.New, key)
+	_, _ = io.WriteString(h, data)
+	return h.Sum(nil)
+}
+
+func (s *s3Store) sign(stamp, canonical string) string {
+	date := stamp[:8]
+	scope := date + "/" + s.region + "/s3/aws4_request"
+	sum := sha256.Sum256([]byte(canonical))
+	toSign := "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hex.EncodeToString(sum[:])
+	k := hmacSHA256([]byte("AWS4"+s.sk), date)
+	k = hmacSHA256(k, s.region)
+	k = hmacSHA256(k, "s3")
+	k = hmacSHA256(k, "aws4_request")
+	return hex.EncodeToString(hmacSHA256(k, toSign))
+}
+
+func (s *s3Store) canonicalQuery(params [][2]string) string {
+	sort.Slice(params, func(i, j int) bool { return params[i][0] < params[j][0] })
+	parts := make([]string, len(params))
+	for i, p := range params {
+		parts[i] = awsEscape(p[0], false) + "=" + awsEscape(p[1], false)
+	}
+	return strings.Join(parts, "&")
+}
+
+func (s *s3Store) objectPath(key string) string {
+	if s.pathStyle {
+		return "/" + awsEscape(s.bucket, false) + "/" + awsEscape(key, true)
+	}
+	return "/" + awsEscape(key, true)
+}
+
+// presignGet builds an AWS SigV4 presigned GET URL matching sandboxes.chunk_index.S3Presigner.
+func (s *s3Store) presignGet(key string, expires int, now time.Time) string {
 	if expires <= 0 {
 		expires = s.urlSeconds
 	}
-	req, err := s.presigner.PresignGetObject(context.Background(), &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	}, s3.WithPresignExpires(time.Duration(expires)*time.Second))
-	if err != nil {
-		return ""
-	}
-	return req.URL
-}
-
-func (s *s3Store) stat(ctx context.Context, key string) (int64, bool, error) {
-	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
-	if err != nil {
-		if isHTTPStatus(err, http.StatusNotFound) {
-			return 0, false, nil
-		}
-		return 0, false, err
-	}
-	return aws.ToInt64(out.ContentLength), true, nil
-}
-
-func (s *s3Store) putBytes(ctx context.Context, key string, payload []byte) (bool, error) {
-	if sz, ok, err := s.stat(ctx, key); err != nil {
-		return false, err
-	} else if ok && sz == int64(len(payload)) {
-		return false, nil
-	}
-	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(s.bucket),
-		Key:           aws.String(key),
-		Body:          bytes.NewReader(payload),
-		ContentLength: aws.Int64(int64(len(payload))),
+	stamp := now.UTC().Format("20060102T150405Z")
+	scope := stamp[:8] + "/" + s.region + "/s3/aws4_request"
+	path := s.objectPath(key)
+	cq := s.canonicalQuery([][2]string{
+		{"X-Amz-Algorithm", "AWS4-HMAC-SHA256"},
+		{"X-Amz-Credential", s.ak + "/" + scope},
+		{"X-Amz-Date", stamp},
+		{"X-Amz-Expires", strconv.Itoa(expires)},
+		{"X-Amz-SignedHeaders", "host"},
 	})
-	return err == nil, err
-}
-
-func (s *s3Store) get(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
-	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
-	if err != nil {
-		if isHTTPStatus(err, http.StatusNotFound) {
-			return nil, errNotFound
-		}
-		return nil, err
-	}
-	defer out.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(out.Body, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, errors.New("chunk store response exceeds its bound")
-	}
-	return data, nil
-}
-
-func (s *s3Store) getRange(ctx context.Context, key string, start, length int64, suffix bool) ([]byte, error) {
-	spec := fmt.Sprintf("bytes=%d-%d", start, start+length-1)
-	if suffix {
-		spec = fmt.Sprintf("bytes=-%d", length)
-	}
-	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-		Range:  aws.String(spec),
-	})
-	if err != nil {
-		if isHTTPStatus(err, http.StatusNotFound) {
-			return nil, errNotFound
-		}
-		return nil, err
-	}
-	defer out.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(out.Body, length+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > length || (!suffix && int64(len(data)) != length) {
-		return nil, errors.New("object store did not serve the requested range")
-	}
-	return data, nil
+	canonical := "GET\n" + path + "\n" + cq + "\nhost:" + s.host + "\n\nhost\nUNSIGNED-PAYLOAD"
+	sig := s.sign(stamp, canonical)
+	return s.scheme + "://" + s.host + path + "?" + cq + "&X-Amz-Signature=" + sig
 }
 
 func (s *s3Store) listObjects(ctx context.Context, prefix string) ([]s3ObjectInfo, error) {
+	path := "/"
+	if s.pathStyle {
+		path = "/" + awsEscape(s.bucket, false)
+	}
 	var all []s3ObjectInfo
-	p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix)})
-	for p.HasMorePages() {
-		page, err := p.NextPage(ctx)
+	token := ""
+	for {
+		params := [][2]string{{"list-type", "2"}}
+		if prefix != "" {
+			params = append(params, [2]string{"prefix", prefix})
+		}
+		if token != "" {
+			params = append(params, [2]string{"continuation-token", token})
+		}
+		cq := s.canonicalQuery(params)
+		stamp := time.Now().UTC().Format("20060102T150405Z")
+		scope := stamp[:8] + "/" + s.region + "/s3/aws4_request"
+		hdrs := "host:" + s.host + "\nx-amz-content-sha256:" + emptySHA256 + "\nx-amz-date:" + stamp + "\n"
+		signedHdrs := "host;x-amz-content-sha256;x-amz-date"
+		sig := s.sign(stamp, "GET\n"+path+"\n"+cq+"\n"+hdrs+"\n"+signedHdrs+"\n"+emptySHA256)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.scheme+"://"+s.host+path+"?"+cq, nil)
 		if err != nil {
 			return nil, err
 		}
-		for _, obj := range page.Contents {
-			all = append(all, s3ObjectInfo{Key: aws.ToString(obj.Key), Size: aws.ToInt64(obj.Size)})
+		req.Header.Set("X-Amz-Date", stamp)
+		req.Header.Set("X-Amz-Content-Sha256", emptySHA256)
+		req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", s.ak, scope, signedHdrs, sig))
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return nil, err
 		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, &errS3Status{resp.StatusCode, strings.TrimSpace(string(body[:min(len(body), 256)]))}
+		}
+		var page struct {
+			IsTruncated           bool   `xml:"IsTruncated"`
+			NextContinuationToken string `xml:"NextContinuationToken"`
+			Contents              []struct {
+				Key  string `xml:"Key"`
+				Size int64  `xml:"Size"`
+			} `xml:"Contents"`
+		}
+		if err := xml.Unmarshal(body, &page); err != nil {
+			return nil, err
+		}
+		for _, obj := range page.Contents {
+			all = append(all, s3ObjectInfo{Key: obj.Key, Size: obj.Size})
+		}
+		if !page.IsTruncated || page.NextContinuationToken == "" {
+			return all, nil
+		}
+		token = page.NextContinuationToken
 	}
-	return all, nil
 }
 
 // fetchExtent performs a hedged, bounded-concurrency ranged GET directly into a temp file.
@@ -453,7 +467,7 @@ func (s *s3Store) fetchAttempt(ctx context.Context, relative string, start, leng
 
 	s.inc("requests", 1)
 	began := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.presignGet(prefixedKey(s.prefix, relative), 900), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.presignGet(prefixedKey(s.prefix, relative), 900, began), nil)
 	if err != nil {
 		return
 	}

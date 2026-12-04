@@ -9,6 +9,7 @@
   loop:
     - { path: "{{ ucloud_etc_dir }}" }
     - { path: "{{ ucloud_libexec_dir }}" }
+    - { path: "{{ ucloud_install_root }}" }
     - { path: "/var/cache/ucloud-sandboxes" }
     - { path: "/var/lib/ucloud-package-cache", owner: "{{ ucloud_user }}", group: "{{ ucloud_group }}", mode: "0700" }
   when: not (store_upgrade_only | default(false) | bool)
@@ -47,7 +48,7 @@
       when: item.rc != 0
       changed_when: true
 
-- name: Deploy ucloud-stored binary when release_dir is provided
+- name: Deploy store release artifacts when release_dir is provided
   when: (release_dir | default('') | length) > 0
   block:
     - name: Check if ucloud-stored exists in release_dir
@@ -67,24 +68,51 @@
       when: release_stored.stat.exists | default(false)
       notify: Restart store services
 
-- name: Render ucloud-stored systemd unit file
+    - name: Locate wheel in release_dir for store chunk-index runtime
+      ansible.builtin.find:
+        paths: "{{ release_dir }}"
+        patterns: "*.whl"
+      delegate_to: localhost
+      become: false
+      register: store_release_wheels
+
+    - name: Unpack updated sandboxes package into store install root
+      when: store_release_wheels.files | length > 0
+      block:
+        - name: Copy wheel to store /tmp
+          ansible.builtin.copy:
+            src: "{{ store_release_wheels.files[0].path }}"
+            dest: "/tmp/{{ store_release_wheels.files[0].path | basename }}"
+            mode: "0644"
+
+        - name: Install sandboxes wheel into store site-packages
+          ansible.builtin.command: >-
+            python3 -m pip install --no-deps --upgrade --target {{ ucloud_install_root }}/site-packages
+            /tmp/{{ store_release_wheels.files[0].path | basename }}
+          changed_when: true
+          notify: Restart store services
+
+- name: Render store systemd unit files
   ansible.builtin.template:
-    src: ucloud-stored.service.j2
-    dest: /etc/systemd/system/ucloud-stored.service
+    src: "{{ item }}.service.j2"
+    dest: "/etc/systemd/system/{{ item }}.service"
     owner: root
     group: root
     mode: "0644"
-  register: stored_unit_rendered
+  loop:
+    - ucloud-chunk-index
+    - ucloud-stored
+  register: store_units_rendered
   notify:
     - Reload systemd
     - Restart store services
 
-- name: Reload systemd when ucloud-stored unit changed
+- name: Reload systemd when store units changed
   ansible.builtin.systemd_service:
     daemon_reload: true
-  when: stored_unit_rendered.changed
+  when: store_units_rendered.changed
 
-- name: Stop and disable legacy 4-service store units before starting ucloud-stored
+- name: Stop and disable replaced legacy store units before starting ucloud-stored
   ansible.builtin.systemd_service:
     name: "{{ item }}.service"
     enabled: false
@@ -92,15 +120,17 @@
   loop:
     - ucloud-chunk-serve
     - ucloud-chunk-store
-    - ucloud-chunk-index
     - ucloud-package-cache
   failed_when: false
 
-- name: Ensure ucloud-stored is enabled and running
+- name: Ensure store services are enabled and running
   ansible.builtin.systemd_service:
-    name: ucloud-stored.service
+    name: "{{ item }}.service"
     enabled: true
     state: started
+  loop:
+    - ucloud-chunk-index
+    - ucloud-stored
 
 - name: Verify store chunk-index tokens match gateway (prevents split-brain 401s)
   when:

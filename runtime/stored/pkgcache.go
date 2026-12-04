@@ -19,8 +19,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -130,7 +128,7 @@ type packageCache struct {
 	client         *http.Client
 	github         *gitHubProxy
 	nowFn          func() time.Time
-	inflight       singleflight.Group
+	inflight       flightGroup[int]
 
 	mu      sync.Mutex
 	total   int64
@@ -202,13 +200,13 @@ func (p *packageCache) get(rawURL string) (int, string) {
 		p.inc("hits", 1)
 		return http.StatusOK, target
 	}
-	v, _, _ := p.inflight.Do(rawURL, func() (any, error) {
+	status, _, _ := p.inflight.Do(rawURL, func() (int, error) {
 		if fresh() {
 			p.inc("hits", 1)
 			return http.StatusOK, nil
 		}
 		p.inc("misses", 1)
-		status, err := p.fetch(upstream, target)
+		st, err := p.fetch(upstream, target)
 		if err != nil {
 			p.inc("errors", 1)
 			if _, serr := os.Stat(target); serr == nil {
@@ -217,15 +215,14 @@ func (p *packageCache) get(rawURL string) (int, string) {
 			}
 			return http.StatusBadGateway, nil
 		}
-		if status >= 500 {
+		if st >= 500 {
 			if _, serr := os.Stat(target); serr == nil {
 				p.inc("stale", 1)
 				return http.StatusOK, nil
 			}
 		}
-		return status, nil
+		return st, nil
 	})
-	status := v.(int)
 	if status != http.StatusOK {
 		return status, ""
 	}

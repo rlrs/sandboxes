@@ -194,9 +194,25 @@ def store_init_script(options):
                     f"{store.secret_access_key_env}={options.chunk_store_s3_secret_access_key}\n")
     binds = {"cache": node.cache_dir} | ({"index": str(Path(store.index_database).parent)} if node.serve_index else {})
     mounts = tuple(binds.values()) if node.data_device else ()
-    unit_text = _unit("UCloud unified store daemon (ucloud-stored)",
-                      f"{STORED_BINARY} --config {STORE_CONFIG}", user, mounts)
-    units_cmd = f"printf %s {b64(unit_text)} | base64 -d | $SUDO tee /etc/systemd/system/ucloud-stored.service >/dev/null"
+    units = {
+        "ucloud-stored.service": _unit(
+            "UCloud store hot-path daemon (ucloud-stored)",
+            f"{STORED_BINARY} --config {STORE_CONFIG}", user, mounts,
+        ),
+    }
+    if node.serve_index:
+        units["ucloud-chunk-index.service"] = _unit(
+            "UCloud chunk store index on the store node",
+            f"/opt/ucloud-sandboxes/bin/sandboxes serve-chunk-index --chunk-store-config {STORE_CONFIG}", user, mounts,
+        )
+    unit_lines = [
+        f"printf %s {b64(text)} | base64 -d | $SUDO tee /etc/systemd/system/{name} >/dev/null"
+        for name, text in units.items()
+    ]
+    if not node.serve_index:
+        unit_lines.append("$SUDO systemctl disable --now ucloud-chunk-index.service >/dev/null 2>&1 || true")
+    units_cmd = "\n".join(unit_lines)
+    names = " ".join(units)
     directories = list(binds.values()) + ([node.package_cache.cache_dir] if node.package_cache is not None else [])
     data = ""
     if node.data_device:
@@ -224,7 +240,7 @@ def store_init_script(options):
     return _STORE_SCRIPT.format(
         user=quote(user), node_id=quote(options.normalized_node_id()),
         config=b64(json.dumps(store.to_dict(), indent=2, sort_keys=True)), config_path=STORE_CONFIG,
-        env=b64(secrets_file), env_path=STORE_ENV, data=data, tokens=tokens, units=units_cmd,
+        env=b64(secrets_file), env_path=STORE_ENV, data=data, tokens=tokens, units=units_cmd, names=names,
         directories=" ".join(quote(path) for path in directories), probe=quote(probe), url=quote(node.url),
     )
 
@@ -247,11 +263,13 @@ echo 'net.core.somaxconn = 4096' | $SUDO tee /etc/sysctl.d/90-ucloud-chunk-store
 $SUDO sysctl -q -p /etc/sysctl.d/90-ucloud-chunk-store.conf
 {units}
 $SUDO systemctl daemon-reload
-for legacy in ucloud-chunk-serve ucloud-chunk-store ucloud-chunk-index ucloud-package-cache; do
+for legacy in ucloud-chunk-serve ucloud-chunk-store ucloud-package-cache; do
   $SUDO systemctl disable --now "$legacy.service" >/dev/null 2>&1 || true
 done
-$SUDO systemctl enable ucloud-stored.service >/dev/null
-$SUDO systemctl restart ucloud-stored.service
+for unit in {names}; do
+  $SUDO systemctl enable "$unit" >/dev/null
+  $SUDO systemctl restart "$unit"
+done
 for attempt in $(seq 1 120); do
   if curl -fsS --max-time 2 {probe} >/dev/null 2>&1; then
     echo "Chunk store node ready at {url}"

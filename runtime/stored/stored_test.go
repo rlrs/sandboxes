@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -18,8 +19,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -46,13 +45,31 @@ func (f *fakeS3) put(key string, data []byte) { f.mu.Lock(); f.objects[key] = da
 func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/test-bucket"), "/")
 	if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		prefix := r.URL.Query().Get("prefix")
 		f.mu.Lock()
-		var b strings.Builder
-		b.WriteString(`<ListBucketResult><IsTruncated>false</IsTruncated>`)
-		for k, v := range f.objects {
+		var keys []string
+		for k := range f.objects {
 			if strings.HasPrefix(k, prefix) {
-				fmt.Fprintf(&b, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len(v))
+				keys = append(keys, k)
+			}
+		}
+		tok := r.URL.Query().Get("continuation-token")
+		var b strings.Builder
+		b.WriteString(`<ListBucketResult>`)
+		if tok == "" && len(keys) > 1 {
+			fmt.Fprintf(&b, "<IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken><Contents><Key>%s</Key><Size>%d</Size></Contents>", keys[0], len(f.objects[keys[0]]))
+		} else {
+			start := 0
+			if tok == "p2" {
+				start = 1
+			}
+			b.WriteString(`<IsTruncated>false</IsTruncated>`)
+			for _, k := range keys[start:] {
+				fmt.Fprintf(&b, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len(f.objects[k]))
 			}
 		}
 		b.WriteString(`</ListBucketResult>`)
@@ -60,20 +77,11 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, b.String())
 		return
 	}
-	if r.Method == http.MethodPut {
-		b, _ := io.ReadAll(r.Body)
-		f.put(key, b)
-		return
-	}
 	f.mu.Lock()
 	data, ok := f.objects[key]
 	f.mu.Unlock()
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		return
 	}
 	if f.stall != nil {
@@ -105,76 +113,6 @@ func (f *fakeS3) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(part)
 }
 
-func makePack(chunks ...[]byte) ([]byte, string, [][32]byte) {
-	var buf bytes.Buffer
-	hdr := make([]byte, packHeaderSize)
-	copy(hdr, "UCPK")
-	binary.LittleEndian.PutUint16(hdr[4:], 1)
-	buf.Write(hdr)
-	entries := make([]packEntry, len(chunks))
-	ids := make([][32]byte, len(chunks))
-	for i, ch := range chunks {
-		ids[i] = sha256.Sum256(ch)
-		entries[i] = packEntry{ID: ids[i], Offset: uint32(buf.Len()), Clen: uint32(len(ch)), Ulen: uint32(len(ch)), Flags: flagRaw}
-		buf.Write(ch)
-	}
-	for i := 0; i < len(entries); i++ {
-		for j := i + 1; j < len(entries); j++ {
-			if bytes.Compare(entries[j].ID[:], entries[i].ID[:]) < 0 {
-				entries[i], entries[j] = entries[j], entries[i]
-			}
-		}
-	}
-	var footer bytes.Buffer
-	_ = binary.Write(&footer, binary.LittleEndian, entries)
-	buf.Write(footer.Bytes())
-	_ = binary.Write(&buf, binary.LittleEndian, packTrailer{uint64(footer.Len()), uint32(len(entries)), sha256.Sum256(footer.Bytes()), trailerMagic})
-	raw := buf.Bytes()
-	sum := sha256.Sum256(raw)
-	return raw, hex.EncodeToString(sum[:]), ids
-}
-
-func makeBootstrapAndMap(blobID string, ids [][32]byte) (bootZst []byte, bootDig string, cmRaw []byte, cmDig string) {
-	boot := make([]byte, 2*blockBytes)
-	binary.LittleEndian.PutUint32(boot[1024:], erofsSuperMagic)
-	boot[1024+12] = 12
-	binary.LittleEndian.PutUint16(boot[1024+86:], 1)
-	binary.LittleEndian.PutUint16(boot[1024+88:], 16)
-	copy(boot[16*128:], blobID)
-	binary.LittleEndian.PutUint32(boot[16*128+64:], uint32(len(ids)))
-	binary.LittleEndian.PutUint32(boot[16*128+68:], 2)
-	binary.LittleEndian.PutUint64(boot[1024+128:], 0x8|0x80)
-	binary.LittleEndian.PutUint32(boot[1024+128+20:], chunkBytes)
-	bsum := sha256.Sum256(boot)
-	bootDig = "sha256:" + hex.EncodeToString(bsum[:])
-	enc, _ := zstd.NewWriter(nil)
-	bootZst = enc.EncodeAll(boot, nil)
-	enc.Close()
-
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.LittleEndian, struct {
-		M    [8]byte
-		B, D uint64
-		R, E uint32
-	}{mapMagic, uint64(len(boot)), uint64(2+len(ids)) * blockBytes, 1, uint32(len(ids))})
-	blobB, _ := hex.DecodeString(blobID)
-	_ = binary.Write(&buf, binary.LittleEndian, struct {
-		B    [32]byte
-		M, K uint32
-	}{[32]byte(blobB), 2, uint32(len(ids))})
-	for i, id := range ids {
-		_ = binary.Write(&buf, binary.LittleEndian, struct {
-			O uint64
-			S uint32
-			I [32]byte
-		}{uint64(2+i) * blockBytes, blockBytes, id})
-	}
-	cmRaw = buf.Bytes()
-	csum := sha256.Sum256(cmRaw)
-	cmDig = "sha256:" + hex.EncodeToString(csum[:])
-	return
-}
-
 func doHTTP(t *testing.T, method, url, tok string, body []byte) (int, []byte) {
 	t.Helper()
 	req, _ := http.NewRequest(method, url, bytes.NewReader(body))
@@ -190,61 +128,78 @@ func doHTTP(t *testing.T, method, url, tok string, body []byte) (int, []byte) {
 	return resp.StatusCode, b
 }
 
-func TestStoreIndexVirtualBlobs(t *testing.T) {
+func encodeTestLocator(packDig string, entries []locatedChunk) []byte {
+	doc, _ := json.Marshal(struct {
+		Meta  map[string]string `json:"meta"`
+		Packs [][2]string       `json:"packs"`
+	}{map[string]string{}, [][2]string{{packDig, ""}}})
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, struct {
+		Magic   [8]byte
+		Epoch   uint64
+		Entries uint32
+		JSONLen uint32
+	}{locatorMagic, 1, uint32(len(entries)), uint32(len(doc))})
+	buf.Write(doc)
+	_ = binary.Write(&buf, binary.LittleEndian, entries)
+	return buf.Bytes()
+}
+
+func TestVirtualBlobsAndListPagination(t *testing.T) {
 	s3 := newFakeS3()
 	defer s3.srv.Close()
-	s3c := newS3Store(s3.srv.URL, "test-bucket", "us-east-1", "AK", "SK", true, "store", 8, 3600)
-	tmp := t.TempDir()
-	cache, _ := openExtentCache(filepath.Join(tmp, "cache"), 64<<20, 1<<20, false)
-	node := newChunkStoreNode(cache, s3c, 1<<20, 8)
-	auth, _ := newTokenAuth([]byte(testReadTok), []byte(testWriteTok))
-	db, _ := openChunkIndexDB(filepath.Join(tmp, "index.sqlite"))
-	defer db.Close()
+	s3c, err := newS3Store(s3.srv.URL, "test-bucket", "us-east-1", "AK", "SK", true, "store", 8, 3600)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	idxSvc := newChunkIndexService(db, s3c, "store", "", 3600)
-	storeSrv := httptest.NewServer(newStoreHandler(node, newVirtualBlobs(node, idxSvc), auth))
-	defer storeSrv.Close()
-	idxSvc.storeURL = storeSrv.URL
-	idxSrv := httptest.NewServer(newIndexHandler(idxSvc, auth))
-	defer idxSrv.Close()
-
-	c1, c2 := bytes.Repeat([]byte("A"), blockBytes), bytes.Repeat([]byte("B"), blockBytes)
-	packBytes, packDig, ids := makePack(c1, c2)
+	c1, c2 := bytes.Repeat([]byte("A"), 4096), bytes.Repeat([]byte("B"), 4096)
+	packBytes := append(make([]byte, packHeaderSize), append(append([]byte(nil), c1...), c2...)...)
+	packSum := sha256.Sum256(packBytes)
+	packDig := hex.EncodeToString(packSum[:])
+	id1, id2 := sha256.Sum256(c1), sha256.Sum256(c2)
 	blobID := strings.Repeat("b", 64)
-	bootZst, bootDig, cmRaw, cmDig := makeBootstrapAndMap(blobID, ids)
+
 	var tail bytes.Buffer
 	_ = binary.Write(&tail, binary.LittleEndian, struct {
 		M [8]byte
 		C uint32
 	}{tailMagic, 2})
-	_ = binary.Write(&tail, binary.LittleEndian, []tailEntry{{0, blockBytes, ids[0], 0}, {blockBytes, blockBytes, ids[1], 0}})
+	_ = binary.Write(&tail, binary.LittleEndian, []tailEntry{{0, 4096, id1, 0}, {4096, 4096, id2, 0}})
 	tail.WriteString("TAIL-META")
 
 	s3.put(prefixedKey("store", objectKey(packDig, "pack")), packBytes)
-	s3.put(prefixedKey("store", objectKey(bootDig[7:], "boot")), bootZst)
-	s3.put(prefixedKey("store", objectKey(cmDig[7:], "map")), cmRaw)
 	s3.put(prefixedKey("store", objectKey(blobID, "tail")), tail.Bytes())
 
-	idBody := append(append([]byte(nil), ids[0][:]...), ids[1][:]...)
-	if st, b := doHTTP(t, "POST", idxSrv.URL+"/v1/chunks/reserve?owner=b1", testWriteTok, idBody); st != 200 || !bytes.Equal(b, []byte{0, 0}) {
-		t.Fatalf("reserve b1: %d %v", st, b)
+	// ListObjectsV2 pagination with SigV4 header auth.
+	objs, err := s3c.listObjects(context.Background(), "store/")
+	if err != nil || len(objs) != 2 {
+		t.Fatalf("listObjects = %d, %v", len(objs), err)
 	}
-	if st, b := doHTTP(t, "POST", idxSrv.URL+"/v1/chunks/reserve?owner=b2", testWriteTok, idBody); st != 200 || !bytes.Equal(b, []byte{2, 2}) {
-		t.Fatalf("reserve b2: %d %v", st, b)
-	}
-	commitBody, _ := json.Marshal(map[string]any{"packs": []map[string]any{{"digest": packDig, "size": len(packBytes)}}})
-	if st, _ := doHTTP(t, "POST", idxSrv.URL+"/v1/chunks/commit", testWriteTok, commitBody); st != 200 {
-		t.Fatalf("commit: %d", st)
-	}
-	comp := "sha256:" + strings.Repeat("c", 64)
-	regBody, _ := json.Marshal(map[string]any{"component": comp, "bootstrap": bootDig, "chunk_map": map[string]any{"digest": cmDig, "size": len(cmRaw)}})
-	if st, _ := doHTTP(t, "POST", idxSrv.URL+"/v1/roots/register", testWriteTok, regBody); st != 200 {
-		t.Fatalf("register: %d", st)
-	}
-	if st, loc := doHTTP(t, "GET", idxSrv.URL+"/v1/roots/"+comp+"/locator", testReadTok, nil); st != 200 || len(loc) == 0 {
-		t.Fatalf("locator: %d", st)
-	}
-	if st, got := doHTTP(t, "GET", storeSrv.URL+"/v2/virtual/"+comp[7:]+"/blobs/sha256:"+blobID, testReadTok, nil); st != 200 || !bytes.Equal(got, append(append(c1, c2...), []byte("TAIL-META")...)) {
+
+	// Mock remote chunk-index /v1/chunks/locate.
+	locBytes := encodeTestLocator(packDig, []locatedChunk{
+		{Pack: 0, Offset: packHeaderSize, Clen: 4096, Flags: 0},
+		{Pack: 0, Offset: packHeaderSize + 4096, Clen: 4096, Flags: 0},
+	})
+	idxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chunks/locate" || r.Header.Get("Authorization") != "Bearer "+testWriteTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write(locBytes)
+	}))
+	defer idxSrv.Close()
+
+	cache, _ := openExtentCache(filepath.Join(t.TempDir(), "cache"), 64<<20, 1<<20, false)
+	node := newChunkStoreNode(cache, s3c, 1<<20, 8)
+	auth, _ := newTokenAuth([]byte(testReadTok), []byte(testWriteTok))
+	blobs := newVirtualBlobs(node, &remoteIndexLocator{baseURL: idxSrv.URL, token: testWriteTok, client: http.DefaultClient})
+	storeSrv := httptest.NewServer(newStoreHandler(node, blobs, auth))
+	defer storeSrv.Close()
+
+	comp := strings.Repeat("c", 64)
+	if st, got := doHTTP(t, "GET", storeSrv.URL+"/v2/virtual/"+comp+"/blobs/sha256:"+blobID, testReadTok, nil); st != 200 || !bytes.Equal(got, append(append(c1, c2...), []byte("TAIL-META")...)) {
 		t.Fatalf("virtual blob: %d len=%d", st, len(got))
 	}
 }
@@ -263,7 +218,7 @@ func TestHedgedFillAndCorruptExtentRefetch(t *testing.T) {
 	dig := hex.EncodeToString(sum[:])
 	s3.put(prefixedKey("store", objectKey(dig, "pack")), payload)
 
-	s3c := newS3Store(s3.srv.URL, "test-bucket", "us-east-1", "AK", "SK", true, "store", 8, 3600)
+	s3c, _ := newS3Store(s3.srv.URL, "test-bucket", "us-east-1", "AK", "SK", true, "store", 8, 3600)
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	cache, _ := openExtentCache(cacheDir, 16<<20, 1<<20, false)
 	node := newChunkStoreNode(cache, s3c, 1<<20, 8)
@@ -286,7 +241,6 @@ func TestHedgedFillAndCorruptExtentRefetch(t *testing.T) {
 		t.Fatalf("expected hedge win: %v", node.metrics()["s3"])
 	}
 
-	// Corrupt disk extent and reopen: verify drop + clean refetch.
 	s3.stall = nil
 	entries, _ := os.ReadDir(filepath.Join(cacheDir, dig[:2]))
 	_ = os.WriteFile(filepath.Join(cacheDir, dig[:2], entries[0].Name()), bytes.Repeat([]byte("X"), len(payload)), 0o600)

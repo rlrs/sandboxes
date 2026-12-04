@@ -1,8 +1,8 @@
 [Unit]
-Description=UCloud unified store daemon (chunk store, SQLite index, package cache)
+Description=UCloud store hot-path daemon (chunk store, virtual blobs, package cache)
 Wants=network-online.target
 After=network-online.target
-RequiresMountsFor=/var/lib/ucloud-chunk-store/cache /var/lib/ucloud-chunk-index
+RequiresMountsFor=/var/lib/ucloud-chunk-store/cache
 
 [Service]
 Type=simple

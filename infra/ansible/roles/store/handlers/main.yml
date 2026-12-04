@@ -5,5 +5,8 @@
 
 - name: Restart store services
   ansible.builtin.systemd_service:
-    name: ucloud-stored.service
+    name: "{{ item }}.service"
     state: restarted
+  loop:
+    - ucloud-chunk-index
+    - ucloud-stored

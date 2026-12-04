@@ -1,9 +1,10 @@
-// Command ucloud-stored is the unified Store node daemon: chunk store (sendfile
-// reads + hedged S3 extent fills + virtual nydusd blobs + replica mirror),
-// SQLite chunk index, and HTTP package cache + GitHub git proxy in one binary.
+// Command ucloud-stored is the Store node hot-path daemon: chunk store (ranged
+// reads + hedged S3 extent fills + virtual nydusd blobs + replica mirror) and
+// HTTP package cache + read-only GitHub git proxy, using only the Go stdlib.
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -27,10 +28,86 @@ import (
 
 const exitNotConfigured = 78
 
-var (
-	hex64Re  = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	digestRe = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
-)
+var hex64Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// flightGroup coalesces concurrent work by key (stdlib singleflight).
+type flightCall[V any] struct {
+	done chan struct{}
+	val  V
+	err  error
+}
+
+type flightGroup[V any] struct {
+	mu    sync.Mutex
+	calls map[string]*flightCall[V]
+}
+
+func (g *flightGroup[V]) Do(key string, fn func() (V, error)) (V, error, bool) {
+	g.mu.Lock()
+	if c, ok := g.calls[key]; ok {
+		g.mu.Unlock()
+		<-c.done
+		return c.val, c.err, true
+	}
+	if g.calls == nil {
+		g.calls = map[string]*flightCall[V]{}
+	}
+	c := &flightCall[V]{done: make(chan struct{})}
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	defer func() {
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+		close(c.done)
+	}()
+	c.val, c.err = fn()
+	return c.val, c.err, false
+}
+
+// lruCache is a bounded thread-safe LRU cache.
+type lruEntry[K comparable, V any] struct {
+	key K
+	val V
+}
+
+type lruCache[K comparable, V any] struct {
+	mu    sync.Mutex
+	cap   int
+	order *list.List
+	items map[K]*list.Element
+}
+
+func newLRUCache[K comparable, V any](cap int) *lruCache[K, V] {
+	return &lruCache[K, V]{cap: cap, order: list.New(), items: map[K]*list.Element{}}
+}
+
+func (c *lruCache[K, V]) Get(k K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[k]; ok {
+		c.order.MoveToBack(el)
+		return el.Value.(*lruEntry[K, V]).val, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (c *lruCache[K, V]) Add(k K, v V) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[k]; ok {
+		el.Value.(*lruEntry[K, V]).val = v
+		c.order.MoveToBack(el)
+		return
+	}
+	c.items[k] = c.order.PushBack(&lruEntry[K, V]{key: k, val: v})
+	if c.order.Len() > c.cap {
+		old := c.order.Remove(c.order.Front()).(*lruEntry[K, V])
+		delete(c.items, old.key)
+	}
+}
 
 type chunkStoreConfig struct {
 	Endpoint           string           `json:"endpoint"`
@@ -41,8 +118,6 @@ type chunkStoreConfig struct {
 	SecretAccessKeyEnv string           `json:"secret_access_key_env"`
 	ForcePathStyle     bool             `json:"force_path_style"`
 	IndexURL           string           `json:"index_url"`
-	IndexListen        string           `json:"index_listen"`
-	IndexDatabase      string           `json:"index_database"`
 	ReadTokenFile      string           `json:"read_token_file"`
 	WriteTokenFile     string           `json:"write_token_file"`
 	URLTTLSeconds      int              `json:"url_ttl_seconds"`
@@ -57,7 +132,6 @@ type storeNodeConfig struct {
 	CacheBytes    int64               `json:"cache_bytes"`
 	ExtentBytes   int64               `json:"extent_bytes"`
 	S3Concurrency int                 `json:"s3_concurrency"`
-	ServeIndex    bool                `json:"serve_index"`
 	Replica       bool                `json:"replica"`
 	MirrorSeconds int                 `json:"mirror_seconds"`
 	PackageCache  *packageCacheConfig `json:"package_cache"`
@@ -217,7 +291,10 @@ func main() {
 		log.Fatalf("chunk store credentials are missing: %s / %s", cfg.AccessKeyIDEnv, cfg.SecretAccessKeyEnv)
 	}
 
-	s3c := newS3Store(cfg.Endpoint, cfg.Bucket, cfg.Region, ak, sk, cfg.ForcePathStyle, cfg.Prefix, cfg.StoreNode.S3Concurrency, cfg.URLTTLSeconds)
+	s3c, err := newS3Store(cfg.Endpoint, cfg.Bucket, cfg.Region, ak, sk, cfg.ForcePathStyle, cfg.Prefix, cfg.StoreNode.S3Concurrency, cfg.URLTTLSeconds)
+	if err != nil {
+		log.Fatal(err)
+	}
 	cache, err := openExtentCache(cfg.StoreNode.CacheDir, cfg.StoreNode.CacheBytes, cfg.StoreNode.ExtentBytes, cfg.StoreNode.Replica)
 	if err != nil {
 		log.Fatal(err)
@@ -226,25 +303,11 @@ func main() {
 
 	var servers []*http.Server
 	var closers []func()
-	var idxSvc *chunkIndexService
-
-	if cfg.StoreNode.ServeIndex {
-		db, err := openChunkIndexDB(cfg.IndexDatabase)
-		if err != nil {
-			log.Fatal(err)
-		}
-		closers = append(closers, func() { _ = db.Close() })
-		idxSvc = newChunkIndexService(db, s3c, cfg.Prefix, cfg.StoreNode.URL, cfg.URLTTLSeconds)
-		srv, _ := startServer(cfg.IndexListen, newIndexHandler(idxSvc, auth), "chunk-index")
-		servers = append(servers, srv)
-	}
 
 	var blobs *virtualBlobs
 	if s := strings.TrimSpace(string(cfg.Nydusd)); len(s) > 0 && s != "null" {
-		var loc indexLocator
-		if idxSvc != nil {
-			loc = idxSvc
-		} else if cfg.IndexURL != "" {
+		var loc *remoteIndexLocator
+		if cfg.IndexURL != "" {
 			loc = &remoteIndexLocator{baseURL: cfg.IndexURL, token: string(writeTok), client: &http.Client{Timeout: 60 * time.Second}}
 		}
 		blobs = newVirtualBlobs(node, loc)
