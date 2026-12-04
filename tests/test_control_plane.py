@@ -727,7 +727,9 @@ class ControlPlaneTests(unittest.TestCase):
             {"active_only": False, "sandbox_id": route.sandbox_id},
         ] * 3)
         self.assertEqual(len(records), 1)
-        self.assertEqual(explicit_wake_race_states, ["parked"])
+        # A stale same-(node_epoch, activity_epoch) parked heartbeat must NOT regress
+        # an in-flight waking route back to parked (VF-2 P1 split-brain fence).
+        self.assertEqual(explicit_wake_race_states, ["waking"])
         self.assertEqual(
             proxied_bodies,
             [
@@ -951,7 +953,9 @@ class ControlPlaneTests(unittest.TestCase):
                 stored = routing_store_for(self, route_file).get_sandbox_readonly(route.sandbox_id)
 
         self.assertEqual(response["session"]["id"], "exec-implicit-wake")
-        self.assertEqual(wake_race_states, ["parked"])
+        # A stale same-(node_epoch, activity_epoch) parked heartbeat must NOT regress
+        # an in-flight waking route back to parked (VF-2 P1 split-brain fence).
+        self.assertEqual(wake_race_states, ["waking"])
         self.assertEqual(
             proxied_paths,
             [
