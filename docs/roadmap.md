@@ -104,9 +104,15 @@ features and high-concurrency performance:
     and universal crash-recovery liveness across all 15 states), plus an 8-state real-SQLite
     mid-transition crash matrix and AWS SigV4 golden vectors (caught and fixed a latent
     `Releasing` reconciliation bug on `Published` volumes).
-  - *VF-2 — Distributed Gateway ↔ Worker protocol model checker:* Exhaustive actor/network
-    model checker (2 workers + Gateway + S3 + unreliable/reordering network + crash/reboot)
-    proving P1, P2, P4, P6 with witness-trace replay against `routing_transitions.py`.
+  - *VF-2 — Distributed Gateway ↔ Worker protocol model checker (done):* Zero-dep exhaustive
+    BFS + reverse-BFS model checker (`runtime/noded/tests/distributed_protocol_verify.rs`,
+    136,537 reachable states, 636,254 transitions) proving P1, P2, P4, and P6 across two workers,
+    Gateway fences, unreliable/reordering/duplicating network, crashes/reboots, cross-worker
+    migration, and two-phase S3 GC — with 5 non-vacuity negative proofs and cross-language
+    trace-replay contract tests (`tests/test_distributed_protocol_traces.py`). Caught and fixed a
+    real 11-step P1 split-brain race in `sandboxes/routing.py` (`route_update_is_current`) where a
+    same-epoch delayed `parked` heartbeat could regress an in-flight `waking` route back to
+    `parked`.
   - *VF-3 — PostgreSQL `RoutingStore` + S3 GC stateful property suite:* Hypothesis
     `RuleBasedStateMachine` over real PostgreSQL `routing.py`, `lifecycle_commit.py`, and
     `storage_native_s3_gc.py`.
