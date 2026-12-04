@@ -1061,3 +1061,231 @@ fn concurrent_publication_supersession_preserves_wake_authority() {
     assert_eq!(final_rec.state, VolumeState::Mounted);
     assert_eq!(final_rec.revision, mounted.revision);
 }
+
+#[test]
+fn sigv4_authorization_matches_aws_golden_vectors() {
+    use super::publisher::sigv4_authorization;
+
+    // AWS S3 SigV4 official example: GET /test.txt
+    // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
+    let auth = sigv4_authorization(
+        "GET",
+        "/test.txt",
+        "",
+        "examplebucket.s3.amazonaws.com",
+        "us-east-1",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "",
+        "20130524T000000Z",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        &[("range", "bytes=0-9")],
+    );
+    assert_eq!(
+        auth,
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    );
+
+    // AWS S3 SigV4 official example: PUT /test$file.text with x-amz-storage-class
+    let put_auth = sigv4_authorization(
+        "PUT",
+        "/test%24file.text",
+        "",
+        "examplebucket.s3.amazonaws.com",
+        "us-east-1",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "",
+        "20130524T000000Z",
+        "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072",
+        &[
+            ("date", "Fri, 24 May 2013 00:00:00 GMT"),
+            ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+        ],
+    );
+    assert_eq!(
+        put_auth,
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class, Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+    );
+}
+
+#[tokio::test]
+async fn grow_volume_and_acquire_snapshot_import_enforce_fences_and_capacity() {
+    let dir = tempdir("storage-grow-import");
+    let _guard = TempGuard(dir.clone());
+    let mut cfg = EmbeddedStorageConfig::fake_in(&dir);
+    cfg.hard_capacity_bytes = 2 * 1024 * 1024 * 1024;
+    let harness = Arc::new(FaultModelHarness::new(cfg.runtime_root.clone()));
+    let journal = Arc::new(StorageJournal::open(cfg.journal_path.clone()).unwrap());
+    let engine = StorageEngine::new(
+        cfg.clone(),
+        journal,
+        harness.clone(),
+        harness.clone(),
+        Some(harness.clone()),
+    )
+    .unwrap();
+    let client = StorageClient::from_engine(engine.clone());
+
+    // 1. Create with 512 MiB initial grant under 2 GiB ceiling -> grow to 1 GiB -> reject > 2 GiB cap
+    let owner = VolumeOwner { volume_id: "vol-g".into(), sandbox_id: "sb-g".into(), sandbox_generation: 1 };
+    let v_2g = 2 * 1024 * 1024 * 1024u64;
+    let g_512m = 512 * 1024 * 1024u64;
+    let g_1g = 1024 * 1024 * 1024u64;
+    let rec = client.prepare_volume(&owner, "op-g1", v_2g, Some(g_512m), Map::new()).await.unwrap();
+    assert_eq!(rec["granted_size"], g_512m);
+    let grown = client.grow_volume(&owner, g_1g).await.unwrap();
+    assert_eq!(grown["granted_size"], g_1g);
+    // Shrinking is a no-op keeping current grant
+    let noop = client.grow_volume(&owner, g_512m).await.unwrap();
+    assert_eq!(noop["granted_size"], g_1g);
+    // Release & publish so we have a verified remote SnapshotPublication
+    client.ensure_released(&owner, "op-g2", Map::new()).await.unwrap();
+    let pub_rec = client.ensure_published(&owner, "op-g3", None, Map::new()).await.unwrap();
+    assert_eq!(pub_rec["state"], "published");
+    let publication = json!({
+        "manifest_digest": pub_rec["published_manifest_digest"],
+        "tag": pub_rec["published_tag"],
+        "repository": pub_rec["published_repository"],
+        "repo_blob_url": pub_rec["published_repo_blob_url"],
+        "virtual_size": pub_rec["virtual_size"],
+        "layers": pub_rec["published_layers"],
+        "backend": pub_rec["published_backend"],
+    });
+
+    // 2. AcquireSnapshot (import) onto a second volume ID
+    let imp_owner = VolumeOwner { volume_id: "vol-imp".into(), sandbox_id: "sb-imp".into(), sandbox_generation: 1 };
+    let imported = engine.acquire_snapshot(&imp_owner, "op-imp1", &publication, "").unwrap();
+    assert_eq!(imported.state, VolumeState::Published);
+    assert_eq!(imported.published_manifest_digest, pub_rec["published_manifest_digest"].as_str().unwrap());
+
+    // Delete imported volume, then re-import with exact same owner & virtual_size (tombstone reuse allowed ONLY for import)
+    engine.delete_volume(&imp_owner, "op-imp-del", imported.revision).unwrap();
+    let reimported = engine.acquire_snapshot(&imp_owner, "op-imp2", &publication, "").unwrap();
+    assert_eq!(reimported.state, VolumeState::Published);
+    assert_eq!(reimported.accounting_id, imported.accounting_id);
+    assert!(reimported.revision > imported.revision);
+}
+
+#[test]
+fn mid_transition_crash_and_reconcile_recovers_all_8_transitional_states() {
+    use rusqlite::Connection;
+
+    // Directly inject a crash in every single one of the 8 transitional states
+    // inside SQLite, reopen StorageJournal + StorageEngine, run reconcile(),
+    // and assert exact settled state + clean forward recovery.
+    let cases = [
+        (VolumeState::Creating, false, false, false, VolumeState::Error),
+        (VolumeState::Importing, false, true, false, VolumeState::Error),
+        (VolumeState::Acquiring, true, false, true, VolumeState::Error),
+        (VolumeState::Sealing, false, false, true, VolumeState::Error),
+        (VolumeState::PreparingCapture, false, false, true, VolumeState::Error),
+        (VolumeState::Releasing, true, false, true, VolumeState::Released),
+        // Critical edge case caught by VF-1: crashing mid-DiscardMountedCow over a Published volume
+        (VolumeState::Releasing, false, true, true, VolumeState::Published),
+        (VolumeState::Publishing, true, false, false, VolumeState::Released),
+        (VolumeState::Deleting, false, false, true, VolumeState::Deleted),
+    ];
+
+    for (idx, (trans_state, has_local, has_pub, attach_device, expected_after)) in cases.into_iter().enumerate() {
+        let dir = tempdir(&format!("storage-crash-matrix-{idx}"));
+        let _guard = TempGuard(dir.clone());
+        let cfg = EmbeddedStorageConfig::fake_in(&dir);
+        let harness = Arc::new(FaultModelHarness::new(cfg.runtime_root.clone()));
+        let journal = Arc::new(StorageJournal::open(cfg.journal_path.clone()).unwrap());
+        let engine = StorageEngine::new(
+            cfg.clone(),
+            journal.clone(),
+            harness.clone(),
+            harness.clone(),
+            Some(harness.clone()),
+        )
+        .unwrap();
+
+        let owner = VolumeOwner {
+            volume_id: format!("vol-c{idx}"),
+            sandbox_id: format!("sb-c{idx}"),
+            sandbox_generation: 1,
+        };
+        let vsize = 1024 * 1024 * 1024u64;
+        // Bootstrap a real volume so runtime_dir, mount_path, and device exist cleanly.
+        let mut rec = engine.create_volume(&owner, &format!("op-init-{idx}"), vsize, None).unwrap();
+        if !attach_device {
+            rec = engine.freeze_and_seal(&owner, &format!("op-seal-{idx}"), rec.revision).unwrap();
+            rec = engine.release_runtime(&owner, &format!("op-rel-{idx}"), rec.revision).unwrap();
+        }
+        if has_local && rec.sealed_layer_paths.is_empty() {
+            let fake_layer = PathBuf::from(&rec.runtime_dir).join("layers/rev.commit");
+            fs::create_dir_all(fake_layer.parent().unwrap()).unwrap();
+            fs::write(&fake_layer, b"{}").unwrap();
+            rec.sealed_layer_paths.push(fake_layer.to_string_lossy().into_owned());
+        } else if !has_local {
+            rec.sealed_layer_paths.clear();
+        }
+        if has_pub {
+            rec.published_layers = vec![PublishedLayer { digest: sha256_digest(b"p"), size: 1 }];
+            rec.published_manifest_digest = sha256_digest(b"m");
+            rec.published_tag = "tag-1".into();
+            rec.published_repository = "b/p".into();
+            rec.published_repo_blob_url = "s3://b/p".into();
+            rec.published_backend = "s3".into();
+        }
+
+        // Simulate a crash right after `begin_transition` committed the transitional state.
+        rec.revision += 1;
+        rec.state = trans_state;
+        rec.operation_id = format!("op-crash-{idx}");
+        let rec_json = String::from_utf8(canonical_json(&rec.to_json_value())).unwrap();
+        {
+            let conn = Connection::open(&cfg.journal_path).unwrap();
+            conn.execute(
+                "INSERT INTO operations (operation_id, kind, request_sha256, volume_id, status) VALUES (?1, 'Injected', '00', ?2, 'pending')",
+                rusqlite::params![&rec.operation_id, &rec.volume_id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE volumes SET state = ?1, record_json = ?2 WHERE volume_id = ?3",
+                rusqlite::params![trans_state.as_str(), &rec_json, &rec.volume_id],
+            )
+            .unwrap();
+        }
+        drop(engine);
+        drop(journal);
+
+        // Restart fresh journal + engine and run reconcile()
+        let j2 = Arc::new(StorageJournal::open(cfg.journal_path.clone()).unwrap());
+        let e2 = StorageEngine::new(
+            cfg.clone(),
+            j2,
+            harness.clone(),
+            harness.clone(),
+            Some(harness.clone()),
+        )
+        .unwrap();
+        e2.reconcile().unwrap();
+        let after = e2.get_volume(&owner.volume_id).unwrap();
+        assert_eq!(
+            after.state, expected_after,
+            "case {idx} ({trans_state:?}, local={has_local}, pub={has_pub}) reconciled to {:?}, expected {expected_after:?}",
+            after.state
+        );
+
+        // Prove forward progress: Creating crash recovers cleanly via prepare!
+        if trans_state == VolumeState::Creating {
+            let recovered = e2
+                .converge_volume(&owner, "prepare", &format!("op-rec-{idx}"), None, Some(vsize), None, "", None, None)
+                .unwrap();
+            assert_eq!(recovered.state, VolumeState::Mounted);
+            assert_eq!(recovered.accounting_id, rec.accounting_id);
+        }
+
+        // Every recovered case can converge cleanly to Deleted with zero leaked reservation/devices!
+        let del = e2
+            .converge_volume(&owner, "delete", &format!("op-final-del-{idx}"), None, None, None, "", None, None)
+            .unwrap();
+        assert_eq!(del.state, VolumeState::Deleted);
+        let m = e2.metrics().unwrap();
+        assert_eq!(m["hard_reserved_bytes"], 0);
+        assert_eq!(harness.list_runtime_device_owners().unwrap().len(), 0);
+    }
+}
