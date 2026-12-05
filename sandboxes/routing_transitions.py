@@ -253,6 +253,11 @@ def plan_sandbox_state_transition(
                 or bool(route.node_epoch and route.node_epoch != proof.node_epoch)
                 or bool(current.node_epoch and current.node_epoch != proof.node_epoch)
                 or current.activity_epoch > proof.activity_epoch
+                or (
+                    current.activity_epoch == proof.activity_epoch
+                    and (current.state or "").lower() == "waking"
+                    and proof.destination_state == "parked"
+                )
             )
         )
     ):

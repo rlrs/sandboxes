@@ -113,9 +113,15 @@ features and high-concurrency performance:
     real 11-step P1 split-brain race in `sandboxes/routing.py` (`route_update_is_current`) where a
     same-epoch delayed `parked` heartbeat could regress an in-flight `waking` route back to
     `parked`.
-  - *VF-3 — PostgreSQL `RoutingStore` + S3 GC stateful property suite:* Hypothesis
-    `RuleBasedStateMachine` over real PostgreSQL `routing.py`, `lifecycle_commit.py`, and
-    `storage_native_s3_gc.py`.
+  - *VF-3 — PostgreSQL `RoutingStore` + S3 GC stateful property suite (done):* Hypothesis
+    `RuleBasedStateMachine` and end-to-end boundary contract tests
+    (`tests/test_postgres_stateful_verification.py`, `TEST_TIER = "contract"`) driving real
+    PostgreSQL `RoutingStore`, `LifecycleCommitter`, and two-phase `storage_native_s3_gc`
+    across creates, S3 parks, waking fences, stale RPC/heartbeat replays, detach/migrations,
+    reboot retirements, delete fencing, and GC mark-and-sweep revalidation. Caught and fixed a
+    sister waking-regression bug in `sandboxes/routing_transitions.py`
+    (`plan_sandbox_state_transition`) where a delayed/replayed same-epoch `ParkReply` RPC
+    could still regress an in-flight `waking` route back to `parked`.
   - *VF-4 — Autoscaler & drain safety (P7) + simplification pass:* Exhaustive/property
     verification of `policy.py` and removal of redundant defensive guards.
 
