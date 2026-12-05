@@ -465,6 +465,25 @@ impl CreateFront {
         read_request_ms: u64,
         started: Instant,
     ) -> Response<Body> {
+        if let Some(expected) = headers
+            .get("x-ucloud-expected-node-epoch")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let current = ctx.heartbeat.config().node_epoch.as_str();
+            if expected != current {
+                let body = json!({
+                    "error": format!("node_epoch mismatch: expected {expected}, current {current}"),
+                    "error_code": "node_epoch_mismatch",
+                    "node_epoch": current,
+                    "retryable": true,
+                });
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert("x-ucloud-sandbox-retryable", HeaderValue::from_static("true"));
+                return json_response(StatusCode::CONFLICT, Bytes::from(body.to_string()), &hdrs);
+            }
+        }
         let parse_started = Instant::now();
         let Ok(Value::Object(mut raw)) = serde_json::from_slice::<Value>(&bytes) else {
             return self.error(CreateError::Invalid("sandbox payload must be a JSON object".into()));

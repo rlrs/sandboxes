@@ -1168,17 +1168,16 @@ async fn grow_volume_and_acquire_snapshot_import_enforce_fences_and_capacity() {
 }
 
 #[test]
-fn mid_transition_crash_and_reconcile_recovers_all_8_transitional_states() {
+fn mid_transition_crash_and_reconcile_recovers_all_7_transitional_states() {
     use rusqlite::Connection;
 
-    // Directly inject a crash in every single one of the 8 transitional states
+    // Directly inject a crash in every single one of the 7 transitional states
     // inside SQLite, reopen StorageJournal + StorageEngine, run reconcile(),
     // and assert exact settled state + clean forward recovery.
     let cases = [
         (VolumeState::Creating, false, false, false, VolumeState::Error),
         (VolumeState::Importing, false, true, false, VolumeState::Error),
         (VolumeState::Acquiring, true, false, true, VolumeState::Error),
-        (VolumeState::Sealing, false, false, true, VolumeState::Error),
         (VolumeState::PreparingCapture, false, false, true, VolumeState::Error),
         (VolumeState::Releasing, true, false, true, VolumeState::Released),
         // Critical edge case caught by VF-1: crashing mid-DiscardMountedCow over a Published volume
@@ -1211,7 +1210,8 @@ fn mid_transition_crash_and_reconcile_recovers_all_8_transitional_states() {
         // Bootstrap a real volume so runtime_dir, mount_path, and device exist cleanly.
         let mut rec = engine.create_volume(&owner, &format!("op-init-{idx}"), vsize, None).unwrap();
         if !attach_device {
-            rec = engine.freeze_and_seal(&owner, &format!("op-seal-{idx}"), rec.revision).unwrap();
+            rec = engine.prepare_capture(&owner, &format!("op-prep-{idx}"), rec.revision).unwrap();
+            rec = engine.commit_capture(&owner, &format!("op-seal-{idx}"), rec.revision).unwrap();
             rec = engine.release_runtime(&owner, &format!("op-rel-{idx}"), rec.revision).unwrap();
         }
         if has_local && rec.sealed_layer_paths.is_empty() {

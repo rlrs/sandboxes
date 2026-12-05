@@ -122,8 +122,24 @@ features and high-concurrency performance:
     sister waking-regression bug in `sandboxes/routing_transitions.py`
     (`plan_sandbox_state_transition`) where a delayed/replayed same-epoch `ParkReply` RPC
     could still regress an in-flight `waking` route back to `parked`.
-  - *VF-4 — Autoscaler & drain safety (P7) + simplification pass:* Exhaustive/property
-    verification of `policy.py` and removal of redundant defensive guards.
+  - *VF-4 — Autoscaler & drain safety (P7) + state-machine simplification pass (done):*
+    Hypothesis property & closed-loop convergence verification over `sandboxes/policy.py`
+    (`tests/test_policy_verification.py`, proving occupied-node preservation, stop/create
+    caps, soft-drain exclusivity & demand release, and burst/drain convergence; caught and
+    fixed two real `policy.py` conflicts where a retiring empty node could be both stopped
+    and soft-drained, or both selected and cleared in the same cycle), plus four structural
+    state simplifications:
+    1. Gateway-owned monotonic `route_epoch` + worker `X-UCloud-Expected-Node-Epoch` RPC
+       fencing (`create.rs`, `lifecycle_front.rs`, `gateway/create.py`, `gateway/sandbox_proxy.py`);
+    2. Deleted the 6-phase `sandbox_migrations` journal (`planned → prepared → staged → routed
+       → activated → complete`) and 5 redundant worker migration RPCs (`migration/{prepare,
+       activate,finalize,abort,abort-import}`), replacing all cross-worker relocations with
+       stateless **Detach → Import (`/v1/migrations/import`) → Atomic `claim_detached_sandbox`**
+       (keeping the unused `sandbox_migrations` table in `routing_schema.sql` for zero-downtime
+       rolling upgrades);
+    3. Dead route states removed (`CANONICAL_ROUTE_STATES`);
+    4. Dead `VolumeState::Sealing` / `freeze_and_seal` / duplicate `ReconcileDecision` branches
+       removed from `runtime/noded/src/storage/` and re-proved in `storage/verify.rs`.
 
 ## Open decisions
 

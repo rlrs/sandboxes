@@ -24,7 +24,6 @@ use crate::node_pipeline::NodePipeline;
 use crate::pause_policy::{Escalated, Escalator};
 use crate::pause_runtime::WakeHook;
 use crate::registry::{GrowthAction, Phase, Registration};
-use crate::registry_client::RegistryHttpClient;
 use crate::sandbox_record::sandbox_record_json;
 use crate::storage::{VolumeOwner, canonical_json};
 use crate::warden::Sandbox;
@@ -78,7 +77,6 @@ pub struct NodeLifecycle {
     node: Arc<OnceLock<Arc<NodePipeline>>>,
     heartbeat: Option<Arc<HeartbeatFront>>,
     commits: Arc<CommitExports>,
-    checkpoint_registry: Option<(RegistryHttpClient, String)>,
     published_snapshots: Arc<Mutex<HashMap<(String, i64), Value>>>,
 }
 
@@ -87,13 +85,11 @@ impl NodeLifecycle {
         node: Arc<OnceLock<Arc<NodePipeline>>>,
         heartbeat: Option<Arc<HeartbeatFront>>,
         commits: Arc<CommitExports>,
-        checkpoint_registry: Option<(RegistryHttpClient, String)>,
     ) -> Arc<Self> {
         Arc::new(NodeLifecycle {
             node,
             heartbeat,
             commits,
-            checkpoint_registry,
             published_snapshots: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -631,6 +627,10 @@ impl NodeLifecycle {
 }
 
 impl LifecycleNode for NodeLifecycle {
+    fn node_epoch(&self) -> Option<String> {
+        self.require_node().ok().map(|n| n.config().node_epoch.clone())
+    }
+
     fn ssh(&self, sandbox_id: &str) -> BoxFuture<Result<Value, LifecycleError>> {
         let this = self.clone();
         let sid = sandbox_id.to_string();
@@ -867,52 +867,6 @@ impl LifecycleNode for NodeLifecycle {
         })
     }
 
-    fn prepare_migration(
-        &self,
-        sandbox_id: &str,
-        migration_id: &str,
-        format: &str,
-    ) -> BoxFuture<Result<Value, LifecycleError>> {
-        let this = self.clone();
-        let sid = sandbox_id.to_string();
-        let mid = migration_id.to_string();
-        let fmt = format.to_string();
-        Box::pin(async move {
-            let node = this.require_node()?;
-            let reg_store = node.registry().clone();
-            let sid_q = sid.clone();
-            let reg = tokio::task::spawn_blocking(move || reg_store.get(&sid_q))
-                .await
-                .map_err(|e| unavailable(e.to_string()))?
-                .map_err(|e| unavailable(e.to_string()))?
-                .ok_or_else(|| LifecycleError::NotFound(format!("sandbox {sid} not found")))?;
-            let owner = VolumeOwner {
-                volume_id: reg.workspace_volume_id(),
-                sandbox_id: sid.clone(),
-                sandbox_generation: reg.sandbox_generation as u64,
-            };
-            let published = node
-                .storage()
-                .ensure_published(&owner, &format!("migration-prepare:{mid}"), None, Map::new())
-                .await
-                .map_err(|e| unavailable(e.to_string()))?;
-            let snapshot_val = Value::Object(published);
-            let digest: String = Sha256::digest(canonical_json(&snapshot_val))
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            Ok(json!({
-                "migration_id": mid,
-                "format": fmt,
-                "sandbox_id": sid,
-                "sandbox_generation": reg.sandbox_generation,
-                "snapshot_sha256": digest,
-                "snapshot": snapshot_val,
-                "checkpoint_registry_repository": this.checkpoint_registry.as_ref().map(|(_, repo)| repo.as_str()).unwrap_or(""),
-            }))
-        })
-    }
-
     fn import_migration(&self, raw: Value) -> BoxFuture<Result<Value, LifecycleError>> {
         let this = self.clone();
         Box::pin(async move {
@@ -959,44 +913,6 @@ impl LifecycleNode for NodeLifecycle {
                 "migration_id": mid,
                 "imported": imported,
             }))
-        })
-    }
-
-    fn complete_migration(
-        &self,
-        sandbox_id: &str,
-        action: &str,
-        migration_id: &str,
-        _snapshot_sha256: &str,
-    ) -> BoxFuture<Result<Value, LifecycleError>> {
-        let this = self.clone();
-        let sid = sandbox_id.to_string();
-        let action = action.to_string();
-        let mid = migration_id.to_string();
-        Box::pin(async move {
-            let node = this.require_node()?;
-            let reg_store = node.registry().clone();
-            let sid_q = sid.clone();
-            let reg = tokio::task::spawn_blocking(move || reg_store.get(&sid_q))
-                .await
-                .map_err(|e| unavailable(e.to_string()))?
-                .map_err(|e| unavailable(e.to_string()))?;
-            match action.as_str() {
-                "activate" => {
-                    let reg = reg.ok_or_else(|| LifecycleError::NotFound(format!("sandbox {sid} not found")))?;
-                    this.wake_inner(&sid, reg.sandbox_generation, &format!("migration-activate:{mid}")).await
-                }
-                "finalize" | "abort-import" => {
-                    if let Some(reg) = reg {
-                        node.delete_sandbox(&sid, reg.sandbox_generation)
-                            .await
-                            .map_err(|e| unavailable(format!("{e:?}")))?;
-                    }
-                    Ok(json!({"ok": true, "sandbox_id": sid, "action": action, "migration_id": mid}))
-                }
-                "abort" => Ok(json!({"ok": true, "sandbox_id": sid, "action": "abort", "migration_id": mid})),
-                other => Err(LifecycleError::BadRequest(format!("unknown migration action {other}"))),
-            }
         })
     }
 }

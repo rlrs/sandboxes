@@ -636,8 +636,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             sandbox_id,
             publish_for_detach=self._publish_route_for_detach,
             select_destination=self._select_migration_destination,
-            prepare_and_advance=self._prepare_and_advance_sandbox_migration,
-            abort_migration=self._abort_sandbox_migration,
+            relocate=self._relocate_sandbox,
         )
 
     def _select_migration_destination(
@@ -659,53 +658,29 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     ) -> None:
         self.services.migrations.prepare_destination_image(self, source, destination)
 
-    def _prepare_and_advance_sandbox_migration(
+    def _relocate_sandbox(
         self,
-        migration,
+        source: SandboxRoute,
+        destination: NodeHeartbeat,
         *,
+        migration_id: str = "",
         timings_ms: dict[str, float] | None = None,
         wake_on_complete: bool = False,
-    ):
-        return self.services.migrations.prepare_and_advance(
+    ) -> SandboxRoute:
+        return self.services.migrations.relocate_sandbox(
             self,
-            migration,
+            source,
+            destination,
+            migration_id=migration_id,
             timings_ms=timings_ms,
             wake_on_complete=wake_on_complete,
+            publish_for_detach=self._publish_route_for_detach,
+            finish_detach=self._finish_sandbox_detach,
             prepare_destination_image=self._prepare_migration_destination_image,
-            advance=self._advance_sandbox_migration,
-        )
-
-    def _advance_sandbox_migration(
-        self,
-        migration,
-        *,
-        timings_ms: dict[str, float] | None = None,
-        wake_on_complete: bool = False,
-    ):
-        return self.services.migrations.advance(
-            self,
-            migration,
-            timings_ms=timings_ms,
-            wake_on_complete=wake_on_complete,
         )
 
     def _cancel_sandbox_migration(self, sandbox_id: str) -> None:
-        self.services.migrations.cancel_migration(
-            self,
-            sandbox_id,
-            abort_migration=self._abort_sandbox_migration,
-        )
-
-    def _abort_sandbox_migration(self, migration):
-        return self.services.migrations.abort_migration(self, migration)
-
-    def _resolve_sandbox_migrations_for_delete(self, sandbox_id: str) -> str:
-        return self.services.migrations.resolve_for_delete(
-            self,
-            sandbox_id,
-            advance=self._advance_sandbox_migration,
-            abort_migration=self._abort_sandbox_migration,
-        )
+        self.services.migrations.cancel_migration(self, sandbox_id)
 
     def _write_routing_store_unavailable(self, _exc: sqlite3.DatabaseError) -> None:
         self._write_json(
@@ -2219,7 +2194,6 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         return self.services.sandbox_proxy.prepare_delete_route(
             self,
             route,
-            resolve_migrations=self._resolve_sandbox_migrations_for_delete,
             finish_detach=self._finish_sandbox_detach,
         )
 
@@ -2320,7 +2294,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 route, requested_node_id="", require_active_resources=True
             ),
             finish_detach=self._finish_sandbox_detach,
-            advance_migration=self._prepare_and_advance_sandbox_migration,
+            relocate=self._relocate_sandbox,
             refresh_capacity=self._refresh_wake_capacity,
             reserve_local=self._reserve_local_wake,
         )

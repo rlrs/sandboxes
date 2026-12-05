@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
                     node_epoch TEXT NOT NULL DEFAULT '',
                     activity_epoch BIGINT NOT NULL DEFAULT 0
                         CHECK (activity_epoch >= 0),
+                    route_epoch BIGINT NOT NULL DEFAULT 1
+                        CHECK (route_epoch >= 1),
                     worker_state TEXT NOT NULL DEFAULT 'attached' CHECK (
                         worker_state IN ('attached', 'detaching', 'detached')
                     ),

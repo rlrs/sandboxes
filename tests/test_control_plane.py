@@ -684,13 +684,7 @@ class ControlPlaneTests(unittest.TestCase):
                 )
 
             gateway.RequestHandlerClass._proxy_request = fake_proxy_request
-            with (
-                patch.object(
-                    gateway.RequestHandlerClass.routing_store, "sandbox_migrations",
-                    wraps=gateway.RequestHandlerClass.routing_store.sandbox_migrations,
-                ) as migrations,
-                _running_server(gateway) as gateway_url,
-            ):
+            with _running_server(gateway) as gateway_url:
                 base = f"{gateway_url}/v1/sandboxes/{route.sandbox_id}"
                 identity = {
                     "generation": route.generation,
@@ -721,11 +715,6 @@ class ControlPlaneTests(unittest.TestCase):
                     kinds=("program_wake_actual",),
                 )
 
-        epoch_lookups = [call.kwargs for call in migrations.call_args_list
-                         if call.kwargs.get("active_only") is False]
-        self.assertEqual(epoch_lookups, [
-            {"active_only": False, "sandbox_id": route.sandbox_id},
-        ] * 3)
         self.assertEqual(len(records), 1)
         # A stale same-(node_epoch, activity_epoch) parked heartbeat must NOT regress
         # an in-flight waking route back to parked (VF-2 P1 split-brain fence).
@@ -1733,11 +1722,10 @@ class ControlPlaneTests(unittest.TestCase):
             paths,
             [
                 "/v1/migrations/import",
-                "/v1/sandboxes/sandbox-1/migration/activate",
             ],
         )
 
-    def test_ambiguous_migration_commit_reconciles_registry_references(self) -> None:
+    def test_ambiguous_relocation_claim_reconciles_registry_references(self) -> None:
         for durable_destination in (True, False):
             with self.subTest(durable_destination=durable_destination):
                 with _temporary_root() as root:
@@ -1762,44 +1750,43 @@ class ControlPlaneTests(unittest.TestCase):
                             storage_snapshot=snapshot.to_dict(),
                         )
                     )
-                    migration = routing.begin_sandbox_migration(
-                        source,
-                        migration_id="migration-1",
-                        destination_node_id="destination-node",
-                        destination_job_id="destination-job",
-                        destination_node_url="http://destination:8090",
+                    destination = build_heartbeat(
+                        node_id="destination-node",
+                        job_id="destination-job",
+                        node_url="http://destination:8090",
                     )
-                    migration = routing.advance_sandbox_migration(
-                        migration.migration_id,
-                        expected_phases={"planned"},
-                        phase="staged",
-                        storage_schema="storage-native-v1",
-                        snapshot_sha256=snapshot.sha256,
-                        storage_snapshot=snapshot.to_dict(),
-                        source_fenced=False,
-                    )
-                    assert migration is not None
-                    real_route_migration = routing.route_sandbox_migration
+                    real_claim = routing.claim_detached_sandbox
 
-                    def ambiguous_route_commit(migration_id: str):
+                    def ambiguous_claim(*args, **kwargs):
                         if durable_destination:
-                            assert real_route_migration(migration_id) is not None
+                            assert real_claim(*args, **kwargs) is not None
                         else:
                             routing.delete_sandbox(source.sandbox_id)
-                        raise RuntimeError("migration commit acknowledgement lost")
+                        raise RuntimeError("relocation claim acknowledgement lost")
 
-                    routing.route_sandbox_migration = (  # type: ignore[method-assign]
-                        ambiguous_route_commit
+                    routing.claim_detached_sandbox = (  # type: ignore[method-assign]
+                        ambiguous_claim
                     )
-                    handler = object.__new__(control_plane.ControlPlaneHandler)
-                    handler.routing_store = routing
-                    handler.services = gateway_services()
+                    services = gateway_services(routing_store=routing)
+                    ex = SimpleNamespace(
+                        routing_store=routing,
+                        _proxy_request=lambda *_args, **_kwargs: control_plane.ProxiedResponse(
+                            201,
+                            {"Content-Type": "application/json"},
+                            json.dumps(
+                                {
+                                    "storage_schema": "storage-native-v1",
+                                    "storage_snapshot": snapshot.to_dict(),
+                                }
+                            ).encode("utf-8"),
+                        ),
+                    )
                     ensured: list[SandboxRoute] = []
                     released: list[tuple[SandboxRoute, SandboxRoute | None]] = []
-                    handler.services.registry_refs.ensure_route_reference = lambda route, *, touch: (
+                    services.registry_refs.ensure_route_reference = lambda route, *, touch: (
                         ensured.append(route)
                     )
-                    handler.services.registry_refs.release_route_reference = (
+                    services.registry_refs.release_route_reference = (
                         lambda route, *, keep_route=None: released.append(
                             (route, keep_route)
                         )
@@ -1807,9 +1794,14 @@ class ControlPlaneTests(unittest.TestCase):
 
                     with self.assertRaisesRegex(
                         RuntimeError,
-                        "migration commit acknowledgement lost",
+                        "relocation claim acknowledgement lost",
                     ):
-                        handler._advance_sandbox_migration(migration)
+                        services.migrations.relocate_sandbox(
+                            ex,
+                            source,
+                            destination,
+                            prepare_destination_image=lambda *_args: None,
+                        )
                     current = routing.get_sandbox_readonly(source.sandbox_id)
 
                 self.assertEqual(len(ensured), 1)
@@ -2168,10 +2160,8 @@ class ControlPlaneTests(unittest.TestCase):
             handler._proxy_request = lambda *_args, **_kwargs: control_plane.ProxiedResponse(202, {}, b"{}")
 
             selected = _prepare_wake_route(handler, parked)
-            migrations = routing.sandbox_migrations(active_only=True)
 
         self.assertIsNone(selected)
-        self.assertEqual(migrations, [])
         self.assertEqual(writes[0][1], 503)
         self.assertEqual(
             writes[0][0]["error_code"],
@@ -3231,117 +3221,6 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertTrue(canceled["ok"])
         self.assertIsNone(pending_after_cancel)
 
-    def test_gateway_delete_cancels_staged_migration_before_replay(self) -> None:
-        class MigratingDeleteNode(BaseHTTPRequestHandler):
-            requests: list[tuple[str, str]] = []
-            delete_operation_ids: list[str] = []
-
-            def do_POST(self) -> None:
-                type(self).requests.append(("POST", self.path))
-                self._write_json({"ok": True})
-
-            def do_DELETE(self) -> None:
-                type(self).requests.append(("DELETE", self.path))
-                type(self).delete_operation_ids.append(
-                    self.headers["X-UCloud-Sandbox-Operation-Id"]
-                )
-                self._write_json(
-                    {
-                        "deleted": {
-                            "generation": int(
-                                self.headers["X-UCloud-Sandbox-Generation"]
-                            )
-                        }
-                    }
-                )
-
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
-
-            def _write_json(self, payload: dict[str, object]) -> None:
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        with _temporary_root() as raw_path:
-            route_file = raw_path / "routes.sqlite"
-            node = ThreadingHTTPServer(("127.0.0.1", 0), MigratingDeleteNode)
-            with _running_server(node) as node_url:
-                routing_store = routing_store_for(self, route_file)
-                route = routing_store.upsert_sandbox(
-                    _sandbox_route(
-                        sandbox_id="delete-migrating",
-                        node_id="source-node",
-                        job_id="source-job",
-                        node_url=node_url,
-                        state="parked",
-                        generation=2,
-                        create_operation_id="create-delete-migrating",
-                        spec_hash="d" * 64,
-                    )
-                )
-                migration = routing_store.begin_sandbox_migration(
-                    route,
-                    migration_id="migration-delete-migrating",
-                    destination_node_id="destination-node",
-                    destination_job_id="destination-job",
-                    destination_node_url=node_url,
-                )
-                migration = routing_store.advance_sandbox_migration(
-                    migration.migration_id,
-                    expected_phases={"planned"},
-                    phase="staged",
-                    storage_schema="storage-native-v1",
-                    snapshot_sha256="e" * 64,
-                    source_fenced=True,
-                )
-                assert migration is not None
-                gateway = _gateway_server(self, raw_path, routing_file=route_file)
-                with _running_server(gateway) as base:
-                    post_heartbeat(
-                        f"{base}/v1/nodes/heartbeat",
-                        build_heartbeat(
-                            job_id=route.job_id,
-                            node_id=route.node_id,
-                            node_url=node_url,
-                            active_sandboxes=0,
-                            capabilities=("sandbox", "disk-quota"),
-                        ),
-                    )
-                    response = self._json_request(
-                        f"{base}/v1/sandboxes/{route.sandbox_id}",
-                        method="DELETE",
-                    )
-                final_route = routing_store_for(self, route_file).get_sandbox(route.sandbox_id)
-                final_migration = routing_store_for(self, route_file).get_sandbox_migration(
-                    migration.migration_id
-                )
-
-        self.assertEqual(response["deleted"]["generation"], route.generation)
-        self.assertIsNone(final_route)
-        self.assertIsNotNone(final_migration)
-        assert final_migration is not None
-        self.assertEqual(final_migration.phase, "complete")
-        self.assertEqual(final_migration.error, "cancelled before route commit")
-        self.assertEqual(
-            MigratingDeleteNode.requests,
-            [
-                (
-                    "POST",
-                    "/v1/sandboxes/delete-migrating/migration/abort-import",
-                ),
-                ("POST", "/v1/sandboxes/delete-migrating/migration/abort"),
-                ("DELETE", "/v1/sandboxes/delete-migrating"),
-            ],
-        )
-        self.assertEqual(len(MigratingDeleteNode.delete_operation_ids), 1)
-        self.assertTrue(
-            MigratingDeleteNode.delete_operation_ids[0].startswith("delete-")
-        )
-
     def test_gateway_delete_removes_detached_route_without_contacting_worker(
         self,
     ) -> None:
@@ -3366,13 +3245,6 @@ class ControlPlaneTests(unittest.TestCase):
                     storage_snapshot=snapshot.to_dict(),
                 )
             )
-            migration = routing_store.begin_sandbox_migration(
-                route,
-                migration_id="migration-delete-detached",
-                destination_node_id="destination-node",
-                destination_job_id="destination-job",
-                destination_node_url="http://destination.invalid",
-            )
             gateway = _gateway_server(self, raw_path, routing_file=route_file)
             with _running_server(gateway) as base:
                 response = self._json_request(
@@ -3380,15 +3252,9 @@ class ControlPlaneTests(unittest.TestCase):
                     method="DELETE",
                 )
             final_route = routing_store_for(self, route_file).get_sandbox(route.sandbox_id)
-            final_migration = routing_store_for(self, route_file).get_sandbox_migration(
-                migration.migration_id
-            )
 
         self.assertEqual(response["deleted"]["sandbox_id"], route.sandbox_id)
         self.assertIsNone(final_route)
-        self.assertIsNotNone(final_migration)
-        assert final_migration is not None
-        self.assertEqual(final_migration.phase, "complete")
 
     def test_registry_reference_transition_keeps_only_successor_owners(self) -> None:
         with _temporary_root() as raw_path:

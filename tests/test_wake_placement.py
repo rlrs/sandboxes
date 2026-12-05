@@ -72,7 +72,7 @@ class WakePlacementTests(unittest.TestCase):
             ),
             reserve_local=lambda _: None,
             finish_detach=self.unexpected,
-            advance_migration=self.advance,
+            relocate=self.relocate,
             refresh_capacity=lambda _: False,
             publish=self.unexpected,
             decode_publication=lambda _route, payload: payload["candidate"],
@@ -89,10 +89,26 @@ class WakePlacementTests(unittest.TestCase):
     def unexpected(self, *_args, **_kwargs):
         self.fail("unexpected worker operation")
 
-    def advance(self, migration, **_kwargs):
+    def relocate(self, route, destination, **kwargs):
         self.assertEqual(self.lock_depth, 0)
-        self.calls.append(("advance", migration.migration_id))
-        return migration
+        self.calls.append(("relocate", route.sandbox_id, destination.node_id))
+        if route.worker_state == "attached":
+            fenced = self.routes.begin_sandbox_detach(route)
+            assert fenced is not None
+            detached = self.routes.complete_sandbox_detach(fenced)
+            assert detached is not None
+            route = detached
+        claimed = self.routes.claim_detached_sandbox(
+            route,
+            destination_node_id=destination.node_id,
+            destination_job_id=destination.job_id,
+            destination_node_url=destination.node_url or "",
+            storage_schema=route.storage_schema,
+            storage_snapshot=dict(route.storage_snapshot),
+            wake_destination=bool(kwargs.get("wake_on_complete")),
+        )
+        assert claimed is not None
+        return claimed
 
     def service(self, **ports):
         return WakePlacement(self.routes, self.admission, replace(self.ports, **ports))
@@ -156,7 +172,7 @@ class WakePlacementTests(unittest.TestCase):
         )
         self.assertEqual(self.calls, [])
 
-    def test_publication_then_migration_uses_one_existing_durable_reservation(self):
+    def test_publication_then_relocation_moves_sandbox_without_migration_journal(self):
         self.local_capacity = False
         self.destination_capacity = True
 
@@ -167,15 +183,13 @@ class WakePlacementTests(unittest.TestCase):
 
         service = self.service(publish=publish)
         first = service.place(self.route)
-        self.assertIsInstance(first, WakeUnavailable)
-        self.assertIsNotNone(first.migration)
-        self.assertEqual(first.migration.phase, "planned")
-        second = service.place(self.route)
-        self.assertEqual(second.migration.migration_id, first.migration.migration_id)
+        self.assertIsInstance(first, WakePlaced)
+        self.assertTrue(first.owner_changed)
+        self.assertEqual(first.route.node_id, self.destination.node_id)
+        self.assertEqual(first.route.state, "waking")
         self.assertEqual(
-            [call[0] for call in self.calls], ["publish", "advance", "advance"]
+            [call[0] for call in self.calls], ["publish", "relocate"]
         )
-        self.assertEqual(len(self.routes.sandbox_migrations(active_only=True)), 1)
         self.assertIsNone(
             self.routes.get_pending(wake_pending_demand_id(self.route.sandbox_id))
         )
@@ -264,37 +278,25 @@ class WakePlacementTests(unittest.TestCase):
             self.routes.get_sandbox_readonly(self.route.sandbox_id).activity_epoch, 3
         )
 
-    def test_completed_migration_reserves_destination_and_reports_owner_change(self):
+    def test_completed_relocation_reserves_destination_and_reports_owner_change(self):
         self.local_capacity = False
         self.destination_capacity = True
         portable = self.routes.upsert_sandbox(self.portable())
 
-        def complete(migration, **kwargs):
-            self.assertEqual(self.lock_depth, 0)
-            self.routes.advance_sandbox_migration(
-                migration.migration_id, expected_phases={"planned"}, phase="staged"
-            )
-            self.routes.route_sandbox_migration(migration.migration_id)
-            self.routes.advance_sandbox_migration(
-                migration.migration_id, expected_phases={"routed"}, phase="activated"
-            )
-            return self.routes.complete_sandbox_migration(
-                migration.migration_id, wake_destination=kwargs["wake_on_complete"]
-            )
-
-        result = self.service(advance_migration=complete).place(portable)
+        result = self.service().place(portable)
         self.assertIsInstance(result, WakePlaced)
         self.assertTrue(result.owner_changed)
         self.assertEqual(result.route.node_id, self.destination.node_id)
         self.assertEqual(result.route.state, "waking")
+        self.assertGreater(result.route.route_epoch, portable.route_epoch)
 
-    def test_migration_completion_does_not_wake_recreated_id(self):
+    def test_relocation_completion_does_not_wake_recreated_id(self):
         self.local_capacity = False
         self.destination_capacity = True
         portable = self.routes.upsert_sandbox(self.portable())
         replacements = []
 
-        def complete(migration, **_kwargs):
+        def recreate_during_relocate(_route, _destination, **_kwargs):
             self.assertEqual(self.lock_depth, 0)
             self.routes.delete_sandbox(portable.sandbox_id)
             replacements.append(
@@ -306,9 +308,9 @@ class WakePlacementTests(unittest.TestCase):
                     )
                 )
             )
-            return replace(migration, phase="complete")
+            return replacements[0]
 
-        result = self.service(advance_migration=complete).place(portable)
+        result = self.service(relocate=recreate_during_relocate).place(portable)
         self.assertIsInstance(result, WakeUnavailable)
         self.assertIn("route changed", result.message)
         self.assertEqual(
@@ -316,38 +318,32 @@ class WakePlacementTests(unittest.TestCase):
         )
         self.assertEqual(replacements[0].state, "parked")
 
-    def test_completed_migration_replay_cannot_reserve_recreated_destination(self):
-        migration = self.routes.begin_sandbox_migration(
-            self.route,
-            migration_id="completed",
-            destination_node_id=self.destination.node_id,
-            destination_job_id=self.destination.job_id,
-            destination_node_url=self.destination.node_url,
-        )
-        self.routes.advance_sandbox_migration(
-            migration.migration_id, expected_phases={"planned"}, phase="staged"
-        )
-        _, destination = self.routes.route_sandbox_migration(migration.migration_id)
-        self.routes.advance_sandbox_migration(
-            migration.migration_id, expected_phases={"routed"}, phase="activated"
-        )
-        self.assertEqual(
-            self.routes.complete_sandbox_migration(migration.migration_id).phase,
-            "complete",
-        )
-        self.routes.delete_sandbox(destination.sandbox_id)
+    def test_stale_claim_cannot_reserve_recreated_destination(self):
+        portable = self.routes.upsert_sandbox(self.portable())
+        fenced = self.routes.begin_sandbox_detach(portable)
+        assert fenced is not None
+        detached = self.routes.complete_sandbox_detach(fenced)
+        assert detached is not None
+        self.routes.delete_sandbox(detached.sandbox_id)
         replacement = self.routes.upsert_sandbox(
             replace(
-                destination,
-                generation=destination.generation + 1,
+                detached,
+                worker_state="attached",
+                generation=detached.generation + 1,
                 create_operation_id="replacement",
             )
         )
-        self.routes.complete_sandbox_migration(
-            migration.migration_id, wake_destination=True
+        self.assertIsNone(
+            self.routes.claim_detached_sandbox(
+                detached,
+                destination_node_id=self.destination.node_id,
+                destination_job_id=self.destination.job_id,
+                destination_node_url=self.destination.node_url or "",
+                wake_destination=True,
+            )
         )
         self.assertEqual(
-            self.routes.get_sandbox_readonly(destination.sandbox_id), replacement
+            self.routes.get_sandbox_readonly(detached.sandbox_id), replacement
         )
         self.assertEqual(replacement.state, "parked")
 
@@ -382,21 +378,20 @@ class WakePlacementTests(unittest.TestCase):
             self.routes.get_sandbox_readonly(self.route.sandbox_id), replacement
         )
 
-    def test_migration_preparation_returns_domain_failure(self):
+    def test_relocation_preparation_returns_domain_failure(self):
         self.local_capacity = False
         self.destination_capacity = True
         portable = self.routes.upsert_sandbox(self.portable())
 
-        def prepare(_migration, **_kwargs):
+        def prepare(_route, _destination, **_kwargs):
             raise WakePlacementStopped(
                 WakeUnavailable(
                     "image preparation pending", details={"image": "example"}
                 )
             )
 
-        result = self.service(advance_migration=prepare).place(portable)
+        result = self.service(relocate=prepare).place(portable)
         self.assertEqual(
             result,
             WakeUnavailable("image preparation pending", details={"image": "example"}),
         )
-        self.assertEqual(len(self.routes.sandbox_migrations(active_only=True)), 1)

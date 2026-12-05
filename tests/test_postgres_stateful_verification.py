@@ -301,6 +301,7 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
 
         # Shadow oracle state
         self.max_generation: dict[str, int] = {sid: 0 for sid in self.sids}
+        self.max_route_epoch: dict[tuple[str, int], int] = {}
         self.deleted_generations: dict[str, set[int]] = {sid: set() for sid in self.sids}
         self.delete_pending: dict[tuple[str, int], tuple[str, str]] = {}  # (sid, gen) -> (delete_op, frozen_state)
         self.waking_fence: dict[tuple[str, int], tuple[str, int]] = {}  # (sid, gen) -> (node_epoch, activity_epoch)
@@ -661,35 +662,23 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
         if route.worker_state != "detached":
             return
         self.seq += 1
-        mig_id = f"mig-{self.run_id}-{self.seq}"
         target.activity_epoch += 1
-        mig = self.store.begin_sandbox_migration(
+        claimed = self.store.claim_detached_sandbox(
             route,
-            migration_id=mig_id,
             destination_node_id=target.node_id,
             destination_job_id=target.job_id,
             destination_node_url=target.node_url,
-        )
-        # Advance migration through planned -> staged -> routed -> activated -> complete(wake_destination=True)
-        self.store.advance_sandbox_migration(
-            mig.migration_id,
-            expected_phases={"planned"},
-            phase="staged",
             storage_schema=route.storage_schema,
             storage_snapshot=dict(route.storage_snapshot),
-            source_fenced=True,
+            wake_destination=True,
         )
-        routed = self.store.route_sandbox_migration(mig.migration_id)
-        if routed is None:
+        if claimed is None:
             return
-        self.store.advance_sandbox_migration(
-            mig.migration_id,
-            expected_phases={"routed"},
-            phase="activated",
+        assert claimed.route_epoch > route.route_epoch, (
+            f"claim_detached_sandbox did not advance route_epoch: {route.route_epoch} -> {claimed.route_epoch}"
         )
-        self.store.complete_sandbox_migration(mig.migration_id, wake_destination=True)
         self.stats["migrations"] += 1
-        after = self.store.get_sandbox_readonly(sid)
+        after = claimed
         if after is not None and route.storage_snapshot:
             pub_raw = route.storage_snapshot.get("publication")
             if isinstance(pub_raw, dict):
@@ -848,6 +837,11 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
             assert route.generation >= self.max_generation[sid], (
                 f"P2 violated: generation regressed for {sid}: {route.generation} < {self.max_generation[sid]}"
             )
+            prev_re = self.max_route_epoch.get((sid, route.generation), 1)
+            assert route.route_epoch >= prev_re, (
+                f"route_epoch regressed for ({sid}, gen={route.generation}): {route.route_epoch} < {prev_re}"
+            )
+            self.max_route_epoch[(sid, route.generation)] = route.route_epoch
             assert route.generation not in self.deleted_generations[sid], (
                 f"P2 TOMBSTONE RESURRECTION: deleted ({sid}, gen={route.generation}) reappeared!"
             )

@@ -568,6 +568,11 @@ class PostgresRoutingStore(RoutingStore):
                 conn.execute(
                     files(__package__).joinpath("routing_schema.sql").read_text()
                 )
+            else:
+                conn.execute(
+                    "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS "
+                    "route_epoch BIGINT NOT NULL DEFAULT 1 CHECK (route_epoch >= 1)"
+                )
         self.check_schema()
 
     def check_schema(self):
@@ -817,11 +822,7 @@ TRANSACTIONAL_METHODS = (
     "upsert_sandbox",
     "allocate_sandbox_create_with_pending",
     "prepare_sandbox_delete",
-    "begin_sandbox_migration",
-    "terminalize_orphaned_sandbox_migrations",
-    "advance_sandbox_migration",
-    "complete_sandbox_migration",
-    "route_sandbox_migration",
+    "claim_detached_sandbox",
     "delete_sandbox_if_current",
     "reconcile_sandboxes_for_node",
     "delete_sandbox",

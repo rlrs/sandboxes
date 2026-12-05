@@ -65,12 +65,6 @@ class WakeAdmission:
         views: dict[str, WakeOwnerView | None] = {}
         admitted: dict[str, SandboxRoute] = {}
         decisions = []
-        active_migrations = {
-            migration.sandbox_id
-            for migration in self.routes.sandbox_migrations(
-                active_only=True, sandbox_ids=(route.sandbox_id for route in requested_routes),
-            )
-        }
         for requested in requested_routes:
             if requested.job_id not in views:
                 owner = self.read_owner(requested.job_id)
@@ -104,7 +98,6 @@ class WakeAdmission:
                 elif (
                     current.state == "parked"
                     and current.worker_state == "attached"
-                    and current.sandbox_id not in active_migrations
                     and self.owner_ready(view.owner)
                     and self.can_admit(
                         view.owner,

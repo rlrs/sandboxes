@@ -10,7 +10,6 @@ use super::VolumeState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransitionKind {
     RecoverInterruptedCreate,
-    FreezeAndSeal,
     PrepareCapture,
     CommitCapture,
     AbortCapture,
@@ -26,7 +25,6 @@ impl TransitionKind {
     pub const fn op_name(self) -> &'static str {
         match self {
             TransitionKind::RecoverInterruptedCreate => "RecoverInterruptedCreate",
-            TransitionKind::FreezeAndSeal => "FreezeAndSeal",
             TransitionKind::PrepareCapture => "PrepareCapture",
             TransitionKind::CommitCapture => "CommitCapture",
             TransitionKind::AbortCapture => "AbortCapture",
@@ -42,7 +40,7 @@ impl TransitionKind {
     pub const fn allowed_source_states(self) -> &'static [VolumeState] {
         match self {
             TransitionKind::RecoverInterruptedCreate => &[VolumeState::Error],
-            TransitionKind::FreezeAndSeal | TransitionKind::PrepareCapture => &[VolumeState::Mounted],
+            TransitionKind::PrepareCapture => &[VolumeState::Mounted],
             TransitionKind::CommitCapture | TransitionKind::AbortCapture => &[VolumeState::CapturePrepared],
             TransitionKind::MountSnapshotCow => &[VolumeState::Released, VolumeState::Published],
             TransitionKind::DiscardMountedCow => &[VolumeState::Mounted],
@@ -64,7 +62,6 @@ impl TransitionKind {
     pub const fn pending_state(self) -> VolumeState {
         match self {
             TransitionKind::RecoverInterruptedCreate => VolumeState::Creating,
-            TransitionKind::FreezeAndSeal => VolumeState::Sealing,
             TransitionKind::PrepareCapture => VolumeState::PreparingCapture,
             TransitionKind::CommitCapture => VolumeState::Sealed,
             TransitionKind::AbortCapture => VolumeState::Mounted,
@@ -96,7 +93,7 @@ impl TransitionKind {
             TransitionKind::RecoverInterruptedCreate | TransitionKind::MountSnapshotCow | TransitionKind::AbortCapture => {
                 VolumeState::Mounted
             }
-            TransitionKind::FreezeAndSeal | TransitionKind::CommitCapture => VolumeState::Sealed,
+            TransitionKind::CommitCapture => VolumeState::Sealed,
             TransitionKind::PrepareCapture => VolumeState::CapturePrepared,
             TransitionKind::DiscardMountedCow | TransitionKind::DiscardFailedMount => {
                 if has_published_layers {
@@ -127,7 +124,6 @@ pub const fn state_requires_live_device(state: VolumeState) -> bool {
         state,
         VolumeState::Mounted
             | VolumeState::Acquiring
-            | VolumeState::Sealing
             | VolumeState::PreparingCapture
             | VolumeState::CapturePrepared
             | VolumeState::Sealed
@@ -144,14 +140,12 @@ pub fn action_supersedes_publication(action: &str) -> bool {
 pub enum ReconcileDecision {
     /// Device owner missing or mismatched for a live-device state -> mark `Error`.
     MarkMissingDeviceError,
-    /// Release any partial device and mark `Error` (interrupted create).
-    AbortCreating,
+    /// Release any partial device and mark `Error` (interrupted create or snapshot mount).
+    AbortMount,
     /// Remove partial import directory and mark `Error` (interrupted import).
     AbortImporting,
-    /// Release any partial device and mark `Error` (interrupted snapshot mount).
-    AbortAcquiring,
-    /// Mark `Error` without replaying seal/capture.
-    AbortSealing,
+    /// Mark `Error` without replaying capture.
+    AbortCapturePrepare,
     /// Finish releasing device and settle into `Released` (or `Published` if discarding over published parent).
     FinishReleasing(VolumeState),
     /// Fail interrupted publication back to `Released` so caller can retry with a new op id.
@@ -175,10 +169,9 @@ pub const fn reconcile_decision(
         return ReconcileDecision::MarkMissingDeviceError;
     }
     match state {
-        VolumeState::Creating => ReconcileDecision::AbortCreating,
+        VolumeState::Creating | VolumeState::Acquiring => ReconcileDecision::AbortMount,
         VolumeState::Importing => ReconcileDecision::AbortImporting,
-        VolumeState::Acquiring => ReconcileDecision::AbortAcquiring,
-        VolumeState::Sealing | VolumeState::PreparingCapture => ReconcileDecision::AbortSealing,
+        VolumeState::PreparingCapture => ReconcileDecision::AbortCapturePrepare,
         VolumeState::Releasing => {
             let settled = if !has_local_sealed_layers && has_published_layers {
                 VolumeState::Published

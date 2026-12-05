@@ -86,9 +86,6 @@ enum Action {
     RecoverInterruptedCreateAttach,
     RecoverInterruptedCreateFinish,
     RecoverInterruptedCreateFail,
-    FreezeAndSealBegin,
-    FreezeAndSealFinish,
-    FreezeAndSealFail,
     PrepareCaptureBegin,
     PrepareCaptureFinish,
     PrepareCaptureFail,
@@ -223,25 +220,6 @@ fn apply(s: ModelState, action: Action) -> Option<ModelState> {
             }
             release_device(&mut n);
             n.vol = Some(TransitionKind::RecoverInterruptedCreate.failure_state());
-        }
-        Action::FreezeAndSealBegin => {
-            if !can_begin(s.vol, TransitionKind::FreezeAndSeal) {
-                return None;
-            }
-            n.vol = Some(TransitionKind::FreezeAndSeal.pending_state());
-        }
-        Action::FreezeAndSealFinish => {
-            if s.vol != Some(VolumeState::Sealing) || s.device == DeviceState::None {
-                return None;
-            }
-            n.vol = Some(TransitionKind::FreezeAndSeal.success_state(s.published_layer));
-            n.local_layer = true;
-        }
-        Action::FreezeAndSealFail => {
-            if s.vol != Some(VolumeState::Sealing) {
-                return None;
-            }
-            n.vol = Some(TransitionKind::FreezeAndSeal.failure_state());
         }
         Action::PrepareCaptureBegin => {
             if !can_begin(s.vol, TransitionKind::PrepareCapture) {
@@ -475,21 +453,20 @@ fn apply(s: ModelState, action: Action) -> Option<ModelState> {
                     n.interrupted_create = false;
                     n.failed_mount = vol_state == VolumeState::Acquiring;
                 }
-                ReconcileDecision::AbortCreating => {
+                ReconcileDecision::AbortMount => {
                     release_device(&mut n);
                     n.vol = Some(VolumeState::Error);
-                    n.interrupted_create = true;
+                    if vol_state == VolumeState::Creating {
+                        n.interrupted_create = true;
+                    } else {
+                        n.failed_mount = true;
+                    }
                 }
                 ReconcileDecision::AbortImporting => {
                     n.vol = Some(VolumeState::Error);
                     n.published_layer = false;
                 }
-                ReconcileDecision::AbortAcquiring => {
-                    release_device(&mut n);
-                    n.vol = Some(VolumeState::Error);
-                    n.failed_mount = true;
-                }
-                ReconcileDecision::AbortSealing => {
+                ReconcileDecision::AbortCapturePrepare => {
                     n.vol = Some(VolumeState::Error);
                 }
                 ReconcileDecision::FinishReleasing(settled) => {
@@ -529,9 +506,6 @@ const ALL_ACTIONS: &[Action] = &[
     Action::RecoverInterruptedCreateAttach,
     Action::RecoverInterruptedCreateFinish,
     Action::RecoverInterruptedCreateFail,
-    Action::FreezeAndSealBegin,
-    Action::FreezeAndSealFinish,
-    Action::FreezeAndSealFail,
     Action::PrepareCaptureBegin,
     Action::PrepareCaptureFinish,
     Action::PrepareCaptureFail,
@@ -702,8 +676,8 @@ fn exhaustive_bfs_proves_storage_safety_and_liveness() {
     // P6c: Every single one of the 15 VolumeStates was reached and checked.
     assert_eq!(
         seen_vol_states.len(),
-        15,
-        "model did not reach all 15 VolumeStates (reached {}): {seen_vol_states:?}",
+        14,
+        "model did not reach all 14 VolumeStates (reached {}): {seen_vol_states:?}",
         seen_vol_states.len()
     );
 
