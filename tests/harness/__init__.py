@@ -1,6 +1,9 @@
-"""Local fleet harness: real gateway and node agents over a fake runtime.
+"""Local fleet harness: real gateway + standalone Rust ``ucloud-noded`` workers.
 
-See README.md in this directory for the fake boundaries.
+Runs the real gateway API, PostgreSQL routing store, and ``ucloud-noded``
+binaries on loopback, substituting only kernel/external boundaries:
+``fake_runsc.py`` for gVisor, ``fake_mount.py`` for mounts/block devices, and
+local HTTP fakes for OCI registries and chunk/environment sources.
 """
 
 from .fleet import DEFAULT_IMAGE, ExecResult, FleetNode, LocalFleet, Response, process_alive

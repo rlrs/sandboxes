@@ -31,7 +31,7 @@ via snapshot + digest-pinned bundles.
 
 ## Fast Application Upgrades
 
-Build a versioned release directory (wheel + `ucloud-gatewayd` + `ucloud-chunk-serve`):
+Build a versioned release directory (wheel + `ucloud-gatewayd` + `ucloud-stored`):
 
 ```bash
 uv run python scripts/release/build_release.py --out dist/releases/candidate
