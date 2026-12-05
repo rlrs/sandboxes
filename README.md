@@ -1,26 +1,30 @@
 # sandboxes
 
-Self-hosted infrastructure for running AI agents, evaluations, and RL rollouts in isolated Linux sandboxes. Pick an image and resource limits (`cpus`, `memory_mb`, `disk_mb`), then run commands and transfer files over a Python SDK or HTTP API.
+A self-hosted server that runs AI agents, evaluations, and reinforcement-learning tasks in isolated Linux containers. You choose an image and limits for CPU, memory, and disk. Then you run commands and transfer files through a Python SDK or an HTTP API.
 
 <p align="center">
   <img src="docs/assets/architecture.svg" alt="Sandboxes architecture" width="920">
 </p>
 
-## Highlights
+## How it works
 
-- **gVisor isolation on autoscaled VMs.** Each worker runs a standalone Rust daemon (`ucloud-noded`) managing `runsc` sandboxes, writable block volumes (`uvm-ublk-daemon`), and on-demand read-only rootfs mounts (`nydusd`).
-- **On-demand images.** Run OCI images, prepared chunk-store images, or recipes built on demand. Workers mount signed RAFS/EROFS roots read-only via `ucloud-stored` and fetch only the chunks a sandbox reads.
-- **High-density model waits.** Managed agents pause or checkpoint to disk/S3 while waiting on model calls via an OpenAI-compatible relay, letting many more agents share a worker.
-- **Provider-agnostic fleet.** Built-in providers for **SDU UCloud** and **Hetzner Cloud**; add another cloud by implementing `ComputeProvider`.
+- **Isolated containers on autoscaled VMs.** Each worker VM runs `ucloud-noded` (a Rust service). It starts sandboxes under gVisor (`runsc`), a user-space Linux kernel that keeps untrusted code separate from the host kernel. Each sandbox gets a read-only image filesystem and its own writable disk.
+- **Fast image startup.** Workers do not download full container images before starting a sandbox. Instead, images are split into 256 KiB blocks in S3 and cached on a store VM (`ucloud-stored`). Workers fetch only the blocks that a sandbox actually reads.
+- **Paused waits for AI models.** When an agent waits for an LLM response through the model relay, the worker pauses the sandbox or saves its state to disk or S3. The worker frees CPU and memory during the wait and resumes the sandbox when the response arrives.
+- **Cloud providers.** The autoscaler starts and stops worker VMs automatically. SDU UCloud and Hetzner Cloud are built in. You can add another cloud by implementing one Python class (`ComputeProvider`).
 
 ## Quick start (client)
 
-This repository is the server; the typed Python client lives in [ucloud-sandboxes-sdk](https://github.com/rlrs/ucloud-sandboxes-sdk).
+This repository contains the server. The Python client lives in [ucloud-sandboxes-sdk](https://github.com/rlrs/ucloud-sandboxes-sdk).
+
+Set the gateway URL and API token:
 
 ```bash
 export UCLOUD_SANDBOX_URL="https://sandbox-gateway.example.org"
 export UCLOUD_SANDBOX_API_TOKEN="<sandbox-api-token>"
 ```
+
+Create a sandbox, run a command, and delete the sandbox:
 
 ```python
 from uuid import uuid4
@@ -39,17 +43,18 @@ sandbox = client.create_sandbox(
     )
 )
 try:
-    print(sandbox.exec(["python", "-c", "print('hello')"], timeout_seconds=30).stdout)
+    result = sandbox.exec(["python", "-c", "print('hello')"], timeout_seconds=30)
+    print(result.stdout)
 finally:
     sandbox.delete()
 ```
 
-> Sandboxes run Linux userspace under gVisor, not a guest kernel: workloads requiring `systemd`, kernel modules, or host devices are not supported.
+Note: Sandboxes use gVisor, not a full virtual machine kernel. Workloads that need `systemd`, Linux kernel modules, or host hardware devices will not run.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md) — components, request lifecycle, images & chunk store, fencing invariants, verification
-- [HTTP API](docs/api.md) — authentication, endpoints, and retry/idempotency rules
-- [Deployment & Operations](docs/operations.md) — first deployment (Hetzner / UCloud), upgrades, backups, and recovery
-- [Development guide](AGENTS.md) — repo layout, test tiers, and release process (`bash scripts/check.sh`)
-- [Changelog](CHANGELOG.md) — release history (`vX.Y.Z`)
+- [Architecture](docs/architecture.md): system components, request flow, image storage, safety rules, and automated verification
+- [HTTP API](docs/api.md): tokens, endpoints, and error handling
+- [Deployment and Operations](docs/operations.md): how to deploy on Hetzner Cloud or UCloud, upgrade, back up, and recover
+- [Development Guide](AGENTS.md): repository layout, tests (`bash scripts/check.sh`), and releases
+- [Changelog](CHANGELOG.md): release history

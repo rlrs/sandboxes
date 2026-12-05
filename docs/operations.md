@@ -1,41 +1,44 @@
-# Operations
+# Deployment and Operations
 
-Deployment, upgrades, backups, and recovery. See [architecture.md](architecture.md) for system design and [api.md](api.md) for endpoints.
+This guide covers how to deploy, upgrade, back up, and recover the service. See [architecture.md](architecture.md) for how the components fit together and [api.md](api.md) for HTTP routes.
 
-## Machines & state
+## Machines and stored data
 
-| Role | Provisioned by | Services | Durable state |
+| Machine | Created by | Runs | Data to back up |
 |---|---|---|---|
-| **Gateway VM** | OpenTofu (`infra/hetzner/`) or `sandboxes submit-vm` | `ucloud-gatewayd`, Python gateway API, placement, relay, autoscaler, OCI registry, PostgreSQL 18, observability | `data_root`, PostgreSQL, `/etc/ucloud-sandboxes` |
-| **Store node** | OpenTofu or `submit-vm` + Ansible `store` role | `ucloud-stored` (Go chunk cache, package cache, git proxy), optional `ucloud-chunk-index` | Chunk index DB & disk cache (S3 is authoritative) |
-| **Sandbox workers** | Autoscaler | `ucloud-noded` (Rust), `uvm-ublk-daemon`, `nydusd` / env I/O | None |
+| **Gateway VM** | OpenTofu (`infra/hetzner/`) or `sandboxes submit-vm` | `ucloud-gatewayd`, Python gateway API, placement worker, model relay, autoscaler, OCI registry, PostgreSQL 18, monitoring stack | `data_root`, PostgreSQL, `/etc/ucloud-sandboxes` |
+| **Store VM** | OpenTofu or `submit-vm` + Ansible `store` role | `ucloud-stored` (caches image blocks from S3, build packages, and GitHub repos), optional `ucloud-chunk-index` | Chunk index DB and disk cache (S3 holds the permanent copy) |
+| **Sandbox workers** | Autoscaler | `ucloud-noded` (Rust), `uvm-ublk-daemon`, `nydusd`, `runsc` | None |
 | **Builders** | Autoscaler | `builder_agent.py`, Docker / BuildKit | None |
 
-Always configure **DNS hostnames** (never private IPs) for `gateway_private_host`, `builder.buildx_cache_ref`, `sandbox.network_relays`, `telemetry.endpoint`, and `chunk_store.store_node.url`.
+Always use **DNS hostnames** (not private IP addresses) for `gateway_private_host`, `builder.buildx_cache_ref`, `sandbox.network_relays`, `telemetry.endpoint`, and `chunk_store.store_node.url`. Private IPs can change when a VM restarts.
 
 ## Configuration
 
-Generate a baseline `"schema": 5` config (unknown or missing keys fail load; full schema in [config.py](../sandboxes/config.py)):
+Generate a starter configuration file (`"schema": 5`). The service refuses to start if keys are missing or unknown. See [config.py](../sandboxes/config.py) for all fields and defaults.
 
 ```bash
 uv run sandboxes sample-config > deployment.json
 ```
 
-Required keys: `deployment_id`, `provider`, `data_root`, `node_package_root`, `gateway_private_host`, `relay_postgres` (`dsn_file`, `schema`), `sandbox`, `builder`, `immutable_environments`, and `telemetry.endpoint` (or empty). Keep secrets out of `deployment.json` (S3/provider keys come from env vars; service tokens live in `data_root`).
+You must fill in: `deployment_id`, `provider`, `data_root`, `node_package_root`, `gateway_private_host`, `relay_postgres` (`dsn_file`, `schema`), `sandbox`, `builder`, `immutable_environments`, and `telemetry.endpoint` (set to `""` to disable). Do not put secrets in `deployment.json`. Pass S3 and cloud provider keys through environment variables; service tokens are stored as files in `data_root`.
 
 ## First deployment
 
-**Prerequisites:** an S3-compatible bucket (for chunks and snapshots), DNS names pointing to the gateway and store hosts, and a built release directory:
+**Before you start**, prepare:
+- An S3-compatible bucket for image blocks and sandbox snapshots.
+- DNS names for your gateway and store hosts.
+- A release directory containing the Python wheel, `ucloud-gatewayd`, `ucloud-stored`, and a SHA-256 checksum manifest:
 
 ```bash
 uv run python scripts/release/build_release.py --out dist/releases/<tag>
 ```
 
-Keep environment-specific Terraform vars, Ansible inventories, and `deployment.json` outside Git under `.deploy/<env>/` (gitignored).
+Store environment-specific Terraform files, Ansible inventories, and `deployment.json` in `.deploy/<env>/` (this directory is gitignored).
 
 ### Hetzner Cloud
 
-1. **Provision permanent infrastructure** (private network, firewalls, protected Primary IPv4s, store volume, Gateway and Store VMs) with OpenTofu ([infra/hetzner/README.md](../infra/hetzner/README.md)):
+1. **Create the permanent VMs and network** (private network, firewalls, static IPv4 addresses, persistent store disk, Gateway VM, and Store VM) using OpenTofu ([infra/hetzner/README.md](../infra/hetzner/README.md)):
 
    ```bash
    export HCLOUD_TOKEN="$HETZNER_API_KEY"
@@ -43,9 +46,9 @@ Keep environment-specific Terraform vars, Ansible inventories, and `deployment.j
    tofu apply -var-file=../../.deploy/<env>/hetzner.tfvars
    ```
 
-2. **Prepare worker & builder VM snapshots** (so worker kernels match the node bundles): initialize a disposable source VM, run `sudo scripts/ops/prepare_hetzner_snapshot.sh "$(hostname)" <docker-image-gib> sandbox|builder`, power off, snapshot in Hetzner, and put the snapshot IDs in `provider.sandbox_image` / `provider.builder_image`.
-3. **Copy and edit the Ansible inventory** from `infra/ansible/inventories/hetzner.example/` into `.deploy/<env>/inventory/` alongside your `deployment.json`.
-4. **Converge Gateway & Store** (installs PostgreSQL 18, `ucloud-gatewayd`, `ucloud-stored`, private worker NAT, Nginx + Let's Encrypt TLS, observability, and backups):
+2. **Create worker and builder VM snapshots** so new VMs boot with the exact Linux kernel expected by your node bundles. Boot a temporary VM, run `sudo scripts/ops/prepare_hetzner_snapshot.sh "$(hostname)" <docker-image-gib> sandbox|builder`, shut it down, take a snapshot in Hetzner, and put the snapshot IDs in `provider.sandbox_image` and `provider.builder_image`.
+3. **Create an Ansible inventory** by copying `infra/ansible/inventories/hetzner.example/` to `.deploy/<env>/inventory/` and editing it alongside your `deployment.json`.
+4. **Install and start services on Gateway and Store.** The playbook sets up PostgreSQL 18, `ucloud-gatewayd`, `ucloud-stored`, NAT routing for private workers, Nginx with Let's Encrypt TLS, monitoring, and backups:
 
    ```bash
    cd infra/ansible
@@ -53,25 +56,28 @@ Keep environment-specific Terraform vars, Ansible inventories, and `deployment.j
      -e release_dir=../../dist/releases/<tag>
    ```
 
-5. **Verify:** check `GET https://<gateway-url>/healthz` and `GET https://<relay-url>/healthz`, confirm `GET /v1/sandboxes` rejects unauthenticated requests (`401`) and succeeds with `sandbox-api-token`, then run one test sandbox create + exec.
+5. **Verify the deployment:**
+   - Confirm `GET https://<gateway-url>/healthz` and `GET https://<relay-url>/healthz` return HTTP `200`.
+   - Confirm `GET https://<gateway-url>/v1/sandboxes` returns `401` without a token and `200` with `sandbox-api-token`.
+   - Create one sandbox and run one command to confirm end-to-end execution.
 
 ### SDU UCloud
 
-1. **Provision the Gateway VM** (inspect JSON, drop `timeAllocation` for a long-lived VM, then rerun with `--execute`):
+1. **Create the Gateway VM.** Review the printed JSON, remove `timeAllocation` so the VM does not expire, then rerun with `--execute`:
 
    ```bash
    uv run sandboxes submit-vm --config deployment.json \
      --role gateway --mount <project-drive-path> --hostname <gateway-host> --output json
    ```
 
-2. **Initialize PostgreSQL 18** on the gateway (`createuser ucloud`, `createdb -O ucloud ucloud`, write mode `0600` DSN file) and run schema migrations:
+2. **Set up PostgreSQL 18** on the gateway (`createuser ucloud`, `createdb -O ucloud ucloud`, write a mode `0600` DSN file) and create the tables:
 
    ```bash
    python -m sandboxes.shared_control migrate --dsn-file <dsn-file> \
      --deployment-id <id> --routing-file <data_root>/routes.sqlite --routing-schema <schema>
    ```
 
-3. **Bootstrap the gateway & build node bundles** (review script, then add `--execute`):
+3. **Install the gateway services and build node bundles.** Review the generated script, then rerun with `--execute`:
 
    ```bash
    uv run sandboxes deploy-all-in-one <gateway-job-id> \
@@ -83,15 +89,19 @@ Keep environment-specific Terraform vars, Ansible inventories, and `deployment.j
      --output script
    ```
 
-4. **Converge ops & observability** with `infra/ansible/site.yml` using an inventory copied from `infra/ansible/inventories/ucloud.example/`, then provision the **Store node** (`submit-vm --role node --label ucloud-sandboxes/store=true`, then `sandboxes init-vm <store-job-id> --role store --execute`).
-5. **Verify** `/healthz`, `/v1/sandboxes`, and one create + exec.
+4. **Install backups and monitoring** with `infra/ansible/site.yml` using an inventory copied from `infra/ansible/inventories/ucloud.example/`. Then create the **Store VM** (`submit-vm --role node --label ucloud-sandboxes/store=true`, followed by `sandboxes init-vm <store-job-id> --role store --execute`).
+5. **Verify** `/healthz`, `/v1/sandboxes`, and one sandbox create and `exec`.
 
-On any gateway host, `sudo python -m sandboxes.systemd gateway-reconcile --config /etc/ucloud-sandboxes/deployment.json` reconciles systemd units and waits for health.
+After editing `deployment.json` or unit files on any gateway host, run this command to apply changes and wait until services are healthy:
 
-## Releases & upgrades
+```bash
+sudo python -m sandboxes.systemd gateway-reconcile --config /etc/ucloud-sandboxes/deployment.json
+```
 
-1. Build a fresh release directory (`scripts/release/build_release.py --out dist/releases/<tag>`).
-2. If worker binaries or Python code changed, repack worker/builder bundles without rebuilding unchanged OS layers:
+## Upgrades
+
+1. Build a new release directory (`uv run python scripts/release/build_release.py --out dist/releases/<tag>`).
+2. If worker binaries or Python code changed, update the worker and builder tarballs (`sandbox-node-package.tar.gz`, `builder-node-package.tar.gz`) without rebuilding OS packages:
 
    ```bash
    python scripts/release/repack_node_bundle.py --source <old-bundle> --wheel <wheel> \
@@ -100,7 +110,7 @@ On any gateway host, `sudo python -m sandboxes.systemd gateway-reconcile --confi
      --buildx-deb <deb> --nydus-image <nydus-image> --nydus-image-sha256 <sha> --output <new-builder-bundle>
    ```
 
-3. Back up state (`backup_gateway_state.py gateway`), stop `ucloud-sandbox-registry-prune.timer`, apply any DB migrations (`sandboxes.shared_control migrate`), and roll out Gateway + Store:
+3. Take a backup (`backup_gateway_state.py gateway`), stop `ucloud-sandbox-registry-prune.timer`, run `sandboxes.shared_control migrate` if the schema changed, and upgrade Gateway and Store:
 
    ```bash
    cd infra/ansible
@@ -108,33 +118,33 @@ On any gateway host, `sudo python -m sandboxes.systemd gateway-reconcile --confi
      -e release_dir=../../dist/releases/<tag>
    ```
 
-Workers and gateway can run different releases (placement matches advertised capabilities). Drain workers (`POST /v1/nodes/<job>/drain`) to rotate the fleet immediately, or let scale-down replace them. Replay VM init manually with `sandboxes init-vm <job-id> ... --execute`.
+The gateway and workers can run different versions because placement checks worker capabilities rather than version numbers. To move workers onto a new bundle right away, drain old workers (`POST /v1/nodes/<job>/drain`); otherwise, scale-down replaces them over time. To rerun setup on one VM manually, use `sandboxes init-vm <job-id> ... --execute`.
 
 ## Credentials
 
-Random per-channel tokens live in `data_root` (never expose port `8090`, registry, or private relay port publicly):
+Random token files live in `data_root`. Do not expose port `8090`, the OCI registry port, or the private relay port to the public internet.
 
-| File | Holder | Grants |
+| File | Used by | Access |
 |---|---|---|
-| `sandbox-api-token` | Clients / SDK | Public sandbox & image routes |
+| `sandbox-api-token` | Clients and SDK | Public sandbox and image routes |
 | `gateway-token` | Operators, autoscaler, relay | All gateway routes |
-| `heartbeat-token` | Workers | Heartbeats only |
-| `node-control-token` | Gateway | Worker control routes |
-| `relay-sandbox-token`, `relay-worker-token` | Sandboxes, model workers | Model relay |
-| `ssh/gateway-init` | Autoscaler | VM SSH bootstrap |
+| `heartbeat-token` | Workers | Heartbeat endpoint only |
+| `node-control-token` | Gateway | Internal worker control routes |
+| `relay-sandbox-token`, `relay-worker-token` | Sandboxes and model workers | Model relay |
+| `ssh/gateway-init` | Autoscaler | SSH login when initializing new VMs |
 
-## Backups & observability
+## Backups and monitoring
 
-- **Backups (`infra/ansible/roles/ops/`):** Hourly gateway backup (`postgres.dump`, `state/`, `etc/`, `manifest.json`) and 6-hourly store chunk-index backup via `backup_gateway_state.py`. Backups contain credentials — protect backup storage accordingly.
-- **Health watch:** `ucloud-sandbox-ops-watch.timer` checks units, `/healthz`, PostgreSQL, disk, store health, and backup age every minute (writes `/var/lib/ucloud-sandboxes/ops-watch.json`; set `ALERT_WEBHOOK_URL` in `/etc/ucloud-sandboxes/alerts.env` for webhook alerts).
-- **Metrics & traces (`infra/ansible/roles/observability/`):** OTLP collector (`:4318`), Tempo, VictoriaMetrics (scrapes `/v1/metrics/prometheus` every 15 s), and Grafana.
+- **Backups (`infra/ansible/roles/ops/`):** A systemd timer backs up the gateway every hour (`postgres.dump`, `state/`, `etc/`, and `manifest.json`) and the store node's chunk index every 6 hours using `backup_gateway_state.py`. Backups include secret tokens, so restrict access to backup storage.
+- **Health checks:** `ucloud-sandbox-ops-watch.timer` checks systemd units, `/healthz`, PostgreSQL, free disk space, store health, and backup age every minute. It writes status to `/var/lib/ucloud-sandboxes/ops-watch.json`. Set `ALERT_WEBHOOK_URL` in `/etc/ucloud-sandboxes/alerts.env` to send alerts to a Slack-compatible webhook.
+- **Metrics and traces (`infra/ansible/roles/observability/`):** Runs an OpenTelemetry collector on port `4318`, Tempo for traces, VictoriaMetrics (scraping `/v1/metrics/prometheus` every 15 seconds), and Grafana dashboards.
 
 ## Recovery
 
-- **Worker or builder lost:** Autoscaler replaces it. Published parks wake elsewhere; running sandboxes return `410 node_lost`.
-- **Store node lost:** Provision a replacement VM with the same hostname, restore the latest `index.sqlite` backup to `/var/lib/ucloud-chunk-index/index.sqlite` (owner `ucloud`, `0600`), run `init-vm --role store` (or Ansible `store` role), and verify `/healthz`. Cache refills from S3 automatically.
-- **Gateway lost:** Provision a replacement VM, restore `postgres.dump`, `state/`, and `etc/` from the latest hourly backup, run `scripts/ops/rehome_registry_host.py` if the hostname changed, and converge with `ansible-playbook infra/ansible/site.yml`.
+- **Worker or builder VM fails:** The autoscaler replaces it automatically. Parked sandboxes with snapshots in S3 wake on another worker. Sandboxes that were running on the lost worker cannot resume and return HTTP `410` (`node_lost`).
+- **Store VM fails:** Create a replacement VM with the same hostname. Restore the newest `index.sqlite` backup to `/var/lib/ucloud-chunk-index/index.sqlite` (owner `ucloud`, mode `0600`), run `init-vm --role store` (or the Ansible `store` role), and check `/healthz`. The block cache refills from S3 on its own.
+- **Gateway VM fails:** Create a replacement VM and restore `postgres.dump`, `state/`, and `etc/` from the latest hourly backup. If the gateway hostname changed, run `scripts/ops/rehome_registry_host.py` to update stored image URLs. Then run `ansible-playbook infra/ansible/site.yml`.
 
 ## Adding a cloud provider
 
-Implement `sandboxes.providers.base.ComputeProvider` and register it under the `sandboxes.compute_providers` entry-point group. Target VMs need Linux with `ublk_drv`, `erofs`, `nbd`, `nft_log`, `nfnetlink_log`, and `virtiofs` modules, private reachability from the gateway, PostgreSQL 18 on the gateway, and any S3-compatible object store.
+Implement `sandboxes.providers.base.ComputeProvider` and register it under the `sandboxes.compute_providers` Python entry-point group. Target VMs must run Linux with these kernel modules available: `ublk_drv`, `erofs`, `nbd`, `nft_log`, `nfnetlink_log`, and `virtiofs`. You also need a private network between the gateway and workers, PostgreSQL 18 on the gateway, and an S3-compatible object store.
