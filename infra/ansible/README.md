@@ -1,43 +1,40 @@
-# Provider-Agnostic Host Convergence (Ansible)
+# Host setup and upgrades (Ansible)
 
-Converges the permanent **gateway** and **store** hosts across Hetzner Cloud,
-UCloud, or any SSH-reachable Ubuntu VM using built-in Ansible modules only (no
-external Galaxy collections required).
+These Ansible playbooks configure and upgrade the permanent **gateway** and **store** VMs on Hetzner Cloud, UCloud, or any Ubuntu VM reachable over SSH. They use only built-in Ansible modules (no external collections needed).
 
-Ephemeral sandbox workers and builders remain managed by the gateway autoscaler
-via snapshot + digest-pinned bundles.
+Sandbox workers and builders are temporary VMs managed by the gateway autoscaler.
 
-## Quick Start
+## Initial setup
 
-1. Copy the matching example inventory into a gitignored `.deploy/<env>/inventory/` directory:
+1. Copy an example inventory to `.deploy/<env>/inventory/` (this directory is gitignored):
 
    ```bash
    cp -r infra/ansible/inventories/hetzner.example .deploy/prod/inventory
    # Edit .deploy/prod/inventory/hosts.yml and group_vars/all.yml
    ```
 
-2. Dry-run with full diff before touching production:
+2. Preview changes without modifying the servers:
 
    ```bash
    cd infra/ansible
    ansible-playbook -i ../../.deploy/prod/inventory/hosts.yml site.yml --check --diff
    ```
 
-3. Apply convergence:
+3. Apply the configuration:
 
    ```bash
    ansible-playbook -i ../../.deploy/prod/inventory/hosts.yml site.yml
    ```
 
-## Fast Application Upgrades
+## Upgrades
 
-Build a versioned release directory (wheel + `ucloud-gatewayd` + `ucloud-stored`):
+Build a release directory containing the Python wheel, `ucloud-gatewayd`, `ucloud-stored`, and checksums:
 
 ```bash
 uv run python scripts/release/build_release.py --out dist/releases/candidate
 ```
 
-Then roll out to Gateway and Store in one command:
+Install the release on Gateway and Store:
 
 ```bash
 cd infra/ansible
