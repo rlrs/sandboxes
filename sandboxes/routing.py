@@ -3722,7 +3722,7 @@ def _nonnegative_int(value: object) -> int:
         return 0
 
 
-def _route_update_is_current(
+def route_update_is_current(
     existing: SandboxRoute,
     candidate: SandboxRoute,
     *,
@@ -3735,12 +3735,23 @@ def _route_update_is_current(
     # and cannot be compared across that boundary, so permit epoch adoption.
     if candidate.node_epoch and candidate.node_epoch != existing.node_epoch:
         return allow_node_epoch_adoption
-    if (
-        existing.node_epoch == candidate.node_epoch
-        and candidate.activity_epoch < existing.activity_epoch
-    ):
-        return False
+    if existing.node_epoch == candidate.node_epoch:
+        if candidate.activity_epoch < existing.activity_epoch:
+            return False
+        # A same-epoch "parked" heartbeat was captured at or before the state
+        # Gateway already observed; never let it regress an in-flight "waking"
+        # route back to "parked" (which would allow a reboot-retirement race
+        # to detach and migrate an already-waking sandbox — P1 split-brain).
+        if (
+            candidate.activity_epoch == existing.activity_epoch
+            and (existing.state or "").lower() == "waking"
+            and (candidate.state or "").lower() == "parked"
+        ):
+            return False
     return True
+
+
+_route_update_is_current = route_update_is_current
 
 
 def _same_sandbox_route_incarnation(
