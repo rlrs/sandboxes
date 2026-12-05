@@ -671,23 +671,18 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
             destination_job_id=target.job_id,
             destination_node_url=target.node_url,
         )
-        # Advance migration through planned -> staged -> routed -> activated -> complete(wake_destination=True)
+        # Detached portable migration collapses directly: planned -> staged -> routed -> complete!
         self.store.advance_sandbox_migration(
             mig.migration_id,
             expected_phases={"planned"},
             phase="staged",
             storage_schema=route.storage_schema,
             storage_snapshot=dict(route.storage_snapshot),
-            source_fenced=True,
+            source_fenced=False,
         )
         routed = self.store.route_sandbox_migration(mig.migration_id)
         if routed is None:
             return
-        self.store.advance_sandbox_migration(
-            mig.migration_id,
-            expected_phases={"routed"},
-            phase="activated",
-        )
         self.store.complete_sandbox_migration(mig.migration_id, wake_destination=True)
         self.stats["migrations"] += 1
         after = self.store.get_sandbox_readonly(sid)

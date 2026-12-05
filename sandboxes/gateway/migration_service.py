@@ -682,18 +682,18 @@ class SandboxMigrations:
                     migration,
                     error_message="detached route has no valid published snapshot",
                 )
-            migration = (
-                routing.advance_sandbox_migration(
-                    migration.migration_id,
-                    expected_phases={"planned"},
-                    phase="prepared",
-                    storage_schema=route_snapshot.schema,
-                    snapshot_sha256=route_snapshot.sha256,
-                    storage_snapshot=route_snapshot.to_dict(),
-                    source_fenced=False,
-                    error="",
-                )
-                or migration
+            measured["prepare_export"] = precise_elapsed_ms(phase_started)
+            # Detached portable snapshots skip the redundant `prepared` DB phase and stage directly.
+            return self._stage_destination(
+                ex,
+                routing,
+                migration,
+                measured,
+                expected_phases={"planned"},
+                storage_schema=route_snapshot.schema,
+                snapshot_sha256=route_snapshot.sha256,
+                storage_snapshot=route_snapshot.to_dict(),
+                source_fenced=False,
             )
         elif source_route.worker_state == "attached":
             response = ex._proxy_request(
@@ -748,15 +748,21 @@ class SandboxMigrations:
         measured["prepare_export"] = precise_elapsed_ms(phase_started)
         return migration
 
-    def _advance_prepared(
+    def _stage_destination(
         self,
         ex: MigrationExchange,
         routing: RoutingStore,
         migration: Any,
         measured: dict[str, float],
+        *,
+        expected_phases: set[str],
+        storage_schema: str,
+        snapshot_sha256: str,
+        storage_snapshot: dict[str, Any],
+        source_fenced: bool | None = None,
     ):
         phase_started = time.monotonic()
-        if migration.storage_schema not in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS:
+        if storage_schema not in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS:
             return self._record_error(
                 routing,
                 migration,
@@ -765,9 +771,9 @@ class SandboxMigrations:
         import_payload = {
             "migration_id": migration.migration_id,
             "sandbox_id": migration.sandbox_id,
-            "snapshot_sha256": migration.snapshot_sha256,
-            "storage_schema": migration.storage_schema,
-            "storage_snapshot": migration.storage_snapshot,
+            "snapshot_sha256": snapshot_sha256,
+            "storage_schema": storage_schema,
+            "storage_snapshot": storage_snapshot,
         }
         response = ex._proxy_request(
             migration.destination_node_url,
@@ -783,8 +789,8 @@ class SandboxMigrations:
         try:
             destination_snapshot = validate_staged_migration_metadata(
                 response.json(),
-                expected_schema=migration.storage_schema,
-                source_snapshot=migration.storage_snapshot,
+                expected_schema=storage_schema,
+                source_snapshot=storage_snapshot,
             )
         except ValueError as exc:
             return self._record_error(
@@ -795,12 +801,33 @@ class SandboxMigrations:
         return (
             routing.advance_sandbox_migration(
                 migration.migration_id,
-                expected_phases={"prepared"},
+                expected_phases=expected_phases,
                 phase="staged",
+                storage_schema=storage_schema,
+                snapshot_sha256=snapshot_sha256,
                 storage_snapshot=destination_snapshot,
+                source_fenced=source_fenced,
                 error="",
             )
             or migration
+        )
+
+    def _advance_prepared(
+        self,
+        ex: MigrationExchange,
+        routing: RoutingStore,
+        migration: Any,
+        measured: dict[str, float],
+    ):
+        return self._stage_destination(
+            ex,
+            routing,
+            migration,
+            measured,
+            expected_phases={"prepared"},
+            storage_schema=migration.storage_schema,
+            snapshot_sha256=migration.snapshot_sha256,
+            storage_snapshot=migration.storage_snapshot,
         )
 
     def _advance_staged(
@@ -862,6 +889,8 @@ class SandboxMigrations:
         routing: RoutingStore,
         migration: Any,
         measured: dict[str, float],
+        *,
+        wake_on_complete: bool = False,
     ):
         phase_started = time.monotonic()
         response = ex._proxy_request(
@@ -880,6 +909,14 @@ class SandboxMigrations:
         measured["activate_destination"] = precise_elapsed_ms(phase_started)
         if response.status >= 400:
             return self._record_error(routing, migration, response)
+        if not migration.source_fenced:
+            measured["finalize_source"] = 0.0
+            return (
+                routing.complete_sandbox_migration(
+                    migration.migration_id, wake_destination=wake_on_complete
+                )
+                or migration
+            )
         return (
             routing.advance_sandbox_migration(
                 migration.migration_id,
@@ -949,7 +986,9 @@ class SandboxMigrations:
         if migration.phase == "staged":
             migration = self._advance_staged(routing, migration, measured)
         if migration.phase == "routed":
-            migration = self._advance_routed(ex, routing, migration, measured)
+            migration = self._advance_routed(
+                ex, routing, migration, measured, wake_on_complete=wake_on_complete
+            )
         if migration.phase == "activated":
             migration = self._advance_activated(
                 ex, routing, migration, measured, wake_on_complete=wake_on_complete
@@ -1028,17 +1067,18 @@ class SandboxMigrations:
             if destination.status >= 400:
                 migration = self._record_error(routing, migration, destination)
                 return migration, migration.error
-        source = ex._proxy_request(
-            migration.source_node_url,
-            f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}/migration/abort",
-            method="POST",
-            body=payload,
-            extra_headers=headers,
-            timeout_seconds=MIGRATION_RPC_TIMEOUT_SECONDS,
-        )
-        if source.status >= 400:
-            migration = self._record_error(routing, migration, source)
-            return migration, migration.error
+        if migration.source_fenced:
+            source = ex._proxy_request(
+                migration.source_node_url,
+                f"/v1/sandboxes/{quote(migration.sandbox_id, safe='')}/migration/abort",
+                method="POST",
+                body=payload,
+                extra_headers=headers,
+                timeout_seconds=MIGRATION_RPC_TIMEOUT_SECONDS,
+            )
+            if source.status >= 400:
+                migration = self._record_error(routing, migration, source)
+                return migration, migration.error
         migration = (
             routing.advance_sandbox_migration(
                 migration.migration_id,

@@ -699,13 +699,7 @@ class SandboxProxy:
         route: SandboxRoute,
         sandbox_http_route: SandboxHttpRoute | None,
     ) -> bool:
-        if (route.state or "unknown").lower() not in {
-            "parking",
-            "parked",
-            "moving",
-            "restoring",
-            "waking",
-        }:
+        if (route.state or "unknown").lower() not in {"parked", "waking"}:
             return False
         if sandbox_http_route is not None and sandbox_http_route.action == "job_status":
             self.serve_cached_job_status(

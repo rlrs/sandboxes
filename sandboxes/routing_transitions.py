@@ -19,6 +19,10 @@ from .models import (
 )
 from .storage_native_registry import StorageSnapshotPublication
 
+CANONICAL_ROUTE_STATES: frozenset[str] = frozenset(
+    {"creating", "running", "parked", "waking"}
+)
+
 PROGRAM_REQUEST_STATES: tuple[str, ...] = (
     "model_wait",
     "ready_to_wake",

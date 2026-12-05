@@ -2073,7 +2073,10 @@ class RoutingStore:
                     )
                     self._write_sandbox(conn, current)
                 return migration
-            if migration.phase != "activated" or current is None:
+            can_complete = migration.phase == "activated" or (
+                migration.phase == "routed" and not migration.source_fenced
+            )
+            if not can_complete or current is None:
                 return None
             if (
                 current.generation != migration.generation
