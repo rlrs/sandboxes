@@ -93,19 +93,9 @@ impl LifecycleNode for FakeLifecycle {
         })
     }
 
-    fn prepare_migration(&self, sandbox_id: &str, migration_id: &str, format: &str) -> BoxFuture<Result<Value, LifecycleError>> {
-        self.calls.lock().unwrap().push(format!("mig_prepare:{sandbox_id}:{migration_id}:{format}"));
-        Box::pin(async move { Ok(json!({"prepared": true})) })
-    }
-
     fn import_migration(&self, raw: Value) -> BoxFuture<Result<Value, LifecycleError>> {
         self.calls.lock().unwrap().push("mig_import".into());
         Box::pin(async move { Ok(json!({"imported": raw["sandbox_id"]})) })
-    }
-
-    fn complete_migration(&self, sandbox_id: &str, action: &str, migration_id: &str, sha: &str) -> BoxFuture<Result<Value, LifecycleError>> {
-        self.calls.lock().unwrap().push(format!("mig_{action}:{sandbox_id}:{migration_id}:{sha}"));
-        Box::pin(async move { Ok(json!({"ok": true})) })
     }
 }
 
@@ -229,36 +219,10 @@ async fn lifecycle_routes_and_commit_export_work_end_to_end() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body["ok"], true);
 
-    // Migration prepare, import, activate, finalize, abort, abort-import
-    let (st, _) = send(
-        addr,
-        Method::POST,
-        "/v1/sandboxes/sb-1/migration/prepare",
-        Some(json!({"migration_id": "m-1", "format": "storage-native-split-migration-v1"})),
-    ).await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = send(
-        addr,
-        Method::POST,
-        "/v1/sandboxes/sb-1/migration/prepare",
-        Some(json!({"migration_id": "m-1", "format": "unsupported-format"})),
-    ).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-
+    // Migration import (source detach uses publish-parked + evict-published; wake uses /wake)
     let (st, body) = send(addr, Method::POST, "/v1/migrations/import", Some(json!({"sandbox_id": "sb-1"}))).await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(body["imported"], "sb-1");
-
-    for action in ["activate", "finalize", "abort", "abort-import"] {
-        let (st, _) = send(
-            addr,
-            Method::POST,
-            &format!("/v1/sandboxes/sb-1/migration/{action}"),
-            Some(json!({"migration_id": "m-1", "snapshot_sha256": "deadbeef"})),
-        ).await;
-        assert_eq!(st, StatusCode::OK);
-    }
 
     // Commit export: returns 202 exporting, uploads to mock registry, then poll returns 200 staged
     let req_payload = json!({

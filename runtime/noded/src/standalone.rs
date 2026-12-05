@@ -206,7 +206,7 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
     let commit_reg = checkpoint_reg.as_ref().map(|(c, _)| c.clone());
     let commits = CommitExports::open(&config.create.state_root, commit_reg)
         .map_err(|e| format!("commit exports: {e}"))?;
-    let lifecycle = NodeLifecycle::new(node_cell.clone(), Some(heartbeat.clone()), commits, checkpoint_reg);
+    let lifecycle = NodeLifecycle::new(node_cell.clone(), Some(heartbeat.clone()), commits);
     let _ = lifecycle_cell.set(lifecycle.clone());
 
     let admission = node

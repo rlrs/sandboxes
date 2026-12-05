@@ -134,8 +134,6 @@ def snapshot_live_identities(routing_store: Any) -> set[str]:
     for route in routing_store.sandbox_routes_readonly():
         live |= {route.snapshot_tag, route.snapshot_manifest_digest}
         live |= referenced_strings(route.storage_snapshot)
-    for migration in routing_store.sandbox_migrations(active_only=True):
-        live |= referenced_strings(migration.storage_snapshot)
     live.discard("")
     return live
 

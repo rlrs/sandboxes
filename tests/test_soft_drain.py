@@ -649,7 +649,6 @@ class SoftDrainGatewayTests(unittest.TestCase):
             handler._migrate_sandbox_on_node(route.sandbox_id)
             self.assertEqual(outcomes[0].error_code, "migration_destination_unavailable")
             self.assertEqual(handler.routing_store.pending_sandboxes(), [])
-            self.assertEqual(handler.routing_store.sandbox_migrations(), [])
 
     def test_soft_drain_move_publishes_a_park_the_gateway_has_not_seen(self):
         with TemporaryDirectory() as raw:
@@ -671,7 +670,6 @@ class SoftDrainGatewayTests(unittest.TestCase):
             handler._migrate_sandbox_on_node(unseen.sandbox_id)
             self.assertEqual(asked, ["unseen"])
             self.assertEqual(outcomes[0].error_code, "migration_source_not_parked")
-            self.assertEqual(handler.routing_store.sandbox_migrations(), [])
 
     def test_destinations_with_other_cpu_features_are_never_chosen(self):
         snapshot_cpu = _portable_snapshot("parked").manifest.runtime.cpu_features_sha256
@@ -698,27 +696,29 @@ class SoftDrainGatewayTests(unittest.TestCase):
                 handler._select_migration_destination(route, requested_node_id="").job_id, "120",
             )
 
-    def test_failed_drain_move_is_rolled_back_so_the_source_can_wake(self):
+    def test_failed_drain_move_returns_unavailable_without_blocking_source_wake(self):
+        from sandboxes.wake_placement import WakePlacementStopped, WakeUnavailable
+
         with TemporaryDirectory() as raw:
             handler, route = self.handler(Path(raw), self.heartbeat("150"))
-            written, aborted = [], []
+            outcomes = []
             handler._read_json_body = lambda: {"migration_id": "m-3", "soft_drain": True}
             handler.services.placement.atomic = lambda operation, **_kwargs: operation()
-            handler._prepare_and_advance_sandbox_migration = lambda migration, **_kwargs: replace(
-                migration, phase="prepared",
-                error="storage-native snapshot does not match the required runtime",
-            )
 
-            def abort(migration):
-                aborted.append(migration.migration_id)
-                return replace(migration, phase="complete", error=""), ""
+            def fail_relocate(*_args, **_kwargs):
+                raise WakePlacementStopped(
+                    WakeUnavailable("storage-native snapshot does not match the required runtime")
+                )
 
-            handler._abort_sandbox_migration = abort
-            handler._write_json = lambda payload, status=200: written.append((status, payload))
+            handler._relocate_sandbox = fail_relocate
+            handler._write_wake_unavailable = outcomes.append
             handler._migrate_sandbox_on_node(route.sandbox_id)
-            self.assertEqual(aborted, ["m-3"])
-            self.assertEqual(written[0][0], 503)
-            self.assertTrue(written[0][1]["aborted"])
+            self.assertEqual(len(outcomes), 1)
+            self.assertIn("does not match the required runtime", outcomes[0].message)
+            self.assertEqual(
+                handler.routing_store.get_sandbox_readonly(route.sandbox_id).state,
+                "parked",
+            )
 
 
 class SoftDrainConfigTests(unittest.TestCase):

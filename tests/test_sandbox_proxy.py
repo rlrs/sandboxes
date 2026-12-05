@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 import unittest
@@ -141,29 +142,19 @@ class SandboxProxyCoreTests(unittest.TestCase):
         resp = ProxiedResponse(503, {"Content-Type": "application/json"}, b'{"error":"busy"}')
         self.assertEqual(lifecycle_proxy_error(resp), "HTTP 503: busy")
 
-    def test_transport_epoch_hashes_only_committed_migrations_for_incarnation(self) -> None:
+    def test_transport_epoch_tracks_route_epoch_and_incarnation(self) -> None:
         route = _route(generation=2)
-        m1 = SimpleNamespace(
-            migration_id="mig-1",
-            sandbox_id="sbx-1",
-            generation=2,
-            create_operation_id="op-create",
-            phase="complete",
-        )
-        m_uncommitted = SimpleNamespace(
-            migration_id="mig-2",
-            sandbox_id="sbx-1",
-            generation=2,
-            create_operation_id="op-create",
-            phase="staged",
-        )
         self.assertEqual(
-            sandbox_transport_epoch(route, [m1]),
-            sandbox_transport_epoch(route, [m1, m_uncommitted]),
+            sandbox_transport_epoch(route),
+            sandbox_transport_epoch(replace(route, state="waking")),
         )
         self.assertNotEqual(
-            sandbox_transport_epoch(route, []),
-            sandbox_transport_epoch(route, [m1]),
+            sandbox_transport_epoch(route),
+            sandbox_transport_epoch(replace(route, route_epoch=route.route_epoch + 1)),
+        )
+        self.assertNotEqual(
+            sandbox_transport_epoch(route),
+            sandbox_transport_epoch(replace(route, generation=route.generation + 1)),
         )
 
     def test_transition_args_bulk_classification_and_wake_unavailable(self) -> None:

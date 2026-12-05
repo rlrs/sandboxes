@@ -662,30 +662,23 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
         if route.worker_state != "detached":
             return
         self.seq += 1
-        mig_id = f"mig-{self.run_id}-{self.seq}"
         target.activity_epoch += 1
-        mig = self.store.begin_sandbox_migration(
+        claimed = self.store.claim_detached_sandbox(
             route,
-            migration_id=mig_id,
             destination_node_id=target.node_id,
             destination_job_id=target.job_id,
             destination_node_url=target.node_url,
-        )
-        # Detached portable migration collapses directly: planned -> staged -> routed -> complete!
-        self.store.advance_sandbox_migration(
-            mig.migration_id,
-            expected_phases={"planned"},
-            phase="staged",
             storage_schema=route.storage_schema,
             storage_snapshot=dict(route.storage_snapshot),
-            source_fenced=False,
+            wake_destination=True,
         )
-        routed = self.store.route_sandbox_migration(mig.migration_id)
-        if routed is None:
+        if claimed is None:
             return
-        self.store.complete_sandbox_migration(mig.migration_id, wake_destination=True)
+        assert claimed.route_epoch > route.route_epoch, (
+            f"claim_detached_sandbox did not advance route_epoch: {route.route_epoch} -> {claimed.route_epoch}"
+        )
         self.stats["migrations"] += 1
-        after = self.store.get_sandbox_readonly(sid)
+        after = claimed
         if after is not None and route.storage_snapshot:
             pub_raw = route.storage_snapshot.get("publication")
             if isinstance(pub_raw, dict):

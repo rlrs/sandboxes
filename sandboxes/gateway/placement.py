@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import Any, Callable
+from typing import Any
 
 from ..capabilities import (
     DISK_QUOTA_CAPABILITY, ENVIRONMENT_CONTRACT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY,
@@ -13,10 +12,10 @@ from ..capabilities import (
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..network_policy import SandboxNetworkPolicy
 from ..placement_accounting import (
-    PlacementRecord, PlacementReservation, node_available_resources, route_targets_node,
+    PlacementRecord, node_available_resources,
 )
 from ..resource_admission import node_accepts_dynamic_request
-from ..routing import RoutingStore, SandboxRoute
+from ..routing import RoutingStore
 from ..telemetry import Telemetry
 from ..wake_placement import (
     WakeCapacityRefreshRequired, WakePlacementStopped, WakeSnapshotPublicationRequired,
@@ -34,51 +33,17 @@ class Placement:
         self.telemetry = telemetry
 
     def routes(self) -> list[PlacementRecord]:
-        """Include in-flight destination imports in normal node admission."""
-
-        routes: list[PlacementRecord] = list(self.routing_store.placement_routes_readonly())
-        routes_by_id = {route.sandbox_id: route for route in routes}
-        routes.extend(migration_reservations(self.routing_store, routes_by_id.get))
-        return routes
+        return list(self.routing_store.placement_routes_readonly())
 
     def routes_for_node(self, heartbeat: NodeHeartbeat) -> list[PlacementRecord]:
-        """Read fresh owner admission state, including incoming migrations."""
+        """Read fresh owner admission state."""
 
-        routes: list[PlacementRecord] = list(
+        return list(
             self.routing_store.sandbox_routes_matching_node_identity(
                 node_id=heartbeat.node_id, job_id=heartbeat.job_id,
                 node_url=heartbeat.node_url or "",
             )
         )
-        by_id = {route.sandbox_id: route for route in routes}
-        for migration in self.routing_store.sandbox_migrations(
-            active_only=True,
-            destination_identity=(heartbeat.node_id, heartbeat.job_id, heartbeat.node_url or ""),
-        ):
-            destination = PlacementReservation(
-                reservation_id=migration.migration_id,
-                node_id=migration.destination_node_id,
-                job_id=migration.destination_job_id,
-                node_url=migration.destination_node_url,
-                resources=ResourceQuantity(), image="",
-            )
-            if not route_targets_node(destination, heartbeat):
-                continue
-            source = by_id.get(migration.sandbox_id)
-            if source is None:
-                source = self.routing_store.get_sandbox_readonly(migration.sandbox_id)
-            if source is None:
-                continue
-            resources = source.resources
-            if migration.phase in {"routed", "activated"}:
-                resources = ResourceQuantity(
-                    vcpu=resources.vcpu, memory_mb=resources.memory_mb,
-                )
-            routes.append(replace(
-                destination, resources=resources,
-                image=str(source.spec.get("image") or ""),
-            ))
-        return routes
 
     def atomic(self, operation, *, worker_id=None):
         """Run a placement inside one routing transaction (see run_placement)."""
@@ -86,35 +51,6 @@ class Placement:
             return self.routing_store.run_placement(operation, worker_id=worker_id, outcomes=(
                 WakePlacementStopped, WakeCapacityRefreshRequired, WakeSnapshotPublicationRequired,
             ))
-
-
-def migration_reservations(
-    routing_store: RoutingStore, source_route: Callable[[str], SandboxRoute | None],
-) -> list[PlacementReservation]:
-    """Incoming migrations' destination charges, which heartbeats lag."""
-
-    reservations = []
-    for migration in routing_store.sandbox_migrations(active_only=True):
-        source = source_route(migration.sandbox_id)
-        if source is None:
-            continue
-        # Before route commit the destination may already be allocating
-        # quota and restoring metadata, while its heartbeat still has no
-        # observation. Reserve the complete shape. After route commit the
-        # parked route owns disk itself, but a wake relocation still needs
-        # its CPU/RAM reservation through activation. Completion can then
-        # atomically turn that parked route into ``waking``.
-        reservation = source.resources
-        if migration.phase in {"routed", "activated"}:
-            reservation = ResourceQuantity(
-                vcpu=source.resources.vcpu, memory_mb=source.resources.memory_mb,
-            )
-        reservations.append(PlacementReservation(
-            reservation_id=migration.migration_id, node_id=migration.destination_node_id,
-            job_id=migration.destination_job_id, node_url=migration.destination_node_url,
-            resources=reservation, image=str(source.spec.get("image") or ""),
-        ))
-    return reservations
 
 
 def sandbox_required_capabilities(spec: dict[str, Any]) -> tuple[str, ...]:

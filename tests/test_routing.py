@@ -14,7 +14,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from sandboxes import cli
-from sandboxes import routing as routing_module
 from sandboxes.config import DeploymentConfig
 from sandboxes.shared_control.__main__ import main as shared_control_main
 from sandboxes.routing import open_routing_store
@@ -102,31 +101,49 @@ def set_sandbox_state(
     return stored
 
 
-def move_sandbox_with_journal(
+def relocate_sandbox_via_detach_claim(
     store: RoutingStore,
     source: SandboxRoute,
     *,
     destination_node_id: str,
     destination_job_id: str,
     destination_node_url: str,
+    wake_destination: bool = False,
 ) -> SandboxRoute:
-    migration = store.begin_sandbox_migration(
-        source,
-        migration_id=f"migration-{source.sandbox_id}",
+    if source.state != "parked":
+        source = set_sandbox_state(store, source, "parked")
+    if not source.storage_snapshot:
+        source = store.upsert_sandbox(
+            replace(
+                source,
+                storage_schema="storage-native-v1",
+                snapshot_manifest_digest="sha256:" + "b" * 64,
+                snapshot_repository="snapshots",
+                snapshot_tag=f"snap-{source.sandbox_id}",
+                storage_snapshot={
+                    "publication": {
+                        "manifest_digest": "sha256:" + "b" * 64,
+                        "repository": "snapshots",
+                        "tag": f"snap-{source.sandbox_id}",
+                    }
+                },
+            )
+        )
+    fenced = store.begin_sandbox_detach(source)
+    assert fenced is not None
+    detached = store.complete_sandbox_detach(fenced)
+    assert detached is not None
+    claimed = store.claim_detached_sandbox(
+        detached,
         destination_node_id=destination_node_id,
         destination_job_id=destination_job_id,
         destination_node_url=destination_node_url,
+        storage_schema=detached.storage_schema,
+        storage_snapshot=dict(detached.storage_snapshot),
+        wake_destination=wake_destination,
     )
-    for expected, phase in (({"planned"}, "prepared"), ({"prepared"}, "staged")):
-        advanced = store.advance_sandbox_migration(
-            migration.migration_id,
-            expected_phases=expected,
-            phase=phase,
-        )
-        assert advanced is not None
-    routed = store.route_sandbox_migration(migration.migration_id)
-    assert routed is not None
-    return routed[1]
+    assert claimed is not None
+    return claimed
 
 
 def seed_routing_state(store: RoutingStore, state: RoutingState) -> None:
@@ -197,47 +214,21 @@ class RoutingStoreTests(unittest.TestCase):
             self.assertIsNone(store.confirm_sandbox_observation(route))
             self.assertEqual(store.get_sandbox(route.sandbox_id),newer)
 
-    def test_scoped_epoch_history_preserves_completed_handoffs(self) -> None:
+    def test_transport_epoch_advances_on_claim_without_migration_journal(self) -> None:
         with routing_store(self) as store:
-            for name in ("one", "two"):
-                route = store.upsert_sandbox(sandbox_route(
-                    sandbox_id=name, node_id="node", job_id="job",
-                    node_url="http://node", state="parked",
-                ))
-                moved = move_sandbox_with_journal(
-                    store, route, destination_node_id="dest",
-                    destination_job_id="dest-job", destination_node_url="http://dest",
-                )
-                store.advance_sandbox_migration(
-                    "migration-" + name, expected_phases={"routed"}, phase="complete",
-                )
-            history = store.sandbox_migrations(active_only=False)
-            with patch("sandboxes.routing._sandbox_migration_from_row",
-                       wraps=routing_module._sandbox_migration_from_row) as decode:
-                scoped = store.sandbox_migrations(active_only=False, sandbox_id=moved.sandbox_id)
-                self.assertEqual(decode.call_count, 1)
-            self.assertEqual(scoped[0].phase, "complete")
-            self.assertEqual(sandbox_transport_epoch(moved, scoped), sandbox_transport_epoch(moved, history))
-            self.assertNotEqual(sandbox_transport_epoch(moved, scoped), sandbox_transport_epoch(moved, []))
-
-    def test_active_migration_lookup_is_scoped_to_sandbox(self) -> None:
-        with routing_store(self) as store:
-            for name in ("one", "two"):
-                route = store.upsert_sandbox(sandbox_route(
-                    sandbox_id=name, node_id="node", job_id="job",
-                    node_url="http://node", state="parked",
-                ))
-                store.begin_sandbox_migration(
-                    route, migration_id="move-" + name, destination_node_id="dest",
-                    destination_job_id="dest-job", destination_node_url="http://dest",
-                )
-            with patch("sandboxes.routing._sandbox_migration_from_row",
-                       wraps=routing_module._sandbox_migration_from_row) as decode:
-                result = store.sandbox_migrations(active_only=True, sandbox_id="one")
-                self.assertEqual([migration.migration_id for migration in result], ["move-one"])
-                self.assertEqual(decode.call_count, 1)
-                self.assertEqual(store.sandbox_migrations(active_only=True, sandbox_id="absent"), [])
-                self.assertEqual(decode.call_count, 1)
+            route = store.upsert_sandbox(sandbox_route(
+                sandbox_id="one", node_id="node", job_id="job",
+                node_url="http://node", state="parked",
+            ))
+            moved = relocate_sandbox_via_detach_claim(
+                store, route, destination_node_id="dest",
+                destination_job_id="dest-job", destination_node_url="http://dest",
+            )
+            self.assertGreater(moved.route_epoch, route.route_epoch)
+            self.assertNotEqual(
+                sandbox_transport_epoch(route),
+                sandbox_transport_epoch(moved),
+            )
 
     def test_terminal_incarnations_report_losses_and_deletions_within_retention(self) -> None:
         with routing_store(self) as store:
@@ -426,7 +417,7 @@ class RoutingStoreTests(unittest.TestCase):
             )
             store.upsert_managed_process(route, running)
 
-            moved = move_sandbox_with_journal(
+            moved = relocate_sandbox_via_detach_claim(
                 store,
                 route,
                 destination_node_id="node-2",
@@ -651,145 +642,120 @@ class RoutingStoreTests(unittest.TestCase):
             source = allocate_sandbox_create(
                 store,
                 sandbox_allocation(
-                    sandbox_id="journaled-move",
+                    sandbox_id="detached-move",
                     node_id="source-node",
                     job_id="source-job",
                     node_url="http://source:8090",
                     resources=ResourceQuantity(memory_mb=1024, disk_mb=4096),
-                    spec={"id": "journaled-move", "image": "busybox"},
+                    spec={"id": "detached-move", "image": "busybox"},
                 ),
                 spec_hash="a" * 64,
                 create_operation_id="create-operation",
             )
             source = set_sandbox_state(store, source, "parked")
-            migration = store.begin_sandbox_migration(
-                source,
-                migration_id="migration-one",
+            source = store.upsert_sandbox(
+                replace(
+                    source,
+                    storage_schema="storage-native-v1",
+                    snapshot_manifest_digest="sha256:" + "b" * 64,
+                    snapshot_repository="snapshots",
+                    snapshot_tag="detached-move",
+                    storage_snapshot={
+                        "publication": {
+                            "manifest_digest": "sha256:" + "b" * 64,
+                            "repository": "snapshots",
+                            "tag": "detached-move",
+                        }
+                    },
+                )
+            )
+            fenced = store.begin_sandbox_detach(source)
+            assert fenced is not None
+            detached = store.complete_sandbox_detach(fenced)
+            assert detached is not None
+
+            claimed = store.claim_detached_sandbox(
+                detached,
                 destination_node_id="destination-node",
                 destination_job_id="destination-job",
                 destination_node_url="http://destination:8090",
-            )
-            migration = store.advance_sandbox_migration(
-                migration.migration_id,
-                expected_phases={"planned"},
-                phase="prepared",
                 storage_schema="storage-native-v1",
-                snapshot_sha256="a" * 64,
-                storage_snapshot={
-                    "publication": {
-                        "manifest_digest": "sha256:" + "b" * 64,
-                        "repository": "snapshots",
-                        "tag": "migration-one",
-                    }
-                },
+                storage_snapshot=dict(detached.storage_snapshot),
             )
-            assert migration is not None
-            migration = store.advance_sandbox_migration(
-                migration.migration_id,
-                expected_phases={"prepared"},
-                phase="staged",
-            )
-            assert migration is not None
-
-            routed = store.route_sandbox_migration(migration.migration_id)
-            replayed = reopen_routing_store(path).route_sandbox_migration(
-                migration.migration_id
+            # Replaying the stale detach claim fails closed because route is already attached.
+            replayed = reopen_routing_store(path).claim_detached_sandbox(
+                detached,
+                destination_node_id="other-node",
+                destination_job_id="other-job",
+                destination_node_url="http://other:8090",
             )
 
-        self.assertIsNotNone(routed)
-        self.assertIsNotNone(replayed)
-        assert routed is not None and replayed is not None
-        self.assertEqual(routed[0].phase, "routed")
-        self.assertEqual(routed[1].node_id, "destination-node")
-        self.assertEqual(replayed, routed)
+        self.assertIsNotNone(claimed)
+        assert claimed is not None
+        self.assertEqual(claimed.node_id, "destination-node")
+        self.assertEqual(claimed.worker_state, "attached")
+        self.assertEqual(claimed.state, "parked")
+        self.assertEqual(claimed.route_epoch, detached.route_epoch + 1)
+        self.assertIsNone(replayed)
 
-    def test_route_delete_terminalizes_active_migration(self) -> None:
+    def test_claim_detached_sandbox_rejects_attached_or_deleting_routes(self) -> None:
         with routing_store(self) as store:
             source = allocate_sandbox_create(
                 store,
                 sandbox_allocation(
-                    sandbox_id="deleted-mid-migration",
+                    sandbox_id="fenced-claim",
                     node_id="source-node",
                     job_id="source-job",
                     node_url="http://source:8090",
                     resources=ResourceQuantity(disk_mb=4096),
-                    spec={"id": "deleted-mid-migration", "image": "busybox"},
+                    spec={"id": "fenced-claim", "image": "busybox"},
                 ),
                 spec_hash="a" * 64,
                 create_operation_id="create-operation",
             )
             source = set_sandbox_state(store, source, "parked")
-            migration = store.begin_sandbox_migration(
-                source,
-                migration_id="migration-deleted-route",
-                destination_node_id="destination-node",
-                destination_job_id="destination-job",
-                destination_node_url="http://destination:8090",
-            )
-            deleting = store.prepare_sandbox_delete(source.sandbox_id)
-            assert deleting is not None
-
-            removed = store.delete_sandbox_if_current(
-                deleting.sandbox_id,
-                generation=deleting.generation,
-                delete_operation_id=deleting.delete_operation_id,
-            )
-            final_migration = store.get_sandbox_migration(migration.migration_id)
-
-        self.assertIsNotNone(removed)
-        self.assertIsNotNone(final_migration)
-        assert final_migration is not None
-        self.assertEqual(final_migration.phase, "complete")
-        self.assertEqual(
-            final_migration.error,
-            "sandbox deleted before migration completed",
-        )
-
-    def test_orphaned_migration_reconciliation_is_bounded(self) -> None:
-        with routing_store(self) as store:
-            migration_ids: list[str] = []
-            for index in range(2):
-                sandbox_id = f"legacy-orphan-{index}"
-                source = allocate_sandbox_create(
-                    store,
-                    sandbox_allocation(
-                        sandbox_id=sandbox_id,
-                        node_id="source-node",
-                        job_id="source-job",
-                        node_url="http://source:8090",
-                        resources=ResourceQuantity(disk_mb=4096),
-                        spec={"id": sandbox_id, "image": "busybox"},
-                    ),
-                    spec_hash="a" * 64,
-                    create_operation_id=f"create-operation-{index}",
-                )
-                source = set_sandbox_state(store, source, "parked")
-                migration = store.begin_sandbox_migration(
+            # Attached route cannot be claimed before detach completes.
+            self.assertIsNone(
+                store.claim_detached_sandbox(
                     source,
-                    migration_id=f"legacy-orphan-migration-{index}",
                     destination_node_id="destination-node",
                     destination_job_id="destination-job",
                     destination_node_url="http://destination:8090",
                 )
-                migration_ids.append(migration.migration_id)
-            # Model state written by a pre-reconciliation release, which could
-            # remove the route without terminalizing its migration journal.
-            with store._transaction() as connection:
-                connection.execute("DELETE FROM sandboxes")
+            )
+            portable = store.upsert_sandbox(
+                replace(
+                    source,
+                    storage_schema="storage-native-v1",
+                    snapshot_manifest_digest="sha256:" + "b" * 64,
+                    snapshot_repository="snapshots",
+                    snapshot_tag="fenced-claim",
+                    storage_snapshot={
+                        "publication": {
+                            "manifest_digest": "sha256:" + "b" * 64,
+                            "repository": "snapshots",
+                            "tag": "fenced-claim",
+                        }
+                    },
+                )
+            )
+            fenced = store.begin_sandbox_detach(portable)
+            assert fenced is not None
+            detached = store.complete_sandbox_detach(fenced)
+            assert detached is not None
+            deleting = store.prepare_sandbox_delete(detached.sandbox_id)
+            assert deleting is not None
+            # Deleting route cannot be claimed.
+            self.assertIsNone(
+                store.claim_detached_sandbox(
+                    detached,
+                    destination_node_id="destination-node",
+                    destination_job_id="destination-job",
+                    destination_node_url="http://destination:8090",
+                )
+            )
 
-            first = store.terminalize_orphaned_sandbox_migrations(max_count=1)
-            remaining = store.sandbox_migrations(active_only=True)
-            second = store.terminalize_orphaned_sandbox_migrations(max_count=1)
-
-        self.assertEqual([item.migration_id for item in first], migration_ids[:1])
-        self.assertEqual([item.migration_id for item in remaining], migration_ids[1:])
-        self.assertEqual([item.migration_id for item in second], migration_ids[1:])
-        self.assertTrue(all(item.phase == "complete" for item in (*first, *second)))
-        self.assertTrue(
-            all(item.error == "sandbox route is absent" for item in (*first, *second))
-        )
-
-    def test_wake_completion_atomically_marks_destination_waking(self) -> None:
+    def test_claim_detached_sandbox_with_wake_marks_destination_waking(self) -> None:
         with routing_store(self) as store:
             source = allocate_sandbox_create(
                 store,
@@ -809,54 +775,23 @@ class RoutingStoreTests(unittest.TestCase):
                 create_operation_id="create-operation",
             )
             source = set_sandbox_state(store, source, "parked")
-            migration = store.begin_sandbox_migration(
+            claimed = relocate_sandbox_via_detach_claim(
+                store,
                 source,
-                migration_id="wake-migration",
                 destination_node_id="destination-node",
                 destination_job_id="destination-job",
                 destination_node_url="http://destination:8090",
-            )
-            migration = store.advance_sandbox_migration(
-                migration.migration_id,
-                expected_phases={"planned"},
-                phase="prepared",
-                storage_schema="storage-native-v1",
-                snapshot_sha256="a" * 64,
-                storage_snapshot={
-                    "publication": {
-                        "manifest_digest": "sha256:" + "b" * 64,
-                        "repository": "snapshots",
-                        "tag": "wake-migration",
-                    }
-                },
-            )
-            assert migration is not None
-            migration = store.advance_sandbox_migration(
-                migration.migration_id,
-                expected_phases={"prepared"},
-                phase="staged",
-            )
-            assert migration is not None
-            routed = store.route_sandbox_migration(migration.migration_id)
-            assert routed is not None
-            activated = store.advance_sandbox_migration(
-                migration.migration_id,
-                expected_phases={"routed"},
-                phase="activated",
-            )
-            assert activated is not None
-
-            completed = store.complete_sandbox_migration(
-                migration.migration_id,
                 wake_destination=True,
             )
             destination = store.get_sandbox("wake-move")
 
-        self.assertIsNotNone(completed)
-        self.assertEqual(completed.phase, "complete")
+        self.assertEqual(claimed.state, "waking")
+        self.assertEqual(claimed.worker_state, "attached")
         self.assertIsNotNone(destination)
+        assert destination is not None
         self.assertEqual(destination.state, "waking")
         self.assertEqual(destination.node_id, "destination-node")
+        self.assertGreater(destination.route_epoch, source.route_epoch)
 
     def test_reconcile_sandboxes_for_node_removes_missing_node_routes(self) -> None:
         with routing_store(self) as store:

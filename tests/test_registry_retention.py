@@ -49,11 +49,10 @@ def at(hours_ago: float):
 
 
 class FakeRoutingStore:
-    def __init__(self, *, dependencies=(), routes=(), migrations=(), incomplete=False,
+    def __init__(self, *, dependencies=(), routes=(), incomplete=False,
                  prepared=()):
         self.dependencies = list(dependencies)
         self.routes = list(routes)
-        self.migrations = list(migrations)
         self.incomplete = incomplete
         self.prepared = list(prepared)
 
@@ -64,10 +63,6 @@ class FakeRoutingStore:
 
     def sandbox_routes_readonly(self):
         return self.routes
-
-    def sandbox_migrations(self, *, active_only=False):
-        assert active_only
-        return self.migrations
 
     def load(self):
         return SimpleNamespace(
@@ -120,18 +115,16 @@ class FakeRegistry:
 
 
 class SnapshotLivenessTests(unittest.TestCase):
-    def test_routes_dependencies_and_migrations_keep_snapshots_live(self) -> None:
+    def test_routes_and_dependencies_keep_snapshots_live(self) -> None:
         store = FakeRoutingStore(
             dependencies=[{"publication": {"manifest_digest": digest("1"), "tag": "dep"}}],
             routes=[route(tag="parked", manifest=digest("2"),
                           storage_snapshot={"references": [{"tag": "split-memory"}]})],
-            migrations=[SimpleNamespace(storage_snapshot={"publication": {"tag": "moving"}})],
         )
 
         live = snapshot_live_identities(store)
 
-        self.assertTrue({digest("1"), digest("2"), "dep", "parked", "split-memory",
-                         "moving"} <= live)
+        self.assertTrue({digest("1"), digest("2"), "dep", "parked", "split-memory"} <= live)
         self.assertNotIn("", live)
 
     def test_missing_dependency_report_fails_closed(self) -> None:

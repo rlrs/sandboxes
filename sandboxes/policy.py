@@ -648,6 +648,8 @@ def _plan_scale_down_and_soft_drain(
     reasons: list[str],
 ) -> SoftDrainPlan:
     soft_drain = capacity.soft_drain
+    if soft_drain.job_id and soft_drain.job_id in _planned_stop_job_ids(actions):
+        soft_drain = replace(soft_drain, job_id="", selected=False, retiring=False)
     if (
         _planned_creates(actions) != 0
         or _has_resources(capacity.resource_deficit)
@@ -691,6 +693,10 @@ def _plan_scale_down_and_soft_drain(
                 )
             )
             reasons.append(reason)
+            if soft_drain.job_id and soft_drain.job_id in _planned_stop_job_ids(actions):
+                soft_drain = replace(
+                    soft_drain, job_id="", selected=False, retiring=False
+                )
     # A busy worker is surplus by memory claims long before it is surplus
     # for create throughput. Consolidating it in a rollout step's tail left
     # the next step one worker short until a new one provisioned, so new
@@ -720,7 +726,11 @@ def _plan_scale_down_and_soft_drain(
         soft_drain = replace(
             selected,
             clear_job_ids=tuple(
-                dict.fromkeys((*soft_drain.clear_job_ids, *selected.clear_job_ids))
+                job_id
+                for job_id in dict.fromkeys(
+                    (*soft_drain.clear_job_ids, *selected.clear_job_ids)
+                )
+                if job_id != selected.job_id
             ),
         )
     return soft_drain
@@ -1532,8 +1542,14 @@ def plan_soft_drain(
             reason="drain on park is disabled" if labelled else "",
         )
     # A failing host empties whatever demand says, and takes the one slot.
-    if retiring := [node for node in pool
-                    if retiring_reason(node.heartbeat, now, max_cpu_check_ms=policy.max_cpu_check_ms)]:
+    if retiring := [
+        node
+        for node in pool
+        if node.job_id not in excluded_job_ids
+        and retiring_reason(
+            node.heartbeat, now, max_cpu_check_ms=policy.max_cpu_check_ms
+        )
+    ]:
         chosen = min(retiring, key=lambda node: (not is_soft_drained(node.heartbeat), node.job_id))
         return SoftDrainPlan(
             job_id=chosen.job_id, selected=not is_soft_drained(chosen.heartbeat), retiring=True,

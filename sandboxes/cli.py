@@ -2093,13 +2093,6 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
             orphaned_migrations_terminalized = []
             if controller_active and execution_requested:
                 assert_process_fence()
-                orphaned_migrations_terminalized = (
-                    routing_store.terminalize_orphaned_sandbox_migrations(
-                        max_count=(
-                            config.autoscaler_max_orphaned_migration_reconciles_per_cycle
-                        )
-                    )
-                )
             routing_state = routing_store.load()
             pending_snapshot = list(routing_state.pending.values())
             capacity_pending_snapshot = [

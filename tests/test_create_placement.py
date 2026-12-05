@@ -37,6 +37,7 @@ from sandboxes.sandbox import SandboxSpec
 from sandboxes.telemetry import Telemetry
 from tests.support import routing_store_for
 
+EXPECTED_NODE_EPOCH_HEADER = "X-UCloud-Expected-Node-Epoch"
 TEST_TIER = "contract"
 DSN = os.environ.get("UCLOUD_TEST_POSTGRES_DSN")
 SPEC = {"cpus": 1, "memory_mb": 256, "disk_mb": 1024, "network": "none"}
@@ -262,7 +263,10 @@ class CreateLoopTests(unittest.TestCase):
 
     def test_an_accepted_create_is_confirmed_and_stays_charged(self):
         calls, written = self.run_create({"a": accepted})
-        self.assertEqual((calls, written), ([("a", {ADMISSION_WAIT_HEADER: "1"})], [201]))
+        self.assertEqual(
+            (calls, written),
+            ([("a", {ADMISSION_WAIT_HEADER: "1", EXPECTED_NODE_EPOCH_HEADER: "epoch-1"})], [201]),
+        )
         route = self.store.get_sandbox("s")
         self.assertEqual((route.job_id, route.generation, route.state), ("job-a", 1, "running"))
         # Charged until a heartbeat reports the incarnation.
@@ -271,14 +275,26 @@ class CreateLoopTests(unittest.TestCase):
     def test_a_definite_reject_moves_the_intent_to_the_next_candidate(self):
         calls, written = self.run_create({"a": refused("node_active_admission_deferred"), "b": accepted})
         # The last candidate waits the worker's full admission time.
-        self.assertEqual((calls, written), ([("a", {ADMISSION_WAIT_HEADER: "1"}), ("b", None)], [201]))
+        self.assertEqual(
+            (calls, written),
+            (
+                [
+                    ("a", {ADMISSION_WAIT_HEADER: "1", EXPECTED_NODE_EPOCH_HEADER: "epoch-1"}),
+                    ("b", {EXPECTED_NODE_EPOCH_HEADER: "epoch-1"}),
+                ],
+                [201],
+            ),
+        )
         route = self.store.get_sandbox("s")
         self.assertEqual((route.job_id, route.generation, route.state), ("job-b", 2, "running"))
         self.assertEqual(self.placement.overlay.reservation_count(), 1)
 
     def test_an_ambiguous_answer_keeps_the_route_on_its_worker(self):
         calls, written = self.run_create({"a": ProxiedResponse(504, {}, b"{}")})
-        self.assertEqual((calls, written), ([("a", {ADMISSION_WAIT_HEADER: "1"})], [504]))
+        self.assertEqual(
+            (calls, written),
+            ([("a", {ADMISSION_WAIT_HEADER: "1", EXPECTED_NODE_EPOCH_HEADER: "epoch-1"})], [504]),
+        )
         route = self.store.get_sandbox("s")
         self.assertEqual((route.job_id, route.generation, route.state), ("job-a", 1, "creating"))
         self.assertEqual(self.placement.overlay.reservation_count(), 1)
@@ -295,7 +311,7 @@ class CreateLoopTests(unittest.TestCase):
         self.nodes[1] = replace(self.nodes[1], capabilities=(
             *self.nodes[1].capabilities, ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY))
         calls, written = self.run_create({"b": accepted}, environment_root=ROOT)
-        self.assertEqual((calls, written), ([("b", None)], [201]))
+        self.assertEqual((calls, written), ([("b", {EXPECTED_NODE_EPOCH_HEADER: "epoch-1"})], [201]))
         self.nodes.pop()
         self.store.delete_sandbox("s")
         self.assertEqual(self.run_create({}, environment_root=ROOT), ([], [(503, "no_ready_node")]))

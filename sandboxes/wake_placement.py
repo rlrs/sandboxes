@@ -10,12 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
-from uuid import uuid4
 
 from .models import NodeHeartbeat, ResourceQuantity
 from .routing import (
     RoutingStore,
-    SandboxMigration,
     SandboxRoute,
     is_portable_parked_route,
     wake_pending_demand_id,
@@ -35,7 +33,7 @@ class WakeUnavailable:
     error_code: str = ""
     retry_after: int = 5
     pending_resources: ResourceQuantity | None = None
-    migration: SandboxMigration | None = None
+    migration: Any = None
     missing_sandbox_id: str = ""
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -65,7 +63,7 @@ class WakePlacementPorts:
     destination: Callable[[SandboxRoute], NodeHeartbeat | None]
     reserve_local: Callable[[SandboxRoute], SandboxRoute | None]
     finish_detach: Callable[[SandboxRoute], tuple[SandboxRoute | None, str]]
-    advance_migration: Callable[..., SandboxMigration]
+    relocate: Callable[..., SandboxRoute]
     # Refreshes a blocked owner's heartbeat; concurrent wakes share one pull.
     refresh_capacity: Callable[[SandboxRoute], None]
     publish: Callable[[SandboxRoute], dict[str, Any] | None]
@@ -242,14 +240,6 @@ class WakePlacement:
             request = ResourceQuantity(
                 vcpu=route.resources.vcpu, memory_mb=route.resources.memory_mb
             )
-            active_migration = next(
-                iter(
-                    self.routes.sandbox_migrations(
-                        active_only=True, sandbox_id=route.sandbox_id
-                    )
-                ),
-                None,
-            )
             local_can_wake = bool(
                 route.worker_state == "attached"
                 and owner is not None
@@ -262,7 +252,7 @@ class WakePlacement:
                 and refresh_if_blocked
             ):
                 raise WakeCapacityRefreshRequired(route)
-            if local_can_wake and active_migration is None:
+            if local_can_wake:
                 return self.mark_waking(route)
             if route.worker_state == "attached" and not is_portable_parked_route(route):
                 if (
@@ -290,46 +280,33 @@ class WakePlacement:
                 raise WakeSnapshotPublicationRequired(
                     route, self._demand(route, "wake_snapshot_publication_pending")
                 )
-            if active_migration is None:
-                destination = self.ports.destination(route)
-                if destination is None:
-                    demand = self._demand(route, "wake_destination_unavailable")
-                    raise WakePlacementStopped(
-                        WakeUnavailable(
-                            "parked sandbox has no node with active CPU, memory, and disk capacity",
-                            # Nothing is dispatched yet: clients replay the
-                            # operation while the fleet frees or adds capacity.
-                            error_code="wake_destination_unavailable",
-                            retry_after=1,
-                            pending_resources=demand,
-                        )
+            destination = self.ports.destination(route)
+            if destination is None:
+                demand = self._demand(route, "wake_destination_unavailable")
+                raise WakePlacementStopped(
+                    WakeUnavailable(
+                        "parked sandbox has no node with active CPU, memory, and disk capacity",
+                        # Nothing is dispatched yet: clients replay the
+                        # operation while the fleet frees or adds capacity.
+                        error_code="wake_destination_unavailable",
+                        retry_after=1,
+                        pending_resources=demand,
                     )
-                active_migration = self.routes.begin_sandbox_migration(
-                    route,
-                    migration_id=f"wake-{uuid4().hex}",
-                    destination_node_id=destination.node_id,
-                    destination_job_id=destination.job_id,
-                    destination_node_url=destination.node_url or "",
                 )
-            return active_migration
+            return (route, destination)
 
         planned = self._atomic(plan)
         if isinstance(planned, SandboxRoute):
             return planned
-        active_migration = planned
-        # The durable migration is the destination claim; global placement may
-        # now progress during image preparation, transfer, import and activation.
+        relocate_route, destination = planned
         self.routes.clear_pending(wake_pending_demand_id(route.sandbox_id))
-        migration = self.ports.advance_migration(
-            active_migration, wake_on_complete=True
+        claimed = self.ports.relocate(
+            relocate_route, destination, wake_on_complete=True
         )
-        if migration.phase != "complete":
-            raise WakePlacementStopped(
-                WakeUnavailable(
-                    migration.error or "parked sandbox relocation is incomplete",
-                    migration=migration,
-                )
-            )
-        # A completed journal is not permission to wake a replacement ID.
-        return self.mark_waking(self.current(route))
+        if (
+            not self.admission.same_incarnation(claimed, relocate_route)
+            or claimed.delete_operation_id
+        ):
+            raise self.changed()
+        return claimed
 

@@ -25,35 +25,14 @@ from ..placement_accounting import (
     node_available_resources,
     placement_route_index,
 )
-from ..routing import SandboxMigration, SandboxRoute, is_portable_parked_route
+from ..routing import SandboxRoute, is_portable_parked_route
 from ..storage_native_migration import (
     SPLIT_MIGRATION_SCHEMA,
-    SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS,
     StorageNativeMigration,
 )
 from .fleet import heartbeat_has_image
 from .placement import node_can_fit_available, sandbox_required_capabilities
 from .registry_refs import portable_snapshot_for_route
-
-
-def validate_prepared_migration_metadata(
-    prepared: Any,
-) -> tuple[str, str, dict[str, Any]]:
-    """Validate source /migration/prepare metadata; returns (schema, sha256, snapshot)."""
-    if not isinstance(prepared, dict):
-        raise ValueError("source returned invalid migration metadata")
-    storage_schema = str(prepared.get("storage_schema") or "")
-    if storage_schema not in SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS:
-        raise ValueError("unsupported migration storage schema")
-    storage_snapshot = StorageNativeMigration.from_dict(
-        prepared.get("storage_snapshot")
-    )
-    snapshot_sha256 = str(prepared.get("snapshot_sha256") or "")
-    if storage_snapshot.schema != storage_schema:
-        raise ValueError("source schema does not match snapshot descriptor")
-    if storage_snapshot.sha256 != snapshot_sha256:
-        raise ValueError("source snapshot digest does not match metadata")
-    return storage_schema, snapshot_sha256, storage_snapshot.to_dict()
 
 
 def validate_staged_migration_metadata(
@@ -76,21 +55,24 @@ def validate_staged_migration_metadata(
     return parsed_destination.to_dict()
 
 
-def build_migration_destination_route(
+def build_claimed_destination_route(
     source_route: SandboxRoute | None,
-    migration: SandboxMigration,
+    *,
+    destination: NodeHeartbeat,
+    storage_schema: str,
+    storage_snapshot: dict[str, Any],
 ) -> SandboxRoute:
     """Project the destination SandboxRoute whose registry leases must be ensured."""
-    destination_snapshot = StorageNativeMigration.from_dict(migration.storage_snapshot)
+    destination_snapshot = StorageNativeMigration.from_dict(storage_snapshot)
     destination_publication = destination_snapshot.reference
     if source_route is None:
         raise ValueError("source route disappeared")
     return replace(
         source_route,
-        node_id=migration.destination_node_id,
-        job_id=migration.destination_job_id,
-        node_url=migration.destination_node_url,
-        storage_schema=migration.storage_schema,
+        node_id=destination.node_id,
+        job_id=destination.job_id,
+        node_url=destination.node_url or "",
+        storage_schema=storage_schema,
         snapshot_manifest_digest=destination_publication.manifest_digest,
         snapshot_repository=destination_publication.repository,
         snapshot_tag=destination_publication.tag,
@@ -174,7 +156,7 @@ def select_migration_destination(
     *,
     ready_heartbeats: Iterable[NodeHeartbeat],
     routes: Iterable[PlacementRecord],
-    active_migrations: Iterable[SandboxMigration],
+    active_migrations: Iterable[Any] = (),
     source_heartbeat: NodeHeartbeat | None = None,
     requested_node_id: str = "",
     require_active_resources: bool = False,

@@ -418,52 +418,6 @@ class ExecRoute:
         }
 
 
-@dataclass(frozen=True)
-class SandboxMigration:
-    migration_id: str
-    sandbox_id: str
-    phase: str
-    source_node_id: str
-    source_job_id: str
-    source_node_url: str
-    destination_node_id: str
-    destination_job_id: str
-    destination_node_url: str
-    generation: int
-    create_operation_id: str
-    spec_hash: str
-    storage_schema: str = ""
-    snapshot_sha256: str = ""
-    storage_snapshot: dict[str, Any] = field(default_factory=dict)
-    source_fenced: bool = False
-    created_at: str = ""
-    updated_at: str = ""
-    error: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "snapshot_sha256": self.snapshot_sha256,
-            "storage_schema": self.storage_schema,
-            "storage_snapshot": self.storage_snapshot,
-            "source_fenced": self.source_fenced,
-            "create_operation_id": self.create_operation_id,
-            "created_at": self.created_at,
-            "destination_job_id": self.destination_job_id,
-            "destination_node_id": self.destination_node_id,
-            "destination_node_url": self.destination_node_url,
-            "error": self.error,
-            "generation": self.generation,
-            "migration_id": self.migration_id,
-            "phase": self.phase,
-            "sandbox_id": self.sandbox_id,
-            "source_job_id": self.source_job_id,
-            "source_node_id": self.source_node_id,
-            "source_node_url": self.source_node_url,
-            "spec_hash": self.spec_hash,
-            "updated_at": self.updated_at,
-        }
-
-
 class _ExpiringDemand:
     created_at: str
     updated_at: str
@@ -982,9 +936,6 @@ class RoutingStore:
                 UNION
                 SELECT storage_snapshot_json FROM sandboxes
                   WHERE storage_snapshot_json != '{}'
-                UNION
-                SELECT storage_snapshot_json FROM sandbox_migrations
-                  WHERE phase != 'complete' AND storage_snapshot_json != '{}'
                 """
             ).fetchall()
         return [_object(json.loads(row[0])) for row in rows]
@@ -1788,419 +1739,92 @@ class RoutingStore:
             )
         return stored
 
-    def begin_sandbox_migration(
+    def claim_detached_sandbox(
         self,
-        source: SandboxRoute,
+        route: SandboxRoute,
         *,
-        migration_id: str,
         destination_node_id: str,
         destination_job_id: str,
         destination_node_url: str,
-    ) -> SandboxMigration:
-        cleaned_id = migration_id.strip()
-        cleaned_destination_url = destination_node_url.strip().rstrip("/")
-        if (
-            not cleaned_id
-            or not destination_node_id.strip()
-            or not destination_job_id.strip()
-            or not cleaned_destination_url
-        ):
-            raise ValueError("migration and destination identities are required")
-        now = utc_now().isoformat()
+        storage_schema: str = "",
+        storage_snapshot: dict[str, Any] | None = None,
+        wake_destination: bool = False,
+    ) -> SandboxRoute | None:
+        """Atomically claim a detached portable parked sandbox onto a destination worker."""
+
+        dest_node_id = destination_node_id.strip()
+        dest_job_id = destination_job_id.strip()
+        dest_node_url = destination_node_url.strip().rstrip("/")
+        if not dest_node_id or not dest_job_id or not dest_node_url:
+            raise ValueError("destination node identity is required")
         with self._transaction() as conn:
-            existing_migration = self._get_sandbox_migration_unlocked(
-                conn,
-                cleaned_id,
-            )
-            if existing_migration is not None:
-                return existing_migration
-            active = conn.execute(
-                """
-                SELECT migration_id FROM sandbox_migrations
-                WHERE sandbox_id = ? AND phase != 'complete'
-                """,
-                (source.sandbox_id,),
-            ).fetchone()
-            if active is not None:
-                raise SandboxRouteConflictError(
-                    "sandbox already has an active migration"
-                )
-            current = self._get_sandbox_unlocked(conn, source.sandbox_id)
+            current = self._get_sandbox_unlocked(conn, route.sandbox_id)
             if (
                 current is None
-                or current.generation != source.generation
-                or current.create_operation_id != source.create_operation_id
-                or current.spec_hash != source.spec_hash
-                or current.node_id != source.node_id
-                or current.job_id != source.job_id
-                or current.node_url.rstrip("/") != source.node_url.rstrip("/")
-                or current.worker_state != source.worker_state
+                or current.generation != route.generation
+                or current.create_operation_id != route.create_operation_id
+                or current.spec_hash != route.spec_hash
+                or current.worker_state != "detached"
                 or bool(current.delete_operation_id)
-            ):
-                raise SandboxRouteConflictError(
-                    "sandbox route changed before migration began"
-                )
-            migration = SandboxMigration(
-                migration_id=cleaned_id,
-                sandbox_id=source.sandbox_id,
-                phase="planned",
-                source_node_id=source.node_id,
-                source_job_id=source.job_id,
-                source_node_url=source.node_url.rstrip("/"),
-                destination_node_id=destination_node_id.strip(),
-                destination_job_id=destination_job_id.strip(),
-                destination_node_url=cleaned_destination_url,
-                generation=source.generation,
-                create_operation_id=source.create_operation_id,
-                spec_hash=source.spec_hash,
-                created_at=now,
-                updated_at=now,
-            )
-            self._write_sandbox_migration(conn, migration)
-        return migration
-
-    def get_sandbox_migration(
-        self,
-        migration_id: str,
-    ) -> SandboxMigration | None:
-        with self._connect() as conn:
-            return self._get_sandbox_migration_unlocked(
-                conn,
-                migration_id.strip(),
-            )
-
-    def sandbox_migrations(
-        self,
-        *,
-        active_only: bool = False,
-        sandbox_id: str | None = None,
-        sandbox_ids: Iterable[str] | None = None,
-        destination_identity: tuple[str, str, str] | None = None,
-    ) -> list[SandboxMigration]:
-        clauses = ["phase != 'complete'"] if active_only else []
-        parameters: list[str] = []
-        if sandbox_id is not None:
-            clauses.append("sandbox_id = ?")
-            parameters.append(sandbox_id)
-        if sandbox_ids is not None:
-            ids = sorted(set(sandbox_ids))
-            if not ids:
-                return []
-            clauses.append(f"sandbox_id IN ({self._json_values_query})")
-            parameters.append(json.dumps(ids))
-        if destination_identity is not None:
-            node_id, job_id, node_url = destination_identity
-            cleaned_url = node_url.strip().rstrip("/")
-            clauses.append("(destination_node_id = ? OR destination_job_id = ? "
-                           "OR destination_node_url IN (?, ?))")
-            parameters.extend((node_id.strip(), job_id.strip(), cleaned_url,
-                               cleaned_url + "/" if cleaned_url else ""))
-        where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        with self._read() as conn:
-            return [
-                _sandbox_migration_from_row(row)
-                for row in conn.execute(
-                    f"""
-                    SELECT migration_id, sandbox_id, phase,
-                           source_node_id, source_job_id, source_node_url,
-                           destination_node_id, destination_job_id,
-                           destination_node_url, generation,
-                           create_operation_id, spec_hash,
-                           storage_schema, snapshot_sha256,
-                           storage_snapshot_json, source_fenced,
-                           created_at, updated_at, error
-                    FROM sandbox_migrations
-                    {where}
-                    ORDER BY created_at, migration_id
-                    """, parameters,
-                )
-            ]
-
-    def terminalize_orphaned_sandbox_migrations(
-        self,
-        *,
-        max_count: int,
-    ) -> list[SandboxMigration]:
-        """Bound stale active journals that no longer have a canonical route."""
-
-        if max_count < 0:
-            raise ValueError(
-                "orphaned migration reconciliation limit cannot be negative"
-            )
-        if max_count == 0:
-            return []
-        now = utc_now().isoformat()
-        terminalized: list[SandboxMigration] = []
-        with self._transaction() as conn:
-            rows = conn.execute(
-                """
-                SELECT migration_id, sandbox_id, phase,
-                       source_node_id, source_job_id, source_node_url,
-                       destination_node_id, destination_job_id,
-                       destination_node_url, generation,
-                       create_operation_id, spec_hash,
-                       storage_schema, snapshot_sha256,
-                       storage_snapshot_json, source_fenced,
-                       created_at, updated_at, error
-                FROM sandbox_migrations AS migration
-                WHERE migration.phase != 'complete'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM sandboxes AS sandbox
-                      WHERE sandbox.sandbox_id = migration.sandbox_id
-                  )
-                ORDER BY migration.created_at, migration.migration_id
-                LIMIT ?
-                """,
-                (max_count,),
-            ).fetchall()
-            for row in rows:
-                migration = _sandbox_migration_from_row(row)
-                error = migration.error or "sandbox route is absent"
-                updated = conn.execute(
-                    """
-                    UPDATE sandbox_migrations
-                    SET phase = 'complete', updated_at = ?, error = ?
-                    WHERE migration_id = ? AND phase != 'complete'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM sandboxes AS sandbox
-                          WHERE sandbox.sandbox_id = sandbox_migrations.sandbox_id
-                      )
-                    """,
-                    (now, error, migration.migration_id),
-                )
-                if updated.rowcount:
-                    terminalized.append(
-                        replace(
-                            migration,
-                            phase="complete",
-                            updated_at=now,
-                            error=error,
-                        )
-                    )
-        return terminalized
-
-    def advance_sandbox_migration(
-        self,
-        migration_id: str,
-        *,
-        expected_phases: Iterable[str],
-        phase: str,
-        storage_schema: str | None = None,
-        snapshot_sha256: str | None = None,
-        storage_snapshot: dict[str, Any] | None = None,
-        source_fenced: bool | None = None,
-        error: str | None = None,
-    ) -> SandboxMigration | None:
-        expected = set(expected_phases)
-        if not expected or not phase.strip():
-            raise ValueError("migration phases are required")
-        with self._transaction() as conn:
-            existing = self._get_sandbox_migration_unlocked(
-                conn,
-                migration_id.strip(),
-            )
-            if existing is None or existing.phase not in expected:
-                return None
-            stored = replace(
-                existing,
-                phase=phase.strip(),
-                storage_schema=(
-                    storage_schema
-                    if storage_schema is not None
-                    else existing.storage_schema
-                ),
-                snapshot_sha256=(
-                    snapshot_sha256
-                    if snapshot_sha256 is not None
-                    else existing.snapshot_sha256
-                ),
-                storage_snapshot=(
-                    dict(storage_snapshot)
-                    if storage_snapshot is not None
-                    else existing.storage_snapshot
-                ),
-                source_fenced=(
-                    bool(source_fenced)
-                    if source_fenced is not None
-                    else existing.source_fenced
-                ),
-                error=error if error is not None else existing.error,
-                updated_at=utc_now().isoformat(),
-            )
-            self._write_sandbox_migration(conn, stored)
-        return stored
-
-    def complete_sandbox_migration(
-        self,
-        migration_id: str,
-        *,
-        wake_destination: bool = False,
-    ) -> SandboxMigration | None:
-        """Complete activation and optionally reserve the destination for wake.
-
-        Wake relocation must not expose a parked destination after dropping the
-        migration reservation. Updating the route and journal in one
-        transaction prevents an unrelated create from consuming the CPU/RAM in
-        that gap.
-        """
-
-        with self._transaction() as conn:
-            migration = self._get_sandbox_migration_unlocked(
-                conn,
-                migration_id.strip(),
-            )
-            if migration is None:
-                return None
-            current = self._get_sandbox_unlocked(conn, migration.sandbox_id)
-            if migration.phase == "complete":
-                if (
-                    wake_destination
-                    and current is not None
-                    and current.node_id == migration.destination_node_id
-                    and current.job_id == migration.destination_job_id
-                    and current.node_url.rstrip("/") == migration.destination_node_url.rstrip("/")
-                    and current.generation == migration.generation
-                    and current.create_operation_id == migration.create_operation_id
-                    and current.spec_hash == migration.spec_hash
-                    and not current.delete_operation_id
-                    and (current.state or "unknown").lower() == "parked"
-                ):
-                    current = replace(
-                        current,
-                        state="waking",
-                        route_epoch=current.route_epoch + 1,
-                        updated_at=utc_now().isoformat(),
-                    )
-                    self._write_sandbox(conn, current)
-                return migration
-            can_complete = migration.phase == "activated" or (
-                migration.phase == "routed" and not migration.source_fenced
-            )
-            if not can_complete or current is None:
-                return None
-            if (
-                current.generation != migration.generation
-                or current.create_operation_id != migration.create_operation_id
-                or current.spec_hash != migration.spec_hash
-                or current.node_id != migration.destination_node_id
-                or current.job_id != migration.destination_job_id
-                or current.node_url.rstrip("/")
-                != migration.destination_node_url.rstrip("/")
-                or bool(current.delete_operation_id)
+                or not is_portable_parked_route(current)
             ):
                 return None
-            now = utc_now().isoformat()
-            if wake_destination:
-                current = replace(
-                    current,
-                    state="waking",
-                    route_epoch=current.route_epoch + 1,
-                    updated_at=now,
+            schema = storage_schema or current.storage_schema
+            snapshot = (
+                dict(storage_snapshot)
+                if storage_snapshot is not None
+                else dict(current.storage_snapshot)
+            )
+            manifest_digest = current.snapshot_manifest_digest
+            repository = current.snapshot_repository
+            tag = current.snapshot_tag
+            if snapshot:
+                from .storage_native_migration import (
+                    SPLIT_MIGRATION_SCHEMA,
+                    StorageNativeMigration,
                 )
-                self._write_sandbox(conn, current)
-            completed = replace(
-                migration,
-                phase="complete",
-                updated_at=now,
-                error="",
-            )
-            self._write_sandbox_migration(conn, completed)
-        return completed
 
-    def route_sandbox_migration(
-        self,
-        migration_id: str,
-    ) -> tuple[SandboxMigration, SandboxRoute] | None:
-        """Atomically commit destination routing and the migration journal."""
-
-        with self._transaction() as conn:
-            migration = self._get_sandbox_migration_unlocked(
-                conn,
-                migration_id.strip(),
-            )
-            if migration is None:
-                return None
-            current = self._get_sandbox_unlocked(conn, migration.sandbox_id)
-            if migration.phase == "routed":
-                if (
-                    current is not None
-                    and current.node_id == migration.destination_node_id
-                    and current.node_url.rstrip("/")
-                    == migration.destination_node_url.rstrip("/")
-                ):
-                    return migration, current
-                return None
-            if migration.phase != "staged" or current is None:
-                return None
-            if (
-                current.generation != migration.generation
-                or current.create_operation_id != migration.create_operation_id
-                or current.spec_hash != migration.spec_hash
-                or current.node_id != migration.source_node_id
-                or current.job_id != migration.source_job_id
-                or current.node_url.rstrip("/")
-                != migration.source_node_url.rstrip("/")
-                or bool(current.delete_operation_id)
-            ):
-                return None
-            snapshot_manifest_digest = ""
-            snapshot_repository = ""
-            snapshot_tag = ""
-            if migration.storage_schema:
-                from .storage_native_migration import SPLIT_MIGRATION_SCHEMA, StorageNativeMigration
-
-                if migration.storage_schema == SPLIT_MIGRATION_SCHEMA:
+                if schema == SPLIT_MIGRATION_SCHEMA:
                     try:
-                        descriptor = StorageNativeMigration.from_dict(migration.storage_snapshot)
+                        descriptor = StorageNativeMigration.from_dict(snapshot)
                     except ValueError:
                         return None
-                    if descriptor.schema != migration.storage_schema:
+                    if descriptor.schema != schema:
                         return None
                     publication = descriptor.reference.to_dict()
                 else:
-                    publication = migration.storage_snapshot.get("publication")
+                    publication = snapshot.get("publication")
                 if not isinstance(publication, dict):
                     return None
-                snapshot_manifest_digest = str(
-                    publication.get("manifest_digest") or ""
-                )
-                if not snapshot_manifest_digest:
-                    return None
-                snapshot_repository = str(publication.get("repository") or "")
-                snapshot_tag = str(publication.get("tag") or "")
-                if not snapshot_repository or not snapshot_tag:
+                manifest_digest = str(publication.get("manifest_digest") or "")
+                repository = str(publication.get("repository") or "")
+                tag = str(publication.get("tag") or "")
+                if not manifest_digest or not repository or not tag:
                     return None
             now = utc_now().isoformat()
-            route = replace(
+            claimed = replace(
                 current,
-                node_id=migration.destination_node_id,
-                job_id=migration.destination_job_id,
-                node_url=migration.destination_node_url,
-                state="parked",
+                node_id=dest_node_id,
+                job_id=dest_job_id,
+                node_url=dest_node_url,
+                state="waking" if wake_destination else "parked",
                 node_epoch="",
                 activity_epoch=0,
                 route_epoch=current.route_epoch + 1,
                 worker_state="attached",
-                storage_schema=migration.storage_schema,
-                snapshot_manifest_digest=snapshot_manifest_digest,
-                snapshot_repository=snapshot_repository,
-                snapshot_tag=snapshot_tag,
-                storage_snapshot=(
-                    dict(migration.storage_snapshot)
-                    if migration.storage_schema
-                    else {}
-                ),
+                storage_schema=schema,
+                snapshot_manifest_digest=manifest_digest,
+                snapshot_repository=repository,
+                snapshot_tag=tag,
+                storage_snapshot=snapshot,
                 updated_at=now,
             )
-            self._write_sandbox(conn, route)
-            migration = replace(
-                migration,
-                phase="routed",
-                updated_at=now,
-                error="",
+            self._write_sandbox(conn, claimed)
+            conn.execute(
+                "DELETE FROM pending WHERE sandbox_id = ?",
+                (wake_pending_demand_id(claimed.sandbox_id),),
             )
-            self._write_sandbox_migration(conn, migration)
-        return migration, route
+        return claimed
 
     def delete_sandbox_if_current(
         self,
@@ -2614,19 +2238,6 @@ class RoutingStore:
         )
         conn.execute("DELETE FROM pending WHERE sandbox_id = ?", (sandbox_id,))
         conn.execute("DELETE FROM managed_processes WHERE sandbox_id = ?", (sandbox_id,))
-        conn.execute(
-            """
-            UPDATE sandbox_migrations
-            SET phase = 'complete',
-                updated_at = ?,
-                error = CASE
-                    WHEN error = '' THEN 'sandbox deleted before migration completed'
-                    ELSE error
-                END
-            WHERE sandbox_id = ? AND phase != 'complete'
-            """,
-            (utc_now().isoformat(), sandbox_id),
-        )
         self._terminalize_program_requests_unlocked(
             conn,
             sandbox_id,
@@ -3322,28 +2933,6 @@ class RoutingStore:
         ).fetchone()
         return _sandbox_route_from_row(row) if row is not None else None
 
-    def _get_sandbox_migration_unlocked(
-        self,
-        conn: RoutingConnection,
-        migration_id: str,
-    ) -> SandboxMigration | None:
-        row = conn.execute(
-            """
-            SELECT migration_id, sandbox_id, phase,
-                   source_node_id, source_job_id, source_node_url,
-                   destination_node_id, destination_job_id,
-                   destination_node_url, generation, create_operation_id,
-                   spec_hash, storage_schema, snapshot_sha256,
-                   storage_snapshot_json,
-                   source_fenced,
-                   created_at, updated_at, error
-            FROM sandbox_migrations
-            WHERE migration_id = ?
-            """,
-            (migration_id,),
-        ).fetchone()
-        return _sandbox_migration_from_row(row) if row is not None else None
-
     def _get_pending_unlocked(
         self,
         conn: RoutingConnection,
@@ -3549,72 +3138,6 @@ class RoutingStore:
                     THEN sandbox_generation_hwm.generation ELSE excluded.generation END
             """,
             (route.sandbox_id, route.generation),
-        )
-
-    def _write_sandbox_migration(
-        self,
-        conn: RoutingConnection,
-        migration: SandboxMigration,
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO sandbox_migrations (
-                migration_id, sandbox_id, phase,
-                source_node_id, source_job_id, source_node_url,
-                destination_node_id, destination_job_id,
-                destination_node_url, generation, create_operation_id,
-                spec_hash, storage_schema, snapshot_sha256,
-                storage_snapshot_json,
-                source_fenced,
-                created_at, updated_at, error
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(migration_id) DO UPDATE SET
-                sandbox_id = excluded.sandbox_id,
-                phase = excluded.phase,
-                source_node_id = excluded.source_node_id,
-                source_job_id = excluded.source_job_id,
-                source_node_url = excluded.source_node_url,
-                destination_node_id = excluded.destination_node_id,
-                destination_job_id = excluded.destination_job_id,
-                destination_node_url = excluded.destination_node_url,
-                generation = excluded.generation,
-                create_operation_id = excluded.create_operation_id,
-                spec_hash = excluded.spec_hash,
-                storage_schema = excluded.storage_schema,
-                snapshot_sha256 = excluded.snapshot_sha256,
-                storage_snapshot_json = excluded.storage_snapshot_json,
-                source_fenced = excluded.source_fenced,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                error = excluded.error
-            """,
-            (
-                migration.migration_id,
-                migration.sandbox_id,
-                migration.phase,
-                migration.source_node_id,
-                migration.source_job_id,
-                migration.source_node_url,
-                migration.destination_node_id,
-                migration.destination_job_id,
-                migration.destination_node_url,
-                migration.generation,
-                migration.create_operation_id,
-                migration.spec_hash,
-                migration.storage_schema,
-                migration.snapshot_sha256,
-                json.dumps(
-                    migration.storage_snapshot,
-                    ensure_ascii=True,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ),
-                int(migration.source_fenced),
-                migration.created_at,
-                migration.updated_at,
-                migration.error,
-            ),
         )
 
     def _write_pending(
@@ -3945,30 +3468,6 @@ def _program_request_from_row(row: Mapping[str, Any]) -> ProgramRequestState:
         wake_completed_at=str(row["wake_completed_at"] or ""),
         updated_at=str(row["updated_at"] or ""),
         last_error=str(row["last_error"] or ""),
-    )
-
-
-def _sandbox_migration_from_row(row: Mapping[str, Any]) -> SandboxMigration:
-    return SandboxMigration(
-        migration_id=str(row["migration_id"]),
-        sandbox_id=str(row["sandbox_id"]),
-        phase=str(row["phase"]),
-        source_node_id=str(row["source_node_id"]),
-        source_job_id=str(row["source_job_id"]),
-        source_node_url=str(row["source_node_url"]),
-        destination_node_id=str(row["destination_node_id"]),
-        destination_job_id=str(row["destination_job_id"]),
-        destination_node_url=str(row["destination_node_url"]),
-        generation=max(0, int(row["generation"])),
-        create_operation_id=str(row["create_operation_id"]),
-        spec_hash=str(row["spec_hash"]),
-        storage_schema=str(row["storage_schema"]),
-        snapshot_sha256=str(row["snapshot_sha256"]),
-        storage_snapshot=_object(json.loads(str(row["storage_snapshot_json"]))),
-        source_fenced=bool(row["source_fenced"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        error=str(row["error"]),
     )
 
 

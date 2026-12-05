@@ -35,7 +35,7 @@ from ..worker_receipts import (
 )
 from .exchange import Exchange
 from .node_rpc import ProxiedResponse
-from .placement import sandbox_required_capabilities, migration_reservations
+from .placement import sandbox_required_capabilities
 from .registry_refs import RegistryImageReferenceUnavailable, RegistryReferences
 
 # Creation includes quota allocation, rootfs preparation, networking, and
@@ -91,7 +91,6 @@ class CreatePlacement:
         return FleetView.ready(
             self.heartbeats.load_heartbeats(shared=True).values(), now=utc_now(),
             ttl_seconds=self.heartbeat_ttl_seconds,
-            routes=migration_reservations(self.routing_store, self.routing_store.get_sandbox_readonly),
         )
 
     def create(

@@ -64,8 +64,8 @@
   "test_import": 3
  },
  "test_control_plane.py": {
-  "new": 9,
-  "private": 43,
+  "new": 8,
+  "private": 42,
   "private_patch": 6
  },
  "test_control_state_cache.py": {
@@ -361,8 +361,7 @@
   "test_import": 1
  },
  "test_routing.py": {
-  "private": 3,
-  "private_patch": 3,
+  "private_patch": 1,
   "test_import": 3
  },
  "test_routing_pool.py": {
@@ -386,7 +385,7 @@
  },
  "test_soft_drain.py": {
   "new": 1,
-  "private": 19,
+  "private": 18,
   "private_patch": 2,
   "test_import": 3
  },
@@ -434,8 +433,7 @@
   "private": 3
  },
  "test_wake_admission.py": {
-  "private": 4,
-  "private_patch": 1,
+  "private": 3,
   "test_import": 1
  },
  "test_wake_batch.py": {

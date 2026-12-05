@@ -7,7 +7,6 @@
 //! - `POST /v1/sandboxes/{id}/publish-parked`
 //! - `POST /v1/sandboxes/{id}/evict-published`
 //! - `POST /v1/sandboxes/{id}/commit-export`
-//! - `POST /v1/sandboxes/{id}/migration/{prepare,activate,finalize,abort,abort-import}`
 //! - `POST /v1/migrations/import`
 
 use std::future::Future;
@@ -26,7 +25,6 @@ use crate::exec_front::Outcome;
 use crate::registry::is_operation_id;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const SUPPORTED_MIGRATION_SCHEMAS: &[&str] = &["storage-native-migration-v1", "storage-native-split-migration-v1"];
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -56,9 +54,7 @@ pub trait LifecycleNode: Send + Sync {
     fn publish_parked(&self, sandbox_id: &str, generation: i64, create_operation_id: &str, spec_hash: &str) -> BoxFuture<Result<Value, LifecycleError>>;
     fn evict_published(&self, sandbox_id: &str, generation: i64, digest: &str) -> BoxFuture<Result<(), LifecycleError>>;
     fn commit_export(&self, sandbox_id: &str, raw: Value) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>>;
-    fn prepare_migration(&self, sandbox_id: &str, migration_id: &str, format: &str) -> BoxFuture<Result<Value, LifecycleError>>;
     fn import_migration(&self, raw: Value) -> BoxFuture<Result<Value, LifecycleError>>;
-    fn complete_migration(&self, sandbox_id: &str, action: &str, migration_id: &str, snapshot_sha256: &str) -> BoxFuture<Result<Value, LifecycleError>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +66,6 @@ enum LifecycleRoute {
     PublishParked(String),
     EvictPublished(String),
     CommitExport(String),
-    MigrationPrepare(String),
-    MigrationAction { sandbox_id: String, action: &'static str },
     MigrationImport,
 }
 
@@ -93,11 +87,6 @@ fn parse_route(method: &Method, path: &str) -> Option<LifecycleRoute> {
         (&Method::POST, "publish-parked") => Some(LifecycleRoute::PublishParked(sid)),
         (&Method::POST, "evict-published") => Some(LifecycleRoute::EvictPublished(sid)),
         (&Method::POST, "commit-export") => Some(LifecycleRoute::CommitExport(sid)),
-        (&Method::POST, "migration/prepare") => Some(LifecycleRoute::MigrationPrepare(sid)),
-        (&Method::POST, "migration/activate") => Some(LifecycleRoute::MigrationAction { sandbox_id: sid, action: "activate" }),
-        (&Method::POST, "migration/finalize") => Some(LifecycleRoute::MigrationAction { sandbox_id: sid, action: "finalize" }),
-        (&Method::POST, "migration/abort") => Some(LifecycleRoute::MigrationAction { sandbox_id: sid, action: "abort" }),
-        (&Method::POST, "migration/abort-import") => Some(LifecycleRoute::MigrationAction { sandbox_id: sid, action: "abort-import" }),
         _ => None,
     }
 }
@@ -167,14 +156,10 @@ impl LifecycleFront {
                 Ok(raw) => self.node.commit_export(&sid, raw).await,
                 Err(e) => Err(e),
             },
-            LifecycleRoute::MigrationPrepare(sid) => self.handle_migration_prepare(&sid, request).await,
             LifecycleRoute::MigrationImport => match read_json(request).await {
                 Ok(raw) => self.node.import_migration(raw).await.map(|v| (StatusCode::CREATED, v)),
                 Err(e) => Err(e),
             },
-            LifecycleRoute::MigrationAction { sandbox_id, action } => {
-                self.handle_migration_action(&sandbox_id, action, request).await
-            }
         };
         Outcome::Response(match result {
             Ok((status, payload)) => json_response(status, payload, &[]),
@@ -253,25 +238,6 @@ impl LifecycleFront {
             .ok_or_else(|| LifecycleError::BadRequest("snapshot_manifest_digest must be a string".into()))?;
         self.node.evict_published(sid, generation, digest).await?;
         Ok((StatusCode::OK, json!({"ok": true})))
-    }
-
-    async fn handle_migration_prepare(&self, sid: &str, req: Request<Body>) -> Result<(StatusCode, Value), LifecycleError> {
-        let raw = read_json(req).await?;
-        let obj = raw.as_object().ok_or_else(|| LifecycleError::BadRequest("migration payload must be a JSON object".into()))?;
-        let migration_id = obj.get("migration_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        let format = obj.get("format").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if !SUPPORTED_MIGRATION_SCHEMAS.contains(&format) {
-            return Err(LifecycleError::BadRequest("unsupported migration storage schema".into()));
-        }
-        self.node.prepare_migration(sid, migration_id, format).await.map(|v| (StatusCode::OK, v))
-    }
-
-    async fn handle_migration_action(&self, sid: &str, action: &str, req: Request<Body>) -> Result<(StatusCode, Value), LifecycleError> {
-        let raw = read_json(req).await?;
-        let obj = raw.as_object().ok_or_else(|| LifecycleError::BadRequest("migration payload must be a JSON object".into()))?;
-        let migration_id = obj.get("migration_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        let sha256 = obj.get("snapshot_sha256").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        self.node.complete_migration(sid, action, migration_id, sha256).await.map(|v| (StatusCode::OK, v))
     }
 }
 
@@ -414,13 +380,7 @@ mod tests {
         fn commit_export(&self, _: &str, _: Value) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
             Box::pin(async { Ok((StatusCode::OK, json!({"ok": true}))) })
         }
-        fn prepare_migration(&self, _: &str, _: &str, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
-            Box::pin(async { Ok(json!({"ok": true})) })
-        }
         fn import_migration(&self, _: Value) -> BoxFuture<Result<Value, LifecycleError>> {
-            Box::pin(async { Ok(json!({"ok": true})) })
-        }
-        fn complete_migration(&self, _: &str, _: &str, _: &str, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
             Box::pin(async { Ok(json!({"ok": true})) })
         }
     }

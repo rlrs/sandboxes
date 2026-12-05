@@ -5,7 +5,6 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 from tests.test_control_plane import _sandbox_route
 from sandboxes.models import NodeHeartbeat, ResourceQuantity, utc_now
@@ -123,16 +122,26 @@ class WakeAdmissionTests(unittest.TestCase):
                 )
         self.assertEqual(self.demands, [])
 
-    def test_active_migration_excludes_local_reservation_without_consuming_capacity(
+    def test_detaching_route_excludes_local_reservation_without_consuming_capacity(
         self,
     ):
         route = self.routes[0]
-        self.store.begin_sandbox_migration(
-            route,
-            migration_id="migration",
-            destination_node_id="other-node",
-            destination_job_id="other-job",
-            destination_node_url="http://other",
+        self.store.upsert_sandbox(
+            replace(
+                route,
+                worker_state="detaching",
+                storage_schema="storage-native-v1",
+                snapshot_manifest_digest="sha256:" + "a" * 64,
+                snapshot_repository="snapshots",
+                snapshot_tag="detaching-snap",
+                storage_snapshot={
+                    "publication": {
+                        "manifest_digest": "sha256:" + "a" * 64,
+                        "repository": "snapshots",
+                        "tag": "detaching-snap",
+                    }
+                },
+            )
         )
         results = self.admission.reserve_batch(self.routes)
         self.assertIsNone(results[0].route)
@@ -141,31 +150,6 @@ class WakeAdmissionTests(unittest.TestCase):
         self.assertEqual(
             self.store.get_sandbox_readonly(route.sandbox_id).state, "parked"
         )
-
-    def test_unrelated_migration_is_not_decoded_for_local_admission(self):
-        from sandboxes import routing
-
-        other = self.store.upsert_sandbox(
-            replace(
-                self.routes[0],
-                sandbox_id="unrelated",
-                spec={**self.routes[0].spec, "id": "unrelated"},
-            )
-        )
-        self.store.begin_sandbox_migration(
-            other,
-            migration_id="other-migration",
-            destination_node_id="other",
-            destination_job_id="other",
-            destination_node_url="http://other",
-        )
-        with patch(
-            "sandboxes.routing._sandbox_migration_from_row",
-            wraps=routing._sandbox_migration_from_row,
-        ) as decode:
-            result = self.admission.reserve_batch([self.routes[0]])
-            self.assertEqual(result[0].route.state, "waking")
-            self.assertEqual(decode.call_count, 0)
 
     def test_delete_racing_inventory_read_is_fenced_by_atomic_commit(self):
         route = self.routes[0]

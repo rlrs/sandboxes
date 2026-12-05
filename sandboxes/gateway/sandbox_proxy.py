@@ -139,26 +139,15 @@ def sandbox_supports_managed_lifecycle(spec: dict[str, Any]) -> bool:
     return parsed.parkable and parsed.managed_process
 
 
-def sandbox_transport_epoch(
-    route: SandboxRoute,
-    migrations: list[Any],
-) -> str:
-    """Hash every committed route handoff for this sandbox incarnation."""
-    committed = sorted(
-        migration.migration_id
-        for migration in migrations
-        if migration.sandbox_id == route.sandbox_id
-        and migration.generation == route.generation
-        and migration.create_operation_id == route.create_operation_id
-        and migration.phase in {"routed", "activated", "complete"}
-    )
+def sandbox_transport_epoch(route: SandboxRoute) -> str:
+    """Hash this sandbox incarnation and monotonic route_epoch for transport fencing."""
     return hashlib.sha256(
         "\0".join(
             (
                 route.sandbox_id,
                 str(route.generation),
                 route.create_operation_id,
-                *committed,
+                str(route.route_epoch),
             )
         ).encode("utf-8")
     ).hexdigest()
@@ -857,12 +846,7 @@ class SandboxProxy:
         response_headers: dict[str, str] | None = None
         if lifecycle_action:
             response_headers = {
-                SANDBOX_TRANSPORT_EPOCH_HEADER: sandbox_transport_epoch(
-                    route,
-                    self._routing(ex).sandbox_migrations(
-                        active_only=False, sandbox_id=route.sandbox_id
-                    ),
-                )
+                SANDBOX_TRANSPORT_EPOCH_HEADER: sandbox_transport_epoch(route)
             }
             if transport_reset:
                 response_headers[SANDBOX_TRANSPORT_RESET_HEADER] = "true"
@@ -1138,28 +1122,15 @@ class SandboxProxy:
         ex: Any,
         route: SandboxRoute,
         *,
-        resolve_migrations: Callable[[str], str] | None = None,
         finish_detach: Callable[[SandboxRoute], tuple[SandboxRoute | None, str]] | None = None,
     ) -> SandboxRoute | None:
-        """Resolve detach/migration state before proxying a durable delete."""
+        """Resolve worker detach state before proxying a durable delete."""
         routing = self._routing(ex)
-        resolve_migs = resolve_migrations or (
-            lambda sid: self.migrations.resolve_for_delete(ex, sid)
-        )
         finish = finish_detach or (
             lambda r: self.migrations.finish_sandbox_detach(ex, r)
         )
         sandbox_id = route.sandbox_id
         route = routing.prepare_sandbox_delete(sandbox_id) or route
-        if route.worker_state != "detached":
-            migration_error = resolve_migs(sandbox_id)
-            if migration_error:
-                ex._write_json(
-                    {"error": migration_error, "retryable": True},
-                    status=HTTPStatus.SERVICE_UNAVAILABLE,
-                    headers={"X-UCloud-Sandbox-Retryable": "true"},
-                )
-                return None
         current = routing.get_sandbox_readonly(sandbox_id)
         if current is None:
             ex._write_json({"deleted": None})
@@ -1767,7 +1738,7 @@ class SandboxProxy:
         *,
         select_destination: Callable[..., NodeHeartbeat | None] | None = None,
         finish_detach: Callable[[SandboxRoute], tuple[SandboxRoute | None, str]] | None = None,
-        advance_migration: Callable[..., Any] | None = None,
+        relocate: Callable[..., SandboxRoute] | None = None,
         refresh_capacity: Callable[[SandboxRoute], None] | None = None,
         reserve_local: Callable[[SandboxRoute], Any] | None = None,
     ) -> WakePlacement:
@@ -1779,8 +1750,10 @@ class SandboxProxy:
         finish = finish_detach or (
             lambda route: self.migrations.finish_sandbox_detach(ex, route)
         )
-        advance_mig = advance_migration or (
-            lambda migration, **kw: self.migrations.prepare_and_advance(ex, migration, **kw)
+        run_relocate = relocate or (
+            lambda route, destination, **kw: self.migrations.relocate_sandbox(
+                ex, route, destination, **kw
+            )
         )
         refresh_cap = refresh_capacity or (
             lambda route: self.refresh_wake_capacity(ex, route)
@@ -1795,7 +1768,7 @@ class SandboxProxy:
                 destination=choose_dest,
                 reserve_local=reserve,
                 finish_detach=finish,
-                advance_migration=advance_mig,
+                relocate=run_relocate,
                 refresh_capacity=refresh_cap,
                 publish=lambda route: self.request_wake_publication(ex, route),
                 decode_publication=lambda route, payload: self.decode_wake_publication(
