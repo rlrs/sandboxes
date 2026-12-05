@@ -50,6 +50,6 @@ finally:
 
 - [Architecture](docs/architecture.md) — components, request lifecycle, images & chunk store, fencing invariants, verification
 - [HTTP API](docs/api.md) — authentication, endpoints, and retry/idempotency rules
-- [Operations](docs/operations.md) — deployment, releases, upgrades, backups, and recovery
+- [Deployment & Operations](docs/operations.md) — first deployment (Hetzner / UCloud), upgrades, backups, and recovery
 - [Development guide](AGENTS.md) — repo layout, test tiers, and release process (`bash scripts/check.sh`)
 - [Changelog](CHANGELOG.md) — release history (`vX.Y.Z`)
