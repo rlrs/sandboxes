@@ -242,6 +242,11 @@ class CreatePlacement:
                 ex._write_image_pull_failed(image_response)
                 return None
         wait = None if last else SHORT_ADMISSION_WAIT_SECONDS
+        create_headers: dict[str, str] = {}
+        if wait is not None:
+            create_headers[ADMISSION_WAIT_HEADER] = f"{wait:g}"
+        if route.node_epoch:
+            create_headers["X-UCloud-Expected-Node-Epoch"] = route.node_epoch
         with self.telemetry.span("gateway.sandbox_proxy_create", attributes={
             "node.id": heartbeat.node_id, "admission_wait_seconds": wait or 0.0,
         }) as span:
@@ -249,7 +254,7 @@ class CreatePlacement:
                 heartbeat.node_url or "", "/v1/sandboxes", method="POST",
                 body=sandbox_create_request_body(spec, route),
                 timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
-                extra_headers=None if wait is None else {ADMISSION_WAIT_HEADER: f"{wait:g}"},
+                extra_headers=create_headers or None,
             )
             span.set_attribute("status_code", int(response.status))
             payload = response.json()

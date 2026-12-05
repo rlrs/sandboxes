@@ -568,6 +568,11 @@ class PostgresRoutingStore(RoutingStore):
                 conn.execute(
                     files(__package__).joinpath("routing_schema.sql").read_text()
                 )
+            else:
+                conn.execute(
+                    "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS "
+                    "route_epoch BIGINT NOT NULL DEFAULT 1 CHECK (route_epoch >= 1)"
+                )
         self.check_schema()
 
     def check_schema(self):

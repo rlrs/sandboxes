@@ -174,6 +174,7 @@ class SandboxRoute:
     delete_operation_id: str = ""
     node_epoch: str = ""
     activity_epoch: int = 0
+    route_epoch: int = 1
     worker_state: str = "attached"
     storage_schema: str = ""
     snapshot_manifest_digest: str = ""
@@ -201,6 +202,7 @@ class SandboxRoute:
             "delete_operation_id": self.delete_operation_id,
             "node_epoch": self.node_epoch,
             "activity_epoch": self.activity_epoch,
+            "route_epoch": self.route_epoch,
             "worker_state": self.worker_state,
             "snapshot_manifest_digest": self.snapshot_manifest_digest,
             "snapshot_repository": self.snapshot_repository,
@@ -676,7 +678,7 @@ class SandboxGroup:
 _SANDBOX_ROUTE_BY_ID_SQL = """
             SELECT sandbox_id, node_id, job_id, node_url, resources_json, spec_json, state,
                    generation, create_operation_id, spec_hash, delete_operation_id,
-                   node_epoch, activity_epoch, worker_state, storage_schema,
+                   node_epoch, activity_epoch, route_epoch, worker_state, storage_schema,
                    snapshot_manifest_digest, snapshot_repository,
                    snapshot_tag, storage_snapshot_json, created_at, updated_at
             FROM sandboxes
@@ -1006,7 +1008,7 @@ class RoutingStore:
             rows = conn.execute(
                 """SELECT sandbox_id, node_id, job_id, node_url, state, generation,
                           create_operation_id, spec_hash, delete_operation_id,
-                          node_epoch, activity_epoch, worker_state, storage_schema,
+                          node_epoch, activity_epoch, route_epoch, worker_state, storage_schema,
                           snapshot_manifest_digest, snapshot_repository, snapshot_tag,
                           CASE WHEN worker_state = 'attached' THEN '{}'
                                ELSE storage_snapshot_json END AS storage_snapshot_json,
@@ -1347,10 +1349,15 @@ class RoutingStore:
                 ):
                     result[route.sandbox_id] = None
                     continue
-                stored = replace(current, state="waking", updated_at=utc_now().isoformat())
+                stored = replace(
+                    current,
+                    state="waking",
+                    route_epoch=current.route_epoch + 1,
+                    updated_at=utc_now().isoformat(),
+                )
                 conn.execute(
-                    "UPDATE sandboxes SET state = ?, updated_at = ? WHERE sandbox_id = ?",
-                    (stored.state, stored.updated_at, stored.sandbox_id),
+                    "UPDATE sandboxes SET state = ?, route_epoch = ?, updated_at = ? WHERE sandbox_id = ?",
+                    (stored.state, stored.route_epoch, stored.updated_at, stored.sandbox_id),
                 )
                 conn.execute("DELETE FROM pending WHERE sandbox_id = ?", (pending_id,))
                 result[route.sandbox_id] = stored
@@ -1395,6 +1402,7 @@ class RoutingStore:
             stored = replace(
                 current,
                 worker_state="detaching",
+                route_epoch=current.route_epoch + 1,
                 updated_at=utc_now().isoformat(),
             )
             self._write_sandbox(conn, stored)
@@ -1458,9 +1466,13 @@ class RoutingStore:
             activity_epoch = route.activity_epoch
             if existing is not None and route.node_epoch == existing.node_epoch:
                 activity_epoch = max(activity_epoch, existing.activity_epoch)
+            route_epoch = max(1, route.route_epoch)
+            if existing is not None and route.generation == existing.generation:
+                route_epoch = max(route_epoch, existing.route_epoch)
             stored = replace(
                 route,
                 activity_epoch=max(0, activity_epoch),
+                route_epoch=route_epoch,
                 created_at=(
                     route.created_at
                     or (existing.created_at if existing is not None else now)
@@ -1763,6 +1775,7 @@ class RoutingStore:
                     **{
                         **existing.__dict__,
                         "delete_operation_id": f"delete-{uuid4().hex}",
+                        "route_epoch": existing.route_epoch + 1,
                         "updated_at": utc_now().isoformat(),
                     }
                 )
@@ -2055,6 +2068,7 @@ class RoutingStore:
                     current = replace(
                         current,
                         state="waking",
+                        route_epoch=current.route_epoch + 1,
                         updated_at=utc_now().isoformat(),
                     )
                     self._write_sandbox(conn, current)
@@ -2074,7 +2088,12 @@ class RoutingStore:
                 return None
             now = utc_now().isoformat()
             if wake_destination:
-                current = replace(current, state="waking", updated_at=now)
+                current = replace(
+                    current,
+                    state="waking",
+                    route_epoch=current.route_epoch + 1,
+                    updated_at=now,
+                )
                 self._write_sandbox(conn, current)
             completed = replace(
                 migration,
@@ -2157,6 +2176,7 @@ class RoutingStore:
                 state="parked",
                 node_epoch="",
                 activity_epoch=0,
+                route_epoch=current.route_epoch + 1,
                 worker_state="attached",
                 storage_schema=migration.storage_schema,
                 snapshot_manifest_digest=snapshot_manifest_digest,
@@ -2477,7 +2497,7 @@ class RoutingStore:
                 SELECT sandbox_id, node_id, job_id, node_url,
                        resources_json, spec_json, state, generation,
                        create_operation_id, spec_hash, delete_operation_id,
-                       node_epoch, activity_epoch, worker_state,
+                       node_epoch, activity_epoch, route_epoch, worker_state,
                        storage_schema,
                        snapshot_manifest_digest, snapshot_repository,
                        snapshot_tag, storage_snapshot_json,
@@ -2533,6 +2553,7 @@ class RoutingStore:
             worker_state="detached",
             node_epoch="",
             activity_epoch=0,
+            route_epoch=route.route_epoch + 1,
             updated_at=updated_at,
         )
         self._write_sandbox(conn, detached)
@@ -3181,7 +3202,7 @@ class RoutingStore:
                         SELECT sandbox_id, node_id, job_id, node_url,
                                resources_json, spec_json, state, generation,
                                create_operation_id, spec_hash, delete_operation_id,
-                               node_epoch, activity_epoch, worker_state,
+                               node_epoch, activity_epoch, route_epoch, worker_state,
                                storage_schema,
                                snapshot_manifest_digest, snapshot_repository,
                                snapshot_tag, storage_snapshot_json,
@@ -3271,7 +3292,7 @@ class RoutingStore:
                     SELECT sandbox_id, node_id, job_id, node_url,
                            resources_json, spec_json, state, generation,
                            create_operation_id, spec_hash, delete_operation_id,
-                           node_epoch, activity_epoch, worker_state,
+                           node_epoch, activity_epoch, route_epoch, worker_state,
                            storage_schema,
                            snapshot_manifest_digest, snapshot_repository,
                            snapshot_tag, storage_snapshot_json,
@@ -3422,13 +3443,14 @@ class RoutingStore:
         # The caller already checked an existing incarnation under this writer
         # transaction. State changes do not rewrite its spec or generation HWM.
         conn.execute(
-            """UPDATE sandboxes SET state=?, node_epoch=?, activity_epoch=?,
+            """UPDATE sandboxes SET state=?, node_epoch=?, activity_epoch=?, route_epoch=?,
                    storage_schema=?, snapshot_manifest_digest=?, snapshot_repository=?,
                    snapshot_tag=?, storage_snapshot_json=?, updated_at=?
                WHERE sandbox_id=?""",
-            (route.state, route.node_epoch, route.activity_epoch, route.storage_schema,
-             route.snapshot_manifest_digest, route.snapshot_repository, route.snapshot_tag,
-             _object_json(route.storage_snapshot), route.updated_at, route.sandbox_id),
+            (route.state, route.node_epoch, route.activity_epoch, max(1, route.route_epoch),
+             route.storage_schema, route.snapshot_manifest_digest, route.snapshot_repository,
+             route.snapshot_tag, _object_json(route.storage_snapshot), route.updated_at,
+             route.sandbox_id),
         )
         if route.storage_snapshot:
             conn.execute(
@@ -3444,11 +3466,11 @@ class RoutingStore:
             INSERT INTO sandboxes (
                 sandbox_id, node_id, job_id, node_url, resources_json, spec_json, state,
                 generation, create_operation_id, spec_hash, delete_operation_id,
-                node_epoch, activity_epoch, worker_state, storage_schema,
+                node_epoch, activity_epoch, route_epoch, worker_state, storage_schema,
                 snapshot_manifest_digest, snapshot_repository, snapshot_tag,
                 storage_snapshot_json, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(sandbox_id) DO UPDATE SET
                 node_id = excluded.node_id,
                 job_id = excluded.job_id,
@@ -3462,6 +3484,7 @@ class RoutingStore:
                 delete_operation_id = excluded.delete_operation_id,
                 node_epoch = excluded.node_epoch,
                 activity_epoch = excluded.activity_epoch,
+                route_epoch = excluded.route_epoch,
                 worker_state = excluded.worker_state,
                 storage_schema = excluded.storage_schema,
                 snapshot_manifest_digest = excluded.snapshot_manifest_digest,
@@ -3485,6 +3508,7 @@ class RoutingStore:
                 route.delete_operation_id,
                 route.node_epoch,
                 max(0, route.activity_epoch),
+                max(1, route.route_epoch),
                 route.worker_state,
                 route.storage_schema,
                 route.snapshot_manifest_digest,

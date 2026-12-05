@@ -35,6 +35,7 @@ pub enum LifecycleError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    NodeEpochMismatch { expected: String, current: String },
     Busy(String),
     ParkDeferred { message: String, retry_after_secs: u64 },
     SnapshotPublicationPending(String),
@@ -44,6 +45,10 @@ pub enum LifecycleError {
 }
 
 pub trait LifecycleNode: Send + Sync {
+    /// Current worker boot epoch (`None` in unit fakes that do not model boot epochs).
+    fn node_epoch(&self) -> Option<String> {
+        None
+    }
     fn ssh(&self, sandbox_id: &str) -> BoxFuture<Result<Value, LifecycleError>>;
     fn park(&self, sandbox_id: &str, operation_id: &str, background: bool) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>>;
     fn wake(&self, sandbox_id: &str, generation: i64, operation_id: &str) -> BoxFuture<Result<Value, LifecycleError>>;
@@ -123,10 +128,34 @@ impl LifecycleFront {
         parse_route(request.method(), request.uri().path()).is_some() && self.authorized(request)
     }
 
+    fn check_expected_node_epoch<B>(&self, request: &Request<B>) -> Result<(), LifecycleError> {
+        let Some(expected) = request
+            .headers()
+            .get("x-ucloud-expected-node-epoch")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        if let Some(current) = self.node.node_epoch() {
+            if !current.is_empty() && expected != current {
+                return Err(LifecycleError::NodeEpochMismatch {
+                    expected: expected.to_string(),
+                    current,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub async fn handle(&self, request: Request<Body>) -> Outcome {
         let Some(route) = parse_route(request.method(), request.uri().path()) else {
             return Outcome::Forward(request);
         };
+        if let Err(err) = self.check_expected_node_epoch(&request) {
+            return Outcome::Response(error_response(err));
+        }
         let result = match route {
             LifecycleRoute::Ssh(sid) => self.node.ssh(&sid).await.map(|v| (StatusCode::OK, v)),
             LifecycleRoute::Park(sid) => self.handle_park(&sid, request).await,
@@ -263,6 +292,16 @@ fn error_response(err: LifecycleError) -> Response<Body> {
         LifecycleError::BadRequest(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]),
         LifecycleError::NotFound(msg) => json_response(StatusCode::NOT_FOUND, json!({"error": msg}), &[]),
         LifecycleError::Conflict(msg) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
+        LifecycleError::NodeEpochMismatch { expected, current } => json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "error": format!("node_epoch mismatch: expected {expected}, current {current}"),
+                "error_code": "node_epoch_mismatch",
+                "node_epoch": current,
+                "retryable": true,
+            }),
+            &[("X-UCloud-Sandbox-Retryable", "true")],
+        ),
         LifecycleError::Busy(msg) => json_response(StatusCode::CONFLICT, json!({"error": msg, "retryable": true}), &[]),
         LifecycleError::ParkDeferred { message, retry_after_secs } => {
             let ra = retry_after_secs.to_string();
@@ -340,4 +379,92 @@ fn json_response(status: StatusCode, payload: Value, extra_headers: &[(&str, &st
         }
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BootFencedFakeNode {
+        epoch: String,
+    }
+
+    impl LifecycleNode for BootFencedFakeNode {
+        fn node_epoch(&self) -> Option<String> {
+            Some(self.epoch.clone())
+        }
+        fn ssh(&self, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn park(&self, _: &str, _: &str, _: bool) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
+            Box::pin(async { Ok((StatusCode::OK, json!({"ok": true}))) })
+        }
+        fn wake(&self, _: &str, _: i64, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn request_snapshot_publication(&self, _: &str, _: i64) -> BoxFuture<Result<Value, LifecycleError>> {
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn publish_parked(&self, _: &str, _: i64, _: &str, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn evict_published(&self, _: &str, _: i64, _: &str) -> BoxFuture<Result<(), LifecycleError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn commit_export(&self, _: &str, _: Value) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
+            Box::pin(async { Ok((StatusCode::OK, json!({"ok": true}))) })
+        }
+        fn prepare_migration(&self, _: &str, _: &str, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn import_migration(&self, _: Value) -> BoxFuture<Result<Value, LifecycleError>> {
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+        fn complete_migration(&self, _: &str, _: &str, _: &str, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
+            Box::pin(async { Ok(json!({"ok": true})) })
+        }
+    }
+
+    #[tokio::test]
+    async fn expected_node_epoch_header_rejects_stale_boot_and_accepts_matching_or_omitted() {
+        let front = LifecycleFront::new(
+            Arc::new(BootFencedFakeNode { epoch: "boot-2".into() }),
+            "secret",
+        );
+
+        let make_wake = |expected: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/sandboxes/sbx-1/wake")
+                .header(header::AUTHORIZATION, "Bearer secret");
+            if let Some(ep) = expected {
+                builder = builder.header("X-UCloud-Expected-Node-Epoch", ep);
+            }
+            builder
+                .body(full(br#"{"generation":1,"operation_id":"wake-op-1"}"#.to_vec()))
+                .unwrap()
+        };
+
+        // Mismatched boot epoch -> 409 Conflict with node_epoch_mismatch before executing wake!
+        let Outcome::Response(resp) = front.handle(make_wake(Some("boot-1"))).await else {
+            panic!("expected response");
+        };
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error_code"], "node_epoch_mismatch");
+        assert_eq!(body["node_epoch"], "boot-2");
+        assert_eq!(body["retryable"], true);
+
+        // Matching boot epoch -> 200 OK
+        let Outcome::Response(resp) = front.handle(make_wake(Some("boot-2"))).await else {
+            panic!("expected response");
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Omitted header (rolling upgrade from older gateway) -> 200 OK
+        let Outcome::Response(resp) = front.handle(make_wake(None)).await else {
+            panic!("expected response");
+        };
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }

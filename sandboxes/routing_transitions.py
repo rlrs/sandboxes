@@ -254,7 +254,10 @@ def plan_sandbox_state_transition(
                 or bool(current.node_epoch and current.node_epoch != proof.node_epoch)
                 or current.activity_epoch > proof.activity_epoch
                 or (
-                    current.activity_epoch == proof.activity_epoch
+                    (
+                        current.activity_epoch == proof.activity_epoch
+                        or getattr(current, "route_epoch", 1) > getattr(route, "route_epoch", 1)
+                    )
                     and (current.state or "").lower() == "waking"
                     and proof.destination_state == "parked"
                 )
@@ -273,6 +276,7 @@ def plan_sandbox_state_transition(
             if proof.activity_epoch is None
             else proof.activity_epoch
         ),
+        route_epoch=getattr(current, "route_epoch", 1) + 1,
         storage_schema=(
             current.storage_schema if storage_schema is None else storage_schema
         ),
@@ -514,6 +518,7 @@ def plan_node_epoch_retirement(
                     state="parked",
                     node_epoch=node_epoch,
                     activity_epoch=clamped_activity,
+                    route_epoch=getattr(route, "route_epoch", 1) + 1,
                     updated_at=observed_at,
                 )
             )

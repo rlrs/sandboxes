@@ -301,6 +301,7 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
 
         # Shadow oracle state
         self.max_generation: dict[str, int] = {sid: 0 for sid in self.sids}
+        self.max_route_epoch: dict[tuple[str, int], int] = {}
         self.deleted_generations: dict[str, set[int]] = {sid: set() for sid in self.sids}
         self.delete_pending: dict[tuple[str, int], tuple[str, str]] = {}  # (sid, gen) -> (delete_op, frozen_state)
         self.waking_fence: dict[tuple[str, int], tuple[str, int]] = {}  # (sid, gen) -> (node_epoch, activity_epoch)
@@ -848,6 +849,11 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
             assert route.generation >= self.max_generation[sid], (
                 f"P2 violated: generation regressed for {sid}: {route.generation} < {self.max_generation[sid]}"
             )
+            prev_re = self.max_route_epoch.get((sid, route.generation), 1)
+            assert route.route_epoch >= prev_re, (
+                f"route_epoch regressed for ({sid}, gen={route.generation}): {route.route_epoch} < {prev_re}"
+            )
+            self.max_route_epoch[(sid, route.generation)] = route.route_epoch
             assert route.generation not in self.deleted_generations[sid], (
                 f"P2 TOMBSTONE RESURRECTION: deleted ({sid}, gen={route.generation}) reappeared!"
             )

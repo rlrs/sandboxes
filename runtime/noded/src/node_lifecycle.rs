@@ -631,6 +631,10 @@ impl NodeLifecycle {
 }
 
 impl LifecycleNode for NodeLifecycle {
+    fn node_epoch(&self) -> Option<String> {
+        self.require_node().ok().map(|n| n.config().node_epoch.clone())
+    }
+
     fn ssh(&self, sandbox_id: &str) -> BoxFuture<Result<Value, LifecycleError>> {
         let this = self.clone();
         let sid = sandbox_id.to_string();

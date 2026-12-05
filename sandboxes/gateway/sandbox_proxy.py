@@ -816,6 +816,13 @@ class SandboxProxy:
             except ExecRouteUnavailable as exc:
                 ex._write_json(exc.payload, status=exc.status, headers=exc.headers)
                 return False, None
+        if (
+            sandbox_http_route is not None
+            and sandbox_http_route.action in {"park", "wake"}
+            and route.node_epoch
+        ):
+            extra_headers = dict(extra_headers or {})
+            extra_headers["X-UCloud-Expected-Node-Epoch"] = route.node_epoch
         return True, extra_headers
 
     def finalize_sandbox_proxy_response(
@@ -1293,6 +1300,9 @@ class SandboxProxy:
         commit_fn = commit_lifecycle or (
             lambda r, a, resp: self.commit_lifecycle_response(ex, r, a, resp)
         )
+        wake_headers = {"Content-Type": "application/json"}
+        if route.node_epoch:
+            wake_headers["X-UCloud-Expected-Node-Epoch"] = route.node_epoch
         response = ex._proxy_request(
             route.node_url,
             f"/v1/sandboxes/{quote(route.sandbox_id, safe='')}/wake",
@@ -1304,7 +1314,7 @@ class SandboxProxy:
                 },
                 separators=(",", ":"),
             ).encode("utf-8"),
-            extra_headers={"Content-Type": "application/json"},
+            extra_headers=wake_headers,
         )
         if response.status < 300:
             return commit_fn(route, "wake", response)
