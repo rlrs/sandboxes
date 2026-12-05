@@ -658,16 +658,6 @@ impl StorageEngine {
         )
     }
 
-    pub fn freeze_and_seal(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: i64,
-    ) -> Result<VolumeRecord, StorageError> {
-        let _gate = self.ops_gate.read().unwrap();
-        self.snapshot_mounted_locked(owner, operation_id, expected_revision, false)
-    }
-
     pub fn prepare_capture(
         &self,
         owner: &VolumeOwner,
@@ -676,20 +666,23 @@ impl StorageEngine {
     ) -> Result<VolumeRecord, StorageError> {
         let _adm = self.lifecycle_admission.acquire();
         let _gate = self.ops_gate.read().unwrap();
-        self.snapshot_mounted_locked(owner, operation_id, expected_revision, true)
+        self.prepare_capture_locked(owner, operation_id, expected_revision)
     }
 
-    fn snapshot_mounted_locked(
+    fn prepare_capture_locked(
         &self,
         owner: &VolumeOwner,
         operation_id: &str,
         expected_revision: i64,
-        capture: bool,
     ) -> Result<VolumeRecord, StorageError> {
-        let kind = if capture { TransitionKind::PrepareCapture } else { TransitionKind::FreezeAndSeal };
-        let pending = match self.begin_transition(owner, operation_id, expected_revision, kind)? {
+        let pending = match self.begin_transition(
+            owner,
+            operation_id,
+            expected_revision,
+            TransitionKind::PrepareCapture,
+        )? {
             ReserveOutcome::Replayed(rec) => {
-                if capture && rec.operation_id != operation_id {
+                if rec.operation_id != operation_id {
                     return Err(StorageError::Conflict("capture preparation was superseded".into()));
                 }
                 return Ok(rec);
@@ -726,18 +719,14 @@ impl StorageEngine {
                 }
             }
             let mut record = pending.clone();
-            record.state = if capture { VolumeState::CapturePrepared } else { VolumeState::Sealed };
-            record.capture_id = if capture {
-                request_sha256(&json!({
-                    "volume_id": pending.volume_id,
-                    "sandbox_id": pending.sandbox_id,
-                    "generation": pending.sandbox_generation,
-                    "revision": pending.revision,
-                    "operation_id": pending.operation_id,
-                }))
-            } else {
-                String::new()
-            };
+            record.state = VolumeState::CapturePrepared;
+            record.capture_id = request_sha256(&json!({
+                "volume_id": pending.volume_id,
+                "sandbox_id": pending.sandbox_id,
+                "generation": pending.sandbox_generation,
+                "revision": pending.revision,
+                "operation_id": pending.operation_id,
+            }));
             record.sealed_layer_bytes = meta.len();
             record.sealed_layer_paths.push(layer_path.to_string_lossy().into_owned());
             record.updated_ns = now_ns();
@@ -1364,8 +1353,10 @@ impl StorageEngine {
             return Ok(record);
         }
         if matches!(action, "release" | "publish") && record.state == VolumeState::Mounted {
-            let op_id = storage_operation_id(owner, operation_id, "seal");
-            record = self.snapshot_mounted_locked(owner, &op_id, record.revision, false)?;
+            let prep_op = storage_operation_id(owner, operation_id, "seal-prepare");
+            record = self.prepare_capture_locked(owner, &prep_op, record.revision)?;
+            let commit_op = storage_operation_id(owner, operation_id, "seal-commit");
+            record = self.finish_capture_locked(owner, &commit_op, record.revision, true)?;
         }
         if record.state == VolumeState::Sealed {
             let op_id = storage_operation_id(owner, operation_id, "release");
@@ -1501,12 +1492,14 @@ impl StorageEngine {
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
-                ReconcileDecision::AbortCreating => {
+                ReconcileDecision::AbortMount => {
+                    let msg = if record.state == VolumeState::Creating {
+                        "create was interrupted before the volume became authoritative"
+                    } else {
+                        "snapshot acquire was interrupted before mount became authoritative"
+                    };
                     let _ = self.best_effort_release(&record, false);
-                    let updated = self.journal.mark_reconcile_error(
-                        record,
-                        "create was interrupted before the volume became authoritative",
-                    )?;
+                    let updated = self.journal.mark_reconcile_error(record, msg)?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
                 ReconcileDecision::AbortImporting => {
@@ -1522,18 +1515,10 @@ impl StorageEngine {
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
-                ReconcileDecision::AbortAcquiring => {
-                    let _ = self.best_effort_release(&record, false);
+                ReconcileDecision::AbortCapturePrepare => {
                     let updated = self.journal.mark_reconcile_error(
                         record,
-                        "snapshot acquire was interrupted before mount became authoritative",
-                    )?;
-                    errors.push(json!({"record": updated.to_json_value()}));
-                }
-                ReconcileDecision::AbortSealing => {
-                    let updated = self.journal.mark_reconcile_error(
-                        record,
-                        "seal was interrupted and cannot be replayed safely",
+                        "capture prepare was interrupted and cannot be replayed safely",
                     )?;
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
@@ -1987,7 +1972,6 @@ impl StorageEngine {
                             cur.state,
                             VolumeState::Acquiring
                                 | VolumeState::Mounted
-                                | VolumeState::Sealing
                                 | VolumeState::Sealed
                                 | VolumeState::PreparingCapture
                                 | VolumeState::CapturePrepared

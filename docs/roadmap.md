@@ -122,8 +122,16 @@ features and high-concurrency performance:
     sister waking-regression bug in `sandboxes/routing_transitions.py`
     (`plan_sandbox_state_transition`) where a delayed/replayed same-epoch `ParkReply` RPC
     could still regress an in-flight `waking` route back to `parked`.
-  - *VF-4 — Autoscaler & drain safety (P7) + simplification pass:* Exhaustive/property
-    verification of `policy.py` and removal of redundant defensive guards.
+  - *VF-4 — Autoscaler & drain safety (P7) + state-machine simplification pass (done):*
+    Hypothesis property & closed-loop convergence verification over `sandboxes/policy.py`
+    (`tests/test_policy_verification.py`, proving occupied-node preservation, stop/create
+    caps, soft-drain exclusivity & demand release, and burst/drain convergence), plus four
+    structural state simplifications: Gateway-owned monotonic `route_epoch` + worker
+    `X-UCloud-Expected-Node-Epoch` RPC fencing (`create.rs`, `lifecycle_front.rs`), collapsed
+    detached migration phases (`planned → staged → routed → complete` in `migration_service.py`),
+    dead route states removed (`CANONICAL_ROUTE_STATES`), and dead `VolumeState::Sealing` /
+    `freeze_and_seal` / duplicate `ReconcileDecision` branches removed from `storage/` and
+    re-proved in `storage/verify.rs`.
 
 ## Open decisions
 
