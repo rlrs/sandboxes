@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 464" width="960" height="464" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Sandboxes Architecture</title>
+  <desc id="arch-desc">Control plane gateway with PostgreSQL, OCI registry, model relay, and autoscaler; autoscaled Rust ucloud-noded workers running gVisor, uvm-ublk, and nydusd; and image builders plus ucloud-stored backed by S3.</desc>
+
+  <defs>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1; }
+      .zone-gw { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.25; }
+      .zone-worker { fill: #f0fdf4; stroke: #86efac; stroke-width: 1.25; }
+      .zone-infra { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.25; stroke-dasharray: 4 3; }
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.25; }
+      .card-accent { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1.25; }
+      .card-rust { fill: #ffffff; stroke: #4ade80; stroke-width: 1.4; }
+      .card-db { fill: #fefce8; stroke: #facc15; stroke-width: 1.25; }
+      .card-ext { fill: #f1f5f9; stroke: #94a3b8; stroke-width: 1.25; }
+      .zone-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; fill: #475569; }
+      .zone-label-green { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; fill: #166534; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 600; fill: #0f172a; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; font-size: 10.5px; fill: #64748b; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #334155; }
+      .edge { fill: none; stroke: #64748b; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+      .edge-blue { fill: none; stroke: #2563eb; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+      .edge-green { fill: none; stroke: #16a34a; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+      .edge-dash { fill: none; stroke: #94a3b8; stroke-width: 1.25; stroke-dasharray: 4 3; stroke-linecap: round; stroke-linejoin: round; }
+      .edge-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; font-size: 9.5px; font-weight: 500; fill: #475569; }
+      .pill { fill: #ffffff; }
+    </style>
+
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#16a34a"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card -->
+  <rect class="bg" x="1" y="1" width="958" height="462" rx="12"/>
+
+  <!-- ==================== LEFT: EXTERNAL ==================== -->
+  <rect class="card-ext" x="24" y="58" width="136" height="58" rx="8"/>
+  <text class="title" x="92" y="83" text-anchor="middle">Client / SDK</text>
+  <text class="sub" x="92" y="101" text-anchor="middle">Agents, RL, HTTP API</text>
+
+  <rect class="card-ext" x="24" y="232" width="136" height="58" rx="8"/>
+  <text class="title" x="92" y="257" text-anchor="middle">Model Workers</text>
+  <text class="sub" x="92" y="275" text-anchor="middle">OpenAI-compatible</text>
+
+  <rect class="card-ext" x="24" y="348" width="136" height="58" rx="8"/>
+  <text class="title" x="92" y="373" text-anchor="middle">Cloud Provider</text>
+  <text class="sub" x="92" y="391" text-anchor="middle">UCloud, Hetzner, …</text>
+
+  <!-- ==================== CENTER: CONTROL PLANE ==================== -->
+  <rect class="zone-gw" x="216" y="20" width="290" height="422" rx="10"/>
+  <text class="zone-label" x="232" y="42">Control Plane (Gateway Host)</text>
+
+  <rect class="card-accent" x="234" y="58" width="254" height="58" rx="8"/>
+  <text class="title" x="361" y="82" text-anchor="middle">Gateway API &amp; Placement</text>
+  <text class="mono" x="361" y="100" text-anchor="middle">ucloud-gatewayd · Python API</text>
+
+  <rect class="card-db" x="234" y="142" width="120" height="58" rx="8"/>
+  <text class="title" x="294" y="166" text-anchor="middle">PostgreSQL</text>
+  <text class="sub" x="294" y="184" text-anchor="middle">Routes, queue, relay</text>
+
+  <rect class="card" x="368" y="142" width="120" height="58" rx="8"/>
+  <text class="title" x="428" y="166" text-anchor="middle">OCI Registry</text>
+  <text class="sub" x="428" y="184" text-anchor="middle">Images &amp; layers</text>
+
+  <rect class="card" x="234" y="232" width="254" height="58" rx="8"/>
+  <text class="title" x="361" y="256" text-anchor="middle">Model Relay</text>
+  <text class="sub" x="361" y="274" text-anchor="middle">Coordinates model calls &amp; pause/wake waits</text>
+
+  <rect class="card" x="234" y="348" width="254" height="58" rx="8"/>
+  <text class="title" x="361" y="372" text-anchor="middle">Autoscaler</text>
+  <text class="sub" x="361" y="390" text-anchor="middle">Pool sizing, soft-drain, VM lifecycle</text>
+
+  <!-- ==================== RIGHT TOP: SANDBOX WORKERS ==================== -->
+  <rect class="zone-worker" x="564" y="20" width="372" height="230" rx="10"/>
+  <text class="zone-label-green" x="580" y="42">Sandbox Workers (Autoscaled VMs)</text>
+
+  <rect class="card-rust" x="582" y="58" width="336" height="58" rx="8"/>
+  <text class="title" x="750" y="82" text-anchor="middle">ucloud-noded (Rust)</text>
+  <text class="sub" x="750" y="100" text-anchor="middle">Lifecycle, admission, exec, embedded storage &amp; WAL</text>
+
+  <rect class="card" x="582" y="144" width="104" height="88" rx="8"/>
+  <text class="title" x="634" y="173" text-anchor="middle">gVisor</text>
+  <text class="mono" x="634" y="191" text-anchor="middle">runsc</text>
+  <text class="sub" x="634" y="211" text-anchor="middle">Sandboxes</text>
+
+  <rect class="card" x="698" y="144" width="104" height="88" rx="8"/>
+  <text class="title" x="750" y="173" text-anchor="middle">Block I/O</text>
+  <text class="mono" x="750" y="191" text-anchor="middle">uvm-ublk</text>
+  <text class="sub" x="750" y="211" text-anchor="middle">Writable disk</text>
+
+  <rect class="card" x="814" y="144" width="104" height="88" rx="8"/>
+  <text class="title" x="866" y="173" text-anchor="middle">Rootfs I/O</text>
+  <text class="mono" x="866" y="191" text-anchor="middle">nydusd</text>
+  <text class="sub" x="866" y="211" text-anchor="middle">RAFS / EROFS</text>
+
+  <!-- ==================== RIGHT BOTTOM: IMAGE & STORAGE ==================== -->
+  <rect class="zone-infra" x="564" y="286" width="372" height="156" rx="10"/>
+  <text class="zone-label" x="580" y="307">Image &amp; Artifact Infrastructure</text>
+
+  <rect class="card" x="582" y="320" width="160" height="54" rx="8"/>
+  <text class="title" x="662" y="343" text-anchor="middle">Image Builders</text>
+  <text class="sub" x="662" y="360" text-anchor="middle">Autoscaled BuildKit VMs</text>
+
+  <rect class="card" x="758" y="320" width="160" height="54" rx="8"/>
+  <text class="title" x="838" y="343" text-anchor="middle">Store Node</text>
+  <text class="mono" x="838" y="360" text-anchor="middle">ucloud-stored (Go)</text>
+
+  <rect class="card-db" x="646" y="392" width="272" height="36" rx="8"/>
+  <text class="title" x="782" y="415" text-anchor="middle">S3 Object Storage (Chunks &amp; Snapshots)</text>
+
+  <!-- ==================== EDGES ==================== -->
+
+  <!-- Client -> Gateway API -->
+  <path class="edge-blue" d="M 160 87 L 231 87" marker-end="url(#arrow-blue)"/>
+  <text class="edge-label" x="195" y="80" text-anchor="middle">HTTPS</text>
+
+  <!-- Model Workers <-> Model Relay -->
+  <path class="edge" d="M 163 261 L 231 261" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text class="edge-label" x="197" y="253" text-anchor="middle">Long-poll</text>
+
+  <!-- Autoscaler -> Cloud Provider -->
+  <path class="edge" d="M 234 377 L 163 377" marker-end="url(#arrow)"/>
+  <text class="edge-label" x="198" y="369" text-anchor="middle">Start / stop</text>
+
+  <!-- Control plane internal edges -->
+  <path class="edge" d="M 294 116 L 294 139" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 428 116 L 428 139" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 294 232 L 294 203" marker-end="url(#arrow)"/>
+
+  <!-- Gateway API <-> ucloud-noded -->
+  <path class="edge-blue" d="M 488 78 L 579 78" marker-end="url(#arrow-blue)"/>
+  <text class="edge-label" x="534" y="71" text-anchor="middle">Control RPC</text>
+
+  <path class="edge-dash" d="M 582 98 L 491 98" marker-end="url(#arrow-muted)"/>
+  <text class="edge-label" x="534" y="112" text-anchor="middle">Heartbeats</text>
+
+  <!-- ucloud-noded -> gVisor / ublk / Rootfs -->
+  <path class="edge-green" d="M 634 116 L 634 141" marker-end="url(#arrow-green)"/>
+  <path class="edge-green" d="M 750 116 L 750 141" marker-end="url(#arrow-green)"/>
+  <path class="edge-green" d="M 866 116 L 866 141" marker-end="url(#arrow-green)"/>
+
+  <!-- gVisor -> Model Relay (clean orthogonal elbow in inter-zone gap) -->
+  <path class="edge-dash" d="M 610 232 L 610 264 L 491 264" marker-end="url(#arrow-muted)"/>
+  <rect class="pill" x="513" y="256" width="56" height="14" rx="3"/>
+  <text class="edge-label" x="541" y="266" text-anchor="middle">Model calls</text>
+
+  <!-- Block I/O -> S3 snapshots (clean vertical between Builders & Store Node) -->
+  <path class="edge-dash" d="M 750 232 L 750 389" marker-end="url(#arrow-muted)"/>
+  <rect class="pill" x="720" y="260" width="60" height="14" rx="3"/>
+  <text class="edge-label" x="750" y="270" text-anchor="middle">Snapshots</text>
+
+  <!-- Rootfs I/O -> Store Node -->
+  <path class="edge" d="M 866 232 L 866 317" marker-end="url(#arrow)"/>
+  <rect class="pill" x="844" y="260" width="44" height="14" rx="3"/>
+  <text class="edge-label" x="866" y="270" text-anchor="middle">Chunks</text>
+
+  <!-- Store Node & Builders -> S3 -->
+  <path class="edge" d="M 838 374 L 838 389" marker-end="url(#arrow)"/>
+  <path class="edge" d="M 684 374 L 684 389" marker-end="url(#arrow)"/>
+</svg>

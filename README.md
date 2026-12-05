@@ -1,62 +1,29 @@
 # sandboxes
 
-A self-hosted service for running AI agents and their tools in isolated Linux
-sandboxes. Each coding agent, evaluation task or RL rollout gets its own
-environment: pick an image and CPU, memory and disk, then run commands and move
-files through a Python SDK or HTTP API.
+Self-hosted infrastructure for running AI agents, evaluations, and RL rollouts in isolated Linux sandboxes. Pick an image and resource limits (`cpus`, `memory_mb`, `disk_mb`), then run commands and transfer files over a Python SDK or HTTP API.
 
-The service runs a shared pool of VMs on any cloud with a provider plugin: **SDU
-UCloud** (where production runs) and **Hetzner Cloud** are built in, and another
-cloud needs one class implementing the `ComputeProvider` interface
-([operations](docs/operations.md#adding-a-provider)). Clients use one gateway URL and an API token;
-the service handles placement, routing, image builds and scaling.
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="Sandboxes architecture" width="920">
+</p>
 
-> **This repository is the server.** Clients install
-> [`verifiers-ucloud`](https://github.com/rlrs/verifiers-ucloud) at a tag
-> (`uv add "verifiers-ucloud @ git+https://github.com/rlrs/verifiers-ucloud@v0.3.8"`),
-> which pins the [SDK](https://github.com/rlrs/ucloud-sandboxes-sdk) release it was
-> tested with. `main` is what production runs; releases are tagged `vX.Y.Z` and
-> listed in the [changelog](CHANGELOG.md).
+## Highlights
 
-## What it does
+- **gVisor isolation on autoscaled VMs.** Each worker runs a standalone Rust daemon (`ucloud-noded`) managing `runsc` sandboxes, writable block volumes (`uvm-ublk-daemon`), and on-demand read-only rootfs mounts (`nydusd`).
+- **On-demand images.** Run OCI images, prepared chunk-store images, or recipes built on demand. Workers mount signed RAFS/EROFS roots read-only via `ucloud-stored` and fetch only the chunks a sandbox reads.
+- **High-density model waits.** Managed agents pause or checkpoint to disk/S3 while waiting on model calls via an OpenAI-compatible relay, letting many more agents share a worker.
+- **Provider-agnostic fleet.** Built-in providers for **SDU UCloud** and **Hetzner Cloud**; add another cloud by implementing `ComputeProvider`.
 
-- **Isolated sandboxes.** gVisor sandboxes with a persistent workspace; run and
-  stream commands, transfer files.
-- **Images on demand.** Use an OCI image, a prepared task image from the image
-  index, or a recipe built by the service. Workers mount images read-only and
-  fetch only what a sandbox reads.
-- **Agents that wait cheaply on models.** A managed agent's sandbox stays in memory
-  while its model call runs, and is paused or checkpointed to disk under memory
-  pressure, so many more agents fit on a worker. An OpenAI-compatible relay
-  connects sandboxes to your model workers and coordinates the waits.
-- **A shared, autoscaled pool.** Per-sandbox resources, capacity prepared ahead of
-  a burst, and sandbox and builder pools that grow and shrink with demand.
+## Quick start (client)
 
-```mermaid
-flowchart LR
-    Client["Agent runner / SDK"] --> Gateway["Gateway"]
-    Gateway --> Workers["Sandbox workers<br/>(ucloud-noded + gVisor)"]
-    Gateway --> Builders["Image builders"]
-    Builders --> Store["Registry and chunk store"]
-    Store --> Workers
-    Autoscaler["Autoscaler"] --> Provider["Cloud provider<br/>(UCloud, Hetzner, …)"]
-    Provider --> Workers
-    Workers --> Relay["Model relay"]
-    Relay --> Models["Your model workers"]
-```
-
-## Use a sandbox
-
-You need a running deployment and its sandbox API token:
+This repository is the server; the typed Python client lives in [ucloud-sandboxes-sdk](https://github.com/rlrs/ucloud-sandboxes-sdk).
 
 ```bash
 export UCLOUD_SANDBOX_URL="https://sandbox-gateway.example.org"
-export UCLOUD_SANDBOX_API_TOKEN="<your sandbox API token>"
+export UCLOUD_SANDBOX_API_TOKEN="<sandbox-api-token>"
 ```
 
 ```python
 from uuid import uuid4
-
 from ucloud_sandboxes_sdk import Image, SandboxClient, SandboxSpec
 
 client = SandboxClient.from_env()
@@ -72,29 +39,17 @@ sandbox = client.create_sandbox(
     )
 )
 try:
-    result = sandbox.exec(["python", "-c", "print('hello')"], timeout_seconds=30)
-    print(result.stdout)
+    print(sandbox.exec(["python", "-c", "print('hello')"], timeout_seconds=30).stdout)
 finally:
     sandbox.delete()
 ```
 
-The SDK covers files, async clients, image builds, managed agents and Inspect AI.
-Other languages can use the [HTTP API](docs/api.md).
-
-Sandboxes run Linux userspace under gVisor, not a full guest kernel: workloads that
-need systemd, kernel modules or host devices won't work.
+> Sandboxes run Linux userspace under gVisor, not a guest kernel: workloads requiring `systemd`, kernel modules, or host devices are not supported.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): components, request paths, state rules,
-  nodes and memory, model relay, scaling, isolation
-- [Images](docs/images.md): image index, recipes, builds, toolkits, storage
-- [API](docs/api.md): endpoints and the semantics callers rely on
-- [Operations](docs/operations.md): deploying, upgrading, backups, recovery
-- [Roadmap](docs/roadmap.md): open work
-- [Decisions](docs/decisions.md): why it is built this way
-
-## Development
-
-[AGENTS.md](AGENTS.md) covers the layout, checks and release steps.
-`bash scripts/check.sh` runs everything.
+- [Architecture](docs/architecture.md) — components, request lifecycle, images & chunk store, fencing invariants, verification
+- [HTTP API](docs/api.md) — authentication, endpoints, and retry/idempotency rules
+- [Deployment & Operations](docs/operations.md) — first deployment (Hetzner / UCloud), upgrades, backups, and recovery
+- [Development guide](AGENTS.md) — repo layout, test tiers, and release process (`bash scripts/check.sh`)
+- [Changelog](CHANGELOG.md) — release history (`vX.Y.Z`)
