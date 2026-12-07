@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11.0 - 2026-12-07 (gateway, workers, builders)
+
+- **Dedicated sandbox resources (`resource_class: "dedicated"`):**
+  - Workers with `dedicated-resources-v1` (and optional `dedicated-only-v1` isolation) discover SMT sibling groups from sysfs, reserve whole physical cores and host RAM for host daemons (`AllowedCPUs=`), pin each dedicated sandbox to exclusive whole physical cores through `cpuset.cpus` without CFS throttling, disable swap (`swap == limit`), exclude dedicated sandboxes from automatic pause/reclaim, and report assigned `cpus`/`cpuset`/`memory_mb` in `sandbox.dedicated`.
+  - Opt-in `dedicated_sandbox` worker pool config supports both multi-sandbox core packing (`max_sandboxes_per_node = 0`) and strict whole-VM exclusivity (`max_sandboxes_per_node = 1`), with separate shared/dedicated pending demand and autoscaler evaluation.
+  - Worker heartbeats and Prometheus (`ucloud_fleet_node_cpu_steal_percent`) now report host CPU steal (`cpu_steal_percent` from `/proc/stat`).
+  - Adds `pending.resource_class` column (`sandboxes.shared_control migrate` runs `ALTER TABLE pending ADD COLUMN IF NOT EXISTS`).
+- **Support `zstd` OCI layers (`application/vnd.oci.image.layer.v1.tar+zstd`):**
+  - `RafsConverter` and `sandbox_build.ExternalImages` stream-decompress `zstd` layers with Python 3.14 `compression.zstd`, verifying both compressed blob digest and uncompressed `diff_id`, and deduplicating with `gzip` layers of the same `diff_id`.
+- **State-machine simplifications and verification:**
+  - Removed the 6-phase `sandbox_migrations` journal and legacy worker migration RPCs in favor of stateless detach -> import -> atomic `claim_detached_sandbox`, and added randomized autoscaler policy verification (`tests/test_policy_verification.py`).
+- **Documentation rewrite:**
+  - Replaced Mermaid diagrams with a static SVG (`docs/assets/architecture.svg`) and rewrote repository documentation in plain technical English.
+
 ## 0.10.12 - 2026-11-07 (gateway, store node)
 
 - **Builder bundles carry the pinned `nydus-image` again.** Builder init
