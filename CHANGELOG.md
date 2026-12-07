@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.2 - 2026-12-07 (gateway, workers)
+
+- **Native relay-only egress in standalone `ucloud-noded` (`SandboxNetworkPolicy.relay_only`):**
+  - Ported `sandboxes/relay_network.py` (`inet ucloud_relay` nftables table, per-sandbox `s<slot>_{guard,nat,egress,ingress}` chains, `bridge_nat`/`bridge_forward` relay rules, DNS refresh, and `/etc/resolv.conf` + `/etc/hosts` generation) into Rust `ucloud-noded` (`runtime/noded/src/network/relay.rs`, `guest.rs`, `node_pipeline.rs`, `node_lifecycle.rs`, `standalone.rs`).
+  - Fixes HTTP 400 `relay egress network files are prepared by the Python agent` on both shared and dedicated `0.11.x` standalone workers, and preserves relay policy across sandbox wake/resume and daemon restart.
+  - Emits full `network_relays` metadata in `standalone_noded_config.py` and pins Rust nftables output byte-for-byte against `sandboxes/relay_network.py`.
+
 ## 0.11.1 - 2026-12-07 (gateway)
 
 - **Dedicated worker bootstrap environment cache sizing:**

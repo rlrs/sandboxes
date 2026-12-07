@@ -1,17 +1,16 @@
-//! Direct-egress network leases, as sandboxes/direct_network.py's
-//! `DirectNetworkManager.ensure` does them for a create: the same slot state
-//! file and flocks (shared with the Python agent), the same names and
-//! addresses and the same `iptables` host rules. The netns and veth pair are
-//! made over rtnetlink ([`kernel`]), with IPv6 off on both ends, a
-//! background pool keeps pairs ready ([`pool`]), and concurrent creates share
-//! one durable state write ([`allocate`]). Relay egress policies and
-//! DNS-named egress endpoints stay with Python: a create that needs them is
-//! forwarded to the agent.
+//! Direct- and relay-egress network leases, as `sandboxes/relay_network.py` and
+//! the legacy `DirectNetworkManager` do them: the same slot state file and
+//! flocks, the same names and addresses, the same `iptables` host rules, and
+//! the shared `inet ucloud_relay` nftables table. The netns and veth pair are
+//! made over rtnetlink ([`kernel`]), with IPv6 off on both ends, a background
+//! pool keeps pairs ready ([`pool`]), and concurrent creates share one durable
+//! state write ([`allocate`]).
 
 mod allocate;
 pub mod kernel;
 pub mod netlink;
 mod pool;
+pub mod relay;
 #[cfg(test)]
 mod tests;
 
@@ -21,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -30,6 +29,10 @@ use crate::fsutil::{FileLock, atomic_write, atomic_write_unsynced_directory};
 use crate::storage::canonical_json;
 
 pub use kernel::{Kernel, NetlinkKernel, interface_present};
+pub use relay::{
+    HostResolver, NetworkRelay, NftRunner, RelayPolicy, SystemHostResolver, SystemNftRunner,
+    relay_hosts_for_policy,
+};
 
 pub const STATE_VERSION: u64 = 1;
 pub const MAX_SLOTS: u32 = 32767;
@@ -41,6 +44,8 @@ const DENIED_DESTINATIONS: [&str; 6] =
 
 #[derive(Debug)]
 pub enum NetworkError {
+    /// Invalid client/node network policy configuration (HTTP 400).
+    Config(String),
     /// Python: DirectNetworkError.
     Network(String),
     Io(std::io::Error),
@@ -49,6 +54,7 @@ pub enum NetworkError {
 impl std::fmt::Display for NetworkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            NetworkError::Config(message) => f.write_str(message),
             NetworkError::Network(message) => f.write_str(message),
             NetworkError::Io(error) => write!(f, "{error}"),
         }
@@ -115,6 +121,11 @@ pub struct NetworkManager {
     namespace_root: PathBuf,
     egress: Vec<TcpEgress>,
     relays_configured: bool,
+    relays: BTreeMap<String, NetworkRelay>,
+    nft: Arc<dyn NftRunner>,
+    resolver: Arc<dyn HostResolver>,
+    resolve_interval: Duration,
+    relay_fw: Mutex<relay::RelayFirewallState>,
     /// The last host-rule reconciliation's start; creates received before it share it.
     host_rules: Mutex<Option<Instant>>,
     kernel: Arc<dyn Kernel>,
@@ -145,12 +156,60 @@ impl NetworkManager {
             namespace_root,
             egress,
             relays_configured,
+            relays: BTreeMap::new(),
+            nft: Arc::new(SystemNftRunner),
+            resolver: Arc::new(SystemHostResolver),
+            resolve_interval: relay::DEFAULT_RESOLVE_INTERVAL,
+            relay_fw: Mutex::new(relay::RelayFirewallState::default()),
             host_rules: Mutex::new(None),
             kernel,
             pool: pool::Pool::new(0),
             allocator: allocate::Allocator::default(),
             lease_writes: AtomicU64::new(0),
         }
+    }
+
+    /// Configure named network relays (`CreateConfig.network_relays`).
+    pub fn with_relays(mut self, relays: BTreeMap<String, NetworkRelay>) -> Self {
+        if !relays.is_empty() {
+            self.relays_configured = true;
+        }
+        self.relays = relays;
+        self
+    }
+
+    /// Tests only: inject custom `nft` runner and DNS resolver.
+    #[cfg(test)]
+    pub fn with_nft_and_resolver(
+        mut self,
+        nft: Arc<dyn NftRunner>,
+        resolver: Arc<dyn HostResolver>,
+        resolve_interval: Duration,
+    ) -> Self {
+        self.nft = nft;
+        self.resolver = resolver;
+        self.resolve_interval = resolve_interval;
+        self
+    }
+
+    pub fn has_relays(&self) -> bool {
+        !self.relays.is_empty() || self.relays_configured
+    }
+
+    pub fn validate_policy(&self, policy: &RelayPolicy) -> Result<(), NetworkError> {
+        if let Some(name) = policy.relay_name() {
+            if !self.relays.contains_key(name) {
+                return Err(NetworkError::Config(format!(
+                    "network relay '{name}' is not configured on this node"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn hosts_for_policy(&self, policy: &RelayPolicy) -> Result<BTreeMap<String, String>, NetworkError> {
+        self.validate_policy(policy)?;
+        relay_hosts_for_policy(&self.relays, policy)
     }
 
     /// Keep `size` configured pairs ready once `start_pool` runs (Python's
@@ -282,15 +341,21 @@ impl NetworkManager {
     }
 
     /// Allocate (or reuse) this incarnation's direct-egress lease and make its
-    /// netns and veth pair, from the pool when it has one ready. Allocations
-    /// queued together share one durable write ([`allocate`]). Blocking: call
-    /// from a blocking thread.
+    /// netns and veth pair, from the pool when it has one ready.
     pub fn ensure_direct(&self, sandbox_id: &str, generation: u64) -> Result<Lease, NetworkError> {
+        self.ensure(sandbox_id, generation, &RelayPolicy::direct())
+    }
+
+    /// Allocate (or reuse) this incarnation's network lease with `policy`
+    /// (`direct` or `relay`), installing nftables relay rules when needed.
+    /// Blocking: call from a blocking thread.
+    pub fn ensure(&self, sandbox_id: &str, generation: u64, policy: &RelayPolicy) -> Result<Lease, NetworkError> {
+        self.validate_policy(policy)?;
         let requested_at = Instant::now();
         let key = key(sandbox_id, generation)?;
         let _incarnation = Self::locked(&self.lease_lock_path(&key))?;
         let _foreground = self.pool.foreground();
-        let (lease, pooled) = self.allocate(key, sandbox_id, generation, requested_at)?;
+        let (lease, pooled) = self.allocate(key, sandbox_id, generation, policy.clone(), requested_at)?;
         // A pair the pool configured needs only its name; any other lease,
         // and a hand-off a crash interrupted, is checked and repaired.
         let adopted = self.adopt_pooled(&lease);
@@ -300,8 +365,25 @@ impl NetworkManager {
         Ok(lease)
     }
 
+    /// Reconcile nftables relay policies and iptables host rules at startup.
+    pub fn reconcile(&self) -> Result<(), NetworkError> {
+        if !self.relays.is_empty() {
+            self.nft.apply(&relay::relay_probe_script(std::process::id()))?;
+        }
+        self.refresh_relay_policies(true)?;
+        self.ensure_host_rules()?;
+        self.refresh_relay_policies(true)?;
+        Ok(())
+    }
+
+    /// Refresh DNS-backed relay nftables rules periodically.
+    pub fn refresh_relays(&self) -> Result<(), NetworkError> {
+        self.refresh_relay_policies(false)
+    }
+
     /// Port of `DirectNetworkManager.release`: clean up the incarnation's
-    /// kernel veth/netns and remove its slot from `network-slots.json`.
+    /// kernel veth/netns, remove any relay nftables policy, and remove its slot
+    /// from `network-slots.json`.
     pub fn release(&self, sandbox_id: &str, generation: u64) -> Result<(), NetworkError> {
         let key = key(sandbox_id, generation)?;
         let _incarnation = Self::locked(&self.lease_lock_path(&key))?;
@@ -321,11 +403,16 @@ impl NetworkManager {
         if current != Some(raw_slot) {
             return Err(NetworkError::Network("network lease changed during cleanup".into()));
         }
-        if let Some(policies) = state.get_mut("policies").and_then(Value::as_object_mut) {
-            if policies.contains_key(&key) {
-                if self.kernel.interface_present(&lease.host_interface) {
-                    return Err(NetworkError::Network("cannot release relay policy while interface exists".into()));
-                }
+        let had_policy = state
+            .get("policies")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(&key));
+        if had_policy {
+            if self.kernel.interface_present(&lease.host_interface) {
+                return Err(NetworkError::Network("cannot release relay policy while interface exists".into()));
+            }
+            self.remove_relay_policy(&lease, &key, &state)?;
+            if let Some(policies) = state.get_mut("policies").and_then(Value::as_object_mut) {
                 policies.remove(&key);
             }
         }
@@ -333,6 +420,223 @@ impl NetworkManager {
             leases.remove(&key);
         }
         self.store(&state, false)?;
+        Ok(())
+    }
+
+    pub(super) fn resolve_relay(&self, name: &str, force: bool) -> Vec<String> {
+        let now = Instant::now();
+        {
+            let fw = self.relay_fw.lock().expect("not poisoned");
+            if !force {
+                if let Some((at, cached)) = fw.resolution.get(name) {
+                    if now.duration_since(*at) < self.resolve_interval {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+        let Some(relay) = self.relays.get(name) else {
+            return Vec::new();
+        };
+        let raw_addresses: Result<Vec<String>, NetworkError> = if relay.is_dynamic() {
+            self.resolver
+                .resolve_ipv4(&relay.host)
+                .map(|ips| ips.into_iter().map(|ip| ip.to_string()).collect())
+        } else {
+            Ok(vec![relay.host.clone()])
+        };
+        let addresses = raw_addresses
+            .and_then(|vals| relay::relay_ipv4_addresses(&vals))
+            .unwrap_or_default();
+        let mut fw = self.relay_fw.lock().expect("not poisoned");
+        let prev_empty = fw.resolution.get(name).map(|(_, v)| v.is_empty());
+        if addresses.is_empty() && prev_empty != Some(true) {
+            eprintln!("ucloud-noded: network relay {name} has no usable IPv4 address; blocking its egress");
+        } else if !addresses.is_empty() && prev_empty == Some(true) {
+            eprintln!("ucloud-noded: network relay {name} resolved again; restoring its egress");
+        }
+        fw.resolution.insert(name.to_string(), (Instant::now(), addresses.clone()));
+        addresses
+    }
+
+    pub(super) fn install_relay_policy(
+        &self,
+        lease: &Lease,
+        policy: &RelayPolicy,
+        addresses: &[String],
+        state: &Map<String, Value>,
+    ) -> Result<(), NetworkError> {
+        let Some(name) = policy.relay_name() else {
+            return Ok(());
+        };
+        let relay = self
+            .relays
+            .get(name)
+            .ok_or_else(|| NetworkError::Config(format!("network relay '{name}' is not configured on this node")))?;
+        let script = relay::relay_policy_rules(lease, relay, addresses)?;
+        if self.apply_relay_delta(&script, state)? {
+            let mut fw = self.relay_fw.lock().expect("not poisoned");
+            fw.applied.insert(lease.slot, script);
+        }
+        Ok(())
+    }
+
+    fn remove_relay_policy(
+        &self,
+        lease: &Lease,
+        key: &str,
+        state: &Map<String, Value>,
+    ) -> Result<(), NetworkError> {
+        let mut remaining = state.clone();
+        if let Some(policies) = remaining.get_mut("policies").and_then(Value::as_object_mut) {
+            policies.remove(key);
+        }
+        let removal = relay::relay_policy_removal(lease);
+        if self.apply_relay_delta(&removal, &remaining)? {
+            let mut fw = self.relay_fw.lock().expect("not poisoned");
+            fw.applied.remove(&lease.slot);
+        }
+        Ok(())
+    }
+
+    fn apply_relay_delta(&self, script: &str, state: &Map<String, Value>) -> Result<bool, NetworkError> {
+        let ready = self.relay_fw.lock().expect("not poisoned").table_ready;
+        if ready {
+            match self.nft.apply(script) {
+                Ok(()) => return Ok(true),
+                Err(error) => {
+                    eprintln!("ucloud-noded: relay firewall delta failed; rebuilding: {error}");
+                }
+            }
+        }
+        let resolved: BTreeMap<String, Vec<String>> = self
+            .relays
+            .keys()
+            .map(|name| (name.clone(), self.resolve_relay(name, false)))
+            .collect();
+        let fragments = self.relay_fragments(state, &resolved)?;
+        self.rebuild_relay_table(&fragments, &resolved)?;
+        Ok(false)
+    }
+
+    fn relay_fragments(
+        &self,
+        state: &Map<String, Value>,
+        resolved: &BTreeMap<String, Vec<String>>,
+    ) -> Result<BTreeMap<u32, String>, NetworkError> {
+        let mut fragments = BTreeMap::new();
+        let Some(policies) = state.get("policies").and_then(Value::as_object) else {
+            return Ok(fragments);
+        };
+        let Some(leases) = state.get("leases").and_then(Value::as_object) else {
+            return Ok(fragments);
+        };
+        for (k, raw) in policies {
+            let policy = RelayPolicy::from_json(Some(raw))?;
+            let Some((sandbox_id, gen_str)) = k.rsplit_once('\0') else {
+                continue;
+            };
+            let Ok(generation) = gen_str.parse::<u64>() else {
+                continue;
+            };
+            let Some(slot_u64) = leases.get(k).and_then(Value::as_u64) else {
+                continue;
+            };
+            let slot = u32::try_from(slot_u64).map_err(|_| fail("network lease slot out of range"))?;
+            let lease = self.lease(sandbox_id, generation, slot)?;
+            let Some(relay_name) = policy.relay_name() else {
+                continue;
+            };
+            let script = match self.relays.get(relay_name) {
+                Some(relay) => {
+                    let addrs = resolved.get(relay_name).map(Vec::as_slice).unwrap_or(&[]);
+                    relay::relay_policy_rules(&lease, relay, addrs)?
+                }
+                None => {
+                    let placeholder = NetworkRelay {
+                        name: relay_name.to_string(),
+                        host: "0.0.0.0".to_string(),
+                        port: 1,
+                        virtual_ip: Some("0.0.0.0".to_string()),
+                    };
+                    relay::relay_policy_rules(&lease, &placeholder, &[])?
+                }
+            };
+            fragments.insert(lease.slot, script);
+        }
+        Ok(fragments)
+    }
+
+    fn rebuild_relay_table(
+        &self,
+        fragments: &BTreeMap<u32, String>,
+        resolved: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), NetworkError> {
+        let bridge = relay::relay_bridge_rules(&self.relays, resolved)?;
+        {
+            self.relay_fw.lock().expect("not poisoned").table_ready = false;
+        }
+        let mut full = relay::relay_table_rules();
+        full.push_str(&bridge);
+        for frag in fragments.values() {
+            full.push_str(frag);
+        }
+        self.nft.apply(&full)?;
+        let mut fw = self.relay_fw.lock().expect("not poisoned");
+        fw.applied = fragments.clone();
+        fw.bridge_applied = bridge;
+        fw.table_ready = true;
+        Ok(())
+    }
+
+    fn refresh_relay_policies(&self, force: bool) -> Result<(), NetworkError> {
+        let _state_lock = Self::locked(&self.lock_path)?;
+        let state = self.load()?;
+        let has_policies = state
+            .get("policies")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        if self.relays.is_empty() && !has_policies {
+            return Ok(());
+        }
+        let resolved: BTreeMap<String, Vec<String>> = self
+            .relays
+            .keys()
+            .map(|name| (name.clone(), self.resolve_relay(name, true)))
+            .collect();
+        let fragments = self.relay_fragments(&state, &resolved)?;
+        let bridge = relay::relay_bridge_rules(&self.relays, &resolved)?;
+        let (ready, changed, bridge_changed) = {
+            let fw = self.relay_fw.lock().expect("not poisoned");
+            let changed: BTreeMap<u32, String> = fragments
+                .iter()
+                .filter(|(slot, script)| fw.applied.get(slot) != Some(*script))
+                .map(|(slot, script)| (*slot, script.clone()))
+                .collect();
+            (fw.table_ready, changed, bridge != fw.bridge_applied)
+        };
+        if force || !ready {
+            self.rebuild_relay_table(&fragments, &resolved)?;
+        } else if !changed.is_empty() || bridge_changed {
+            let mut delta = String::new();
+            for frag in changed.values() {
+                delta.push_str(frag);
+            }
+            if bridge_changed {
+                delta.push_str(&bridge);
+            }
+            match self.nft.apply(&delta) {
+                Ok(()) => {
+                    let mut fw = self.relay_fw.lock().expect("not poisoned");
+                    fw.applied.extend(changed);
+                    fw.bridge_applied = bridge;
+                }
+                Err(error) => {
+                    eprintln!("ucloud-noded: relay firewall refresh failed; rebuilding: {error}");
+                    self.rebuild_relay_table(&fragments, &resolved)?;
+                }
+            }
+        }
         Ok(())
     }
 

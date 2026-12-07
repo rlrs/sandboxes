@@ -245,6 +245,18 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
         standalone_token: Some(Bytes::copy_from_slice(token.as_bytes())),
     };
 
+    // Reconcile host network rules & nftables relay tables BEFORE heartbeats or
+    // HTTP traffic, so relay capabilities are only advertised when nft works
+    // and existing relay-only sandboxes keep their firewall rules across restarts.
+    if let Some(network) = node.network().cloned() {
+        if network.has_relays() {
+            tokio::task::spawn_blocking(move || network.reconcile())
+                .await
+                .map_err(|e| format!("network reconcile worker failed: {e}"))?
+                .map_err(|e| format!("network reconcile failed: {e}"))?;
+        }
+    }
+
     // Settle crashed creates, deletes, parks, wakes, and dead sentries BEFORE
     // announcing via heartbeats or accepting HTTP traffic.
     reconcile_startup(&node, &heartbeat).await;
@@ -555,8 +567,16 @@ async fn finish_park_reconcile(
     heartbeat.advance_activity_epoch();
 }
 
-/// Reconcile any crashed `Phase::Deleting` registrations or TTL-expired sandboxes.
+/// Reconcile any crashed `Phase::Deleting` registrations, TTL-expired
+/// sandboxes, and DNS-backed relay nftables rules.
 pub async fn reconcile_once(node: &Arc<NodePipeline>, heartbeat: &Arc<HeartbeatFront>) {
+    if let Some(network) = node.network().cloned() {
+        if network.has_relays() {
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || network.refresh_relays()).await {
+                eprintln!("ucloud-noded: relay firewall refresh failed: {err}");
+            }
+        }
+    }
     let reg_store = node.registry().clone();
     let targets: Vec<(String, i64)> = tokio::task::spawn_blocking(move || {
         let Ok(snapshot) = reg_store.snapshot() else {

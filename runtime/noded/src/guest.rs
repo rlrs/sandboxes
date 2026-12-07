@@ -201,22 +201,33 @@ pub fn direct_hosts(relay_hosts: &BTreeMap<String, String>) -> Result<Option<Str
     Ok(Some(content))
 }
 
-/// `prepare_network_files` for direct egress: `/etc/resolv.conf`, and with
-/// relay names `/etc/hosts` (as Docker replaces it), replaced by `openat` +
-/// `renameat`; without relay names the image's `/etc/hosts` stays. Nothing for
-/// `network=none`. Relay egress (its `/etc/hosts` names only its own relay)
-/// stays in Python and is `OciError::Unsupported`.
+/// `prepare_network_files`: installs `/etc/resolv.conf` and `/etc/hosts` using
+/// `openat` + `renameat` (never following image symlinks).
+///
+/// For `egress = "relay"`, external DNS is disabled in `/etc/resolv.conf` and
+/// `/etc/hosts` names loopback plus the sandbox's single configured relay.
+/// For `egress = "direct"`, public resolvers are written to `/etc/resolv.conf`
+/// and `/etc/hosts` is replaced only when `relay_hosts` is non-empty.
+/// Nothing is written for `network = "none"`.
 pub fn prepare_network_files(rootfs: &Path, spec: &SandboxSpec, relay_hosts: &BTreeMap<String, String>) -> Result<(), OciError> {
     if spec.network == "none" {
         return Ok(());
     }
-    if spec.network_policy.egress == "relay" {
-        return Err(OciError::Unsupported("relay egress network files are prepared by the Python agent".into()));
-    }
-    let mut contents = vec![("resolv.conf", direct_resolv_conf(spec)?)];
-    if let Some(hosts) = direct_hosts(relay_hosts)? {
-        contents.push(("hosts", hosts));
-    }
+    let contents = if spec.network_policy.egress == "relay" {
+        let Some(hosts) = direct_hosts(relay_hosts)? else {
+            return Err(OciError::Config("relay network requires host-provided name mappings".into()));
+        };
+        vec![
+            ("resolv.conf", "# Relay-only network: external DNS is blocked.\n".to_string()),
+            ("hosts", hosts),
+        ]
+    } else {
+        let mut items = vec![("resolv.conf", direct_resolv_conf(spec)?)];
+        if let Some(hosts) = direct_hosts(relay_hosts)? {
+            items.push(("hosts", hosts));
+        }
+        items
+    };
     if !is_rootfs_directory(rootfs) {
         return Err(failed("direct-runtime network rootfs must be an absolute directory"));
     }
@@ -458,12 +469,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(rootfs.join("etc/hosts")).unwrap(), "image hosts\n");
         let names: Vec<_> = std::fs::read_dir(rootfs.join("etc")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 2, "no temporary files remain: {names:?}");
-        // network=none writes nothing; relay egress belongs to Python.
+        // network=none writes nothing; relay egress blocks DNS and writes its single relay host.
         let other = scratch("network-none");
-        prepare_network_files(&other.join("rootfs"), &spec(json!({"network": "none"})), &none).unwrap();
-        assert!(!other.join("rootfs/etc").exists());
+        let other_rootfs = other.join("rootfs");
+        std::fs::create_dir_all(&other_rootfs).unwrap();
+        prepare_network_files(&other_rootfs, &spec(json!({"network": "none"})), &none).unwrap();
+        assert!(!other_rootfs.join("etc").exists());
         let relay = spec(json!({"network_policy": {"egress": "relay", "relay": "default"}}));
-        assert!(matches!(prepare_network_files(&other.join("rootfs"), &relay, &none), Err(OciError::Unsupported(_))));
+        assert!(matches!(prepare_network_files(&other_rootfs, &relay, &none), Err(OciError::Config(_))));
+        let relay_map = BTreeMap::from([("10.42.0.2".to_string(), "10.42.0.2".to_string())]);
+        prepare_network_files(&other_rootfs, &relay, &relay_map).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(other_rootfs.join("etc/resolv.conf")).unwrap(),
+            "# Relay-only network: external DNS is blocked.\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(other_rootfs.join("etc/hosts")).unwrap(),
+            "127.0.0.1 localhost\n::1 localhost\n10.42.0.2 10.42.0.2\n"
+        );
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&other).unwrap();
     }

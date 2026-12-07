@@ -43,6 +43,7 @@ fn default_admission_wait_seconds() -> f64 {
 }
 
 use crate::dedicated::DedicatedConfig;
+use crate::network::NetworkRelay;
 use crate::storage::EmbeddedStorageConfig;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +63,9 @@ pub struct CreateConfig {
     pub direct_network_allow_tcp: Vec<AllowTcp>,
     pub dns_named_egress: bool,
     pub relays_configured: bool,
+    /// Named network relays configured on this node (`network_relays`).
+    #[serde(default)]
+    pub network_relays: BTreeMap<String, NetworkRelay>,
     /// Direct egress's `/etc/hosts`: relay names at their virtual addresses
     /// (Python `relay_hosts`).
     pub relay_hosts: BTreeMap<String, String>,
@@ -170,14 +174,17 @@ impl CreateConfig {
     }
 }
 
-/// Whether one request is within what the daemon creates (else the agent does):
-/// direct egress only, and a known top-level shape.
+/// Whether one request is within what the daemon creates:
+/// direct or relay egress, and a known top-level shape.
 pub fn spec_supported(spec: &Map<String, Value>) -> bool {
     match spec.get("network_policy") {
         None => {}
         Some(Value::Object(policy)) => {
             let direct = policy.iter().all(|(key, value)| key == "egress" && value == "direct");
-            if !direct {
+            let relay = policy.get("egress") == Some(&Value::String("relay".into()))
+                && policy.get("relay").and_then(Value::as_str).is_some_and(|r| !r.is_empty())
+                && policy.keys().all(|k| k == "egress" || k == "relay");
+            if !direct && !relay {
                 return false;
             }
         }
@@ -316,12 +323,13 @@ mod tests {
     }
 
     #[test]
-    fn only_direct_egress_and_the_shell_helper_are_supported() {
+    fn direct_and_relay_egress_and_the_shell_helper_are_supported() {
         let spec = |value: Value| value.as_object().unwrap().clone();
         assert!(spec_supported(&spec(json!({"id": "a"}))));
         assert!(spec_supported(&spec(json!({"network_policy": {}}))));
         assert!(spec_supported(&spec(json!({"network_policy": {"egress": "direct"}}))));
-        assert!(!spec_supported(&spec(json!({"network_policy": {"egress": "relay", "relay": "default"}}))));
+        assert!(spec_supported(&spec(json!({"network_policy": {"egress": "relay", "relay": "default"}}))));
+        assert!(!spec_supported(&spec(json!({"network_policy": {"egress": "relay"}}))));
         assert!(!spec_supported(&spec(json!({"network_policy": null}))));
         assert!(spec_supported(&spec(json!({"filesystem": {"management_helper": "shell"}}))));
         assert!(!spec_supported(&spec(json!({"filesystem": {"management_helper": "static"}}))));

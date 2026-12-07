@@ -96,11 +96,25 @@ class StandaloneNodedConfigTest(unittest.TestCase):
                 heartbeat_url="http://127.0.0.1:8080/v1/heartbeats",
                 heartbeat_bearer_token="hb-secret",
                 node_epoch="epoch-1",
+                network_relays={
+                    "default": "10.42.0.2:8092",
+                    "dns": "relay.example.internal:8443",
+                },
             )
             self.assertEqual(cfg["heartbeat"]["node_id"], "node-1")
             self.assertTrue(cfg["create"]["admission"]["rust_admission_enabled"])
             self.assertIn("sandbox", cfg["heartbeat"]["capabilities"])
             self.assertIn("direct-runsc-v1", cfg["heartbeat"]["capabilities"])
+            self.assertIn("network-policy-relay-v1:default", cfg["heartbeat"]["capabilities"])
+            self.assertIn("network-policy-relay-v1:dns", cfg["heartbeat"]["capabilities"])
+            self.assertTrue(cfg["create"]["relays_configured"])
+            self.assertEqual(cfg["create"]["network_relays"]["default"]["host"], "10.42.0.2")
+            self.assertEqual(cfg["create"]["network_relays"]["default"]["port"], 8092)
+            self.assertEqual(cfg["create"]["network_relays"]["default"]["virtual_ip"], "10.42.0.2")
+            self.assertEqual(
+                cfg["create"]["relay_hosts"],
+                {"relay.example.internal": cfg["create"]["network_relays"]["dns"]["virtual_ip"]},
+            )
 
             # Verify JSON round-trip and exact binary schema parse if ucloud-noded is built.
             cfg_path = root / "noded-standalone.json"

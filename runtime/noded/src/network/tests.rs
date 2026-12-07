@@ -651,3 +651,226 @@ fn real_pairs_from_the_pool_and_cold() {
         std::panic::resume_unwind(panic);
     }
 }
+
+struct RecordingNft {
+    scripts: Mutex<Vec<String>>,
+}
+
+impl RecordingNft {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { scripts: Mutex::new(Vec::new()) })
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.scripts.lock().unwrap())
+    }
+}
+
+impl NftRunner for RecordingNft {
+    fn apply(&self, script: &str) -> Result<(), NetworkError> {
+        self.scripts.lock().unwrap().push(script.to_string());
+        Ok(())
+    }
+}
+
+struct StubResolver {
+    answers: Mutex<BTreeMap<String, Vec<Ipv4Addr>>>,
+}
+
+impl StubResolver {
+    fn new(answers: BTreeMap<String, Vec<Ipv4Addr>>) -> Arc<Self> {
+        Arc::new(Self { answers: Mutex::new(answers) })
+    }
+
+    fn set(&self, host: &str, ips: Vec<Ipv4Addr>) {
+        self.answers.lock().unwrap().insert(host.to_string(), ips);
+    }
+}
+
+impl HostResolver for StubResolver {
+    fn resolve_ipv4(&self, host: &str) -> Result<Vec<Ipv4Addr>, NetworkError> {
+        Ok(self.answers.lock().unwrap().get(host).cloned().unwrap_or_default())
+    }
+}
+
+#[test]
+fn relay_policy_lifecycle_immutability_release_and_dns_refresh() {
+    let test = PoolTest::new("relay-lifecycle");
+    let nft = RecordingNft::new();
+    let resolver = StubResolver::new(BTreeMap::from([
+        ("relay.example.internal".to_string(), vec![Ipv4Addr::new(10, 42, 0, 50)]),
+    ]));
+    let relays = BTreeMap::from([
+        (
+            "default".to_string(),
+            NetworkRelay { name: "default".into(), host: "10.42.0.2".into(), port: 8092, virtual_ip: None },
+        ),
+        (
+            "dns".to_string(),
+            NetworkRelay {
+                name: "dns".into(),
+                host: "relay.example.internal".into(),
+                port: 8443,
+                virtual_ip: Some("198.18.0.10".into()),
+            },
+        ),
+    ]);
+    let mgr = NetworkManager::with_kernel(
+        test.root.join("network-slots.json"),
+        test.root.join("netns"),
+        vec![],
+        true,
+        test.kernel.clone(),
+    )
+    .with_relays(relays)
+    .with_nft_and_resolver(nft.clone(), resolver.clone(), Duration::from_secs(30));
+    mgr.assume_host_rules_current();
+
+    // Unknown relay rejected as Config (HTTP 400).
+    assert!(matches!(
+        mgr.ensure("sb-bad", 1, &RelayPolicy::relay("nope")),
+        Err(NetworkError::Config(_))
+    ));
+
+    // Create relay-only sandbox on literal IPv4 relay "default".
+    let lease1 = mgr.ensure("sb-1", 1, &RelayPolicy::relay("default")).unwrap();
+    assert_eq!(lease1.slot, 1);
+    let state = test.state();
+    assert_eq!(state["policies"]["sb-1\01"], json!({"egress": "relay", "relay": "default"}));
+    let applied = nft.take();
+    assert_eq!(applied.len(), 1);
+    assert!(applied[0].contains("table inet ucloud_relay"));
+    assert!(applied[0].contains("add rule inet ucloud_relay bridge_forward ip saddr 100.96.0.0/16 ip daddr 10.42.0.2 tcp dport 8092 meta mark set meta mark or 0x1000000 accept"));
+    assert!(applied[0].contains("add rule inet ucloud_relay s1_guard ip saddr 100.96.0.3 ip daddr 10.42.0.2 tcp dport 8092 accept"));
+
+    // Idempotent replay with same relay policy succeeds via delta.
+    let again = mgr.ensure("sb-1", 1, &RelayPolicy::relay("default")).unwrap();
+    assert_eq!(again, lease1);
+    let delta = nft.take();
+    assert_eq!(delta.len(), 1);
+    assert!(!delta[0].contains("delete table inet ucloud_relay"));
+
+    // Changing policy for same generation is rejected.
+    assert_eq!(
+        mgr.ensure("sb-1", 1, &RelayPolicy::direct()).unwrap_err().to_string(),
+        "network policy is immutable for a sandbox generation"
+    );
+    assert_eq!(
+        mgr.ensure("sb-1", 1, &RelayPolicy::relay("dns")).unwrap_err().to_string(),
+        "network policy is immutable for a sandbox generation"
+    );
+
+    // DNS-backed relay sandbox updates atomically when DNS changes.
+    let lease2 = mgr.ensure("sb-2", 1, &RelayPolicy::relay("dns")).unwrap();
+    assert_eq!(lease2.slot, 2);
+    let applied2 = nft.take();
+    assert_eq!(applied2.len(), 1);
+    assert!(applied2[0].contains("dnat ip to 10.42.0.50:8443"));
+
+    resolver.set("relay.example.internal", vec![Ipv4Addr::new(10, 42, 0, 51)]);
+    mgr.refresh_relays().unwrap();
+    let refreshed = nft.take();
+    assert_eq!(refreshed.len(), 1);
+    assert!(refreshed[0].contains("dnat ip to 10.42.0.51:8443"));
+    assert!(refreshed[0].contains("flush chain inet ucloud_relay bridge_nat"));
+
+    // Release removes nft chains and durable policy/lease entries.
+    mgr.release("sb-1", 1).unwrap();
+    let removed = nft.take();
+    assert_eq!(removed.len(), 1);
+    assert!(removed[0].contains("delete chain inet ucloud_relay s1_guard"));
+    assert!(removed[0].contains("delete element inet ucloud_relay relay_interfaces { \"us1h\" }"));
+    let state_after = test.state();
+    assert!(state_after["leases"].get("sb-1\01").is_none());
+    assert!(state_after["policies"].get("sb-1\01").is_none());
+}
+
+#[test]
+fn relay_nft_rules_match_python_relay_network_byte_for_byte() {
+    let script = r#"
+import json
+from pathlib import Path
+from sandboxes.relay_network import (
+    DirectNetworkLease,
+    NetworkRelay,
+    relay_bridge_rules,
+    relay_policy_removal,
+    relay_policy_rules,
+    relay_table_rules,
+)
+lease = DirectNetworkLease(
+    sandbox_id="sb-1",
+    sandbox_generation=1,
+    slot=5,
+    namespace="ucloud-test",
+    namespace_path=Path("/run/netns/ucloud-test"),
+    host_interface="us5h",
+    host_ip="100.96.0.10",
+    guest_ip="100.96.0.11",
+)
+relays = {
+    "default": NetworkRelay.parse("default", "10.42.0.2:8092"),
+    "dns": NetworkRelay.parse("dns", "relay.example.internal:8443"),
+}
+resolved = {"default": ("10.42.0.2",), "dns": ("10.42.0.51", "10.42.0.50")}
+print(json.dumps({
+    "table": relay_table_rules(),
+    "bridge": relay_bridge_rules(relays, resolved),
+    "policy_literal": relay_policy_rules(lease, relays["default"], resolved["default"]),
+    "policy_dns": relay_policy_rules(lease, relays["dns"], resolved["dns"]),
+    "policy_empty": relay_policy_rules(lease, relays["dns"], ()),
+    "removal": relay_policy_removal(lease),
+    "dns_vip": relays["dns"].virtual_ip,
+}))
+"#;
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let output = std::process::Command::new("python3")
+        .args(["-c", script])
+        .current_dir(repo_root)
+        .output()
+        .expect("python3 must run");
+    assert!(output.status.success(), "python3 failed: {}", String::from_utf8_lossy(&output.stderr));
+    let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    let lease = Lease {
+        sandbox_id: "sb-1".into(),
+        sandbox_generation: 1,
+        slot: 5,
+        namespace: "ucloud-test".into(),
+        namespace_path: PathBuf::from("/run/netns/ucloud-test"),
+        host_interface: "us5h".into(),
+        host_ip: Ipv4Addr::new(100, 96, 0, 10),
+        guest_ip: Ipv4Addr::new(100, 96, 0, 11),
+    };
+    let relays = BTreeMap::from([
+        (
+            "default".to_string(),
+            NetworkRelay { name: "default".into(), host: "10.42.0.2".into(), port: 8092, virtual_ip: None },
+        ),
+        (
+            "dns".to_string(),
+            NetworkRelay { name: "dns".into(), host: "relay.example.internal".into(), port: 8443, virtual_ip: None },
+        ),
+    ]);
+    let resolved = BTreeMap::from([
+        ("default".to_string(), vec!["10.42.0.2".to_string()]),
+        ("dns".to_string(), vec!["10.42.0.51".to_string(), "10.42.0.50".to_string()]),
+    ]);
+
+    assert_eq!(relays["dns"].virtual_ip().to_string(), expected["dns_vip"].as_str().unwrap());
+    assert_eq!(relay::relay_table_rules(), expected["table"].as_str().unwrap());
+    assert_eq!(relay::relay_bridge_rules(&relays, &resolved).unwrap(), expected["bridge"].as_str().unwrap());
+    assert_eq!(
+        relay::relay_policy_rules(&lease, &relays["default"], &resolved["default"]).unwrap(),
+        expected["policy_literal"].as_str().unwrap()
+    );
+    assert_eq!(
+        relay::relay_policy_rules(&lease, &relays["dns"], &resolved["dns"]).unwrap(),
+        expected["policy_dns"].as_str().unwrap()
+    );
+    assert_eq!(
+        relay::relay_policy_rules(&lease, &relays["dns"], &[]).unwrap(),
+        expected["policy_empty"].as_str().unwrap()
+    );
+    assert_eq!(relay::relay_policy_removal(&lease), expected["removal"].as_str().unwrap());
+}

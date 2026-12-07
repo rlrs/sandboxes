@@ -19,7 +19,7 @@ use crate::pause_policy::PressureSampler;
 use crate::guest;
 use crate::image::{EnvironmentBackendClient, ImageError, ImageLease, ImageStore, MountProbe};
 use crate::memory_backing::{ActiveMode, MemoryBackingConfig, MemoryBackingError, MemoryBackingRef, MemoryBackingStore, XfsMemoryQuota};
-use crate::network::{NetworkError, NetworkManager, TcpEgress};
+use crate::network::{NetworkError, NetworkManager, RelayPolicy, TcpEgress};
 use crate::oci::{self, NetworkMode, OciBuilder, OciError};
 use crate::pause::{PauseConfig, PauseTier};
 use crate::pipeline::{CreateConfig, spec_supported};
@@ -87,7 +87,10 @@ impl From<RootfsError> for CreateError {
 
 impl From<NetworkError> for CreateError {
     fn from(error: NetworkError) -> Self {
-        CreateError::Unavailable(error.to_string())
+        match error {
+            NetworkError::Config(message) => CreateError::Invalid(message),
+            other => CreateError::Unavailable(other.to_string()),
+        }
     }
 }
 
@@ -231,6 +234,7 @@ impl NodePipeline {
                     egress,
                     config.relays_configured,
                 )
+                .with_relays(config.network_relays.clone())
                 .with_pool_size(config.network_pool_size)
                 .map_err(|error| format!("network: {error}"))?;
                 Some(Arc::new(manager))
@@ -419,12 +423,17 @@ impl NodePipeline {
         &self.images
     }
 
-    pub async fn ensure_network_for(&self, sandbox_id: &str, generation: u64) -> Result<Option<PathBuf>, String> {
+    pub async fn ensure_network_for(
+        &self,
+        sandbox_id: &str,
+        generation: u64,
+        policy: RelayPolicy,
+    ) -> Result<Option<PathBuf>, String> {
         let Some(network) = self.network.clone() else {
             return Ok(None);
         };
         let sid = sandbox_id.to_string();
-        let lease = tokio::task::spawn_blocking(move || network.ensure_direct(&sid, generation))
+        let lease = tokio::task::spawn_blocking(move || network.ensure(&sid, generation, &policy))
             .await
             .map_err(|e| format!("network worker failed: {e}"))?
             .map_err(|e| e.to_string())?;
@@ -820,7 +829,7 @@ impl NodePipeline {
             networked = true;
         }
         if !networked {
-            self.ensure_network(&registration, timings).await?;
+            self.ensure_network(&registration, &oci_spec, timings).await?;
         }
         match registration.phase {
             Phase::RootfsReady => self.own(&registration, &oci_spec, timings).await,
@@ -847,11 +856,17 @@ impl NodePipeline {
         }
     }
 
-    async fn ensure_network(&self, registration: &Registration, timings: &mut Timings) -> Result<Option<PathBuf>, CreateError> {
+    async fn ensure_network(
+        &self,
+        registration: &Registration,
+        spec: &oci::SandboxSpec,
+        timings: &mut Timings,
+    ) -> Result<Option<PathBuf>, CreateError> {
         let Some(network) = self.network.clone() else { return Ok(None) };
         let started = timings.start();
         let (id, generation) = (registration.sandbox_id().to_string(), registration.sandbox_generation as u64);
-        let lease = blocking(move || Ok(network.ensure_direct(&id, generation)?)).await?;
+        let policy = RelayPolicy::from_parts(&spec.network_policy.egress, spec.network_policy.relay.as_deref());
+        let lease = blocking(move || Ok(network.ensure(&id, generation, &policy)?)).await?;
         timings.add("network_ensure", started);
         Ok(Some(lease.namespace_path))
     }
@@ -876,7 +891,7 @@ impl NodePipeline {
         } else {
             None
         };
-        let namespace = self.ensure_network(registration, timings).await?;
+        let namespace = self.ensure_network(registration, spec, timings).await?;
 
         let started = timings.start();
         let bundle = self.overlays.bundle(&id, generation);
@@ -977,7 +992,20 @@ impl NodePipeline {
                 }
                 let started = timings.start();
                 let (guest_spec, guest_root, bundle) = (spec.clone(), rootfs.clone(), sandbox.bundle.clone());
-                let relay_hosts = self.config.relay_hosts.clone();
+                let relay_policy = RelayPolicy::from_parts(&spec.network_policy.egress, spec.network_policy.relay.as_deref());
+                let relay_hosts = if guest_spec.network_mode() != NetworkMode::None {
+                    if let Some(network) = &self.network {
+                        if !self.config.network_relays.is_empty() || relay_policy.is_relay() {
+                            network.hosts_for_policy(&relay_policy)?
+                        } else {
+                            self.config.relay_hosts.clone()
+                        }
+                    } else {
+                        self.config.relay_hosts.clone()
+                    }
+                } else {
+                    Default::default()
+                };
                 blocking(move || {
                     guest::prepare_workspace(&guest_root, &guest_spec)?;
                     let config: Value = serde_json::from_slice(&std::fs::read(bundle.join("config.json")).map_err(|e| unavailable(e.to_string()))?)

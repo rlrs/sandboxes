@@ -499,7 +499,11 @@ impl NodeLifecycle {
             }
             return Err(unavailable(err.to_string()));
         }
-        if let Err(err) = node.ensure_network_for(sandbox_id, gen_u64).await {
+        let net_policy = crate::network::RelayPolicy::from_parts(
+            reg.spec.network_egress(),
+            reg.spec.network_relay(),
+        );
+        if let Err(err) = node.ensure_network_for(sandbox_id, gen_u64, net_policy).await {
             return Err(unavailable(err));
         }
 

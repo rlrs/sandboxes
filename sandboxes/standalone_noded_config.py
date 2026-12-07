@@ -227,7 +227,17 @@ def build_standalone_noded_config(
 
     parsed_relays = parse_network_relays(network_relays or {})
     relay_hosts = {
-        f"{name}.relay.internal": relay.virtual_ip
+        relay.host: relay.virtual_ip
+        for _, relay in sorted(parsed_relays.items())
+        if relay.virtual_ip != relay.host
+    }
+    network_relays_cfg = {
+        name: {
+            "name": relay.name,
+            "host": relay.host,
+            "port": relay.port,
+            "virtual_ip": relay.virtual_ip,
+        }
         for name, relay in sorted(parsed_relays.items())
     }
     local_wait_endpoints = []
@@ -336,6 +346,7 @@ def build_standalone_noded_config(
         "direct_network_allow_tcp": allow_tcp_entries,
         "dns_named_egress": False,
         "relays_configured": bool(parsed_relays),
+        "network_relays": network_relays_cfg,
         "relay_hosts": relay_hosts,
         "split_memory_backing": memory_backing_hard_capacity_bytes > 0,
         "memory_backing_hard_capacity_bytes": int(memory_backing_hard_capacity_bytes),

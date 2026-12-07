@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
-use super::{Lease, MAX_SLOTS, NetworkError, NetworkManager, fail, pool_slots};
+use super::{Lease, MAX_SLOTS, NetworkError, NetworkManager, RelayPolicy, fail, pool_slots};
 
 /// One queued allocation.
 struct Request {
@@ -23,6 +23,7 @@ struct Request {
     key: String,
     sandbox_id: String,
     generation: u64,
+    policy: RelayPolicy,
     requested_at: Instant,
 }
 
@@ -53,6 +54,7 @@ impl Allocator {
 
 fn duplicate(error: &NetworkError) -> NetworkError {
     match error {
+        NetworkError::Config(message) => NetworkError::Config(message.clone()),
         NetworkError::Network(message) => NetworkError::Network(message.clone()),
         NetworkError::Io(error) => NetworkError::Io(std::io::Error::new(error.kind(), error.to_string())),
     }
@@ -61,12 +63,19 @@ fn duplicate(error: &NetworkError) -> NetworkError {
 impl NetworkManager {
     /// Allocate (or find) the lease for `key`, in a group with the creates
     /// queued meanwhile. Call holding the per-lease flock.
-    pub(super) fn allocate(&self, key: String, sandbox_id: &str, generation: u64, requested_at: Instant) -> Outcome {
+    pub(super) fn allocate(
+        &self,
+        key: String,
+        sandbox_id: &str,
+        generation: u64,
+        policy: RelayPolicy,
+        requested_at: Instant,
+    ) -> Outcome {
         let allocator = &self.allocator;
         let mut queue = allocator.queue.lock().expect("not poisoned");
         let ticket = queue.next_ticket;
         queue.next_ticket += 1;
-        queue.pending.push(Request { ticket, key, sandbox_id: sandbox_id.to_string(), generation, requested_at });
+        queue.pending.push(Request { ticket, key, sandbox_id: sandbox_id.to_string(), generation, policy, requested_at });
         loop {
             if let Some(outcome) = queue.done.remove(&ticket) {
                 return outcome;
@@ -127,6 +136,26 @@ impl NetworkManager {
                 }
             }
         }
+        // Install nftables relay policies for every relay-egress request in the group.
+        for (request, (_, outcome)) in group.iter().zip(outcomes.iter_mut()) {
+            if !request.policy.is_relay() {
+                continue;
+            }
+            let Ok((lease, _)) = outcome.as_ref() else {
+                continue;
+            };
+            let Some(relay_name) = request.policy.relay_name() else {
+                continue;
+            };
+            let addresses = self.resolve_relay(relay_name, false);
+            if let Err(error) = self.install_relay_policy(lease, &request.policy, &addresses, &state) {
+                *outcome = Err(error);
+                continue;
+            }
+            if addresses.is_empty() {
+                *outcome = Err(fail("relay has no usable IPv4 address; egress is blocked"));
+            }
+        }
         outcomes
     }
 
@@ -134,12 +163,18 @@ impl NetworkManager {
     /// lowest ready pooled slot, else the lowest free one. Whether the state
     /// changed is the third value.
     fn allocate_one(&self, state: &mut Map<String, Value>, request: &Request) -> Result<(Lease, bool, bool), NetworkError> {
-        if state.get("policies").and_then(|policies| policies.get(&request.key)).is_some() {
-            return Err(fail("network policy is immutable for a sandbox generation"));
-        }
         let mut leases = state["leases"].as_object().cloned().unwrap_or_default();
         if let Some(slot) = leases.get(&request.key).and_then(Value::as_u64) {
+            let stored = RelayPolicy::from_json(
+                state.get("policies").and_then(Value::as_object).and_then(|p| p.get(&request.key)),
+            )?;
+            if stored != request.policy {
+                return Err(fail("network policy is immutable for a sandbox generation"));
+            }
             return Ok((self.lease(&request.sandbox_id, request.generation, slot as u32)?, false, false));
+        }
+        if state.get("policies").and_then(|policies| policies.get(&request.key)).is_some() {
+            return Err(fail("network policy is immutable for a sandbox generation"));
         }
         let pooled = self.pool.claim(state);
         let slot = match pooled {
@@ -155,6 +190,15 @@ impl NetworkManager {
         let lease = self.lease(&request.sandbox_id, request.generation, slot)?;
         leases.insert(request.key.clone(), json!(slot));
         state.insert("leases".into(), Value::Object(leases));
+        if request.policy.is_relay() {
+            let mut policies = state
+                .get("policies")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            policies.insert(request.key.clone(), request.policy.to_json());
+            state.insert("policies".into(), Value::Object(policies));
+        }
         Ok((lease, pooled.is_some(), true))
     }
 }
