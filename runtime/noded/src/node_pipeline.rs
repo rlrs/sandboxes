@@ -526,6 +526,24 @@ impl NodePipeline {
         .map_err(|e| DeleteError::Failed(format!("fence worker failed: {e}")))?
         .map_err(|e| DeleteError::Failed(format!("cannot acquire delete fence: {e}")))?;
 
+        let result = self.delete_sandbox_fenced(sandbox_id, generation).await;
+        match result {
+            Ok(Some(())) => {
+                transition_guard.discard();
+                Ok(Some(deleted_record))
+            }
+            Ok(None) => {
+                transition_guard.discard();
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Execute delete teardown while the caller already holds the sandbox's
+    /// exclusive transition `ExecFence` (shared by `delete_sandbox` and
+    /// deterministic HTTP 400 create rollback).
+    async fn delete_sandbox_fenced(&self, sandbox_id: &str, generation: i64) -> Result<Option<()>, DeleteError> {
         // Re-read under fence and enter `deleting` phase if not already there.
         let reg_store = self.registry.clone();
         let sid = sandbox_id.to_string();
@@ -556,7 +574,6 @@ impl NodePipeline {
         .map_err(|e| DeleteError::Failed(format!("delete registry worker failed: {e}")))??;
 
         let Some(reg) = deleting else {
-            transition_guard.discard();
             return Ok(None);
         };
 
@@ -666,8 +683,7 @@ impl NodePipeline {
         if let Some(admission) = &self.admission {
             admission.cancel(&(sandbox_id.to_string(), generation as u64));
         }
-        transition_guard.discard();
-        Ok(Some(deleted_record))
+        Ok(Some(()))
     }
 
     /// S2.2: a warm lease from the store's receipts, else the agent mounts
@@ -763,6 +779,21 @@ impl NodePipeline {
         }
         let oci_spec = oci::SandboxSpec::from_value(&admitted.spec)
             .map_err(|error| CreateError::Unsupported(format!("spec: {error}")))?;
+        // Validate network policy BEFORE allocating dedicated resources or
+        // committing `Planned` so invalid relay requests fail fast with HTTP 400
+        // and leave zero side effects on the worker.
+        if oci_spec.network_mode() != NetworkMode::None {
+            if let Some(network) = &self.network {
+                let policy = RelayPolicy::from_parts(
+                    &oci_spec.network_policy.egress,
+                    oci_spec.network_policy.relay.as_deref(),
+                );
+                network.validate_policy(&policy)?;
+                if policy.is_relay() {
+                    let _ = network.hosts_for_policy(&policy)?;
+                }
+            }
+        }
         let generation = admitted.generation;
         let is_dedicated = spec.resource_class() == "dedicated";
         if is_dedicated {
@@ -823,26 +854,48 @@ impl NodePipeline {
         }
 
         // Python ensures the network once per _advance, on every phase.
-        let mut networked = false;
-        if matches!(registration.phase, Phase::Planned | Phase::QuotaReady) {
-            registration = self.root(&registration, &oci_spec, &image, timings).await?;
-            networked = true;
+        let outcome: Result<bool, CreateError> = async {
+            let mut networked = false;
+            if matches!(registration.phase, Phase::Planned | Phase::QuotaReady) {
+                registration = self.root(&registration, &oci_spec, &image, timings).await?;
+                networked = true;
+            }
+            if !networked {
+                self.ensure_network(&registration, &oci_spec, timings).await?;
+            }
+            match registration.phase {
+                Phase::RootfsReady => self.own(&registration, &oci_spec, timings).await,
+                Phase::Owned => {
+                    let sandbox = self.sandbox(&registration);
+                    let journal = self.warden.journal().load(&sandbox.sandbox_id, generation)?;
+                    match journal.as_ref().and_then(|record| record.get("state")).and_then(Value::as_str) {
+                        Some("running" | "parked" | "recovery-required") => Ok(false),
+                        _ => Err(unavailable("owned sandbox has no settled lifecycle journal")),
+                    }
+                }
+                phase => Err(unavailable(format!("direct registration is {}", phase.as_str()))),
+            }
         }
-        if !networked {
-            self.ensure_network(&registration, &oci_spec, timings).await?;
-        }
-        match registration.phase {
-            Phase::RootfsReady => self.own(&registration, &oci_spec, timings).await,
-            Phase::Owned => {
-                let sandbox = self.sandbox(&registration);
-                let journal = self.warden.journal().load(&sandbox.sandbox_id, generation)?;
-                match journal.as_ref().and_then(|record| record.get("state")).and_then(Value::as_str) {
-                    Some("running" | "parked" | "recovery-required") => Ok(false),
-                    _ => Err(unavailable("owned sandbox has no settled lifecycle journal")),
+        .await;
+        // On a deterministic client/config rejection (HTTP 400), the gateway
+        // drops its route and will never replay this generation. Clean up any
+        // partial pre-owned registration immediately so it cannot strand a
+        // `rootfs_ready` entry and cause a generation-mismatch 409 deadlock.
+        if let Err(CreateError::Invalid(_)) = &outcome {
+            if registration.phase != Phase::Owned {
+                if let Err(cleanup_err) = self
+                    .delete_sandbox_fenced(registration.sandbox_id(), generation as i64)
+                    .await
+                {
+                    eprintln!(
+                        "ucloud-noded: rollback after invalid create for {} gen {} failed: {cleanup_err:?}",
+                        registration.sandbox_id(),
+                        generation
+                    );
                 }
             }
-            phase => Err(unavailable(format!("direct registration is {}", phase.as_str()))),
         }
+        outcome
     }
 
     fn sandbox(&self, registration: &Registration) -> Sandbox {

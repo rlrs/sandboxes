@@ -310,13 +310,31 @@ impl OverlayManager {
         self.command(vec![self.umount_binary.to_string_lossy().into_owned(), path.to_string_lossy().into_owned()]).await
     }
 
+    async fn umount_lazy(&self, path: &Path) -> Result<crate::runsc::CommandResult, RootfsError> {
+        self.command(vec![
+            self.umount_binary.to_string_lossy().into_owned(),
+            "-l".into(),
+            path.to_string_lossy().into_owned(),
+        ])
+        .await
+    }
+
     async fn unmount_if_mounted(&self, path: &Path) -> Result<(), RootfsError> {
         if !mount_present(path, &self.probe).await? {
             return Ok(());
         }
         let result = self.umount(path).await?;
         if result.returncode != 0 {
-            return Err(warden(format!("overlay unmount failed: {}", output(&result))));
+            // A shut-down/EIO or busy overlay mount can block regular umount;
+            // fall back to lazy detach so delete_sandbox never wedges.
+            let lazy = self.umount_lazy(path).await?;
+            if lazy.returncode != 0 {
+                return Err(warden(format!(
+                    "overlay unmount failed: {} (lazy fallback: {})",
+                    output(&result),
+                    output(&lazy)
+                )));
+            }
         }
         Ok(())
     }
@@ -679,5 +697,46 @@ mod tests {
         assert_eq!(container_id("sbx", 3), "c14bc53ae2daa1de84e947f8b24e1597c04aed56589da184a5c643ba03788c2f");
         assert_eq!(incarnation("sbx", 3), "sbx.sandbox-3");
         assert!(safe_id("a:b.c-d_e") && !safe_id("-a") && !safe_id(""));
+    }
+
+    #[tokio::test]
+    async fn unmount_if_mounted_falls_back_to_lazy_umount_on_busy_or_eio() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("noded-rootfs-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let writable = root.join("writable");
+        let bundles = root.join("bundles");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let log_path = root.join("umount.log");
+
+        // Fake mountpoint: always reports mounted (exit 0).
+        let mp_bin = bin_dir.join("mountpoint");
+        std::fs::write(&mp_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mp_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Fake umount: fails on normal call (simulating EBUSY/EIO), succeeds on -l.
+        let um_bin = bin_dir.join("umount");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> {}\nif [ \"$1\" = \"-l\" ]; then exit 0; fi\necho \"Input/output error\" >&2\nexit 32\n",
+            log_path.display()
+        );
+        std::fs::write(&um_bin, script).unwrap();
+        std::fs::set_permissions(&um_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut mgr = OverlayManager::new(writable, bundles.clone(), true).unwrap();
+        mgr.probe = MountProbe::Command(mp_bin);
+        mgr.umount_binary = um_bin;
+
+        let target = bundles.join("sb.sandbox-1/rootfs");
+        std::fs::create_dir_all(&target).unwrap();
+        mgr.unmount_if_mounted(&target).await.unwrap();
+
+        let calls = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].starts_with("-l "));
+        assert!(lines[1].starts_with("-l "));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -356,6 +356,16 @@ class GroupCreate:
             elif reason is not None:
                 self.creates.overlay.release(route.job_id, sandbox_incarnation(route))
                 rejected.append((member, reason))
+            elif (
+                duplicate
+                and isinstance(record, dict)
+                and int(record.get("generation") or 0) < route.generation
+            ):
+                # The worker still holds an older superseded incarnation rather
+                # than this route's generation; reject this node so we never
+                # pin the newer generation as `creating` in a 409 deadlock.
+                self.creates.overlay.release(route.job_id, sandbox_incarnation(route))
+                rejected.append((member, "node_superseded_incarnation"))
             elif duplicate or 200 <= response.status < 300 or node_create_may_still_be_running(response):
                 # The worker may hold this incarnation: keep its route and charge.
                 results[member.id] = _result(member.id, "creating", route,

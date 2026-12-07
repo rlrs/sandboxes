@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.3 - 2026-12-07 (gateway, workers)
+
+- **Prevent permanent `creating` / generation-mismatch deadlocks:**
+  - `sandboxes/stuck_starts.py` and `sandboxes/autoscaler/reconcile.py`: treat all pre-owned create phases (`planned`, `quota_ready`, `rootfs_ready`) as unowned whenever `route.generation > generation` so superseded incomplete worker registrations are reaped automatically while still protecting `running`/`parked` migration sources.
+  - `sandboxes/gateway/groups.py`: reject nodes returning HTTP 409 `duplicate` when the worker's record is an older superseded generation (`record.generation < route.generation`) instead of pinning the newer route as `creating`.
+  - `runtime/noded/src/node_pipeline.rs`: validate `network_policy` and relay host mappings before `registry.plan()`, and roll back pre-owned registrations immediately on deterministic HTTP 400 (`CreateError::Invalid`) create failures.
+- **Resilient worker unmount on dead/shut-down mounts:**
+  - `runtime/noded/src/image.rs` and `rootfs.rs`: fall back to `/proc/self/mountinfo` when `statx()` fails (e.g. `EIO`) and fall back to `umount -l` when regular `umount` fails, so `delete_sandbox` never wedges on `I/O error (os error 5)` after a storage-backend restart.
+- **Broader regression & release verification suites:**
+  - Added combined production-shaped config matrix (`tests/test_prod_config_matrix.py`), advertised-capability contract tests (`runtime/noded/src/pipeline.rs`), Hypothesis fault-injected create/retry/reaper/scale-down invariants (`tests/test_create_recovery_invariants.py`), and an automated live release smoke suite (`scripts/release/smoke_live.py`).
+
 ## 0.11.2 - 2026-12-07 (gateway, workers)
 
 - **Native relay-only egress in standalone `ucloud-noded` (`SandboxNetworkPolicy.relay_only`):**

@@ -25,6 +25,10 @@ from .routing import SandboxRoute
 # the candidate must stay stuck this long, continuously, before it is deleted.
 STUCK_START_MIN_AGE = timedelta(minutes=20)
 
+# Pre-owned create phases: never a live sandbox or migration source, so once
+# the gateway route advances to a higher generation they are safe to reap.
+PRE_OWNED_STATES = frozenset({"planned", "quota_ready", "rootfs_ready"})
+
 StuckStartKey = tuple[str, str, int, str]
 
 
@@ -45,12 +49,14 @@ class StuckStart:
 def unowned(state: str, generation: int, route: SandboxRoute | None) -> bool:
     """Whether no route owns a worker incarnation in ``state``.
 
-    Past ``planned``, only a missing route counts: an incarnation older than
-    its route may still be the source of a move to the newer one.
+    Incomplete create phases (``planned``, ``quota_ready``, ``rootfs_ready``)
+    are unowned once the gateway route moves to a higher generation. Past
+    those (``owned``/``running``/``parked``), only a missing route counts: an
+    incarnation older than its route may still be the source of a move.
     """
     if route is None:
         return True
-    return state == "planned" and route.generation > generation
+    return state in PRE_OWNED_STATES and route.generation > generation
 
 
 def stuck_start_candidates(
@@ -58,7 +64,7 @@ def stuck_start_candidates(
 ) -> list[StuckStart]:
     """Registrations that no route owns, from fresh, complete inventories.
 
-    Planned ones always; with ``unrouted``, also those in later states.
+    Incomplete create phases always; with ``unrouted``, also those in later states.
     """
 
     by_id = {route.sandbox_id: route for route in routes}
@@ -70,7 +76,7 @@ def stuck_start_candidates(
         if not heartbeat.node_url:
             continue
         for entry in heartbeat.inventory:
-            if entry.state != "planned" and not unrouted:
+            if entry.state not in PRE_OWNED_STATES and not unrouted:
                 continue
             if not unowned(entry.state, entry.generation, by_id.get(entry.sandbox_id)):
                 continue

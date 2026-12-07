@@ -406,6 +406,20 @@ pub fn statx_mount_root(path: &Path) -> Option<bool> {
     Some(attributes & STATX_ATTR_MOUNT_ROOT != 0)
 }
 
+/// Pure kernel mount-table lookup via `/proc/self/mountinfo` (never calls
+/// `stat()` on the target path, so dead/shut-down XFS or overlay mounts that
+/// return `EIO` are still detected as mounted).
+pub fn mountinfo_has_mount(path: &Path) -> bool {
+    let expected = path.as_os_str().as_bytes();
+    let Ok(raw) = std::fs::read("/proc/self/mountinfo") else {
+        return false;
+    };
+    raw.split(|&b| b == b'\n').any(|line| {
+        let mut fields = line.split(|&b| b == b' ');
+        fields.nth(4) == Some(expected)
+    })
+}
+
 /// `_mount_present(path, runner, "mountpoint")`: exit 0 mounted, 1 or 32 not,
 /// anything else an error ("could not inspect overlay mount").
 pub async fn mount_present(path: &Path, probe: &MountProbe) -> Result<bool, ImageError> {
@@ -413,6 +427,9 @@ pub async fn mount_present(path: &Path, probe: &MountProbe) -> Result<bool, Imag
         MountProbe::Kernel => {
             if let Some(mounted) = statx_mount_root(path) {
                 return Ok(mounted);
+            }
+            if mountinfo_has_mount(path) {
+                return Ok(true);
             }
             PathBuf::from("mountpoint")
         }

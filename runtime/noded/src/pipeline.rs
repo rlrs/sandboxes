@@ -334,4 +334,58 @@ mod tests {
         assert!(spec_supported(&spec(json!({"filesystem": {"management_helper": "shell"}}))));
         assert!(!spec_supported(&spec(json!({"filesystem": {"management_helper": "static"}}))));
     }
+
+    #[test]
+    fn advertised_relay_and_dedicated_capabilities_execute_without_unsupported() {
+        use std::collections::BTreeMap;
+        use crate::guest;
+        use crate::network::{NetworkRelay, RelayPolicy, relay_hosts_for_policy};
+        use crate::oci;
+
+        let relays = BTreeMap::from([
+            (
+                "default".to_string(),
+                NetworkRelay { name: "default".into(), host: "10.42.0.2".into(), port: 8092, virtual_ip: Some("10.42.0.2".into()) },
+            ),
+            (
+                "packages".to_string(),
+                NetworkRelay { name: "packages".into(), host: "10.42.0.200".into(), port: 3142, virtual_ip: Some("10.42.0.200".into()) },
+            ),
+        ]);
+        let root = std::env::temp_dir().join(format!("noded-cap-contract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rootfs = root.join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+
+        for (rclass, relay_name) in [
+            ("shared", None),
+            ("shared", Some("default")),
+            ("shared", Some("packages")),
+            ("dedicated", None),
+            ("dedicated", Some("default")),
+        ] {
+            let mut raw = json!({
+                "id": "cap-check",
+                "image": "example:latest",
+                "cpus": 2,
+                "memory_mb": 4096,
+                "disk_mb": 4096,
+                "network": "bridge",
+                "resource_class": rclass,
+            });
+            if let Some(name) = relay_name {
+                raw["network_policy"] = json!({"egress": "relay", "relay": name});
+            }
+            assert!(spec_supported(raw.as_object().unwrap()), "spec_supported refused {raw}");
+            let oci_spec = oci::SandboxSpec::from_value(&raw).expect("oci spec must parse");
+            let policy = RelayPolicy::from_parts(
+                &oci_spec.network_policy.egress,
+                oci_spec.network_policy.relay.as_deref(),
+            );
+            let hosts = relay_hosts_for_policy(&relays, &policy).expect("relay hosts must resolve");
+            guest::prepare_network_files(&rootfs, &oci_spec, &hosts)
+                .expect("prepare_network_files must never return Unsupported for advertised capabilities");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

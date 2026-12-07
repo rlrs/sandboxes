@@ -69,19 +69,32 @@ def stuck(sandbox_id: str, job_id: str = "a") -> StuckStart:
 class StuckStartCandidateTests(unittest.TestCase):
     def test_a_planned_registration_no_route_owns_is_a_candidate(self):
         inventory = (
-            entry("orphan"),                    # no route
-            entry("superseded", generation=2),  # route moved on to generation 3
-            entry("creating"),                  # its own create may still run
-            entry("ahead", generation=5),       # newer than its route: not ours to judge
+            entry("orphan"),                                   # no route
+            entry("superseded", generation=2),                 # route moved on to generation 3
+            entry("superseded-quota", generation=2, state="quota_ready"),
+            entry("superseded-rootfs", generation=4, state="rootfs_ready"),
+            entry("creating"),                                 # its own create may still run
+            entry("ahead", generation=5),                      # newer than its route: not ours to judge
             entry("running", state="owned"),
         )
-        routes = [route("superseded", 3), route("creating", 1), route("ahead", 4), route("running", 1)]
+        routes = [
+            route("superseded", 3),
+            route("superseded-quota", 3),
+            route("superseded-rootfs", 33),
+            route("creating", 1),
+            route("ahead", 4),
+            route("running", 1),
+        ]
 
         found = stuck_start_candidates([worker("a", inventory)], routes)
 
-        self.assertEqual([item.sandbox_id for item in found], ["orphan", "superseded"])
+        self.assertEqual(
+            [item.sandbox_id for item in found],
+            ["orphan", "superseded", "superseded-quota", "superseded-rootfs"],
+        )
         self.assertEqual(found[1].generation, 2)
         self.assertEqual(found[1].operation_id, "create-superseded-2")
+        self.assertEqual(found[3].state, "rootfs_ready")
         self.assertEqual(found[0].node_url, "http://node-a:8090")
 
     def test_later_states_count_only_when_asked_and_only_without_a_route(self):
@@ -90,20 +103,32 @@ class StuckStartCandidateTests(unittest.TestCase):
             entry("moving", generation=1, state="running"),   # its route moved to generation 2
             entry("routed", state="parked"),
             entry("orphan"),
+            entry("old-rootfs", generation=2, state="rootfs_ready"),
         )
-        routes = [route("moving", 2), route("routed", 1)]
+        routes = [route("moving", 2), route("routed", 1), route("old-rootfs", 5)]
 
-        self.assertEqual([item.sandbox_id for item in stuck_start_candidates([worker("a", inventory)], routes)],
-                         ["orphan"])
+        self.assertEqual(
+            [item.sandbox_id for item in stuck_start_candidates([worker("a", inventory)], routes)],
+            ["orphan", "old-rootfs"],
+        )
         found = stuck_start_candidates([worker("a", inventory)], routes, unrouted=True)
-        self.assertEqual([(item.sandbox_id, item.state) for item in found],
-                         [("leaked", "running"), ("orphan", "planned")])
+        self.assertEqual(
+            [(item.sandbox_id, item.state) for item in found],
+            [("leaked", "running"), ("orphan", "planned"), ("old-rootfs", "rootfs_ready")],
+        )
 
-    @given(st.sampled_from(["planned", "running", "parked"]), st.integers(min_value=1, max_value=5),
-           st.integers(min_value=1, max_value=5))
+    @given(
+        st.sampled_from(["planned", "quota_ready", "rootfs_ready", "running", "parked"]),
+        st.integers(min_value=1, max_value=5),
+        st.integers(min_value=1, max_value=5),
+    )
     def test_no_route_or_only_an_older_one_never_owns_less(self, state, generation, routed):
         self.assertTrue(unowned(state, generation, None))
         if routed <= generation:  # The route's incarnation or an older one: still owned.
+            self.assertFalse(unowned(state, generation, route("s", routed)))
+        elif state in {"planned", "quota_ready", "rootfs_ready"}:
+            self.assertTrue(unowned(state, generation, route("s", routed)))
+        else:
             self.assertFalse(unowned(state, generation, route("s", routed)))
 
     def test_stale_or_partial_inventories_are_not_trusted(self):

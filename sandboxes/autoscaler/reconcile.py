@@ -49,7 +49,12 @@ from ..reconcile import (
     requested_builder_nodes,
 )
 from ..routing import ProgramRequestState, RoutingStore, SandboxRoute
-from ..stuck_starts import stuck_start_candidates, stuck_starts_due, unowned
+from ..stuck_starts import (
+    PRE_OWNED_STATES,
+    stuck_start_candidates,
+    stuck_starts_due,
+    unowned,
+)
 from ..telemetry import Telemetry
 from .actions import (
     DrainReconcileOutcome,
@@ -488,13 +493,13 @@ def _run_maintenance_actions(
         )
         now = utc_now()
         due = stuck_starts_due(
-            [item for item in candidates if item.state == "planned"],
+            [item for item in candidates if item.state in PRE_OWNED_STATES],
             first_seen,
             now,
             budget=stuck_budget,
         )
         due += stuck_starts_due(
-            [item for item in candidates if item.state != "planned"],
+            [item for item in candidates if item.state not in PRE_OWNED_STATES],
             first_seen,
             now,
             budget=unrouted_budget,
