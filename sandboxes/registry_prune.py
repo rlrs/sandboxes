@@ -498,76 +498,75 @@ def run_rafs_oci_release(
 
     released_tags: set[tuple[str, str]] = set()
     deleted_count = 0
+    # open_routing_store() caches one PostgreSQL pool per process; do not close it
+    # here because run_lru_eviction/run_reference_retention reuse it afterwards.
     routing_store = open_routing_store(config.routing_file())
-    try:
-        if execute and eligible:
-            keys_by_wave: dict[str, set[tuple[str, str]]] = {}
-            for repo, digest, root_digest, source_image in eligible:
-                row = roots.get(repo, digest)
-                if row is None:
-                    roots.record_converted(
-                        repo,
-                        digest,
-                        config_digest=source_image,
-                        old_root=root_digest,
-                        new_root=root_digest,
-                        wave="auto",
-                        build_input=False,
-                        detail="auto-released RAFS image during registry prune",
-                    )
-                    row = roots.get(repo, digest)
-                for next_state in {
-                    "converted": ("switched", "released"),
-                    "switched": ("released",),
-                }.get(row["state"], ()):
-                    roots.transition(
-                        repo,
-                        digest,
-                        next_state,
-                        detail="auto-released RAFS image during registry prune",
-                    )
-                keys_by_wave.setdefault(row["wave"], set()).add((repo, digest))
-
-            released_keys: set[tuple[str, str]] = set()
-            for wave, wave_keys in sorted(keys_by_wave.items()):
-                rel = release_oci(
-                    roots,
-                    client,
-                    usage_store,
-                    wave,
-                    catalog_file=catalog,
-                    routing_store=routing_store,
-                    keys=wave_keys,
-                    execute=True,
+    if execute and eligible:
+        keys_by_wave: dict[str, set[tuple[str, str]]] = {}
+        for repo, digest, root_digest, source_image in eligible:
+            row = roots.get(repo, digest)
+            if row is None:
+                roots.record_converted(
+                    repo,
+                    digest,
+                    config_digest=source_image,
+                    old_root=root_digest,
+                    new_root=root_digest,
+                    wave="auto",
+                    build_input=False,
+                    detail="auto-released RAFS image during registry prune",
                 )
-                summary["released_manifests"] += int(rel.get("released") or 0)
-                if rel.get("errors"):
-                    summary["errors"].update(rel["errors"])
-                done = roots.oci_released()
-                released_keys |= {key for key in wave_keys if key in done}
+                row = roots.get(repo, digest)
+            for next_state in {
+                "converted": ("switched", "released"),
+                "switched": ("released",),
+            }.get(row["state"], ()):
+                roots.transition(
+                    repo,
+                    digest,
+                    next_state,
+                    detail="auto-released RAFS image during registry prune",
+                )
+            keys_by_wave.setdefault(row["wave"], set()).add((repo, digest))
 
-            for key in released_keys:
-                for alias in by_key.get(key, ()):
-                    released_tags.add((alias.repository, alias.tag))
-            deleted_count += summary["released_manifests"]
-
-        if data_dir is not None and not repository_prefix:
-            revs = linked_revisions(data_dir / "docker" / "registry" / "v2" / "repositories")
-            orig = release_originals(
+        released_keys: set[tuple[str, str]] = set()
+        for wave, wave_keys in sorted(keys_by_wave.items()):
+            rel = release_oci(
                 roots,
                 client,
                 usage_store,
-                revisions=revs,
-                execute=execute,
+                wave,
+                catalog_file=catalog,
+                routing_store=routing_store,
+                keys=wave_keys,
+                execute=True,
             )
-            summary["originals_found"] = int(orig.get("originals") or 0)
-            summary["released_originals"] = int(orig.get("released") or 0) if execute else 0
-            if orig.get("errors"):
-                summary["errors"].update(orig["errors"])
-            if execute:
-                deleted_count += summary["released_originals"]
-    finally:
-        getattr(routing_store, "close", lambda: None)()
+            summary["released_manifests"] += int(rel.get("released") or 0)
+            if rel.get("errors"):
+                summary["errors"].update(rel["errors"])
+            done = roots.oci_released()
+            released_keys |= {key for key in wave_keys if key in done}
+
+        for key in released_keys:
+            for alias in by_key.get(key, ()):
+                released_tags.add((alias.repository, alias.tag))
+        deleted_count += summary["released_manifests"]
+
+    if data_dir is not None and not repository_prefix:
+        revs = linked_revisions(data_dir / "docker" / "registry" / "v2" / "repositories")
+        orig = release_originals(
+            roots,
+            client,
+            usage_store,
+            revisions=revs,
+            execute=execute,
+        )
+        summary["originals_found"] = int(orig.get("originals") or 0)
+        summary["released_originals"] = int(orig.get("released") or 0) if execute else 0
+        if orig.get("errors"):
+            summary["errors"].update(orig["errors"])
+        if execute:
+            deleted_count += summary["released_originals"]
 
     return summary, released_tags, deleted_count
 

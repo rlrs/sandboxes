@@ -336,12 +336,23 @@ class PreAnnotationAndAutoReleaseTests(unittest.TestCase):
 
             from types import SimpleNamespace
 
+            # Simulate process-cached PostgresRoutingStore: closing it breaks
+            # subsequent reads in run_reference_retention.
+            closed = {"value": False}
+
+            def _read_when_open(result):
+                if closed["value"]:
+                    raise RuntimeError("routing store pool was closed prematurely")
+                return result
+
             empty_routing = SimpleNamespace(
-                load=lambda: SimpleNamespace(sandboxes={}, prepared={}),
-                sandbox_routes_readonly=lambda: (),
-                storage_snapshot_dependencies_readonly=lambda **_kw: (),
-                close=lambda: None,
+                load=lambda: _read_when_open(SimpleNamespace(sandboxes={}, prepared={})),
+                sandbox_routes_readonly=lambda: _read_when_open(()),
+                storage_snapshot_dependencies_readonly=lambda **_kw: _read_when_open(()),
+                close=lambda: closed.__setitem__("value", True),
             )
+            # Also add a snapshot repo so run_reference_retention exercises routing reads.
+            client.tags_map.setdefault("ucloud-sandbox-snapshots", {})
             with patch("sandboxes.registry_prune.open_routing_store", return_value=empty_routing):
                 plan = run_registry_prune(
                     config,
@@ -349,6 +360,7 @@ class PreAnnotationAndAutoReleaseTests(unittest.TestCase):
                     client_factory=lambda _url: client,
                     disk_usage_fn=lambda _cfg: None,
                 )
+            self.assertFalse(closed["value"])
             rafs = plan["rafs_oci_release"]
             self.assertEqual(rafs["released_manifests"], 1)
             self.assertEqual(rafs["skipped_recent"], 1)

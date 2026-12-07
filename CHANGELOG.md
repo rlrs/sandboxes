@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.5 - 2026-12-07 (gateway)
+
+- **Fix shared PostgreSQL routing pool closure in `registry-prune`:**
+  - `sandboxes/registry_prune.py`: do not close the process-cached `open_routing_store()` handle inside `run_rafs_oci_release` so subsequent `run_reference_retention` reads continue using the open pool.
+
 ## 0.11.4 - 2026-12-07 (gateway, builders)
 
 - **Prevent private registry disk growth:**
