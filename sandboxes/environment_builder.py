@@ -339,7 +339,7 @@ class FreshEnvironmentBuilder:
                           "WorkingDir": config.working_dir, "User": config.user},
             signing_key=self.signing_key, tag="environment-root-" + uuid.uuid4().hex)
         return attach_environment_to_image(self.registry, image_repository=repository, image_reference=tag,
-                                           environment_digest=environment_digest)
+                                           environment_digest=environment_digest, delete_replaced=True)
 
     def publish_commit(self, commit, *, image_ref):
         """C3.1: publish one sandbox commit as the topmost component of its parent.

@@ -208,23 +208,27 @@ class RafsConverter:
         finally:
             self._count(name + "_s", round(time.monotonic() - started, 3))
 
-    def convert(self, repository, reference, *, attach_tag=None):
+    def convert(self, repository, reference, *, attach_tag=None, delete_replaced=False):
         """Convert one image already in our registry; returns its root digest.
 
         ``attach_tag`` also tags a copy of the image manifest annotated with
         the new root (replacing any old one), so workers can run it before
-        M2's dispatched roots; the source tag is never rewritten.
+        M2's dispatched roots; the source tag is never rewritten unless
+        ``attach_tag == reference``. When ``delete_replaced`` is set and
+        ``attach_tag == reference`` (a tag owned by the build), delete the
+        replaced pre-annotation manifest revision so it does not pin OCI layers.
         """
         result = self._convert(repository, reference)
         if attach_tag is not None:
-            document, _ = self.registry.client.manifest_document(repository, reference)
-            if document.get("config", {}).get("digest") != result["source_image"]:
-                raise ValueError("the image changed during conversion")
-            annotated = strip_environment_annotation(document)
-            annotated["annotations"] = {**annotated.get("annotations", {}), ENVIRONMENT_ANNOTATION: result["root"]}
-            payload = canonical_bytes(annotated)
-            self.registry.client.put_manifest(repository, attach_tag, payload, media_type=document["mediaType"])
-            result["image_manifest"] = content_digest(payload)
+            result["image_manifest"] = attach_converted_environment(
+                self.registry.client,
+                repository,
+                reference,
+                attach_tag=attach_tag,
+                root_digest=result["root"],
+                source_image=result["source_image"],
+                delete_replaced=delete_replaced,
+            )
         return result
 
     def _convert(self, repository, reference):
@@ -608,6 +612,55 @@ class RafsConverter:
 
 
 
+def attach_converted_environment(
+    client,
+    repository,
+    reference,
+    *,
+    attach_tag,
+    root_digest,
+    source_image,
+    delete_replaced=False,
+):
+    """Tag an annotated copy of ``repository:reference`` and optionally delete the replaced manifest."""
+    document, headers = client.manifest_document(repository, reference)
+    if document.get("config", {}).get("digest") != source_image:
+        raise ValueError("the image changed during conversion")
+    old_digest = next(
+        (
+            str(value).strip()
+            for key, value in (headers or {}).items()
+            if key.lower() == "docker-content-digest" and str(value).strip()
+        ),
+        "",
+    )
+    if not old_digest and delete_replaced:
+        old_digest = content_digest(canonical_bytes(document))
+    annotated = strip_environment_annotation(document)
+    annotated["annotations"] = {**annotated.get("annotations", {}), ENVIRONMENT_ANNOTATION: root_digest}
+    payload = canonical_bytes(annotated)
+    new_digest = content_digest(payload)
+    client.put_manifest(repository, attach_tag, payload, media_type=document["mediaType"])
+    if (
+        delete_replaced
+        and attach_tag == reference
+        and old_digest
+        and old_digest != new_digest
+        and not str(reference).startswith("sha256:")
+    ):
+        try:
+            client.delete_manifest(repository, old_digest)
+        except RegistryRequestError as exc:
+            if exc.status_code != 404:
+                _LOG.warning(
+                    "could not delete replaced pre-annotation manifest %s@%s: %s",
+                    repository,
+                    old_digest,
+                    exc,
+                )
+    return new_digest
+
+
 def rafs_build_publisher(registry, store, index, signing_key, work_root):
     """A builder's last step: the pushed image converted into the chunk store,
     its tag moved to a copy annotated with the new root; returns that
@@ -626,7 +679,7 @@ def rafs_build_publisher(registry, store, index, signing_key, work_root):
                                   nydus_image=store.nydus_image, layout=store.mount_granularity,
                                   nydusd_blobs=store.nydusd is not None)
         started = time.monotonic()
-        result = converter.convert(repository, tag, attach_tag=tag)  # The build owns its tag.
+        result = converter.convert(repository, tag, attach_tag=tag, delete_replaced=True)  # The build owns its tag.
         _measure("rafs_convert_ms", round((time.monotonic() - started) * 1000, 3))
         for name, value in result["metrics"].items():
             _measure("rafs_" + name, value)

@@ -389,6 +389,207 @@ def run_reference_retention(
     return result
 
 
+def run_rafs_oci_release(
+    config: DeploymentConfig,
+    client: RegistryClient,
+    usage_store: RegistryUsageStore,
+    *,
+    remaining_images: list[RegistryTag],
+    repository_prefix: str,
+    execute: bool,
+) -> tuple[dict[str, Any], set[tuple[str, str]], int]:
+    """Auto-release OCI manifests for managed images already backed by RAFS chunks.
+
+    Also sweeps any untagged pre-annotation original manifests left behind for
+    OCI-released images so they cannot pin multi-GB OCI layers across sweeps.
+    """
+    environments_cfg = config.immutable_environments
+    if (
+        environments_cfg is None
+        or not environments_cfg.dispatch_roots
+        or environments_cfg.chunk_store is None
+    ):
+        return {"skipped": "chunk_store_dispatch_disabled"}, set(), 0
+    if repository_prefix and not repository_prefix.startswith("ucloud-managed"):
+        return {"skipped": "repository_prefix_outside_managed"}, set(), 0
+
+    from .chunk_migrate import (
+        build_inputs,
+        linked_revisions,
+        release_oci,
+        release_originals,
+    )
+    from .environment_artifact import (
+        EnvironmentArtifactRegistry,
+        RafsEnvironmentComponent,
+        load_image_environment,
+    )
+    from .environment_config import load_trusted_keys
+    from .gateway.image_roots import ImageRootsStore, roots_path
+    from .prepared_images import catalog_path
+
+    try:
+        trusted_keys = load_trusted_keys(environments_cfg.trusted_keys_file)
+    except (OSError, ValueError) as exc:
+        return {"skipped": f"environment trust unavailable: {exc}"}, set(), 0
+
+    environments = EnvironmentArtifactRegistry(
+        client, environments_cfg.repository, trusted_keys
+    )
+    roots = ImageRootsStore(roots_path(config.image_file()))
+    usage_snapshot = usage_store.snapshot()
+    data_dir = (
+        config.registry_data_dir()
+        if config.registry_store.kind == "filesystem"
+        and config.registry_data_dir().is_dir()
+        else None
+    )
+    tag_time = RegistryTagClock(data_dir, usage_snapshot.records)
+    now = utc_now()
+    grace = config.registry_reference_grace_seconds
+    cutoff = now - timedelta(seconds=grace)
+
+    by_key: dict[tuple[str, str], list[RegistryTag]] = {}
+    for record in remaining_images:
+        if not record.repository.startswith("ucloud-managed/"):
+            continue
+        by_key.setdefault((record.repository, record.digest), []).append(record)
+
+    catalog = catalog_path(config.image_file())
+    inputs, _ = build_inputs(catalog)
+    eligible: list[tuple[str, str, str, str]] = []
+    skipped_recent = 0
+    skipped_non_rafs = 0
+    skipped_build_input = 0
+    errors: dict[str, str] = {}
+    for (repo, digest), aliases in sorted(by_key.items()):
+        if (repo, digest) in inputs:
+            skipped_build_input += 1
+            continue
+        times = [tag_time(alias) for alias in aliases]
+        if any(ts is None or ts >= cutoff for ts in times):
+            skipped_recent += 1
+            continue
+        try:
+            attached = load_image_environment(environments, repo, digest, required=False)
+            if attached is None:
+                skipped_non_rafs += 1
+                continue
+            root_digest, env = attached
+            component = environments.load(env.environment.base)
+            if type(component) is not RafsEnvironmentComponent:
+                skipped_non_rafs += 1
+                continue
+        except (OSError, ValueError, RegistryRequestError) as exc:
+            errors[f"{repo}@{digest}"] = f"{type(exc).__name__}: {exc}"[:200]
+            continue
+        eligible.append((repo, digest, root_digest, env.source_image))
+
+    summary: dict[str, Any] = {
+        "execute": bool(execute),
+        "candidates": len(eligible),
+        "skipped_recent": skipped_recent,
+        "skipped_non_rafs": skipped_non_rafs,
+        "skipped_build_input": skipped_build_input,
+        "released_manifests": 0,
+        "released_originals": 0,
+        "errors": errors,
+    }
+
+    released_tags: set[tuple[str, str]] = set()
+    deleted_count = 0
+    routing_store = open_routing_store(config.routing_file())
+    try:
+        if execute and eligible:
+            keys_by_wave: dict[str, set[tuple[str, str]]] = {}
+            for repo, digest, root_digest, source_image in eligible:
+                row = roots.get(repo, digest)
+                if row is None:
+                    roots.record_converted(
+                        repo,
+                        digest,
+                        config_digest=source_image,
+                        old_root=root_digest,
+                        new_root=root_digest,
+                        wave="auto",
+                        build_input=False,
+                        detail="auto-released RAFS image during registry prune",
+                    )
+                    row = roots.get(repo, digest)
+                for next_state in {
+                    "converted": ("switched", "released"),
+                    "switched": ("released",),
+                }.get(row["state"], ()):
+                    roots.transition(
+                        repo,
+                        digest,
+                        next_state,
+                        detail="auto-released RAFS image during registry prune",
+                    )
+                keys_by_wave.setdefault(row["wave"], set()).add((repo, digest))
+
+            released_keys: set[tuple[str, str]] = set()
+            for wave, wave_keys in sorted(keys_by_wave.items()):
+                rel = release_oci(
+                    roots,
+                    client,
+                    usage_store,
+                    wave,
+                    catalog_file=catalog,
+                    routing_store=routing_store,
+                    keys=wave_keys,
+                    execute=True,
+                )
+                summary["released_manifests"] += int(rel.get("released") or 0)
+                if rel.get("errors"):
+                    summary["errors"].update(rel["errors"])
+                done = roots.oci_released()
+                released_keys |= {key for key in wave_keys if key in done}
+
+            for key in released_keys:
+                for alias in by_key.get(key, ()):
+                    released_tags.add((alias.repository, alias.tag))
+            deleted_count += summary["released_manifests"]
+
+        if data_dir is not None and not repository_prefix:
+            revs = linked_revisions(data_dir / "docker" / "registry" / "v2" / "repositories")
+            orig = release_originals(
+                roots,
+                client,
+                usage_store,
+                revisions=revs,
+                execute=execute,
+            )
+            summary["originals_found"] = int(orig.get("originals") or 0)
+            summary["released_originals"] = int(orig.get("released") or 0) if execute else 0
+            if orig.get("errors"):
+                summary["errors"].update(orig["errors"])
+            if execute:
+                deleted_count += summary["released_originals"]
+    finally:
+        getattr(routing_store, "close", lambda: None)()
+
+    return summary, released_tags, deleted_count
+
+
+def summarize_registry_prune_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary of a registry-prune plan suitable for systemd/syslog output."""
+    summary: dict[str, Any] = {}
+    list_count_fields = {
+        "tags": "tag_count",
+        "keep": "keep_count",
+        "delete": "delete_count",
+        "deleted": "deleted_count",
+        "removed_image_records": "removed_image_record_count",
+    }
+    for key, value in plan.items():
+        if key in list_count_fields and isinstance(value, list):
+            summary[list_count_fields[key]] = len(value)
+        else:
+            summary[key] = value
+    return summary
+
+
 def run_registry_prune(
     config: DeploymentConfig,
     *,
@@ -482,6 +683,22 @@ def run_registry_prune(
             item.to_dict() for item in dedupe_image_records(removed)
         ]
 
+    rafs_release, rafs_released_tags, rafs_deleted_manifests = run_rafs_oci_release(
+        config,
+        client,
+        usage_store,
+        remaining_images=[
+            record
+            for record in image_records
+            if (record.repository, record.tag) not in removed_images
+        ],
+        repository_prefix=repository_prefix,
+        execute=execute,
+    )
+    plan["rafs_oci_release"] = rafs_release
+    if execute and rafs_released_tags:
+        removed_images |= rafs_released_tags
+
     evicted: list[RegistryTag] = []
     usage = disk_usage_fn(config) if evict_lru else None
     if usage is not None and usage.cleanup_needed and not repository_prefix:
@@ -544,6 +761,7 @@ def run_registry_prune(
         deleted_manifests = len(
             {(item.repository, item.digest) for item in (*deleted, *evicted)}
         )
+        deleted_manifests += rafs_deleted_manifests
         deleted_manifests += sum(
             item["deleted_manifests"] for item in reference["decisions"]
         )

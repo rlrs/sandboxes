@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.4 - 2026-12-07 (gateway, builders)
+
+- **Prevent private registry disk growth:**
+  - `sandboxes/environment_artifact.py`, `sandboxes/environment_builder.py`, and `sandboxes/chunk_convert.py`: delete replaced pre-annotation manifest revisions (`delete_replaced=True`) when builder publication overwrites a build tag with an `org.ucloud.immutable-environment.v1` annotated manifest so unannotated duplicates no longer pin multi-GB OCI layers across sweeps.
+  - `sandboxes/registry_prune.py`: automatically record and OCI-release RAFS-backed `ucloud-managed/*` images (past `registry_reference_grace_seconds`, skipping build inputs, active routes, and active leases) and sweep leftover pre-annotation originals (`release_originals`) during hourly `registry-prune`, incrementing `deleted_since_gc`.
+  - `sandboxes/systemd.py` and `sandboxes/systemd/ucloud-sandbox-registry-gc.service`: add fail-closed `--when-idle` support so `ucloud-sandbox-registry-gc.service` automatically sweeps freed blobs when `deleted_since_gc > 0` (or disk exceeds `cleanup_percent`) and the gateway reports zero active sandboxes, zero pending demand, and zero busy nodes.
+  - `sandboxes/cli.py` and `sandboxes/systemd/ucloud-sandbox-registry-prune.service`: add `--summary` to `registry-prune` so hourly systemd runs log concise counts instead of dumping full per-tag JSON into `journald`/`syslog`.
+
 ## 0.11.3 - 2026-12-07 (gateway, workers)
 
 - **Prevent permanent `creating` / generation-mismatch deadlocks:**

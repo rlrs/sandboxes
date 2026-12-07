@@ -97,6 +97,7 @@ from .managed_registry import (
 )
 from .registry_prune import (
     run_registry_prune as _run_registry_prune,
+    summarize_registry_prune_plan,
 )
 from .registry_disk import (
     RegistryDiskMonitor,
@@ -474,6 +475,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Above registry_disk_cleanup_percent, also evict least-recently-used "
             "managed images down to registry_disk_target_percent."
         ),
+    )
+    registry_prune.add_argument(
+        "--summary",
+        action="store_true",
+        help="Omit per-tag inventories from JSON output and report counts instead.",
     )
     registry_prune.set_defaults(func=cmd_registry_prune)
 
@@ -1583,14 +1589,15 @@ def cmd_vm_public_link_attachment(args: argparse.Namespace) -> int:
 
 def cmd_registry_prune(args: argparse.Namespace) -> int:
     config = load_config(args)
-    print_json(
-        run_registry_prune(
-            config,
-            execute=bool(args.execute),
-            repository_prefix=args.repository_prefix,
-            evict_lru=bool(args.evict_lru),
-        )
+    plan = run_registry_prune(
+        config,
+        execute=bool(args.execute),
+        repository_prefix=args.repository_prefix,
+        evict_lru=bool(args.evict_lru),
     )
+    if getattr(args, "summary", False):
+        plan = summarize_registry_prune_plan(plan)
+    print_json(plan)
     return 0
 
 

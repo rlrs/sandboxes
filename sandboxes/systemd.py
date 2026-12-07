@@ -361,6 +361,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--allow-service-interruption", action="store_true",
             help="explicit maintenance window: allow collection to stop the live registry",
         )
+        maintenance.add_argument(
+            "--when-idle", action="store_true",
+            help="allow collection when the gateway reports zero active sandboxes and zero active/pending builds",
+        )
     registry = subparsers.add_parser(
         "registry",
         help="run the deployment Docker Distribution service",
@@ -698,6 +702,74 @@ def _registry_forwarded_environment_args(config: DeploymentConfig) -> list[str]:
     return [item for name in names for item in ("-e", name)]
 
 
+def cluster_is_idle_for_registry_gc(
+    config: DeploymentConfig,
+    *,
+    fetch_json: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
+) -> tuple[bool, str]:
+    """Return ``(True, 'idle')`` only when gateway API confirms zero active work.
+
+    Fails closed (returns ``False``) on any token, HTTP, or parse error so
+    automatic GC never stops the registry when cluster activity is unknown.
+    """
+    token_path = config.gateway_token_file()
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return False, f"gateway token unreadable: {exc}"
+    if not token:
+        return False, "gateway token is empty"
+    base = f"http://127.0.0.1:{config.gateway_port}"
+    headers = {"X-UCloud-Sandbox-Token": token}
+
+    def default_fetch(path: str, hdrs: dict[str, str]) -> dict[str, Any]:
+        req = request.Request(base + path, headers=hdrs, method="GET")
+        with request.urlopen(req, timeout=5.0) as resp:
+            if not (200 <= int(resp.status) < 300):
+                raise RuntimeError(f"HTTP {resp.status}")
+            payload = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError(f"unexpected response for {path}")
+            return payload
+
+    getter = fetch_json or default_fetch
+    try:
+        sandboxes_payload = getter("/v1/sandboxes?view=status", headers)
+        demand_payload = getter("/v1/demand", headers)
+        nodes_payload = getter("/v1/nodes", headers)
+    except Exception as exc:
+        return False, f"gateway idle check unavailable: {exc}"
+
+    sandboxes = sandboxes_payload.get("sandboxes")
+    if not isinstance(sandboxes, list):
+        return False, "invalid sandboxes payload from gateway"
+    active_sandboxes = [
+        item for item in sandboxes
+        if isinstance(item, dict) and str(item.get("state") or "") not in {"parked", "deleted"}
+    ]
+    if active_sandboxes:
+        return False, f"cluster has {len(active_sandboxes)} active sandboxes"
+
+    pending_count = int(demand_payload.get("pending_count") or 0)
+    pending_builds = int(demand_payload.get("pending_image_builds") or 0)
+    if pending_count > 0 or pending_builds > 0:
+        return False, f"cluster has pending demand (sandboxes={pending_count}, builds={pending_builds})"
+
+    nodes = nodes_payload.get("nodes")
+    if not isinstance(nodes, list):
+        return False, "invalid nodes payload from gateway"
+    busy_nodes = [
+        node for node in nodes
+        if isinstance(node, dict) and (
+            int(node.get("active_sandboxes") or 0) > 0
+            or int(node.get("active_image_builds") or 0) > 0
+        )
+    ]
+    if busy_nodes:
+        return False, f"cluster has {len(busy_nodes)} busy nodes"
+    return True, "idle"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "registry-recover":
@@ -715,6 +787,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Keep online age/reference pruning in its separate prune unit; don't
         # evict live artifacts when physical reclamation cannot follow safely.
         allowed = args.allow_service_interruption or getattr(args, "offline", False)
+        if not allowed and getattr(args, "when_idle", False):
+            disk = registry_disk_usage(config)
+            if args.command == "registry-pressure":
+                if disk is None or not disk.cleanup_needed:
+                    print(json.dumps({
+                        "action": "none",
+                        "reason": "registry disk below cleanup threshold" if disk else "registry store has no local filesystem",
+                        "registry_disk": disk.to_dict() if disk else None,
+                    }, sort_keys=True))
+                    return 0
+            else:
+                state = read_registry_maintenance_state(config.registry_maintenance_state_file())
+                pending_deleted = state.get("deleted_since_gc")
+                has_pending = isinstance(pending_deleted, int) and pending_deleted > 0
+                if not has_pending and (disk is None or not disk.cleanup_needed):
+                    print(json.dumps({
+                        "action": "none",
+                        "reason": "no deleted manifests awaiting collection",
+                        "registry_disk": disk.to_dict() if disk else None,
+                    }, sort_keys=True))
+                    return 0
+            idle, idle_reason = cluster_is_idle_for_registry_gc(config)
+            if not idle:
+                print(json.dumps({
+                    "action": "deferred",
+                    "reason": idle_reason,
+                    "registry_disk": disk.to_dict() if disk else None,
+                }, sort_keys=True))
+                return 0
+            allowed = True
         if not allowed:
             disk = registry_disk_usage(config)
             print(json.dumps({
