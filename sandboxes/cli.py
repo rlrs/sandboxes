@@ -3953,11 +3953,17 @@ def vm_init_options_for_job(
         import base64
         import stat
         trusted_keys = load_trusted_keys(selected_environment.trusted_keys_file)
+        environment_cache_bytes = selected_environment.cache_bytes
+        if dedicated_cfg is not None:
+            environment_cache_bytes = min(
+                environment_cache_bytes,
+                dedicated_cfg.direct_disk_headroom_mb * 1024 ** 2 // 2,
+            )
         environment_options = {
             "environment_registry_url": config.registry_worker_url,
             "environment_repository": selected_environment.repository,
             "environment_trusted_keys_json": json.dumps({key: base64.b64encode(value).decode("ascii") for key, value in trusted_keys.items()}),
-            "environment_cache_bytes": selected_environment.cache_bytes,
+            "environment_cache_bytes": environment_cache_bytes,
             "environment_attach_concurrency": selected_environment.attach_concurrency,
             "environment_device_budget_percent": selected_environment.device_budget_percent,
         }

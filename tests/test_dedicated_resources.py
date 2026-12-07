@@ -505,6 +505,67 @@ class DedicatedConfigAndScalingTests(unittest.TestCase):
         rendered = provider.render_create_request(intents)
         self.assertEqual(rendered["servers"][0]["server_type"], "ccx43")
 
+    def test_dedicated_worker_clamps_environment_cache_to_dedicated_headroom(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from sandboxes import cli
+        from sandboxes.environment_config import EnvironmentDeploymentConfig
+        from sandboxes.environment_keys import provision
+        from sandboxes.models import InstancePhase, ProviderInstance
+        from sandboxes.vm_init import render_vm_init_script
+
+        with TemporaryDirectory() as tmpdir:
+            trust = provision(Path(tmpdir) / "key")["public_trust_file"]
+            cfg = replace(
+                DeploymentConfig.default("proj-1"),
+                dedicated_sandbox=DedicatedSandboxConfig(
+                    enabled=True,
+                    product_id="ccx43",
+                    disk_gb=300,
+                    docker_quota_image_gb=32,
+                    storage_native_cache_gb=32,
+                    direct_disk_headroom_mb=16_384,
+                ),
+                immutable_environments=EnvironmentDeploymentConfig.from_dict(
+                    {
+                        "trusted_keys_file": trust,
+                        "cache_bytes": 128 * 1024**3,
+                    }
+                ),
+            )
+            job = ProviderInstance(
+                id="job-ded-1",
+                name="dedicated-worker-1",
+                application_name="ucloud-sandboxes",
+                application_version="1",
+                product_id="ccx43",
+                product_category="cpu",
+                state="running",
+                phase=InstancePhase.RUNNING,
+                hostname="dedicated-worker-1",
+                cpu=16,
+                memory_gb=64,
+                disk_gb=300,
+                labels={NODE_LABEL: "true", DEDICATED_LABEL: "true"},
+            )
+            with patch.object(cli, "read_bearer_token_source", return_value="tok"):
+                options = cli.vm_init_options_for_job(
+                    cfg,
+                    job,
+                    "sandbox",
+                    package_spec="/tmp/package.tar.gz",
+                    package_sha256="a" * 64,
+                )
+            self.assertEqual(options.environment_cache_bytes, 8 * 1024**3)
+            self.assertEqual(options.swap_gb, 0)
+            self.assertTrue(options.dedicated_enabled)
+            self.assertTrue(options.dedicated_only)
+            script = render_vm_init_script(options)
+            self.assertIn(f"--cache-bytes {8 * 1024**3}", script)
+            self.assertIn("AllowedCPUs=", script)
+
 
 if __name__ == "__main__":
     unittest.main()

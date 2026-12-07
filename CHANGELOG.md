@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.1 - 2026-12-07 (gateway)
+
+- **Dedicated worker bootstrap environment cache sizing:**
+  - Clamp `environment_cache_bytes` passed during dedicated worker `vm_init` to at most half of `dedicated_sandbox.direct_disk_headroom_mb` so smaller dedicated pool instance types (e.g. `ccx43`) bootstrap cleanly alongside a larger cluster-wide `immutable_environments.cache_bytes`.
+
 ## 0.11.0 - 2026-12-07 (gateway, workers, builders)
 
 - **Dedicated sandbox resources (`resource_class: "dedicated"`):**
