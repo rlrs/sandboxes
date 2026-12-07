@@ -17,6 +17,7 @@ what it changed is committed, as one layer stacked on that root
 """
 from __future__ import annotations
 
+from compression import zstd as zstd_stream
 from dataclasses import dataclass, field
 import base64
 import gzip
@@ -544,11 +545,20 @@ class ExternalImages:
 
     def _layer(self, host, repository, descriptor):
         media = descriptor.get("mediaType", "")
-        if "zstd" in media:
-            raise Unsupported("zstd layers in COPY --from images")
         data, _ = self._get(host, repository, f"/v2/{repository}/blobs/{descriptor['digest']}", "*/*",
                             digest=descriptor["digest"], limit=MAX_EXTERNAL_BYTES)
-        raw = gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
+        if "zstd" in media or data[:4] == b"\x28\xb5\x2f\xfd":
+            try:
+                with zstd_stream.open(io.BytesIO(data), "rb") as stream:
+                    raw = stream.read(MAX_EXTERNAL_BYTES + 1)
+            except zstd_stream.ZstdError as exc:
+                raise ValueError(f"invalid zstd external layer: {exc}") from exc
+            if len(raw) > MAX_EXTERNAL_BYTES:
+                raise Unsupported("an external image layer exceeds its bound")
+        elif data[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(data)
+        else:
+            raw = data
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
             for member in archive:
                 yield member, archive.extractfile(member).read() if member.isfile() else None
