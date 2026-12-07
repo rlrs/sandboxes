@@ -421,6 +421,98 @@ class SandboxPoolConfig:
 
 
 @dataclass(frozen=True)
+class DedicatedSandboxConfig:
+    """Optional dedicated-resource worker pool (whole physical cores, hard RAM).
+
+    Disabled by default. Workers in this pool advertise ``dedicated-resources-v1``
+    and ``dedicated-only-v1`` so shared sandboxes never land on them, reserve
+    ``host_reserved_cores`` and ``host_reserved_memory_mb`` for host daemons,
+    and pin each sandbox to whole physical core sibling groups without CFS
+    throttling or swap. Set ``max_sandboxes_per_node=1`` for whole-VM exclusivity.
+    """
+
+    enabled: bool = False
+    product_id: str = "ccx43"
+    disk_gb: int = 320
+    default_vcpu: float = 14.0
+    default_memory_mb: int = 60_000
+    min_nodes: int = 0
+    max_nodes: int = 4
+    host_reserved_cores: int = 1
+    host_reserved_memory_mb: int = 2048
+    max_sandboxes_per_node: int = 0
+    scale_down_idle_seconds: int = 300
+    docker_quota_image_gb: int = 64
+    storage_native_cache_gb: int = 32
+    direct_disk_headroom_mb: int = 16 * 1024
+
+    @property
+    def resources(self) -> ResourceQuantity:
+        reserved_mb = (
+            self.docker_quota_image_gb * 1024
+            + self.storage_native_cache_gb * 1024
+            + self.direct_disk_headroom_mb
+        )
+        return ResourceQuantity(
+            vcpu=self.default_vcpu,
+            memory_mb=self.default_memory_mb,
+            disk_mb=self.disk_gb * 1024 - reserved_mb,
+        )
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "DedicatedSandboxConfig | None":
+        if raw is None:
+            return None
+        defaults = cls()
+        if isinstance(raw, dict):
+            raw = {**asdict(defaults), **raw}
+        result = cls(**_exact_dataclass_values("dedicated_sandbox", raw, defaults))
+        _require_bool("dedicated_sandbox.enabled", result.enabled)
+        _require_string("dedicated_sandbox.product_id", result.product_id)
+        _require_int("dedicated_sandbox.disk_gb", result.disk_gb, minimum=1)
+        _require_float("dedicated_sandbox.default_vcpu", result.default_vcpu, minimum=1.0)
+        _require_int("dedicated_sandbox.default_memory_mb", result.default_memory_mb, minimum=256)
+        _require_int("dedicated_sandbox.min_nodes", result.min_nodes, minimum=0)
+        _require_int("dedicated_sandbox.max_nodes", result.max_nodes, minimum=0)
+        if result.min_nodes > result.max_nodes:
+            raise ValueError(
+                "dedicated_sandbox.min_nodes cannot exceed dedicated_sandbox.max_nodes"
+            )
+        _require_int(
+            "dedicated_sandbox.host_reserved_cores",
+            result.host_reserved_cores,
+            minimum=0,
+        )
+        _require_int(
+            "dedicated_sandbox.host_reserved_memory_mb",
+            result.host_reserved_memory_mb,
+            minimum=0,
+        )
+        _require_int(
+            "dedicated_sandbox.max_sandboxes_per_node",
+            result.max_sandboxes_per_node,
+            minimum=0,
+        )
+        _require_int(
+            "dedicated_sandbox.scale_down_idle_seconds",
+            result.scale_down_idle_seconds,
+            minimum=1,
+        )
+        for name in (
+            "docker_quota_image_gb",
+            "storage_native_cache_gb",
+            "direct_disk_headroom_mb",
+        ):
+            _require_int(f"dedicated_sandbox.{name}", getattr(result, name), minimum=1)
+        if result.resources.disk_mb < 1:
+            raise ValueError(
+                "dedicated_sandbox disk must exceed Docker, storage cache, and "
+                "direct-runtime headroom"
+            )
+        return result
+
+
+@dataclass(frozen=True)
 class BuilderPoolConfig:
     product_id: str = "cpu-amd-zen5-16-vcpu"
     disk_gb: int = 250
@@ -612,6 +704,7 @@ class DeploymentConfig:
     policy: ScalePolicy
     sandbox: SandboxPoolConfig
     builder: BuilderPoolConfig
+    dedicated_sandbox: DedicatedSandboxConfig | None = None
     node_package_root: str = DEFAULT_INSTALL_ROOT + "/release"
     relay_postgres: RelayPostgresConfig | None = None
     immutable_environments: EnvironmentDeploymentConfig | None = None
@@ -693,7 +786,7 @@ class DeploymentConfig:
     def from_dict(cls, raw: object) -> "DeploymentConfig":
         if not isinstance(raw, dict):
             raise ValueError("deployment config must be a JSON object")
-        raw = {"node_package_root": DEFAULT_INSTALL_ROOT + "/release", "relay_postgres": None, "immutable_environments": None, "upstream_mirror": None, "gateway_processes": 1, "autoscaler_max_stuck_start_deletes_per_cycle": 0, "autoscaler_max_unrouted_sandbox_deletes_per_cycle": 0, **_REGISTRY_GUARD_DEFAULTS, **raw}
+        raw = {"node_package_root": DEFAULT_INSTALL_ROOT + "/release", "dedicated_sandbox": None, "relay_postgres": None, "immutable_environments": None, "upstream_mirror": None, "gateway_processes": 1, "autoscaler_max_stuck_start_deletes_per_cycle": 0, "autoscaler_max_unrouted_sandbox_deletes_per_cycle": 0, **_REGISTRY_GUARD_DEFAULTS, **raw}
         # Configs written for 0.9.75 and earlier may still name the placement.
         placement = raw.pop("gateway_create_placement", "power_of_k")
         if placement != "power_of_k":
@@ -710,6 +803,7 @@ class DeploymentConfig:
         validate_provider_configuration(provider)
         sandbox = SandboxPoolConfig.from_dict(raw["sandbox"])
         builder = BuilderPoolConfig.from_dict(raw["builder"])
+        dedicated_sandbox = DedicatedSandboxConfig.from_dict(raw["dedicated_sandbox"])
         registry_store = RegistryStoreConfig.from_dict(raw["registry_store"])
         snapshot_store = SnapshotStoreConfig.from_dict(raw["snapshot_store"])
         telemetry = TelemetrySettings(
@@ -843,6 +937,7 @@ class DeploymentConfig:
             policy=policy,
             sandbox=sandbox,
             builder=builder,
+            dedicated_sandbox=dedicated_sandbox,
             registry_disk_guard_enabled=_require_bool(
                 "registry_disk_guard_enabled",
                 raw["registry_disk_guard_enabled"],
@@ -1103,6 +1198,11 @@ class DeploymentConfig:
             "policy": policy,
             "sandbox": sandbox,
             "builder": asdict(self.builder),
+            **(
+                {"dedicated_sandbox": asdict(self.dedicated_sandbox)}
+                if self.dedicated_sandbox is not None
+                else {}
+            ),
         }
 
     def _state_file(self, relative: str) -> Path:

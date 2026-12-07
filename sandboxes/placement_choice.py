@@ -26,14 +26,16 @@ from uuid import uuid4
 import time
 from typing import Any, Callable, Iterable, Mapping, NamedTuple
 
-from .capabilities import has_capability
+from .capabilities import DEDICATED_ONLY_CAPABILITY, has_capability
 from .models import NodeHeartbeat, ResourceQuantity, is_soft_drained
 from .placement_accounting import (
     PlacementRecord, PlacementReservation, PlacementRouteIndex,
     node_available_resources, node_has_storage_device_capacity, placement_route_index,
-    route_initial_claim_mb,
+    route_initial_claim_mb, route_targets_node,
 )
-from .resource_admission import node_accepts_dynamic_request, node_pressure_score
+from .resource_admission import (
+    node_accepts_dedicated_request, node_accepts_dynamic_request, node_pressure_score,
+)
 
 DEFAULT_K = 3
 # Load is pressure (0..1) plus in-flight creates per target concurrency. A
@@ -95,14 +97,53 @@ class GroupSlice:
     count: int
 
 
+DEDICATED_MAX_SANDBOXES_LABEL = "ucloud-sandboxes/dedicated-max-sandboxes"
+
+
+def _dedicated_sandbox_slot_available(
+    heartbeat: NodeHeartbeat, records: list[PlacementRecord],
+) -> bool:
+    raw_limit = heartbeat.labels.get(DEDICATED_MAX_SANDBOXES_LABEL, "").strip()
+    if not raw_limit:
+        return True
+    try:
+        limit = int(raw_limit)
+    except ValueError:
+        return True
+    if limit <= 0:
+        return True
+    observed_ids = {item.sandbox_id for item in heartbeat.inventory}
+    extra = 0
+    for record in records:
+        if not route_targets_node(record, heartbeat):
+            continue
+        if isinstance(record, PlacementReservation):
+            extra += 1
+        elif record.sandbox_id not in observed_ids and record.worker_state != "detached":
+            extra += 1
+    return (len(observed_ids) + extra) < limit
+
+
 def node_fits(
-    heartbeat: NodeHeartbeat, requested: ResourceQuantity, records: list[PlacementRecord],
+    heartbeat: NodeHeartbeat,
+    requested: ResourceQuantity,
+    records: list[PlacementRecord],
+    *,
+    dedicated: bool = False,
 ) -> bool:
     """The reservation-time fit: each record charges hard disk and a storage
-    device until the heartbeat shows it. CPU is only a ranking signal."""
+    device until the heartbeat shows it. Dedicated requests also charge hard
+    CPU and memory with zero overcommit."""
 
-    return node_has_storage_device_capacity(heartbeat, records) and node_accepts_dynamic_request(
-        heartbeat, requested, node_available_resources(heartbeat, records), check_cpu=False,
+    if not node_has_storage_device_capacity(heartbeat, records):
+        return False
+    available = node_available_resources(heartbeat, records)
+    if dedicated:
+        return _dedicated_sandbox_slot_available(heartbeat, records) and (
+            node_accepts_dedicated_request(heartbeat, requested, available)
+        )
+    return node_accepts_dynamic_request(
+        heartbeat, requested, available, check_cpu=False,
     )
 
 
@@ -125,9 +166,10 @@ def fit_count(
 ) -> int:
     """How many more of these creates fit, at most ``limit``."""
 
+    dedicated = request.spec.get("resource_class") == "dedicated"
     charged, charge = list(records), initial_charge(heartbeat, request)
     for count in range(limit):
-        if not node_fits(heartbeat, request.resources, charged):
+        if not node_fits(heartbeat, request.resources, charged, dedicated=dedicated):
             return count
         charged.append(PlacementReservation(
             f"fit:{count}", heartbeat.node_id, heartbeat.job_id,
@@ -350,9 +392,12 @@ class PowerOfKChooser:
             for capability in request.capabilities
         ):
             return None
+        dedicated = request.spec.get("resource_class") == "dedicated"
+        if not dedicated and has_capability(heartbeat.capabilities, DEDICATED_ONLY_CAPABILITY):
+            return None
         own = self.overlay.records(heartbeat)
         durable = fleet.routes.routes_for(heartbeat)
-        if not node_fits(heartbeat, request.resources, [*durable, *own]):
+        if not node_fits(heartbeat, request.resources, [*durable, *own], dedicated=dedicated):
             return None
         residency = request.residency.get(heartbeat.node_id, 0.0)
         if request.image and any(record.image == request.image for record in own):

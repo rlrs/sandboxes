@@ -188,6 +188,7 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
         umount_binary: None,
         mountpoint_binary: None,
         metrics_override_file: None,
+        dedicated: Default::default(),
     };
 
     let hb_cfg = HeartbeatConfig {

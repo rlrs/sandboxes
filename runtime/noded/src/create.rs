@@ -608,6 +608,13 @@ impl CreateFront {
         if let Some(obj) = record.as_object_mut() {
             obj.insert("node_epoch".into(), json!(ctx.heartbeat.config().node_epoch));
             obj.insert("activity_epoch".into(), json!(ctx.heartbeat.advance_activity_epoch()));
+            if let Some(dedicated) = ctx
+                .node
+                .dedicated_pool()
+                .and_then(|pool| pool.allocation_json(reg.sandbox_id(), reg.sandbox_generation as u64))
+            {
+                obj.insert("dedicated".into(), dedicated);
+            }
         }
         let status = if runtime_started { StatusCode::CREATED } else { StatusCode::OK };
         let manager_ms = manager_started.elapsed().as_millis() as u64;

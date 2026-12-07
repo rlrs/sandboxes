@@ -8,6 +8,7 @@ PACKAGE_NAME = "sandboxes"
 DEFAULT_INIT_VERSION = "3"
 
 NODE_LABEL = "ucloud-sandboxes/node"
+DEDICATED_LABEL = "ucloud-sandboxes/dedicated"
 GATEWAY_LABEL = "ucloud-sandboxes/gateway"
 BUILDER_LABEL = "ucloud-sandboxes/builder"
 RECONCILE_LABEL = "ucloud-sandboxes/reconcile"

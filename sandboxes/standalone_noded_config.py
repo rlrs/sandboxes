@@ -20,6 +20,8 @@ from uuid import UUID, uuid4
 from .capabilities import (
     ARCHIVE_UPLOAD_CAPABILITY,
     COMMIT_EXPORT_CAPABILITY,
+    DEDICATED_ONLY_CAPABILITY,
+    DEDICATED_RESOURCES_CAPABILITY,
     DISK_QUOTA_CAPABILITY,
     ENVIRONMENT_CONTRACT_CAPABILITY,
     ENVIRONMENT_RAFS_CAPABILITY,
@@ -38,6 +40,7 @@ from .capabilities import (
     STORAGE_NATIVE_MIGRATION_CAPABILITY,
 )
 from .gvisor_distribution import installed_sidecar_fingerprints
+from .placement_choice import DEDICATED_MAX_SANDBOXES_LABEL
 from .relay_network import DirectNetworkTcpEgress, parse_network_relays
 from .resource_admission import PHYSICAL_MEMORY_FLOOR_MB
 
@@ -178,6 +181,11 @@ def build_standalone_noded_config(
     node_epoch: str | None = None,
     runtime_compatibility_sha256: str = "",
     cpu_features_sha256: str = "",
+    dedicated_enabled: bool = False,
+    dedicated_only: bool = False,
+    dedicated_host_reserved_cores: int = 1,
+    dedicated_host_reserved_memory_mb: int = 2048,
+    dedicated_max_sandboxes_per_node: int = 0,
 ) -> dict[str, Any]:
     state_path = Path(state_root)
     runtime_root = str(state_path / "runsc-root")
@@ -270,6 +278,10 @@ def build_standalone_noded_config(
             capabilities.append(ENVIRONMENT_RAFS_CAPABILITY)
     if checkpoint_registry_url:
         capabilities.append(COMMIT_EXPORT_CAPABILITY)
+    if dedicated_enabled:
+        capabilities.append(DEDICATED_RESOURCES_CAPABILITY)
+        if dedicated_only:
+            capabilities.append(DEDICATED_ONLY_CAPABILITY)
 
     snapshot_cfg: dict[str, Any] | None = None
     if storage_snapshot_backend:
@@ -377,10 +389,24 @@ def build_standalone_noded_config(
         "max_file_body_bytes": 256 * 1024 * 1024,
         "config_sha256": "",
     }
+    if dedicated_enabled:
+        create_cfg["dedicated"] = {
+            "enabled": True,
+            "dedicated_only": bool(dedicated_only),
+            "host_reserved_cores": max(0, int(dedicated_host_reserved_cores)),
+            "host_reserved_memory_mb": max(0, int(dedicated_host_reserved_memory_mb)),
+            "max_sandboxes_per_node": max(0, int(dedicated_max_sandboxes_per_node)),
+        }
     digest = hashlib.sha256(
         json.dumps(create_cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     create_cfg["config_sha256"] = digest
+
+    heartbeat_labels = dict(labels or {})
+    if dedicated_enabled and int(dedicated_max_sandboxes_per_node) > 0:
+        heartbeat_labels[DEDICATED_MAX_SANDBOXES_LABEL] = str(
+            int(dedicated_max_sandboxes_per_node)
+        )
 
     heartbeat_cfg: dict[str, Any] = {
         "job_id": job_id,
@@ -395,7 +421,7 @@ def build_standalone_noded_config(
         "total_memory_mb": int(total_memory_mb),
         "total_disk_mb": int(total_disk_mb),
         "physical_disk_path": volume_mount_root,
-        "labels": dict(labels or {}),
+        "labels": heartbeat_labels,
         "push_url": heartbeat_url or None,
         "push_bearer_token": heartbeat_bearer_token or None,
         "push_interval_secs": float(heartbeat_interval_seconds),
@@ -478,6 +504,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--heartbeat-bearer-token-file", default="")
     parser.add_argument("--heartbeat-interval-seconds", type=float, default=20.0)
     parser.add_argument("--heartbeat-label", action="append", default=[])
+    parser.add_argument("--dedicated-enabled", action="store_true")
+    parser.add_argument("--dedicated-only", action="store_true")
+    parser.add_argument("--dedicated-host-reserved-cores", type=int, default=1)
+    parser.add_argument("--dedicated-host-reserved-memory-mb", type=int, default=2048)
+    parser.add_argument("--dedicated-max-sandboxes-per-node", type=int, default=0)
     args = parser.parse_args(argv)
 
     hb_token = ""
@@ -557,6 +588,11 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_bearer_token=hb_token or None,
         heartbeat_interval_seconds=args.heartbeat_interval_seconds,
         labels=labels,
+        dedicated_enabled=args.dedicated_enabled,
+        dedicated_only=args.dedicated_only,
+        dedicated_host_reserved_cores=args.dedicated_host_reserved_cores,
+        dedicated_host_reserved_memory_mb=args.dedicated_host_reserved_memory_mb,
+        dedicated_max_sandboxes_per_node=args.dedicated_max_sandboxes_per_node,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.output.with_suffix(".tmp")

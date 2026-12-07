@@ -281,6 +281,11 @@ class VmInitOptions:
     chunk_store_s3_secret_access_key: str = ""
     heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS
     labels: dict[str, str] | None = None
+    dedicated_enabled: bool = False
+    dedicated_only: bool = False
+    dedicated_host_reserved_cores: int = 1
+    dedicated_host_reserved_memory_mb: int = 2048
+    dedicated_max_sandboxes_per_node: int = 0
 
     def storage_native_prepare_concurrency(self) -> int:
         return (
@@ -494,6 +499,8 @@ class _VmInitRenderContext:
     node_service_requires: str
     noded_setup: str
     noded_start: str
+    dedicated_host_cpus_setup: str
+    dedicated_allowed_cpus_line: str
     environment_setup: str
     environment_start: str
     chunk_store_environment: str
@@ -709,6 +716,54 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         listen = f"[{host}]:{options.node_agent_port}" if ":" in host else f"{host}:{options.node_agent_port}"
         env_backend_socket = ENV_SOCKET if options.environment_registry_url else ""
         env_trusted_keys = ENV_TRUST_FILE if options.environment_registry_url else ""
+        dedicated_flags = ""
+        dedicated_host_cpus_setup = ""
+        dedicated_allowed_cpus_line = ""
+        if options.dedicated_enabled:
+            dedicated_flags = (
+                " --dedicated-enabled"
+                + (" --dedicated-only" if options.dedicated_only else "")
+                + f" --dedicated-host-reserved-cores {options.dedicated_host_reserved_cores}"
+                + f" --dedicated-host-reserved-memory-mb {options.dedicated_host_reserved_memory_mb}"
+                + f" --dedicated-max-sandboxes-per-node {options.dedicated_max_sandboxes_per_node}"
+            )
+            if options.dedicated_host_reserved_cores > 0:
+                dedicated_host_cpus_setup = f"""UCLOUD_HOST_RESERVED_CPUS="$(python3 - {options.dedicated_host_reserved_cores} <<'PY'
+import glob, os, sys
+
+def parse_cpulist(spec):
+    out = []
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.extend(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    return sorted(set(out))
+
+reserved = int(sys.argv[1])
+groups = set()
+for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list"):
+    try:
+        cpus = tuple(parse_cpulist(open(path).read()))
+    except OSError:
+        continue
+    if cpus:
+        groups.add(cpus)
+ordered = sorted(groups, key=lambda g: g[0])
+picked = sorted(cpu for group in ordered[:reserved] for cpu in group)
+print(",".join(str(c) for c in picked) if picked else "0")
+PY
+)"
+if [ -n "$UCLOUD_HOST_RESERVED_CPUS" ] && [ -e /etc/systemd/system/ucloud-environment-io.service ]; then
+  $SUDO install -d -m 0755 /etc/systemd/system/ucloud-environment-io.service.d
+  printf '[Service]\\nAllowedCPUs=%s\\n' "$UCLOUD_HOST_RESERVED_CPUS" \\
+    | $SUDO tee /etc/systemd/system/ucloud-environment-io.service.d/10-dedicated-cpus.conf >/dev/null
+fi
+"""
+                dedicated_allowed_cpus_line = "AllowedCPUs=${UCLOUD_HOST_RESERVED_CPUS}\n"
         standalone_cfg_cmd = (
             "env PYTHONPATH=\"$UCLOUD_AGENT_RUNTIME_DIR/site-packages\" /usr/bin/python3 -m sandboxes.standalone_noded_config"
             f" --output {shlex.quote(DEFAULT_STANDALONE_NODED_CONFIG_PATH)}"
@@ -749,7 +804,7 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
             + (" --environment-rafs" if options.environment_chunk_store_url else "")
             + " --checkpoint-registry-url \"${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}\""
             " --checkpoint-registry-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
-            f"{heartbeat_flags}"
+            f"{heartbeat_flags}{dedicated_flags}"
         )
         noded_requires = "ucloud-storage-native-backend.service"
         noded_after = "network-online.target ucloud-storage-native-backend.service"
@@ -771,7 +826,7 @@ User=root
 Group=root
 EnvironmentFile={env_file}
 WorkingDirectory={work_dir}
-{memory_filesystem_prestart}ExecStart={DEFAULT_NODED} --listen {listen} --standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH} --node-control-token-file {shlex.quote(options.node_control_bearer_token_file)}
+{memory_filesystem_prestart}{dedicated_allowed_cpus_line}ExecStart={DEFAULT_NODED} --listen {listen} --standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH} --node-control-token-file {shlex.quote(options.node_control_bearer_token_file)}
 LimitNOFILE=65536
 Restart=always
 RestartSec=1
@@ -796,6 +851,8 @@ fi
     else:
         storage_runtime_root = "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"
         memory_filesystem_prestart = ""
+        dedicated_host_cpus_setup = ""
+        dedicated_allowed_cpus_line = ""
         noded_setup = f"""if [ -e {shlex.quote(noded_service)} ]; then
   $SUDO systemctl disable --now ucloud-sandbox-noded.service || true
   $SUDO rm -f {shlex.quote(noded_service)}
@@ -882,6 +939,8 @@ fi
         node_service_requires=node_service_requires,
         noded_setup=noded_setup,
         noded_start=noded_start,
+        dedicated_host_cpus_setup=dedicated_host_cpus_setup,
+        dedicated_allowed_cpus_line=dedicated_allowed_cpus_line,
         environment_setup=environment_setup,
         environment_start=environment_start,
         chunk_store_environment=chunk_store_environment,
@@ -2112,6 +2171,8 @@ def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
     node_service_requires = ctx.node_service_requires
     noded_setup = ctx.noded_setup
     noded_start = ctx.noded_start
+    dedicated_host_cpus_setup = ctx.dedicated_host_cpus_setup
+    dedicated_allowed_cpus_line = ctx.dedicated_allowed_cpus_line
     environment_setup = ctx.environment_setup
     environment_start = ctx.environment_start
     chunk_store_environment = ctx.chunk_store_environment
@@ -2288,7 +2349,7 @@ UCLOUD_APPLICATION_MEMORY_ROOT=$UCLOUD_APPLICATION_MEMORY_ROOT
 UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES=$UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES
 NODE_ENV
 
-if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
+{dedicated_host_cpus_setup}if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   echo "Writing storage-native backend unit"
   $SUDO tee {shlex.quote(storage_backend_service)} >/dev/null <<STORAGE_BACKEND_SERVICE
 [Unit]
@@ -2302,7 +2363,7 @@ User=root
 Group=root
 RuntimeDirectory=ucloud-sandboxes/storage-native
 RuntimeDirectoryMode=0700
-ExecStartPre=/usr/sbin/modprobe ublk_drv
+{dedicated_allowed_cpus_line}ExecStartPre=/usr/sbin/modprobe ublk_drv
 ExecStart=${{UCLOUD_STORAGE_NATIVE_BACKEND}} --socket-path ${{UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET}} --global-config ${{UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG}} --resize-global-config ${{UCLOUD_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG}} --metrics-listen-addr "127.0.0.1:9103" --enable-pool --pool-low-watermark ${{UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}} --pool-high-watermark ${{UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}} --pool-startup-prewarm true
 Restart=always
 RestartSec=2
@@ -2382,11 +2443,25 @@ def _validate_core_vm_init_options(options: VmInitOptions) -> None:
         "direct_pause_tier_zswap",
         "direct_node_rust_admission",
         "direct_node_standalone_rust",
+        "dedicated_enabled",
+        "dedicated_only",
     ):
         if not isinstance(getattr(options, name), bool):
             raise ValueError(f"{name} must be a boolean")
     if options.role != "sandbox" and options.direct_ram_memory_backing:
         raise ValueError("split memory backing is only supported by sandbox workers")
+    if options.role != "sandbox" and options.dedicated_enabled:
+        raise ValueError("dedicated resources are only supported by sandbox workers")
+    if options.dedicated_only and not options.dedicated_enabled:
+        raise ValueError("dedicated_only requires dedicated_enabled")
+    for name in (
+        "dedicated_host_reserved_cores",
+        "dedicated_host_reserved_memory_mb",
+        "dedicated_max_sandboxes_per_node",
+    ):
+        value = getattr(options, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
     grant = options.direct_workspace_initial_grant_mb
     if isinstance(grant, bool) or not isinstance(grant, int) or (grant and grant < 512):
         raise ValueError("direct_workspace_initial_grant_mb must be 0 or at least 512")

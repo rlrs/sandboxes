@@ -14,6 +14,7 @@ use crate::admission::service::{AdmissionService, ServiceConfig, Sources};
 use crate::admission::sources::{AgentSocketProbe, CachedMetrics, NodeObservations};
 use crate::agent_rpc::AgentClient;
 use crate::create::{Admitted, CreateError, Pipeline};
+use crate::dedicated::{DedicatedError, DedicatedPool};
 use crate::pause_policy::PressureSampler;
 use crate::guest;
 use crate::image::{EnvironmentBackendClient, ImageError, ImageLease, ImageStore, MountProbe};
@@ -96,6 +97,16 @@ impl From<crate::journal::JournalError> for CreateError {
     }
 }
 
+impl From<DedicatedError> for CreateError {
+    fn from(error: DedicatedError) -> Self {
+        match error {
+            DedicatedError::Capacity(message) => CreateError::Capacity(message),
+            DedicatedError::Invalid(message) => CreateError::Invalid(message),
+            DedicatedError::Io(message) => CreateError::Unavailable(message),
+        }
+    }
+}
+
 impl From<WardenError> for CreateError {
     fn from(error: WardenError) -> Self {
         CreateError::Unavailable(error.to_string())
@@ -129,6 +140,8 @@ pub struct NodePipeline {
     pause_runtime: crate::pause_runtime::PauseRuntime,
     /// The node's own admission (`--rust-admission`, step 3c.2; mandatory in standalone).
     admission: Option<Arc<AdmissionService>>,
+    /// Dedicated whole-physical-core & hard-RAM pool (enabled via `config.dedicated.enabled`).
+    dedicated: Option<Arc<DedicatedPool>>,
     config: CreateConfig,
     agent: Option<Arc<AgentClient>>,
     resolver: Option<Arc<crate::image::EnvironmentResolver>>,
@@ -332,6 +345,22 @@ impl NodePipeline {
         });
         let storage = StorageClient::open(config.storage.clone())
             .map_err(|err| format!("open embedded storage engine: {err}"))?;
+        let dedicated = if config.dedicated.enabled {
+            let live_owners: std::collections::BTreeSet<(String, u64)> = registry
+                .snapshot()
+                .map_err(|err| format!("snapshot registry for dedicated pool: {err}"))?
+                .records
+                .iter()
+                .filter(|r| r.phase != Phase::Deleting && r.spec.resource_class() == "dedicated")
+                .map(|r| (r.sandbox_id().to_string(), r.sandbox_generation as u64))
+                .collect();
+            Some(Arc::new(
+                DedicatedPool::open(&config.state_root, &proc_root, config.dedicated.clone(), &live_owners)
+                    .map_err(|err| format!("open dedicated pool: {err}"))?,
+            ))
+        } else {
+            None
+        };
         // Last, once nothing can fail: a failed open is retried, and a pool
         // left running would hold the ownership flock against the next one.
         // The daemon owns the pool; the agent leaves state["pool"] alone.
@@ -343,6 +372,7 @@ impl NodePipeline {
             pause,
             pause_runtime,
             admission,
+            dedicated,
             storage,
             config,
             agent,
@@ -430,6 +460,10 @@ impl NodePipeline {
     /// The node's own admission, when it runs one (step 3c.2).
     pub fn admission(&self) -> Option<&Arc<AdmissionService>> {
         self.admission.as_ref()
+    }
+
+    pub fn dedicated_pool(&self) -> Option<&Arc<DedicatedPool>> {
+        self.dedicated.as_ref()
     }
 
     /// Port of `DirectSandboxService.delete` + `DirectSandboxProvisioner.delete`:
@@ -616,7 +650,10 @@ impl NodePipeline {
             .map_err(|e| DeleteError::Failed(format!("commit deleted worker failed: {e}")))?
             .map_err(|e| DeleteError::Failed(e.to_string()))?;
 
-        // 6. Release admission ledger claims and discard exec fence files.
+        // 6. Release dedicated CPUs/RAM, admission ledger claims, and discard exec fence files.
+        if let Some(pool) = &self.dedicated {
+            let _ = pool.release(sandbox_id, generation as u64);
+        }
         if let Some(admission) = &self.admission {
             admission.cancel(&(sandbox_id.to_string(), generation as u64));
         }
@@ -718,8 +755,29 @@ impl NodePipeline {
         let oci_spec = oci::SandboxSpec::from_value(&admitted.spec)
             .map_err(|error| CreateError::Unsupported(format!("spec: {error}")))?;
         let generation = admitted.generation;
+        let is_dedicated = spec.resource_class() == "dedicated";
+        if is_dedicated {
+            let Some(pool) = &self.dedicated else {
+                return Err(CreateError::Capacity("node does not support dedicated sandboxes".into()));
+            };
+            let req_vcpus = oci_spec.cpus.unwrap_or(0.0).round() as u32;
+            let req_mem = oci_spec.memory_mb.unwrap_or(0).max(0) as u64;
+            pool.allocate(&admitted.sandbox_id, generation, req_vcpus, req_mem)?;
+        } else if self.config.dedicated.dedicated_only {
+            return Err(CreateError::Capacity("node is reserved for dedicated sandboxes".into()));
+        }
         let started = timings.start();
-        let image = self.lease_image(&oci_spec.image, oci_spec.environment_root.as_deref(), timings).await?;
+        let image = match self.lease_image(&oci_spec.image, oci_spec.environment_root.as_deref(), timings).await {
+            Ok(lease) => lease,
+            Err(err) => {
+                if is_dedicated {
+                    if let Some(pool) = &self.dedicated {
+                        let _ = pool.release(&admitted.sandbox_id, generation);
+                    }
+                }
+                return Err(err);
+            }
+        };
         timings.add("image_resolve", started);
 
         let started = timings.start();
@@ -739,7 +797,17 @@ impl NodePipeline {
             initial_claim,
         };
         let registry = self.registry.clone();
-        let mut registration = blocking(move || Ok(registry.plan(request)?)).await?;
+        let mut registration = match blocking(move || Ok(registry.plan(request)?)).await {
+            Ok(reg) => reg,
+            Err(err) => {
+                if is_dedicated {
+                    if let Some(pool) = &self.dedicated {
+                        let _ = pool.release(&admitted.sandbox_id, generation);
+                    }
+                }
+                return Err(err);
+            }
+        };
         timings.add("registry_commit", started);
         if registration.runtime_compatibility_sha256 != self.config.runtime_compatibility_sha256 {
             return Err(unavailable("direct registration belongs to another runtime compatibility"));
@@ -812,7 +880,18 @@ impl NodePipeline {
 
         let started = timings.start();
         let bundle = self.overlays.bundle(&id, generation);
-        let mut config = self.oci.build(spec, &image.image, namespace.as_deref(), Some(&bundle))?;
+        let dedicated_cpus = self
+            .dedicated
+            .as_ref()
+            .and_then(|pool| pool.get(&id, generation))
+            .map(|alloc| alloc.cpus);
+        let mut config = self.oci.build_with_dedicated(
+            spec,
+            &image.image,
+            namespace.as_deref(),
+            Some(&bundle),
+            dedicated_cpus.as_deref(),
+        )?;
         if split {
             config["annotations"][oci::MEMORY_DIRECTORY_ANNOTATION] = json!(registration.memory_allocation_id);
         }

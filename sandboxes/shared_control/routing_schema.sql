@@ -144,7 +144,8 @@ CREATE TABLE IF NOT EXISTS pending (
                     generation BIGINT NOT NULL DEFAULT 0,
                     operation_id TEXT NOT NULL DEFAULT '',
                     spec_hash TEXT NOT NULL DEFAULT '',
-                    failure_reason TEXT NOT NULL DEFAULT ''
+                    failure_reason TEXT NOT NULL DEFAULT '',
+                    resource_class TEXT NOT NULL DEFAULT 'shared'
                 );
 
 CREATE TABLE IF NOT EXISTS image_builds (

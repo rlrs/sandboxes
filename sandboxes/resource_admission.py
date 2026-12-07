@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .capabilities import (
+    DEDICATED_RESOURCES_CAPABILITY,
     DISK_QUOTA_CAPABILITY,
     STORAGE_NATIVE_CAPABILITY,
     has_capability,
@@ -89,6 +90,31 @@ def node_accepts_dynamic_request(
         dynamic_pressure_error(heartbeat.runtime_metrics, requested, check_cpu=check_cpu) is None
         and node_storage_pressure_allows(heartbeat, requested)
     )
+
+
+def node_accepts_dedicated_request(
+    heartbeat: NodeHeartbeat,
+    requested: ResourceQuantity,
+    available: ResourceQuantity,
+) -> bool:
+    """Hard non-overcommitted CPU, memory, and disk fit for dedicated sandboxes."""
+
+    if not has_capability(heartbeat.capabilities, DEDICATED_RESOURCES_CAPABILITY):
+        return False
+    if not requested.is_valid or requested.vcpu < 1 or requested.memory_mb <= 0:
+        return False
+    if requested.disk_mb > 0 and not has_capability(
+        heartbeat.capabilities,
+        DISK_QUOTA_CAPABILITY,
+    ):
+        return False
+    if (
+        requested.vcpu > available.vcpu
+        or requested.memory_mb > available.memory_mb
+        or requested.disk_mb > available.disk_mb
+    ):
+        return False
+    return node_storage_pressure_allows(heartbeat, requested)
 
 
 def dynamic_pressure_error(

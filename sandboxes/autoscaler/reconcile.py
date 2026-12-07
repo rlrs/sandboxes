@@ -24,11 +24,12 @@ from ..bootstrap import (
 from ..cold_offload import plan_cold_offload
 from ..config import DeploymentConfig
 from ..control_state import ControlStateStore
-from ..deployment import BUILDER_LABEL, NODE_LABEL
+from ..deployment import BUILDER_LABEL, DEDICATED_LABEL, NODE_LABEL
 from ..metrics import MetricsStore, build_live_scale_signals
 from ..models import (
     LiveScaleSignals,
     ProviderInstance,
+    ResourceQuantity,
     SandboxDemand,
     SandboxNode,
     ScaleDecision,
@@ -83,8 +84,96 @@ _DISABLED_AUTOSCALER_TELEMETRY = Telemetry.disabled("autoscaler")
 class _ScaleEvaluation:
     decision: ScaleDecision
     builder_decision: ScaleDecision
+    dedicated_decision: ScaleDecision | None
     pending_drain_intents: list[DrainIntent]
     irreversible_stop_job_ids: set[str]
+
+
+def partition_sandbox_demand(demand: SandboxDemand) -> tuple[SandboxDemand, SandboxDemand]:
+    """Split aggregate sandbox demand into shared and dedicated pools."""
+
+    has_dedicated = any(
+        req.resource_class == "dedicated"
+        for req in (*demand.placement_requests, *demand.prepared_placement_requests)
+    )
+    if not has_dedicated:
+        return demand, SandboxDemand()
+    shared_reqs = tuple(
+        req for req in demand.placement_requests if req.resource_class != "dedicated"
+    )
+    dedicated_reqs = tuple(
+        req for req in demand.placement_requests if req.resource_class == "dedicated"
+    )
+    shared_prepared = tuple(
+        req
+        for req in demand.prepared_placement_requests
+        if req.resource_class != "dedicated"
+    )
+    dedicated_prepared = tuple(
+        req
+        for req in demand.prepared_placement_requests
+        if req.resource_class == "dedicated"
+    )
+
+    def _sum_resources(reqs: tuple[Any, ...]) -> ResourceQuantity:
+        total = ResourceQuantity()
+        for req in reqs:
+            total = total + req.resources.scaled(
+                cpu=req.count, memory=req.count, disk=req.count
+            )
+        return total
+
+    shared_demand = SandboxDemand(
+        pending_resources=_sum_resources(shared_reqs),
+        suppressed_pending_resources=demand.suppressed_pending_resources,
+        pending_count=sum(req.count for req in shared_reqs),
+        suppressed_pending_count=demand.suppressed_pending_count,
+        oldest_pending_seconds=demand.oldest_pending_seconds if (shared_reqs or shared_prepared) else 0,
+        oldest_capacity_pending_seconds=demand.oldest_capacity_pending_seconds if shared_reqs else 0,
+        placement_requests=shared_reqs,
+        prepared_placement_requests=shared_prepared,
+    )
+    dedicated_demand = SandboxDemand(
+        pending_resources=_sum_resources(dedicated_reqs),
+        pending_count=sum(req.count for req in dedicated_reqs),
+        oldest_pending_seconds=demand.oldest_pending_seconds if (dedicated_reqs or dedicated_prepared) else 0,
+        oldest_capacity_pending_seconds=demand.oldest_capacity_pending_seconds if dedicated_reqs else 0,
+        placement_requests=dedicated_reqs,
+        prepared_placement_requests=dedicated_prepared,
+    )
+    return shared_demand, dedicated_demand
+
+
+def dedicated_scale_policy(
+    config: DeploymentConfig,
+    base_policy: ScalePolicy,
+    *,
+    has_dedicated_nodes: bool = False,
+) -> ScalePolicy | None:
+    dedicated = config.dedicated_sandbox
+    if dedicated is not None and dedicated.enabled:
+        return replace(
+            base_policy,
+            min_nodes=dedicated.min_nodes,
+            max_nodes=dedicated.max_nodes,
+            warm_resources=ResourceQuantity(),
+            scale_down_idle_seconds=dedicated.scale_down_idle_seconds,
+            default_node_resources=dedicated.resources,
+            target_cpu_utilization=1.0,
+            target_memory_utilization=1.0,
+            live_pressure_enabled=False,
+            create_pressure_enabled=False,
+        )
+    if has_dedicated_nodes:
+        return replace(
+            base_policy,
+            min_nodes=0,
+            max_nodes=0,
+            warm_resources=ResourceQuantity(),
+            live_pressure_enabled=False,
+            create_pressure_enabled=False,
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -147,11 +236,14 @@ def _evaluate_with_counterfactual_drains(
     jobs: list[ProviderInstance],
     nodes: list[SandboxNode],
     sandbox_nodes: list[SandboxNode],
+    dedicated_sandbox_nodes: list[SandboxNode],
     builder_nodes: list[SandboxNode],
     sandbox_demand: SandboxDemand,
+    dedicated_demand: SandboxDemand,
     builder_pending: int,
     builder_prepared: int,
     effective_policy: ScalePolicy,
+    dedicated_policy: ScalePolicy | None,
     max_builder_nodes: int,
     live_scale_signals: LiveScaleSignals | None,
     drain_workflow_enabled: bool,
@@ -163,6 +255,16 @@ def _evaluate_with_counterfactual_drains(
         sandbox_demand,
         effective_policy,
         live_signals=live_scale_signals,
+    )
+    dedicated_decision = (
+        evaluate_scale(
+            dedicated_sandbox_nodes,
+            dedicated_demand,
+            dedicated_policy,
+            live_signals=None,
+        )
+        if dedicated_policy is not None
+        else None
     )
     builder_decision = evaluate_builder_scale(
         builder_nodes,
@@ -177,6 +279,7 @@ def _evaluate_with_counterfactual_drains(
         return _ScaleEvaluation(
             decision=decision,
             builder_decision=builder_decision,
+            dedicated_decision=dedicated_decision,
             pending_drain_intents=pending_drain_intents,
             irreversible_stop_job_ids=irreversible_stop_job_ids,
         )
@@ -222,6 +325,15 @@ def _evaluate_with_counterfactual_drains(
             effective_policy,
             live_signals=live_scale_signals,
         )
+        if dedicated_policy is not None:
+            dedicated_decision = evaluate_scale(
+                nodes_with_drain_admission_reopened(
+                    dedicated_sandbox_nodes, reopen_job_ids
+                ),
+                dedicated_demand,
+                dedicated_policy,
+                live_signals=None,
+            )
         builder_decision = evaluate_builder_scale(
             nodes_with_drain_admission_reopened(builder_nodes, reopen_job_ids),
             pending_builds=builder_pending,
@@ -232,6 +344,7 @@ def _evaluate_with_counterfactual_drains(
     return _ScaleEvaluation(
         decision=decision,
         builder_decision=builder_decision,
+        dedicated_decision=dedicated_decision,
         pending_drain_intents=pending_drain_intents,
         irreversible_stop_job_ids=irreversible_stop_job_ids,
     )
@@ -243,6 +356,7 @@ def _partition_stop_targets(
     builder_nodes: list[SandboxNode],
     decision: ScaleDecision,
     builder_decision: ScaleDecision,
+    dedicated_decision: ScaleDecision | None,
     route_reservations: dict[str, tuple[SandboxRoute, ...]],
     deployment_id: str,
     effective_policy: ScalePolicy,
@@ -250,7 +364,14 @@ def _partition_stop_targets(
     drain_workflow_enabled: bool,
     pending_drain_intents: list[DrainIntent],
 ) -> _StopPartitions:
-    requested_sandbox = decision.stops
+    requested_sandbox = tuple(
+        dict.fromkeys(
+            [
+                *decision.stops,
+                *(dedicated_decision.stops if dedicated_decision is not None else ()),
+            ]
+        )
+    )
     requested_builder = builder_decision.stops
     detachable, blocked_detach = partition_storage_native_detachable_stop_job_ids(
         sandbox_nodes, requested_sandbox, route_reservations
@@ -640,17 +761,29 @@ def run_reconcile_cycle(
         prepared_builder_count=builder_prepared,
         policy=effective_policy,
     )
-    demand = demand_forecast_from_usage(
+    shared_demand, dedicated_demand = partition_sandbox_demand(demand)
+    shared_sandbox_nodes = [
+        node for node in sandbox_nodes if node.job.labels.get(DEDICATED_LABEL) != "true"
+    ]
+    dedicated_sandbox_nodes = [
+        node for node in sandbox_nodes if node.job.labels.get(DEDICATED_LABEL) == "true"
+    ]
+    dedicated_policy = dedicated_scale_policy(
         config,
-        demand,
+        effective_policy,
+        has_dedicated_nodes=bool(dedicated_sandbox_nodes),
+    )
+    shared_demand = demand_forecast_from_usage(
+        config,
+        shared_demand,
         [
             node.heartbeat
-            for node in sandbox_nodes
+            for node in shared_sandbox_nodes
             if node.heartbeat is not None and node.heartbeat_fresh
         ],
         routes_by_job,
     )
-    sandbox_demand = demand_with_build_warm_resources(demand, build_warm_resources)
+    sandbox_demand = demand_with_build_warm_resources(shared_demand, build_warm_resources)
     live_scale_signals = _load_live_scale_signals(metrics_store, effective_policy)
     drain_workflow_enabled = bool(
         execution_requested and execution_authorized and provider_state is not None
@@ -658,12 +791,15 @@ def run_reconcile_cycle(
     evaluation = _evaluate_with_counterfactual_drains(
         jobs=jobs,
         nodes=nodes,
-        sandbox_nodes=sandbox_nodes,
+        sandbox_nodes=shared_sandbox_nodes,
+        dedicated_sandbox_nodes=dedicated_sandbox_nodes,
         builder_nodes=builder_nodes,
         sandbox_demand=sandbox_demand,
+        dedicated_demand=dedicated_demand,
         builder_pending=builder_pending,
         builder_prepared=builder_prepared,
         effective_policy=effective_policy,
+        dedicated_policy=dedicated_policy,
         max_builder_nodes=config.builder.max_nodes,
         live_scale_signals=live_scale_signals,
         drain_workflow_enabled=drain_workflow_enabled,
@@ -671,15 +807,34 @@ def run_reconcile_cycle(
         operation_deployment_id=operation_deployment_id,
     )
     decision = evaluation.decision
+    dedicated_decision = evaluation.dedicated_decision
     builder_decision = evaluation.builder_decision
 
-    sandbox_create_intents = (
+    shared_create_intents = (
         []
         if "sandbox" in blocked_create_roles
         else build_create_intents(
             config, decision, role="sandbox", seed_prefix=args.seed_prefix
         )
     )
+    dedicated_create_intents = (
+        []
+        if (
+            dedicated_decision is None
+            or dedicated_decision.creates <= 0
+            or "sandbox" in blocked_create_roles
+            or config.dedicated_sandbox is None
+            or not config.dedicated_sandbox.enabled
+        )
+        else build_create_intents(
+            config,
+            dedicated_decision,
+            role="sandbox",
+            seed_prefix=args.seed_prefix,
+            dedicated=True,
+        )
+    )
+    sandbox_create_intents = [*shared_create_intents, *dedicated_create_intents]
     builder_create_intents = (
         []
         if "builder" in blocked_create_roles
@@ -693,6 +848,7 @@ def run_reconcile_cycle(
         builder_nodes=builder_nodes,
         decision=decision,
         builder_decision=builder_decision,
+        dedicated_decision=dedicated_decision,
         route_reservations=routes_by_job,
         deployment_id=config.deployment_id,
         effective_policy=effective_policy,
@@ -931,6 +1087,14 @@ def run_reconcile_cycle(
         "rawBuilderNodes": builder_nodes,
         "rawDecision": decision,
         "rawBuilderDecision": builder_decision,
+        **(
+            {
+                "dedicatedDecision": ports.scale_decision_to_dict(dedicated_decision),
+                "rawDedicatedDecision": dedicated_decision,
+            }
+            if dedicated_decision is not None
+            else {}
+        ),
         "rawCreateIntents": create_intents,
         "rawBootstrapIntents": bootstrap_intents,
     }

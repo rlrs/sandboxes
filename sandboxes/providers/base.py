@@ -72,12 +72,14 @@ class InstanceCreateIntent:
     node_id: str
     node_url: str
     labels: dict[str, str] = field(default_factory=dict)
+    product_id: str = ""
+    disk_gb: int = 0
 
     def with_labels(self, labels: dict[str, str]) -> "InstanceCreateIntent":
         return replace(self, labels=dict(labels))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "seed": self.seed,
             "role": self.role,
             "name": self.name,
@@ -85,6 +87,11 @@ class InstanceCreateIntent:
             "nodeUrl": self.node_url,
             "labels": dict(sorted(self.labels.items())),
         }
+        if self.product_id:
+            payload["productId"] = self.product_id
+        if self.disk_gb > 0:
+            payload["diskGb"] = self.disk_gb
+        return payload
 
 
 # Response key: the provider refused a create for an account resource limit.

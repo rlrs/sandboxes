@@ -73,6 +73,7 @@ from .deployment import (
     AGENT_VERSION_LABEL,
     BUILDER_LABEL,
     DEFAULT_INIT_VERSION,
+    DEDICATED_LABEL,
     DEPLOYMENT_LABEL,
     GATEWAY_LABEL,
     INIT_VERSION_LABEL,
@@ -998,7 +999,21 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
             config.policy.create_target_concurrency_per_node
         ),
         max_http_request_threads=max(64, config.gateway_max_http_request_threads // processes),
-        max_sandbox_resources=config.sandbox.resources,
+        max_sandbox_resources=(
+            ResourceQuantity(
+                vcpu=max(config.sandbox.resources.vcpu, config.dedicated_sandbox.resources.vcpu),
+                memory_mb=max(
+                    config.sandbox.resources.memory_mb,
+                    config.dedicated_sandbox.resources.memory_mb,
+                ),
+                disk_mb=max(
+                    config.sandbox.resources.disk_mb,
+                    config.dedicated_sandbox.resources.disk_mb,
+                ),
+            )
+            if config.dedicated_sandbox is not None and config.dedicated_sandbox.enabled
+            else config.sandbox.resources
+        ),
         wake_consolidation_policy=config.policy,
         telemetry=telemetry,
         process_count=processes,
@@ -3899,7 +3914,19 @@ def vm_init_options_for_job(
     heartbeat_token_file = config.heartbeat_token_file()
     node_control_token_file = config.node_control_token_file()
     resolved_node_id = node_id or job.hostname or f"ucloud-vm-{job.id}"
-    resources = resources_from_vm_job(job, config.sandbox.resources)
+    effective_labels = dict(labels if labels is not None else job.labels)
+    dedicated_cfg = (
+        config.dedicated_sandbox
+        if role == "sandbox"
+        and effective_labels.get(DEDICATED_LABEL) == "true"
+        and config.dedicated_sandbox is not None
+        and config.dedicated_sandbox.enabled
+        else None
+    )
+    fallback_resources = (
+        dedicated_cfg.resources if dedicated_cfg is not None else config.sandbox.resources
+    )
+    resources = resources_from_vm_job(job, fallback_resources)
     if role == "builder" and resources.disk_mb > 0:
         resources = replace(
             resources,
@@ -4036,9 +4063,17 @@ def vm_init_options_for_job(
         docker_quota_image_gb=(
             config.builder.docker_quota_image_gb
             if role == "builder"
-            else config.sandbox.docker_quota_image_gb
+            else (
+                dedicated_cfg.docker_quota_image_gb
+                if dedicated_cfg is not None
+                else config.sandbox.docker_quota_image_gb
+            )
         ),
-        swap_gb=0 if role == "builder" else config.sandbox.swap_gb,
+        swap_gb=(
+            0
+            if role == "builder" or dedicated_cfg is not None
+            else config.sandbox.swap_gb
+        ),
         docker_insecure_registries=(
             f"{config.registry_endpoint_host}:{config.registry_port}",
         ),
@@ -4074,7 +4109,11 @@ def vm_init_options_for_job(
         storage_native_s3_access_key_id=s3_access_key_id,
         storage_native_s3_secret_access_key=s3_secret_access_key,
         storage_native_s3_security_token=s3_security_token,
-        storage_native_cache_gb=config.sandbox.storage_native_cache_gb,
+        storage_native_cache_gb=(
+            dedicated_cfg.storage_native_cache_gb
+            if dedicated_cfg is not None
+            else config.sandbox.storage_native_cache_gb
+        ),
         storage_native_pool_low_watermark=(
             config.sandbox.storage_native_pool_low_watermark
         ),
@@ -4092,10 +4131,16 @@ def vm_init_options_for_job(
         storage_native_max_concurrent_prepares=(
             config.sandbox.storage_native_max_concurrent_prepares
         ),
-        direct_disk_headroom_mb=config.sandbox.direct_disk_headroom_mb,
+        direct_disk_headroom_mb=(
+            dedicated_cfg.direct_disk_headroom_mb
+            if dedicated_cfg is not None
+            else config.sandbox.direct_disk_headroom_mb
+        ),
         direct_max_concurrent_restores=(config.sandbox.direct_max_concurrent_restores),
         direct_max_concurrent_startups=config.policy.create_target_concurrency_per_node,
-        direct_idle_park_seconds=config.sandbox.direct_idle_park_seconds,
+        direct_idle_park_seconds=(
+            0.0 if dedicated_cfg is not None else config.sandbox.direct_idle_park_seconds
+        ),
         direct_ram_memory_backing=(
             role == "sandbox" and config.sandbox.direct_ram_memory_backing
         ),
@@ -4111,7 +4156,18 @@ def vm_init_options_for_job(
             else config.sandbox.max_concurrent_image_pulls
         ),
         heartbeat_interval_seconds=config.heartbeat_interval_seconds,
-        labels=dict(labels if labels is not None else job.labels),
+        labels=effective_labels,
+        dedicated_enabled=dedicated_cfg is not None,
+        dedicated_only=dedicated_cfg is not None,
+        dedicated_host_reserved_cores=(
+            dedicated_cfg.host_reserved_cores if dedicated_cfg is not None else 1
+        ),
+        dedicated_host_reserved_memory_mb=(
+            dedicated_cfg.host_reserved_memory_mb if dedicated_cfg is not None else 2048
+        ),
+        dedicated_max_sandboxes_per_node=(
+            dedicated_cfg.max_sandboxes_per_node if dedicated_cfg is not None else 0
+        ),
     )
 
 

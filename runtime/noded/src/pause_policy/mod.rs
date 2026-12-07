@@ -193,12 +193,19 @@ impl Inventory for Registry {
 
     fn owned(&self) -> Result<Vec<Candidate>, String> {
         let snapshot = self.snapshot().map_err(|error| error.to_string())?;
-        Ok(snapshot.records.iter().filter(|record| record.phase == Phase::Owned).map(|record| Candidate::from_registration(record)).collect())
+        Ok(snapshot
+            .records
+            .iter()
+            .filter(|record| record.phase == Phase::Owned && record.spec.resource_class() != "dedicated")
+            .map(|record| Candidate::from_registration(record))
+            .collect())
     }
 
     fn owned_one(&self, sandbox_id: &str) -> Result<Option<Candidate>, String> {
         let record = self.get(sandbox_id).map_err(|error| error.to_string())?;
-        Ok(record.filter(|record| record.phase == Phase::Owned).map(|record| Candidate::from_registration(&record)))
+        Ok(record
+            .filter(|record| record.phase == Phase::Owned && record.spec.resource_class() != "dedicated")
+            .map(|record| Candidate::from_registration(&record)))
     }
 
     fn admission_open(&self) -> Result<bool, String> {

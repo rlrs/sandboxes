@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from ..capabilities import (
-    DISK_QUOTA_CAPABILITY, ENVIRONMENT_CONTRACT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY,
-    ENVIRONMENT_ROOT_CAPABILITY, HIBERNATE_LOCAL_CAPABILITY, MANAGED_PRIMARY_CAPABILITY,
-    STATIC_FILE_MANAGEMENT_CAPABILITY,
+    DEDICATED_RESOURCES_CAPABILITY, DISK_QUOTA_CAPABILITY, ENVIRONMENT_CONTRACT_CAPABILITY,
+    ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY, HIBERNATE_LOCAL_CAPABILITY,
+    MANAGED_PRIMARY_CAPABILITY, STATIC_FILE_MANAGEMENT_CAPABILITY,
 )
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..network_policy import SandboxNetworkPolicy
@@ -80,6 +80,8 @@ def sandbox_required_capabilities(spec: dict[str, Any]) -> tuple[str, ...]:
         # Chunk store M2: dispatched roots go to workers that honour them and
         # read RAFS, also for retries and moves, which re-read the route's spec.
         capabilities.extend((ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY))
+    if spec.get("resource_class") == "dedicated":
+        capabilities.append(DEDICATED_RESOURCES_CAPABILITY)
     return tuple(capabilities)
 
 

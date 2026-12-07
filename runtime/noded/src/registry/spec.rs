@@ -99,6 +99,7 @@ pub struct SandboxSpec {
     id: String,
     image: String,
     profile: String,
+    resource_class: String,
     required_features: Vec<String>,
     command: Vec<String>,
     env: BTreeMap<String, String>,
@@ -524,7 +525,7 @@ impl SandboxSpec {
         let Value::Object(raw) = raw else {
             return Err("sandbox must be a JSON object".into());
         };
-        const ALLOWED: [&str; 23] = [
+        const ALLOWED: [&str; 24] = [
             "command",
             "cpus",
             "disk_mb",
@@ -543,6 +544,7 @@ impl SandboxSpec {
             "parkable",
             "profile",
             "required_features",
+            "resource_class",
             "security",
             "ssh",
             "toolkits",
@@ -555,6 +557,8 @@ impl SandboxSpec {
             return Err(format!("unsupported sandbox fields: {}", unsupported.join(", ")));
         }
         let profile = field(raw, "profile").map_or(Ok("container".into()), |v| json_string(v, "profile"))?;
+        let resource_class =
+            field(raw, "resource_class").map_or(Ok("shared".into()), |v| json_string(v, "resource_class"))?;
         let command = field(raw, "command").map_or(Ok(vec![]), |v| json_string_list(v, "command"))?;
         let env = field(raw, "env").map_or(Ok(BTreeMap::new()), |v| json_string_map(v, "env"))?;
         let labels = field(raw, "labels").map_or(Ok(BTreeMap::new()), |v| json_string_map(v, "labels"))?;
@@ -610,6 +614,7 @@ impl SandboxSpec {
             id,
             image,
             profile,
+            resource_class,
             required_features,
             command,
             env,
@@ -678,6 +683,9 @@ impl SandboxSpec {
         if !self.toolkits.is_empty() {
             out.insert("toolkits".into(), strings(&self.toolkits));
         }
+        if self.resource_class != "shared" {
+            out.insert("resource_class".into(), self.resource_class.clone().into());
+        }
         Ok(Value::Object(out))
     }
 
@@ -723,6 +731,10 @@ impl SandboxSpec {
 
     pub fn profile(&self) -> &str {
         &self.profile
+    }
+
+    pub fn resource_class(&self) -> &str {
+        &self.resource_class
     }
 
     pub fn required_features(&self) -> &[String] {
@@ -891,6 +903,20 @@ impl SandboxSpec {
         }
         if !matches!(self.profile.as_str(), "container" | "linux_host" | "linux_session") {
             return Err("profile must be one of: container, linux_host, linux_session".into());
+        }
+        if !matches!(self.resource_class.as_str(), "shared" | "dedicated") {
+            return Err("resource_class must be one of: dedicated, shared".into());
+        }
+        if self.resource_class == "dedicated" {
+            if self.cpus.is_none_or(|c| c < 1.0 || c.fract() != 0.0) {
+                return Err("dedicated sandboxes require a positive integer cpus limit.".into());
+            }
+            if self.memory_mb.is_none() {
+                return Err("dedicated sandboxes require an explicit memory_mb limit.".into());
+            }
+            if self.parkable {
+                return Err("dedicated sandboxes do not support parkable lifecycle yet.".into());
+            }
         }
         if self.network_policy.relay.is_some() {
             if self.network != "bridge" {

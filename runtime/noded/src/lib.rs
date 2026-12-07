@@ -15,6 +15,7 @@ pub mod agent_rpc;
 pub mod commit_export;
 pub mod control_front;
 pub mod create;
+pub mod dedicated;
 pub mod ed25519;
 pub mod environment;
 pub mod exec;

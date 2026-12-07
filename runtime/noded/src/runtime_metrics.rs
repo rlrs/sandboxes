@@ -17,7 +17,7 @@ use crate::sandbox_record::{format_utc_timestamp, now_utc_ns};
 
 #[derive(Default)]
 pub struct CpuDeltaSampler {
-    previous: Mutex<Option<(u64, u64)>>,
+    previous: Mutex<Option<(u64, u64, u64)>>,
 }
 
 impl CpuDeltaSampler {
@@ -25,25 +25,36 @@ impl CpuDeltaSampler {
         Self::default()
     }
 
-    /// Sample aggregate CPU usage percentage from `/proc/stat`. Returns `None`
-    /// on the first call until a second sample establishes an interval.
-    pub fn sample(&self, proc_root: &Path) -> Option<f64> {
-        let current = read_proc_stat_cpu(proc_root)?;
+    /// Sample aggregate `(cpu_percent, cpu_steal_percent)` from `/proc/stat`.
+    /// Returns `(None, None)` on the first call until a second sample establishes an interval.
+    pub fn sample_with_steal(&self, proc_root: &Path) -> (Option<f64>, Option<f64>) {
+        let Some(current) = read_proc_stat_cpu(proc_root) else {
+            return (None, None);
+        };
         let mut guard = self.previous.lock().expect("not poisoned");
-        let prev = guard.replace(current);
-        let (prev_total, prev_idle) = prev?;
+        let Some((prev_total, prev_idle, prev_steal)) = guard.replace(current) else {
+            return (None, None);
+        };
         let d_total = current.0.saturating_sub(prev_total);
         let d_idle = current.1.saturating_sub(prev_idle);
+        let d_steal = current.2.saturating_sub(prev_steal);
         if d_total == 0 {
-            return None;
+            return (None, None);
         }
         let busy = d_total.saturating_sub(d_idle) as f64;
-        Some(((busy / d_total as f64) * 100.0).clamp(0.0, 100.0))
+        let cpu_pct = ((busy / d_total as f64) * 100.0).clamp(0.0, 100.0);
+        let steal_pct = ((d_steal as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0);
+        (Some(cpu_pct), Some(steal_pct))
+    }
+
+    /// Sample aggregate CPU usage percentage from `/proc/stat`.
+    pub fn sample(&self, proc_root: &Path) -> Option<f64> {
+        self.sample_with_steal(proc_root).0
     }
 }
 
-/// Returns `(total_jiffies, idle_jiffies)` from `/proc/stat`'s first `cpu ` line.
-pub fn read_proc_stat_cpu(proc_root: &Path) -> Option<(u64, u64)> {
+/// Returns `(total_jiffies, idle_jiffies, steal_jiffies)` from `/proc/stat`'s first `cpu ` line.
+pub fn read_proc_stat_cpu(proc_root: &Path) -> Option<(u64, u64, u64)> {
     let text = std::fs::read_to_string(proc_root.join("stat")).ok()?;
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
     let fields: Vec<u64> = line
@@ -56,7 +67,8 @@ pub fn read_proc_stat_cpu(proc_root: &Path) -> Option<(u64, u64)> {
     }
     let total: u64 = fields.iter().sum();
     let idle = fields[3].saturating_add(fields.get(4).copied().unwrap_or(0));
-    Some((total, idle))
+    let steal = fields.get(7).copied().unwrap_or(0);
+    Some((total, idle, steal))
 }
 
 /// Parse `/proc/meminfo` fields into KiB.
@@ -234,7 +246,7 @@ pub fn sample_node_runtime_metrics(
     demonstrated_memory: bool,
 ) -> Value {
     let cpu_count = std::thread::available_parallelism().map_or(1, usize::from);
-    let cpu_percent = cpu_sampler.sample(proc_root);
+    let (cpu_percent, cpu_steal_percent) = cpu_sampler.sample_with_steal(proc_root);
     let cpu_vcpu = cpu_percent.map(|pct| (pct / 100.0) * cpu_count as f64);
 
     let mem = read_proc_meminfo(proc_root);
@@ -256,6 +268,7 @@ pub fn sample_node_runtime_metrics(
     let mut map = Map::new();
     map.insert("collected_at".into(), json!(format_utc_timestamp(now_utc_ns())));
     map.insert("cpu_percent".into(), json!(cpu_percent));
+    map.insert("cpu_steal_percent".into(), json!(cpu_steal_percent));
     map.insert("cpu_vcpu".into(), json!(cpu_vcpu));
     map.insert("cpu_count".into(), json!(cpu_count));
     map.insert("memory_total_mb".into(), json!(memory_total_mb));
@@ -383,5 +396,23 @@ mod tests {
         assert_eq!(metrics["storage_memory_idle_claim_mb"], 64);
         let (total, _free) = physical_disk_usage_mb(Path::new("/tmp"));
         assert!(total > 0);
+    }
+
+    #[test]
+    fn cpu_delta_sampler_reports_busy_and_steal_percent() {
+        let dir = std::env::temp_dir().join(format!("noded-steal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stat = dir.join("stat");
+        // user nice system idle iowait irq softirq steal
+        std::fs::write(&stat, "cpu  100 0 100 700 0 0 0 100 0 0\n").unwrap();
+        let sampler = CpuDeltaSampler::new();
+        assert_eq!(sampler.sample_with_steal(&dir), (None, None));
+
+        // +100 total jiffies: +50 user, +25 idle, +25 steal => 75% busy, 25% steal
+        std::fs::write(&stat, "cpu  150 0 100 725 0 0 0 125 0 0\n").unwrap();
+        let (busy, steal) = sampler.sample_with_steal(&dir);
+        assert!((busy.unwrap() - 75.0).abs() < 1e-6);
+        assert!((steal.unwrap() - 25.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

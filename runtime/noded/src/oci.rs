@@ -380,6 +380,7 @@ pub struct SandboxSpec {
     pub id: String,
     pub image: String,
     pub profile: String,
+    pub resource_class: String,
     pub required_features: Vec<String>,
     pub command: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -401,7 +402,7 @@ pub struct SandboxSpec {
     pub environment_root: Option<String>,
 }
 
-const SPEC_FIELDS: [&str; 23] = [
+const SPEC_FIELDS: [&str; 24] = [
     "command",
     "cpus",
     "disk_mb",
@@ -420,6 +421,7 @@ const SPEC_FIELDS: [&str; 23] = [
     "parkable",
     "profile",
     "required_features",
+    "resource_class",
     "security",
     "ssh",
     "toolkits",
@@ -449,6 +451,7 @@ impl SandboxSpec {
             return Err(config(format!("unsupported sandbox fields: {}", unsupported.join(", "))));
         }
         let profile = optional(raw, "profile", json_string, "container".into())?;
+        let resource_class = optional(raw, "resource_class", json_string, "shared".into())?;
         let command = optional(raw, "command", json_string_list, vec![])?;
         let env = optional(raw, "env", json_string_map, BTreeMap::new())?;
         let labels = optional(raw, "labels", json_string_map, BTreeMap::new())?;
@@ -492,6 +495,7 @@ impl SandboxSpec {
             labels,
             environment_root: nullable(raw, "environment_root", json_string)?,
             profile,
+            resource_class,
         })
     }
 
@@ -572,6 +576,20 @@ impl SandboxSpec {
         }
         if !matches!(self.profile.as_str(), "container" | "linux_host" | "linux_session") {
             return Err(config("profile must be one of: container, linux_host, linux_session"));
+        }
+        if !matches!(self.resource_class.as_str(), "shared" | "dedicated") {
+            return Err(config("resource_class must be one of: dedicated, shared"));
+        }
+        if self.resource_class == "dedicated" {
+            if self.cpus.is_none_or(|c| c < 1.0 || c.fract() != 0.0) {
+                return Err(config("dedicated sandboxes require a positive integer cpus limit."));
+            }
+            if self.memory_mb.is_none() {
+                return Err(config("dedicated sandboxes require an explicit memory_mb limit."));
+            }
+            if self.parkable {
+                return Err(config("dedicated sandboxes do not support parkable lifecycle yet."));
+            }
         }
         if self.network_policy.egress == "relay" {
             if self.network != "bridge" {
@@ -1243,6 +1261,17 @@ impl OciBuilder {
         network_namespace_path: Option<&Path>,
         bundle: Option<&Path>,
     ) -> Result<Value, OciError> {
+        self.build_with_dedicated(spec, image, network_namespace_path, bundle, None)
+    }
+
+    pub fn build_with_dedicated(
+        &self,
+        spec: &SandboxSpec,
+        image: &MaterializedRootfs,
+        network_namespace_path: Option<&Path>,
+        bundle: Option<&Path>,
+        dedicated_cpus: Option<&[u32]>,
+    ) -> Result<Value, OciError> {
         spec.validate()?;
         let (Some(memory_mb), Some(_)) = (spec.memory_mb, spec.disk_mb) else {
             return Err(config("direct sandboxes require explicit memory_mb and disk_mb limits"));
@@ -1318,16 +1347,33 @@ impl OciBuilder {
             capabilities.extend(["CAP_SETUID".to_string(), "CAP_SETGID".to_string()]);
         }
         let memory_bytes = mebibytes(memory_mb, "memory_mb")?;
-        let swap = memory_bytes.checked_mul(2).ok_or_else(|| config("memory_mb is out of range"))?;
-        let mut resources = json!({"memory": {"limit": memory_bytes, "swap": swap}});
-        if let Some(cpus) = spec.cpus {
-            // Python's round() is round-half-to-even.
-            let quota = (cpus * 100_000.0).round_ties_even().max(1.0);
-            if !quota.is_finite() || quota > i64::MAX as f64 {
-                return Err(config("cpus is out of range"));
+        let mut resources = if let Some(cpus) = dedicated_cpus {
+            // Dedicated sandbox: pin exclusive whole physical cores via cpuset.cpus
+            // without CFS cpu.max throttling, and disable swap (swap == limit).
+            let cpuset = crate::dedicated::format_cpuset(cpus);
+            json!({
+                "memory": {
+                    "limit": memory_bytes,
+                    "reservation": memory_bytes,
+                    "swap": memory_bytes,
+                },
+                "cpu": {
+                    "cpus": cpuset,
+                },
+            })
+        } else {
+            let swap = memory_bytes.checked_mul(2).ok_or_else(|| config("memory_mb is out of range"))?;
+            let mut res = json!({"memory": {"limit": memory_bytes, "swap": swap}});
+            if let Some(cpus) = spec.cpus {
+                // Python's round() is round-half-to-even.
+                let quota = (cpus * 100_000.0).round_ties_even().max(1.0);
+                if !quota.is_finite() || quota > i64::MAX as f64 {
+                    return Err(config("cpus is out of range"));
+                }
+                res["cpu"] = json!({"period": 100_000, "quota": quota as i64});
             }
-            resources["cpu"] = json!({"period": 100_000, "quota": quota as i64});
-        }
+            res
+        };
         if let Some(limit) = spec.security.pids_limit {
             resources["pids"] = json!({"limit": limit});
         }
@@ -1337,6 +1383,13 @@ impl OciBuilder {
             ("dev.ucloud-sandboxes.profile".to_string(), spec.profile.clone()),
             ("dev.ucloud-sandboxes.sandbox-id".to_string(), spec.id.clone()),
         ]);
+        if let Some(cpus) = dedicated_cpus {
+            annotations.insert("dev.ucloud-sandboxes.resource-class".to_string(), "dedicated".to_string());
+            annotations.insert(
+                "dev.ucloud-sandboxes.dedicated-cpus".to_string(),
+                crate::dedicated::format_cpuset(cpus),
+            );
+        }
         if spec.filesystem.management_helper == "static" {
             annotations.insert("dev.ucloud-sandboxes.file-helper".into(), "v1".into());
         }

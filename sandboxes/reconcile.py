@@ -10,6 +10,7 @@ from .config import DeploymentConfig
 from .deployment import (
     AGENT_VERSION_LABEL,
     CREATE_INDEX_LABEL,
+    DEDICATED_LABEL,
     DEPLOYMENT_LABEL,
     BUILDER_LABEL,
     INIT_VERSION_LABEL,
@@ -69,24 +70,57 @@ def build_create_intents(
     *,
     role: Literal["sandbox", "builder"],
     seed_prefix: str | None = None,
+    dedicated: bool = False,
 ) -> list[InstanceCreateIntent]:
     if decision.creates <= 0:
         return []
+    if dedicated and (
+        role != "sandbox"
+        or config.dedicated_sandbox is None
+        or not config.dedicated_sandbox.enabled
+    ):
+        raise ValueError(
+            "dedicated create intents require an enabled dedicated_sandbox pool"
+        )
 
-    seed_role, node_prefix, name_prefix, role_label = {
-        "sandbox": ("", "sandbox-node", "ucloud-sandbox-node", NODE_LABEL),
-        "builder": (
-            "-builder",
-            "sandbox-builder",
-            "ucloud-sandbox-builder",
-            BUILDER_LABEL,
-        ),
-    }[role]
+    if dedicated:
+        seed_role, node_prefix, name_prefix, role_label = (
+            "-dedicated",
+            "sandbox-dedicated",
+            "ucloud-sandbox-dedicated",
+            NODE_LABEL,
+        )
+    else:
+        seed_role, node_prefix, name_prefix, role_label = {
+            "sandbox": ("", "sandbox-node", "ucloud-sandbox-node", NODE_LABEL),
+            "builder": (
+                "-builder",
+                "sandbox-builder",
+                "ucloud-sandbox-builder",
+                BUILDER_LABEL,
+            ),
+        }[role]
     cycle_seed = stable_hostname(seed_prefix or uuid4().hex[:10], prefix="")
     intents: list[InstanceCreateIntent] = []
     for index in range(1, decision.creates + 1):
         seed = f"{cycle_seed}{seed_role}-{index}"
         hostname = stable_hostname(seed, prefix=node_prefix)
+        labels = {
+            role_label: "true",
+            RECONCILE_LABEL: "true",
+            RECONCILE_CYCLE_LABEL: cycle_seed,
+            CREATE_INDEX_LABEL: str(index),
+            DEPLOYMENT_LABEL: config.deployment_id,
+            AGENT_VERSION_LABEL: package_version(),
+            INIT_VERSION_LABEL: DEFAULT_INIT_VERSION,
+        }
+        product_id = ""
+        disk_gb = 0
+        if dedicated:
+            assert config.dedicated_sandbox is not None
+            labels[DEDICATED_LABEL] = "true"
+            product_id = config.dedicated_sandbox.product_id
+            disk_gb = config.dedicated_sandbox.disk_gb
         intents.append(
             InstanceCreateIntent(
                 seed=seed,
@@ -94,15 +128,9 @@ def build_create_intents(
                 name=stable_hostname(seed, prefix=name_prefix),
                 node_id=hostname,
                 node_url=f"http://{hostname}:8090",
-                labels={
-                    role_label: "true",
-                    RECONCILE_LABEL: "true",
-                    RECONCILE_CYCLE_LABEL: cycle_seed,
-                    CREATE_INDEX_LABEL: str(index),
-                    DEPLOYMENT_LABEL: config.deployment_id,
-                    AGENT_VERSION_LABEL: package_version(),
-                    INIT_VERSION_LABEL: DEFAULT_INIT_VERSION,
-                },
+                labels=labels,
+                product_id=product_id,
+                disk_gb=disk_gb,
             )
         )
     return intents
