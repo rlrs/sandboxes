@@ -36,6 +36,7 @@ DEFAULT_SANDBOX_USER = "1000:1000"
 DEFAULT_PIDS_LIMIT = 256
 SECURITY_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:@/-]+$")
 SANDBOX_PROFILES = {"container", "linux_host", "linux_session"}
+SANDBOX_RESOURCE_CLASSES = {"shared", "dedicated"}
 DEFAULT_LINUX_HOST_WRITABLE_PATHS = (
     "/run",
     "/run/lock",
@@ -368,6 +369,7 @@ class SandboxSpec:
     id: str
     image: str
     profile: str = "container"
+    resource_class: str = "shared"
     required_features: tuple[str, ...] = ()
     command: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
@@ -445,6 +447,7 @@ class SandboxSpec:
             "parkable",
             "profile",
             "required_features",
+            "resource_class",
             "security",
             "ssh",
             "toolkits",
@@ -455,6 +458,7 @@ class SandboxSpec:
         if unsupported:
             raise ValueError("unsupported sandbox fields: " + ", ".join(unsupported))
         profile = _json_string(raw.get("profile", "container"), "profile")
+        resource_class = _json_string(raw.get("resource_class", "shared"), "resource_class")
         command_items = _json_string_list(raw.get("command", []), "command")
         env = _json_string_map(raw.get("env", {}), "env")
         labels = _json_string_map(raw.get("labels", {}), "labels")
@@ -483,6 +487,7 @@ class SandboxSpec:
             id=_json_string(raw.get("id", ""), "id"),
             image=_json_string(raw.get("image", ""), "image"),
             profile=profile,
+            resource_class=resource_class,
             required_features=_json_string_list(
                 raw.get("required_features", []), "required_features"
             ),
@@ -615,6 +620,24 @@ class SandboxSpec:
             raise ValueError(
                 "profile must be one of: " + ", ".join(sorted(SANDBOX_PROFILES))
             )
+        if self.resource_class not in SANDBOX_RESOURCE_CLASSES:
+            raise ValueError(
+                "resource_class must be one of: "
+                + ", ".join(sorted(SANDBOX_RESOURCE_CLASSES))
+            )
+        if self.resource_class == "dedicated":
+            if self.cpus is None or self.cpus < 1 or self.cpus != int(self.cpus):
+                raise ValueError(
+                    "dedicated sandboxes require a positive integer cpus limit."
+                )
+            if self.memory_mb is None:
+                raise ValueError(
+                    "dedicated sandboxes require an explicit memory_mb limit."
+                )
+            if self.parkable:
+                raise ValueError(
+                    "dedicated sandboxes do not support parkable lifecycle yet."
+                )
         if self.managed_process and self.security.supplementary_groups:
             raise ValueError(
                 "managed_process does not yet support supplementary groups"
@@ -685,6 +708,8 @@ class SandboxSpec:
             raw["toolkits"] = list(self.toolkits)
         else:
             raw.pop("toolkits")  # As environment_root: fingerprints stay unchanged.
+        if self.resource_class == "shared":
+            raw.pop("resource_class")  # Specs without it keep their fingerprints.
         return raw
 
     def requested_resources(self) -> ResourceQuantity:

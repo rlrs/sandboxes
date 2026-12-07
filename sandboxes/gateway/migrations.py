@@ -12,6 +12,7 @@ import re
 from typing import Any, Iterable
 
 from ..capabilities import (
+    DEDICATED_ONLY_CAPABILITY,
     HOST_EROFS_CAPABILITY,
     RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX,
     RUNTIME_CPU_CAPABILITY_PREFIX,
@@ -239,6 +240,10 @@ def select_migration_destination(
             or any(item.sandbox_id == source.sandbox_id for item in heartbeat.inventory)
             or STORAGE_NATIVE_CAPABILITY not in heartbeat.capabilities
             or STORAGE_NATIVE_MIGRATION_CAPABILITY not in heartbeat.capabilities
+            or (
+                source.spec.get("resource_class") != "dedicated"
+                and DEDICATED_ONLY_CAPABILITY in heartbeat.capabilities
+            )
             or (
                 runtime_capability is None
                 and HOST_EROFS_CAPABILITY in heartbeat.capabilities

@@ -518,6 +518,17 @@ impl HeartbeatFront {
             .as_ref()
             .map_or_else(Vec::new, |c| c.cached_refs());
         let now = format_utc_timestamp(now_utc_ns());
+        let (total_vcpu, total_memory_mb, used_vcpu, used_memory_mb) =
+            if let Some(usage) = self.node.get().and_then(|n| n.dedicated_pool()).map(|p| p.snapshot()) {
+                (
+                    usage.total_vcpus as f64,
+                    usage.total_memory_mb as i64,
+                    usage.used_vcpus as f64,
+                    usage.used_memory_mb as i64,
+                )
+            } else {
+                (self.config.total_vcpu, self.config.total_memory_mb, 0.0, 0)
+            };
 
         json!({
             "node_id": self.config.node_id,
@@ -536,12 +547,12 @@ impl HeartbeatFront {
             "init_version": self.config.init_version,
             "capabilities": self.config.capabilities,
             "total_resources": {
-                "vcpu": self.config.total_vcpu,
-                "memory_mb": self.config.total_memory_mb,
+                "vcpu": total_vcpu,
+                "memory_mb": total_memory_mb,
                 "disk_mb": self.config.total_disk_mb,
             },
             "resources_known": true,
-            "used_resources": {"vcpu": 0.0, "memory_mb": 0, "disk_mb": used_disk_mb},
+            "used_resources": {"vcpu": used_vcpu, "memory_mb": used_memory_mb, "disk_mb": used_disk_mb},
             "reserved_resources": {
                 "vcpu": drain_snap.reserved_vcpu,
                 "memory_mb": drain_snap.reserved_memory_mb,

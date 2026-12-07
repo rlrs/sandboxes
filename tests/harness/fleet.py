@@ -548,7 +548,28 @@ class FleetNode:
             rafs_capable=self.fleet.rafs_capable,
             checkpoint_registry_url=self.fleet.registry.url if self.fleet.commit_registry else "",
             checkpoint_registry_repository="ucloud-commits" if self.fleet.commit_registry else "",
+            dedicated=self._dedicated_config(),
         )
+
+    def _dedicated_config(self) -> dict | None:
+        raw = self.fleet.dedicated_nodes.get(self.index)
+        if not raw:
+            return None
+        cfg = dict(raw)
+        if cfg.get("enabled") and not cfg.get("sys_cpu_root"):
+            cores = int(cfg.pop("synthetic_physical_cores", 4))
+            threads = int(cfg.pop("synthetic_threads_per_core", 2))
+            sys_cpu = self.root / "sys-cpu"
+            for core in range(cores):
+                lo = core * threads
+                hi = lo + threads - 1
+                siblings = f"{lo}-{hi}" if threads > 1 else str(lo)
+                for cpu in range(lo, hi + 1):
+                    topo = sys_cpu / f"cpu{cpu}" / "topology"
+                    topo.mkdir(parents=True, exist_ok=True)
+                    (topo / "thread_siblings_list").write_text(f"{siblings}\n", encoding="ascii")
+            cfg["sys_cpu_root"] = str(sys_cpu)
+        return cfg
 
     @property
     def running(self) -> bool:
@@ -918,13 +939,15 @@ class LocalFleet:
                  max_concurrent_sandbox_creates: int | None = None, gateways: int = 1,
                  gateway_options: dict | None = None,
                  rust_admission: bool = False, environments: bool = True,
-                 rafs_capable: bool = False, commit_registry: bool = True) -> None:
+                 rafs_capable: bool = False, commit_registry: bool = True,
+                 dedicated_nodes: dict[int, dict] | None = None) -> None:
         if nodes < 1:
             raise ValueError("a fleet needs at least one node")
         self.rust_admission = True
         self.environments = True
         self.rafs_capable = rafs_capable
         self.commit_registry = commit_registry
+        self.dedicated_nodes = dict(dedicated_nodes or {})
         self.registry: FakeOciRegistry | None = None
         self.publisher: EnvironmentPublisher | None = None
         if not POSTGRES_DSN:

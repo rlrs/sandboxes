@@ -470,7 +470,9 @@ def environment_io_metrics(raw: object) -> dict[str, int | float | bool] | None:
 # gateway upgraded before its workers accepts their heartbeats and its own
 # persisted rows (control_state._heartbeat_payload_is_canonical). Empty while
 # every field is older than the previous release.
-NODE_RUNTIME_METRIC_DEFAULTS: dict[str, object] = {}
+NODE_RUNTIME_METRIC_DEFAULTS: dict[str, object] = {
+    "cpu_steal_percent": None,
+}
 
 
 @dataclass(frozen=True)
@@ -545,6 +547,8 @@ class NodeRuntimeMetrics:
     # A fixed loop timed once at agent start (runtime_metrics.cpu_check_ms);
     # 0 is unknown. The scale policy retires a node over max_cpu_check_ms.
     cpu_check_ms: int = 0
+    # Host hypervisor CPU steal percentage sampled from /proc/stat (field 8).
+    cpu_steal_percent: float | None = None
 
     @classmethod
     def from_dict(cls, raw: object) -> "NodeRuntimeMetrics | None":
@@ -561,6 +565,7 @@ class NodeRuntimeMetrics:
             return None
         float_fields = {
             "cpu_percent",
+            "cpu_steal_percent",
             "cpu_vcpu",
             "memory_percent",
             "memory_psi_some_avg10",
@@ -912,6 +917,7 @@ class SandboxPlacementRequest:
     excluded_job_ids: tuple[str, ...] = ()
     # The image, when known, lets the autoscaler forecast usage from history.
     image: str = ""
+    resource_class: str = "shared"
 
     def __post_init__(self) -> None:
         if isinstance(self.count, bool) or not isinstance(self.count, int):

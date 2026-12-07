@@ -21,7 +21,7 @@ Generate a starter configuration file (`"schema": 5`). The service refuses to st
 uv run sandboxes sample-config > deployment.json
 ```
 
-You must fill in: `deployment_id`, `provider`, `data_root`, `node_package_root`, `gateway_private_host`, `relay_postgres` (`dsn_file`, `schema`), `sandbox`, `builder`, `immutable_environments`, and `telemetry.endpoint` (set to `""` to disable). Do not put secrets in `deployment.json`. Pass S3 and cloud provider keys through environment variables; service tokens are stored as files in `data_root`.
+You must fill in: `deployment_id`, `provider`, `data_root`, `node_package_root`, `gateway_private_host`, `relay_postgres` (`dsn_file`, `schema`), `sandbox`, `builder`, `immutable_environments`, and `telemetry.endpoint` (set to `""` to disable). To run a separate dedicated-CPU worker pool (for performance benchmarking), add the optional `dedicated_sandbox` block with `"enabled": true`, a dedicated-CPU machine type (for example `ccx43` on Hetzner), `min_nodes`/`max_nodes`, and optional `max_sandboxes_per_node` (`0` packs whole physical cores; `1` gives each sandbox a whole VM). Do not put secrets in `deployment.json`. Pass S3 and cloud provider keys through environment variables; service tokens are stored as files in `data_root`.
 
 ## First deployment
 

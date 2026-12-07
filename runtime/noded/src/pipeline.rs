@@ -42,6 +42,7 @@ fn default_admission_wait_seconds() -> f64 {
     30.0
 }
 
+use crate::dedicated::DedicatedConfig;
 use crate::storage::EmbeddedStorageConfig;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +93,9 @@ pub struct CreateConfig {
     pub mountpoint_binary: Option<PathBuf>,
     #[serde(default)]
     pub metrics_override_file: Option<PathBuf>,
+    /// Dedicated CPU core & RAM pool settings (`resource_class = "dedicated"`).
+    #[serde(default)]
+    pub dedicated: DedicatedConfig,
     /// The agent's digest of this configuration (`config_sha256`).
     pub config_sha256: String,
 }

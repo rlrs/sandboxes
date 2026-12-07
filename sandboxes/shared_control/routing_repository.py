@@ -573,6 +573,10 @@ class PostgresRoutingStore(RoutingStore):
                     "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS "
                     "route_epoch BIGINT NOT NULL DEFAULT 1 CHECK (route_epoch >= 1)"
                 )
+                conn.execute(
+                    "ALTER TABLE pending ADD COLUMN IF NOT EXISTS "
+                    "resource_class TEXT NOT NULL DEFAULT 'shared'"
+                )
         self.check_schema()
 
     def check_schema(self):

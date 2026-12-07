@@ -172,7 +172,7 @@ class HetznerProvider:
             labels = _validated_labels(intent.labels)
             payload: dict[str, Any] = {
                 "name": intent.name,
-                "server_type": profile.server_type,
+                "server_type": intent.product_id or profile.server_type,
                 "image": profile.image,
                 "location": profile.location,
                 "start_after_create": True,

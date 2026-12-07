@@ -18,6 +18,8 @@ import uuid
 from sandboxes.capabilities import (
     ARCHIVE_UPLOAD_CAPABILITY,
     COMMIT_EXPORT_CAPABILITY,
+    DEDICATED_ONLY_CAPABILITY,
+    DEDICATED_RESOURCES_CAPABILITY,
     DISK_QUOTA_CAPABILITY,
     ENVIRONMENT_CONTRACT_CAPABILITY,
     ENVIRONMENT_RAFS_CAPABILITY,
@@ -35,6 +37,7 @@ from sandboxes.capabilities import (
 )
 from sandboxes.environment_manifest import HOST_EROFS_ABI
 from sandboxes.models import NodeRuntimeMetrics, utc_now
+from sandboxes.placement_choice import DEDICATED_MAX_SANDBOXES_LABEL
 
 HARNESS = Path(__file__).resolve().parent
 REPO = HARNESS.parents[1]
@@ -144,6 +147,7 @@ class NodeAgentConfig:
     rafs_capable: bool = False
     checkpoint_registry_url: str = ""
     checkpoint_registry_repository: str = ""
+    dedicated: dict | None = None
 
 
 def write_private_file(path: Path, text: str) -> None:
@@ -232,6 +236,11 @@ def write_standalone_config(
         capabilities.append(ENVIRONMENT_RAFS_CAPABILITY)
     if config.checkpoint_registry_url and config.checkpoint_registry_repository:
         capabilities.append(COMMIT_EXPORT_CAPABILITY)
+    dedicated = dict(config.dedicated) if config.dedicated else None
+    if dedicated and dedicated.get("enabled"):
+        capabilities.append(DEDICATED_RESOURCES_CAPABILITY)
+        if dedicated.get("dedicated_only"):
+            capabilities.append(DEDICATED_ONLY_CAPABILITY)
     storage_root = Path(config.storage_root)
     create_block = {
         "state_root": str(state_root),
@@ -316,7 +325,15 @@ def write_standalone_config(
         "mountpoint_binary": str(bin_dir / "mountpoint"),
         "metrics_override_file": str(metrics_override_file),
     }
+    if dedicated and dedicated.get("enabled"):
+        create_block["dedicated"] = dedicated
     create_block["config_sha256"] = _canonical_sha256(create_block)
+
+    heartbeat_labels: dict[str, str] = {}
+    if dedicated and dedicated.get("enabled") and int(dedicated.get("max_sandboxes_per_node") or 0) > 0:
+        heartbeat_labels[DEDICATED_MAX_SANDBOXES_LABEL] = str(
+            int(dedicated["max_sandboxes_per_node"])
+        )
 
     doc = {
         "create": create_block,
@@ -333,7 +350,7 @@ def write_standalone_config(
             "total_memory_mb": 16384,
             "total_disk_mb": 65536,
             "physical_disk_path": config.volumes,
-            "labels": {},
+            "labels": heartbeat_labels,
             "push_url": config.heartbeat_url,
             "push_bearer_token": config.heartbeat_token,
             "push_interval_secs": float(config.heartbeat_interval_seconds),

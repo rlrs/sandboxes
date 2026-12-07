@@ -201,8 +201,8 @@ class PlacementQueue(PostgresDatabase):
                     await conn.execute(
                         "WITH command AS (" + _ENQUEUE_SQL + """), demand AS (
                         INSERT INTO pending(sandbox_id,resources_json,created_at,updated_at,
-                        attempts,generation,operation_id,spec_hash,failure_reason)
-                        SELECT %s,%s,%s,%s,1,0,command.command_id::text,%s,'queued_create'
+                        attempts,generation,operation_id,spec_hash,failure_reason,resource_class)
+                        SELECT %s,%s,%s,%s,1,0,command.command_id::text,%s,'queued_create',%s
                         FROM command WHERE NOT EXISTS(SELECT 1 FROM sandboxes WHERE sandbox_id=%s)
                         ON CONFLICT(sandbox_id) DO NOTHING)
                         SELECT command_id,deadline FROM command""",
@@ -213,6 +213,7 @@ class PlacementQueue(PostgresDatabase):
                             now,
                             now,
                             sandbox_spec_fingerprint(spec),
+                            spec.resource_class,
                             sandbox_id,
                         ),
                     )

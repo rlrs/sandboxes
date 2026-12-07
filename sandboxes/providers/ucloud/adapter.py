@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import time
 from typing import Any, Callable, Sequence
@@ -238,14 +238,19 @@ class UCloudProvider:
                 raise ValueError(
                     "UCloud private network id is required for autoscaled nodes"
                 )
+            product = (
+                replace(profile.product, id=intent.product_id)
+                if intent.product_id
+                else profile.product
+            )
             options.append(
                 VmSubmissionOptions(
                     name=intent.name,
                     hostname=intent.node_id,
                     private_network_id=profile.private_network_id,
-                    product=profile.product,
+                    product=product,
                     application=profile.application,
-                    disk_gb=profile.disk_gb,
+                    disk_gb=intent.disk_gb or profile.disk_gb,
                     time_allocation=profile.time_allocation,
                     ssh_enabled=profile.ssh_enabled,
                     allow_duplicate_job=profile.allow_duplicate_job,

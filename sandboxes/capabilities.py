@@ -21,6 +21,10 @@ STORAGE_NATIVE_DETACH_CAPABILITY = "sandbox-detach-published-v1"
 COMMIT_EXPORT_CAPABILITY = "sandbox-commit-export-v1"
 # PUT /v1/sandboxes/{id}/archive.
 ARCHIVE_UPLOAD_CAPABILITY = "sandbox-archive-upload-v1"
+# Worker pins whole physical CPU cores (cpuset) and hard RAM (no swap) for dedicated sandboxes.
+DEDICATED_RESOURCES_CAPABILITY = "dedicated-resources-v1"
+# Worker is reserved exclusively for resource_class="dedicated" sandboxes.
+DEDICATED_ONLY_CAPABILITY = "dedicated-only-v1"
 
 
 def has_capability(capabilities: tuple[str, ...], capability: str) -> bool:

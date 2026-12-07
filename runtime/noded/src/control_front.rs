@@ -136,6 +136,14 @@ impl ControlNode for NodeControl {
                         return ListOutcome::Forward("parked sandbox snapshot cache");
                     }
                     let mut record = sandbox_record_json(reg, &state);
+                    if let Some(dedicated) = node
+                        .dedicated_pool()
+                        .and_then(|pool| pool.allocation_json(reg.sandbox_id(), reg.sandbox_generation as u64))
+                    {
+                        if let Some(obj) = record.as_object_mut() {
+                            obj.insert("dedicated".into(), dedicated);
+                        }
+                    }
                     if state == "parked" {
                         if let Some(mp) = crate::node_lifecycle::load_parked_managed_process(std::path::Path::new(&reg.bundle)) {
                             if let Some(obj) = record.as_object_mut() {
@@ -180,6 +188,14 @@ impl ControlNode for NodeControl {
                 }
                 let state = registration_state(&node, &reg);
                 let mut record = sandbox_record_json(&reg, &state);
+                if let Some(dedicated) = node
+                    .dedicated_pool()
+                    .and_then(|pool| pool.allocation_json(reg.sandbox_id(), reg.sandbox_generation as u64))
+                {
+                    if let Some(obj) = record.as_object_mut() {
+                        obj.insert("dedicated".into(), dedicated);
+                    }
+                }
                 if state == "parked" {
                     if let Some(mp) = crate::node_lifecycle::load_parked_managed_process(std::path::Path::new(&reg.bundle)) {
                         if let Some(obj) = record.as_object_mut() {
