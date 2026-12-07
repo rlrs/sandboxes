@@ -203,11 +203,16 @@ class ScriptTests(unittest.TestCase):
 class FakeRegistry:
     """Anonymous-token registry over a fake opener: index, manifest, blobs, a redirect."""
 
-    def __init__(self):
-        layer1 = self.layer({"uv": b"uv-1", "uvx": b"uvx-1", "etc/x": b"x"})
-        layer2 = self.layer({".wh.uvx": b"", "uvx": b"uvx-2"})
+    def __init__(self, *, compression="gzip"):
+        layer1 = self.layer({"uv": b"uv-1", "uvx": b"uvx-1", "etc/x": b"x"}, compression=compression)
+        layer2 = self.layer({".wh.uvx": b"", "uvx": b"uvx-2"}, compression=compression)
         self.blobs = {self.digest(layer1): layer1, self.digest(layer2): layer2}
-        manifest = json.dumps({"layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+        media = (
+            "application/vnd.oci.image.layer.v1.tar+zstd"
+            if compression == "zstd"
+            else "application/vnd.oci.image.layer.v1.tar+gzip"
+        )
+        manifest = json.dumps({"layers": [{"mediaType": media,
                                            "digest": d} for d in self.blobs]}).encode()
         self.blobs[self.digest(manifest)] = manifest
         self.index = json.dumps({"manifests": [
@@ -220,13 +225,17 @@ class FakeRegistry:
         return "sha256:" + hashlib.sha256(data).hexdigest()
 
     @staticmethod
-    def layer(files):
+    def layer(files, *, compression="gzip"):
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w") as archive:
             for name, data in files.items():
                 info = tarfile.TarInfo(name)
                 info.size, info.mode = len(data), 0o755
                 archive.addfile(info, io.BytesIO(data))
+        if compression == "zstd":
+            from compression import zstd as zstd_stream
+
+            return zstd_stream.compress(raw.getvalue())
         return gzip.compress(raw.getvalue(), mtime=0)
 
     def open(self, req, timeout=None):
@@ -273,6 +282,22 @@ class ExternalImageTests(unittest.TestCase):
             self.assertEqual(len(registry.requests), requests + 2)  # Only the index and manifest again.
             with self.assertRaises(BuildFailed):
                 images.files("ghcr.io/a/uv:0.9.5", ("/missing",))
+
+    def test_zstd_layers_in_external_images_extract_with_whiteouts(self):
+        registry = FakeRegistry(compression="zstd")
+
+        def urlopen(req, timeout=None):
+            url = req if isinstance(req, str) else req.full_url
+            if url.startswith("https://ghcr.io/token"):
+                return Response(json.dumps({"token": "t0k"}).encode())
+            return Response(registry.blobs[url.rsplit("/", 1)[1]])
+
+        with TemporaryDirectory() as cache, patch.object(sandbox_build.request, "urlopen", urlopen):
+            images = ExternalImages(cache, opener=registry)
+            payload = images.files("ghcr.io/a/uv:0.9.5", ("/uv", "/uvx"))
+            with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+                contents = {m.name: archive.extractfile(m).read() for m in archive}
+            self.assertEqual(contents, {"uv": b"uv-1", "uvx": b"uvx-2"})
 
     def test_only_public_registries(self):
         self.assertEqual(sandbox_build.external_reference("python:3.12")[:2], ("registry-1.docker.io", "library/python"))

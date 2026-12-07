@@ -229,7 +229,14 @@ def layer(entries, *, compress=True):
     return blob, "sha256:" + hashlib.sha256(tar).hexdigest()
 
 
-def push_image(client, tag, layers, *, repository=REPOSITORY):
+def push_image(
+    client,
+    tag,
+    layers,
+    *,
+    repository=REPOSITORY,
+    media_type="application/vnd.oci.image.layer.v1.tar+gzip",
+):
     config = json.dumps({"architecture": "amd64", "os": "linux", "config": {"Env": ["PATH=/bin"], "Cmd": ["sh"]},
                          "rootfs": {"type": "layers", "diff_ids": [diff_id for _, diff_id in layers]}},
                         sort_keys=True).encode()
@@ -239,7 +246,7 @@ def push_image(client, tag, layers, *, repository=REPOSITORY):
     manifest = json.dumps({"schemaVersion": 2, "mediaType": OCI_IMAGE,
                            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
                                       "digest": content_digest(config), "size": len(config)},
-                           "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                           "layers": [{"mediaType": media_type,
                                        "digest": content_digest(blob), "size": len(blob)} for blob, _ in layers]},
                           sort_keys=True).encode()
     client.put_manifest(repository, tag, manifest, media_type=OCI_IMAGE)

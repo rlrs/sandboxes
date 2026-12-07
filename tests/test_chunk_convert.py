@@ -262,6 +262,55 @@ class ConverterTests(unittest.TestCase):
             for tag in ("a", "b"):
                 store.converter.convert(REPOSITORY, tag)
 
+    def test_zstd_oci_layers_convert_and_deduplicate_with_gzip(self):
+        from compression import zstd as zstd_stream
+
+        store = self.store()
+        entries = [("etc", "dir"), ("etc/apex", b"payload " * 20_000), ("opt", "dir"), ("opt/bin", b"elf")]
+        tar_bytes, diff_id = layer(entries, compress=False)
+        gzip_blob, _ = layer(entries, compress=True)
+        zstd_blob = zstd_stream.compress(tar_bytes)
+        push_image(
+            store.client,
+            "apex-zstd",
+            [(zstd_blob, diff_id)],
+            media_type="application/vnd.oci.image.layer.v1.tar+zstd",
+        )
+        push_image(store.client, "apex-gzip", [(gzip_blob, diff_id)])
+
+        first = store.converter.convert(REPOSITORY, "apex-zstd")
+        base_zstd = load_environment(store.registry, first["root"]).environment.base
+        self.assertEqual(store.registry.load(base_zstd).source_layers, (diff_id,))
+
+        store.converter.metrics.clear()
+        second = store.converter.convert(REPOSITORY, "apex-gzip")
+        self.assertEqual(second["metrics"].get("layers_reused"), 1)
+        self.assertNotIn("chunks_new", second["metrics"])
+        self.assertEqual(
+            load_environment(store.registry, second["root"]).environment.base,
+            base_zstd,
+        )
+
+        # Corrupt zstd payload whose blob digest matches still fails cleanly.
+        push_image(
+            store.client,
+            "apex-zstd-corrupt",
+            [(b"not-a-zstd-frame", "sha256:" + "1" * 64)],
+            media_type="application/vnd.oci.image.layer.v1.tar+zstd",
+        )
+        with self.assertRaises(ValueError):
+            store.converter.convert(REPOSITORY, "apex-zstd-corrupt")
+
+        # Valid zstd payload with wrong diff_id is refused.
+        push_image(
+            store.client,
+            "apex-zstd-bad-diff",
+            [(zstd_blob, "sha256:" + "0" * 64)],
+            media_type="application/vnd.oci.image.layer.v1.tar+zstd",
+        )
+        with self.assertRaises(ValueError):
+            store.converter.convert(REPOSITORY, "apex-zstd-bad-diff")
+
 
 def read(path):
     with tarfile.open(path) as reader:

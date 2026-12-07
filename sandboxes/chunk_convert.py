@@ -10,6 +10,7 @@ rerun converges on the same root digest.
 """
 from __future__ import annotations
 
+from compression import zstd as zstd_stream
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import copy
@@ -336,26 +337,45 @@ class RafsConverter:
     def _download(self, repository, descriptor, diff_id, scratch):
         """The layer from our registry (no upstream pulls), digest and diff_id checked."""
         media = descriptor.get("mediaType", "")
-        if "zstd" in media:
-            raise ValueError("zstd OCI layers are not supported by the M1 converter")
         target = scratch / (require_digest(descriptor.get("digest"))[7:] + ".layer")
         if target.exists():
             return target
+        is_zstd = "zstd" in media
+        part = Path(str(target) + (".zst.part" if is_zstd else ".part"))
         digest = hashlib.sha256()
         with self.registry.client.open_blob(repository, descriptor["digest"]) as response, \
-                open(str(target) + ".part", "wb") as stream:
+                open(part, "wb") as stream:
             while chunk := response.read(1 << 20):
                 digest.update(chunk)
                 stream.write(chunk)
         if "sha256:" + digest.hexdigest() != descriptor["digest"]:
+            part.unlink(missing_ok=True)
             raise ValueError("layer blob identity mismatch")
         diff = hashlib.sha256()
-        with (gzip.open if media.endswith(("gzip", "tar.gzip")) else open)(str(target) + ".part", "rb") as stream:
+        if is_zstd:
+            unpacked = Path(str(target) + ".part")
+            try:
+                with zstd_stream.open(part, "rb") as reader, open(unpacked, "wb") as writer:
+                    while chunk := reader.read(1 << 20):
+                        diff.update(chunk)
+                        writer.write(chunk)
+            except zstd_stream.ZstdError as exc:
+                unpacked.unlink(missing_ok=True)
+                raise ValueError(f"invalid zstd OCI layer: {exc}") from exc
+            finally:
+                part.unlink(missing_ok=True)
+            if "sha256:" + diff.hexdigest() != diff_id:
+                unpacked.unlink(missing_ok=True)
+                raise ValueError("layer diff_id does not match the image config")
+            os.replace(unpacked, target)
+            return target
+        with (gzip.open if media.endswith(("gzip", "tar.gzip")) else open)(part, "rb") as stream:
             while chunk := stream.read(1 << 20):
                 diff.update(chunk)
         if "sha256:" + diff.hexdigest() != diff_id:
+            part.unlink(missing_ok=True)
             raise ValueError("layer diff_id does not match the image config")
-        os.replace(str(target) + ".part", target)
+        os.replace(part, target)
         return target
 
     def _pack(self, bootstrap, blob, work, diff_id):
