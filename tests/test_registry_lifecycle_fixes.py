@@ -467,3 +467,97 @@ class IdleSafeRegistryGcTests(unittest.TestCase):
                 # Idle + pending deleted manifests -> runs sweep.
                 self.assertEqual(systemd_main(["registry-gc", "--config", "/cfg", "--when-idle"]), 0)
                 self.assertEqual(sweeps, ["swept"])
+
+
+class BlobKeepAliveAndNbdTimeoutTests(unittest.TestCase):
+    def test_blob_range_reuses_http11_keepalive_connection(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from sandboxes.managed_registry import RegistryClient
+
+        payload = bytes(range(256)) * 64  # 16 KiB
+        digest = content_digest(payload)
+        accepted_connections: list[int] = []
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                rng = self.headers.get("Range", "")
+                if rng.startswith("bytes="):
+                    start_s, end_s = rng[len("bytes="):].split("-", 1)
+                    start, end = int(start_s), int(end_s)
+                    chunk = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        class CountingServer(ThreadingHTTPServer):
+            def get_request(self):
+                req, addr = super().get_request()
+                accepted_connections.append(1)
+                return req, addr
+
+        server = CountingServer(("127.0.0.1", 0), KeepAliveHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            client = RegistryClient(f"http://127.0.0.1:{port}", timeout_seconds=10.0)
+            for i in range(16):
+                got = client.blob_range("environments", digest, i * 1024, 1024, timeout_seconds=5.0)
+                self.assertEqual(got, payload[i * 1024 : (i + 1) * 1024])
+            whole = client.blob_bytes("environments", digest, max_bytes=len(payload), timeout_seconds=5.0)
+            self.assertEqual(whole, payload)
+            # All 17 sequential requests reuse the same pooled HTTP/1.1 connection.
+            self.assertEqual(len(accepted_connections), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_environment_cache_caps_per_attempt_timeout_below_nbd_timeout(self) -> None:
+        from types import SimpleNamespace
+        from sandboxes.environment_cache import VerifiedEnvironmentCache
+        from sandboxes.environment_nbd import NBD_TIMEOUT_SECONDS
+
+        self.assertGreater(NBD_TIMEOUT_SECONDS, 30)
+        chunk_data = b"a" * 4096
+        chunk_digest = content_digest(chunk_data)
+        seen_timeouts: list[float] = []
+
+        class FlakyClient:
+            def blob_range(self, repository, digest, offset, length, *, timeout_seconds=None):
+                seen_timeouts.append(float(timeout_seconds))
+                if len(seen_timeouts) == 1:
+                    raise TimeoutError("simulated dropped SYN")
+                return chunk_data
+
+        registry = SimpleNamespace(
+            client=FlakyClient(),
+            repository="environments",
+            whole_image=lambda _component: True,
+        )
+        component = SimpleNamespace(
+            image_digest="sha256:" + "1" * 64,
+            image_size=len(chunk_data),
+            chunks=(SimpleNamespace(digest=chunk_digest, size=len(chunk_data)),),
+        )
+        with TemporaryDirectory() as raw:
+            cache = VerifiedEnvironmentCache(Path(raw), registry, fetch_timeout_seconds=30.0)
+            try:
+                got = cache.read(component, 0, len(chunk_data))
+                self.assertEqual(got, chunk_data)
+                self.assertEqual(len(seen_timeouts), 2)
+                self.assertTrue(all(t <= 8.0 for t in seen_timeouts))
+            finally:
+                cache.close()

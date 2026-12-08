@@ -218,6 +218,7 @@ class VerifiedEnvironmentCache:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("immutable environment fetch deadline exceeded")
+            attempt_timeout = min(remaining, 8.0)
             try:
                 if hasattr(source, "fetch_window"):
                     # A chunk-store image: one verified window, siblings included.
@@ -227,11 +228,11 @@ class VerifiedEnvironmentCache:
                     image_digest, offset = source
                     data = self.registry.client.blob_range(
                         self.registry.repository, image_digest, offset, chunk.size,
-                        timeout_seconds=remaining)
+                        timeout_seconds=attempt_timeout)
                 else:
                     data = self.registry.client.blob_bytes(
                         self.registry.repository, chunk.digest, max_bytes=chunk.size,
-                        timeout_seconds=remaining)
+                        timeout_seconds=attempt_timeout)
                 break
             except RegistryRequestError as exc:
                 if exc.status_code not in {408, 429, 500, 502, 503, 504}:

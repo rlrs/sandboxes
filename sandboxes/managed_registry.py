@@ -33,6 +33,48 @@ MANIFEST_ACCEPT = ", ".join(
 )
 _REGISTRY_FILE_LOCKS_GUARD = RLock()
 _REGISTRY_FILE_LOCKS: dict[Path, RLock] = {}
+_BLOB_POOL_GUARD = RLock()
+_BLOB_POOL: Any = None
+_BLOB_CONNECT_TIMEOUT_SECONDS = 2.0
+_BLOB_READ_TIMEOUT_SECONDS = 8.0
+
+
+def _blob_pool() -> Any:
+    """Process-wide HTTP/1.1 keep-alive pool for immutable blob reads."""
+    global _BLOB_POOL
+    with _BLOB_POOL_GUARD:
+        if _BLOB_POOL is None:
+            import urllib3
+
+            _BLOB_POOL = urllib3.PoolManager(
+                num_pools=32,
+                maxsize=32,
+                block=False,
+                retries=False,
+            )
+        return _BLOB_POOL
+
+
+def _find_ssl_cert_error(exc: BaseException) -> BaseException | None:
+    from ssl import SSLCertVerificationError
+
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending and len(seen) < 16:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, SSLCertVerificationError):
+            return current
+        for attr in ("reason", "__cause__", "__context__"):
+            nested = getattr(current, attr, None)
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+        for arg in getattr(current, "args", ()):
+            if isinstance(arg, BaseException):
+                pending.append(arg)
+    return None
 MAX_REGISTRY_LEASE_TTL_SECONDS = 24 * 60 * 60
 MAX_REGISTRY_PAGINATION_PAGES = 10_000
 MAX_REGISTRY_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -300,6 +342,84 @@ class RegistryClient:
             f"/v2/{_quote_repository(repository)}/blobs/{quote(normalized, safe=':')}"
         )
 
+    def _pooled_blob_get(
+        self,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        max_bytes: int,
+        timeout_seconds: float | None = None,
+    ) -> tuple[int, _CaseInsensitiveHeaders, bytes]:
+        """Fetch a bounded immutable blob over a pooled HTTP/1.1 keep-alive connection."""
+        import urllib3
+
+        timeout = self.timeout_seconds
+        if timeout_seconds is not None:
+            if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+                raise ValueError("registry request timeout must be positive and finite")
+            timeout = min(timeout, timeout_seconds)
+        timeout = remaining_build_execution_seconds(timeout)
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        connect_timeout = min(timeout, _BLOB_CONNECT_TIMEOUT_SECONDS)
+        read_timeout = min(timeout, _BLOB_READ_TIMEOUT_SECONDS)
+        try:
+            response = _blob_pool().request(
+                "GET",
+                self.base_url + path,
+                headers=headers or {},
+                preload_content=False,
+                timeout=urllib3.Timeout(connect=connect_timeout, read=read_timeout),
+            )
+            complete = False
+            try:
+                status = int(response.status)
+                response_headers = _CaseInsensitiveHeaders(response.headers.items())
+                limit = MAX_REGISTRY_ERROR_PREVIEW_BYTES + 1 if status >= 400 else max_bytes + 1
+                chunks: list[bytes] = []
+                size = 0
+                while size < limit:
+                    remaining_build_execution_seconds()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("registry response read deadline exceeded")
+                    chunk = getattr(response, "read1", response.read)(min(64 * 1024, limit - size))
+                    remaining_build_execution_seconds()
+                    if not chunk:
+                        complete = True
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("registry response read deadline exceeded")
+                if not complete and size <= max_bytes:
+                    extra = getattr(response, "read1", response.read)(1)
+                    if not extra:
+                        complete = True
+                    else:
+                        chunks.append(extra)
+                payload = b"".join(chunks)
+            finally:
+                if complete:
+                    response.release_conn()
+                else:
+                    response.close()
+        except urllib3.exceptions.TimeoutError as exc:
+            raise TimeoutError(f"registry request timed out: {exc}") from exc
+        except urllib3.exceptions.HTTPError as exc:
+            cert_error = _find_ssl_cert_error(exc)
+            if cert_error is not None:
+                raise cert_error from exc
+            raise OSError(f"registry transport error: {exc}") from exc
+        if status >= 400:
+            if len(payload) > MAX_REGISTRY_ERROR_PREVIEW_BYTES:
+                payload = payload[:MAX_REGISTRY_ERROR_PREVIEW_BYTES] + b"...<truncated>"
+            raise RegistryRequestError(
+                status,
+                "GET",
+                path,
+                payload.decode("utf-8", errors="replace"),
+            )
+        return status, response_headers, payload
+
     def blob_range(
         self,
         repository: str,
@@ -313,20 +433,16 @@ class RegistryClient:
         normalized = _validate_lease_digest(digest)
         if type(offset) is not int or type(length) is not int or offset < 0 or length <= 0:
             raise ValueError("registry blob range must be a non-negative offset and positive length")
-        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
-        response = self._request(
-            f"/v2/{_quote_repository(repository)}/blobs/{quote(normalized, safe=':')}",
+        path = f"/v2/{_quote_repository(repository)}/blobs/{quote(normalized, safe=':')}"
+        status, headers, payload = self._pooled_blob_get(
+            path,
             headers={"Range": f"bytes={offset}-{offset + length - 1}"},
+            max_bytes=length,
             timeout_seconds=timeout_seconds,
         )
-        try:
-            status = int(getattr(response, "status", 200))
-            content_range = str(response.headers.get("Content-Range") or "")
-            if status != 206 or not content_range.startswith(f"bytes {offset}-{offset + length - 1}/"):
-                raise ValueError("registry did not serve the requested blob range")
-            payload = _read_response_bytes(response, length + 1, deadline=deadline)
-        finally:
-            response.close()
+        content_range = str(headers.get("Content-Range") or "")
+        if status != 206 or not content_range.startswith(f"bytes {offset}-{offset + length - 1}/"):
+            raise ValueError("registry did not serve the requested blob range")
         if len(payload) != length:
             raise ValueError("registry blob range has an unexpected length")
         return payload
@@ -374,18 +490,12 @@ class RegistryClient:
         normalized = _validate_lease_digest(digest)
         if max_bytes <= 0:
             raise ValueError("registry blob byte limit must be positive")
-        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
-        response = self._request(
-            (
-                f"/v2/{_quote_repository(repository)}/blobs/"
-                f"{quote(normalized, safe=':')}"
-            ),
+        path = f"/v2/{_quote_repository(repository)}/blobs/{quote(normalized, safe=':')}"
+        _status, _headers, payload = self._pooled_blob_get(
+            path,
+            max_bytes=max_bytes,
             timeout_seconds=timeout_seconds,
         )
-        try:
-            payload = _read_response_bytes(response, max_bytes + 1, deadline=deadline)
-        finally:
-            response.close()
         if len(payload) > max_bytes:
             raise ValueError("registry blob exceeds the configured byte limit")
         return payload

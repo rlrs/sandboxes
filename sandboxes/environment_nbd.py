@@ -24,6 +24,9 @@ SET_SOCK, SET_BLKSIZE, SET_SIZE, DO_IT, CLEAR_SOCK = (0xab00 + n for n in range(
 SET_SIZE_BLOCKS, DISCONNECT, SET_TIMEOUT, SET_FLAGS = 0xab07, 0xab08, 0xab09, 0xab0a
 BLOCK_BYTES = 4096
 READ_ONLY_FLAGS = 1 | 2
+# Leave headroom above VerifiedEnvironmentCache's 30 s fetch deadline so retries
+# finish (or fail a single read) before the kernel tears down the entire device.
+NBD_TIMEOUT_SECONDS = 60
 
 
 def size_ioctls(image_size):
@@ -168,7 +171,7 @@ class ReadOnlyEnvironmentDevice:
                 for request, argument in size_ioctls(component.image_size):
                     fcntl.ioctl(self._fd, request, argument)
                 fcntl.ioctl(self._fd, SET_FLAGS, READ_ONLY_FLAGS)
-                fcntl.ioctl(self._fd, SET_TIMEOUT, 30)
+                fcntl.ioctl(self._fd, SET_TIMEOUT, NBD_TIMEOUT_SECONDS)
                 self._export = ReadOnlyNbdExport(stream, component, cache, workers)
                 self._kernel_thread = Thread(target=self._run_kernel, name="environment-nbd-kernel", daemon=True)
                 self._kernel_thread.start()

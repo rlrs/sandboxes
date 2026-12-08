@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.6 - 2026-12-08 (gateway, workers, builders)
+
+- **Fix EROFS toolkit (`vf-agents`) NBD `EIO` / `SIGBUS` / `503: environment block export failed` under private-network SYN drops:**
+  - `sandboxes/managed_registry.py`: switch `RegistryClient.blob_range` and `blob_bytes` from per-request `urllib.request.urlopen` (new TCP connection per 256 KiB chunk) to a pooled HTTP/1.1 keep-alive `urllib3.PoolManager` with 2 s connect / 8 s read per-attempt timeouts and `read1` trickle-deadline enforcement.
+  - `sandboxes/environment_cache.py`: cap each chunk fetch attempt to at most 8 s inside the 30 s fetch deadline so a stalled TCP connect retries immediately instead of consuming the entire NBD timeout budget.
+  - `sandboxes/environment_nbd.py`: raise kernel NBD `SET_TIMEOUT` from 30 s to 60 s (`NBD_TIMEOUT_SECONDS`) so chunk fetch retries finish well before the kernel tears down the block device.
+
 ## 0.11.5 - 2026-12-07 (gateway)
 
 - **Fix shared PostgreSQL routing pool closure in `registry-prune`:**
