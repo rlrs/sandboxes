@@ -8,6 +8,14 @@
 //! back a truncated surrogate (`ED A0..BF`), so this does too: the text is the
 //! same either way, but its split across chunks (events) would differ.
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodedChunk {
+    pub text: String,
+    /// Present only when invalid UTF-8 bytes were replaced in `text`,
+    /// preserving the exact raw bytes consumed for this chunk.
+    pub raw: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Default)]
 pub struct Utf8Decoder {
     pending: Vec<u8>,
@@ -20,15 +28,25 @@ impl Utf8Decoder {
 
     /// Decode one chunk; an incomplete trailing sequence is held back.
     pub fn decode(&mut self, input: &[u8]) -> String {
-        self.run(input, false)
+        self.decode_chunk(input).text
     }
 
     /// End of stream: whatever is held back is replaced.
     pub fn finish(&mut self) -> String {
+        self.finish_chunk().text
+    }
+
+    /// Decode one chunk and retain raw bytes whenever replacement occurred.
+    pub fn decode_chunk(&mut self, input: &[u8]) -> DecodedChunk {
+        self.run(input, false)
+    }
+
+    /// End of stream: flush any trailing incomplete bytes with raw bytes retained.
+    pub fn finish_chunk(&mut self) -> DecodedChunk {
         self.run(&[], true)
     }
 
-    fn run(&mut self, input: &[u8], last: bool) -> String {
+    fn run(&mut self, input: &[u8], last: bool) -> DecodedChunk {
         let joined;
         let bytes: &[u8] = if self.pending.is_empty() {
             input
@@ -39,6 +57,7 @@ impl Utf8Decoder {
             &joined
         };
         let mut out = String::with_capacity(bytes.len());
+        let mut had_replacement = false;
         let mut rest = bytes;
         loop {
             match std::str::from_utf8(rest) {
@@ -59,10 +78,12 @@ impl Utf8Decoder {
                         }
                         Some(length) => {
                             out.push('\u{FFFD}');
+                            had_replacement = true;
                             rest = &after[length..];
                         }
                         None if last => {
                             out.push('\u{FFFD}');
+                            had_replacement = true;
                             break;
                         }
                         None => {
@@ -73,7 +94,8 @@ impl Utf8Decoder {
                 }
             }
         }
-        out
+        let raw = had_replacement.then(|| bytes[..bytes.len() - self.pending.len()].to_vec());
+        DecodedChunk { text: out, raw }
     }
 }
 
@@ -106,5 +128,33 @@ mod tests {
         assert_eq!(whole(&[b"\xed\xa0\x80"]), "\u{FFFD}\u{FFFD}\u{FFFD}");
         // Truncated at end of stream: one replacement.
         assert_eq!(whole(&[b"x\xf0\x9f\x98"]), "x\u{FFFD}");
+    }
+
+    #[test]
+    fn decode_chunk_preserves_exact_raw_bytes_across_splits() {
+        let chunks: &[&[u8]] = &[b"\x00\x00\x00\x9e\xe2\x82", b"\xac\xed\xa0", b"\x80tail\xf0\x9f"];
+        let mut decoder = Utf8Decoder::new();
+        let mut reconstructed = Vec::new();
+        let mut saw_raw = false;
+        let mut saw_plain_utf8 = false;
+        for chunk in chunks {
+            let decoded = decoder.decode_chunk(chunk);
+            if let Some(raw) = decoded.raw {
+                saw_raw = true;
+                reconstructed.extend_from_slice(&raw);
+            } else {
+                if !decoded.text.is_empty() {
+                    saw_plain_utf8 = true;
+                }
+                reconstructed.extend_from_slice(decoded.text.as_bytes());
+            }
+        }
+        let tail = decoder.finish_chunk();
+        assert!(tail.raw.is_some());
+        reconstructed.extend_from_slice(&tail.raw.unwrap());
+        let expected: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        assert_eq!(reconstructed, expected);
+        assert!(saw_raw);
+        assert!(saw_plain_utf8);
     }
 }

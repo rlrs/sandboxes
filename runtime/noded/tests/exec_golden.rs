@@ -63,7 +63,7 @@ fn check(golden: &Value) {
             Some(error) => assert_eq!(parsed.unwrap_err().to_string(), error.as_str().unwrap(), "{case}"),
             None => {
                 let parsed = parsed.unwrap();
-                assert_eq!(parsed.data, case["data"].as_str().unwrap(), "{case}");
+                assert_eq!(parsed.data, case["data"].as_str().unwrap().as_bytes(), "{case}");
                 assert_eq!(parsed.eof, case["eof"].as_bool().unwrap(), "{case}");
             }
         }

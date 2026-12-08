@@ -194,24 +194,28 @@ struct Event {
     sequence: i64,
     stream: &'static str,
     data: String,
+    data_base64: Option<String>,
     exit_code: Option<i32>,
     created_at: SystemTime,
 }
 
 impl Event {
     fn to_json(&self) -> Value {
-        json!({
-            "sequence": self.sequence,
-            "stream": self.stream,
-            "data": self.data,
-            "exit_code": self.exit_code,
-            "created_at": isoformat(self.created_at),
-        })
+        let mut map = Map::with_capacity(6);
+        map.insert("sequence".into(), json!(self.sequence));
+        map.insert("stream".into(), json!(self.stream));
+        map.insert("data".into(), json!(self.data));
+        if let Some(data_base64) = &self.data_base64 {
+            map.insert("data_base64".into(), json!(data_base64));
+        }
+        map.insert("exit_code".into(), json!(self.exit_code));
+        map.insert("created_at".into(), json!(isoformat(self.created_at)));
+        Value::Object(map)
     }
 
     /// An upper bound of the event's JSON size.
     fn encoded_len(&self) -> usize {
-        128 + encoded_str_len(&self.data)
+        128 + encoded_str_len(&self.data) + self.data_base64.as_ref().map_or(0, |b| 20 + b.len())
     }
 }
 
@@ -295,8 +299,19 @@ impl Session {
 
     /// `_append_event_locked`.
     fn append(&self, state: &mut State, stream: &'static str, data: String, exit_code: Option<i32>) {
+        self.append_with_raw(state, stream, data, None, exit_code);
+    }
+
+    fn append_with_raw(
+        &self,
+        state: &mut State,
+        stream: &'static str,
+        data: String,
+        data_base64: Option<String>,
+        exit_code: Option<i32>,
+    ) {
         let now = SystemTime::now();
-        state.events.push_back(Event { sequence: state.next_sequence, stream, data, exit_code, created_at: now });
+        state.events.push_back(Event { sequence: state.next_sequence, stream, data, data_base64, exit_code, created_at: now });
         state.next_sequence += 1;
         Self::touch(state);
         self.changed.notify_waiters();
@@ -487,6 +502,22 @@ impl ExecManager {
         }
     }
 
+    /// R4 (raw binary): `Content-Type: application/octet-stream` with optional `?eof=1`.
+    pub async fn stdin_raw(&self, session_id: &str, data: &[u8], eof: bool) -> Reply {
+        let result = async {
+            let mut session = self.inner.write_stdin(session_id, data).await?;
+            if eof {
+                session = self.inner.close_stdin(session_id).await?;
+            }
+            Ok::<_, ExecError>(session)
+        }
+        .await;
+        match result {
+            Ok(session) => Reply::ok(json!({"session": session.json()})),
+            Err(error) => error.reply(),
+        }
+    }
+
     /// R5: idempotent; 400 for an unknown session.
     pub async fn close_stdin(&self, session_id: &str) -> Reply {
         match self.inner.close_stdin(session_id).await {
@@ -644,23 +675,27 @@ impl Inner {
         loop {
             let chunk = match reader.read(&mut buffer).await {
                 Ok(0) => {
-                    let tail = decoder.finish();
-                    if !tail.is_empty() {
-                        self.append_output(&session, stream, tail).await;
+                    let tail = decoder.finish_chunk();
+                    if !tail.text.is_empty() {
+                        let raw_b64 = tail.raw.as_deref().map(crate::jobs::files::base64);
+                        self.append_output(&session, stream, tail.text, raw_b64).await;
                     }
                     return;
                 }
-                Ok(read) => decoder.decode(&buffer[..read]),
+                Ok(read) => decoder.decode_chunk(&buffer[..read]),
                 Err(_) => return,
             };
-            if !chunk.is_empty() && !self.append_output(&session, stream, chunk).await {
-                return;
+            if !chunk.text.is_empty() {
+                let raw_b64 = chunk.raw.as_deref().map(crate::jobs::files::base64);
+                if !self.append_output(&session, stream, chunk.text, raw_b64).await {
+                    return;
+                }
             }
         }
     }
 
     /// `_append_stream_chunk`: false when the pump must stop.
-    async fn append_output(&self, session: &Session, stream: &'static str, chunk: String) -> bool {
+    async fn append_output(&self, session: &Session, stream: &'static str, chunk: String, data_base64: Option<String>) -> bool {
         let started_wait = Instant::now();
         let mut waiting = false;
         loop {
@@ -684,7 +719,7 @@ impl Inner {
                     return false;
                 }
                 if state.events.len() < self.limits.max_events_per_session {
-                    session.append(&mut state, stream, chunk, None);
+                    session.append_with_raw(&mut state, stream, chunk, data_base64, None);
                     return true;
                 }
                 let idle = Instant::now().duration_since(started_wait.max(state.output_progress_at));
@@ -852,7 +887,7 @@ impl Inner {
     }
 
     /// `write_stdin`.
-    async fn write_stdin(&self, session_id: &str, data: &str) -> Result<Arc<Session>, ExecError> {
+    async fn write_stdin(&self, session_id: &str, data: &[u8]) -> Result<Arc<Session>, ExecError> {
         let session = self.lookup(session_id).ok_or_else(|| not_found(session_id))?;
         let mut stdin = session.stdin.lock().await;
         {
@@ -867,7 +902,7 @@ impl Inner {
         let Some(pipe) = stdin.as_mut() else {
             return Err(ExecError::BadRequest("stdin pipe is unavailable.".into()));
         };
-        let written = match pipe.write_all(data.as_bytes()).await {
+        let written = match pipe.write_all(data).await {
             Ok(()) => pipe.flush().await,
             Err(error) => Err(error),
         };

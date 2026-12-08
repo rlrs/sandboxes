@@ -60,6 +60,14 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+fn is_octet_stream(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/octet-stream"))
+}
+
 /// `/v1/exec/{sid}` and its sub-routes: (sid, sub-route).
 fn session_route(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("/v1/exec/")?;
@@ -193,7 +201,15 @@ impl ExecFront {
                         Ok(collected) => collected.to_bytes(),
                         Err(_) => return Outcome::Forward(Request::from_parts(parts, full(Bytes::new()))),
                     };
-                    if sub == "stdin" { self.manager.stdin(&sid, &bytes).await } else { self.manager.signal(&sid, &bytes).await }
+                    if sub == "stdin" {
+                        if is_octet_stream(&parts.headers) {
+                            self.manager.stdin_raw(&sid, &bytes, crate::exec::query_bool(&query, "eof")).await
+                        } else {
+                            self.manager.stdin(&sid, &bytes).await
+                        }
+                    } else {
+                        self.manager.signal(&sid, &bytes).await
+                    }
                 }
                 _ => return Outcome::Forward(request),
             };
@@ -414,4 +430,21 @@ pub(crate) fn running(node: &NodePipeline, sandbox: &Sandbox) -> bool {
 
 fn millis(elapsed: Duration) -> f64 {
     (elapsed.as_secs_f64() * 100_000.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn octet_stream_content_type_detection() {
+        let mut headers = hyper::HeaderMap::new();
+        assert!(!is_octet_stream(&headers));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(!is_octet_stream(&headers));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        assert!(is_octet_stream(&headers));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("Application/Octet-Stream; charset=binary"));
+        assert!(is_octet_stream(&headers));
+    }
 }

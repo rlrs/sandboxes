@@ -136,6 +136,7 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
         direct_network_allow_tcp: Vec::new(),
         dns_named_egress: false,
         relays_configured: false,
+        network_relays: BTreeMap::new(),
         relay_hosts: BTreeMap::new(),
         split_memory_backing: false,
         memory_backing_hard_capacity_bytes: 0,

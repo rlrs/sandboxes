@@ -181,7 +181,7 @@ impl EventsQuery {
 /// R4's body: `str(raw.get("data") or "")` and `raw.get("eof")` truthiness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StdinRequest {
-    pub data: String,
+    pub data: Vec<u8>,
     pub eof: bool,
 }
 
@@ -195,19 +195,28 @@ impl StdinRequest {
             return Err(bad("stdin payload must be a JSON object"));
         };
         let data = match raw.get("data") {
-            Some(value) if !truthy(value) => String::new(),
-            None => String::new(),
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Bool(_)) => "True".to_owned(),
+            Some(value) if !truthy(value) => Vec::new(),
+            None => Vec::new(),
+            Some(Value::String(text)) => text.as_bytes().to_vec(),
+            Some(Value::Bool(_)) => b"True".to_vec(),
             Some(Value::Number(number)) => match (number.as_i64(), number.as_u64()) {
-                (Some(value), _) => value.to_string(),
-                (None, Some(value)) => value.to_string(),
-                _ => integer_literal(body, "data").unwrap_or_else(|| float_repr(number.as_f64().unwrap_or(f64::NAN))),
+                (Some(value), _) => value.to_string().into_bytes(),
+                (None, Some(value)) => value.to_string().into_bytes(),
+                _ => integer_literal(body, "data")
+                    .unwrap_or_else(|| float_repr(number.as_f64().unwrap_or(f64::NAN)))
+                    .into_bytes(),
             },
             Some(_) => return Err(bad("stdin data must be a string")),
         };
         Ok(StdinRequest { data, eof: raw.get("eof").is_some_and(truthy) })
     }
+}
+
+/// Truthy query parameter (`1`, `true`, `yes`, `on`, case-insensitive).
+pub fn query_bool(query: &str, key: &str) -> bool {
+    parse_qs(query).iter().any(|(name, value)| {
+        name == key && matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
 }
 
 /// An integer too large for serde's integers, as written: JSON integer
@@ -506,11 +515,15 @@ mod tests {
     #[test]
     fn stdin_and_signal_bodies() {
         let parse = |body: &str| StdinRequest::parse(body.as_bytes());
-        assert_eq!(parse(r#"{"data":"x","eof":1}"#).unwrap(), StdinRequest { data: "x".into(), eof: true });
-        assert_eq!(parse(r#"{"data":true}"#).unwrap().data, "True");
-        assert_eq!(parse(r#"{"data":1.5,"eof":[]}"#).unwrap(), StdinRequest { data: "1.5".into(), eof: false });
-        assert_eq!(parse(r#"{"data":0}"#).unwrap().data, "");
+        assert_eq!(parse(r#"{"data":"x","eof":1}"#).unwrap(), StdinRequest { data: b"x".to_vec(), eof: true });
+        assert_eq!(parse(r#"{"data":true}"#).unwrap().data, b"True");
+        assert_eq!(parse(r#"{"data":1.5,"eof":[]}"#).unwrap(), StdinRequest { data: b"1.5".to_vec(), eof: false });
+        assert_eq!(parse(r#"{"data":0}"#).unwrap().data, b"");
         assert_eq!(parse("[]").unwrap_err().to_string(), "stdin payload must be a JSON object");
+        assert!(query_bool("eof=1", "eof"));
+        assert!(query_bool("a=0&eof=true", "eof"));
+        assert!(!query_bool("eof=0", "eof"));
+        assert!(!query_bool("", "eof"));
         assert_eq!(parse_signal(br#"{"signal":15}"#).unwrap(), 15);
         assert_eq!(parse_signal(br#"{"signal":true}"#).unwrap_err().to_string(), "signal must be an integer in [1, 64]");
         assert_eq!(parse_signal(br#"{"signal":65}"#).unwrap_err().to_string(), "signal must be an integer in [1, 64]");

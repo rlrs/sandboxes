@@ -216,6 +216,37 @@ async fn stdin_is_written_closed_and_refused_like_python() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_stdin_raw_and_stdout_round_trip() {
+    let manager = manager();
+    let (id, _, _) = start(&manager, "cat", true, None).await;
+    // Arbitrary binary frame including 0x9e (invalid standalone UTF-8) and NUL/0xff.
+    let frame_a: &[u8] = &[0x00, 0x00, 0x00, 0x9e, 0x7b, 0x7d, 0xff];
+    let frame_b: &[u8] = b"\xe2\x82\xac\n";
+    let reply = manager.stdin_raw(&id, frame_a, false).await;
+    assert_eq!((reply.status, &reply.body["session"]["stdin_open"]), (200, &json!(true)));
+    let reply = manager.stdin_raw(&id, frame_b, true).await;
+    assert_eq!((reply.status, &reply.body["session"]["stdin_open"]), (200, &json!(false)));
+    let (events, session) = drain(&manager, &id, 0).await;
+    assert_eq!(session["status"], "exited");
+    assert_eq!(session["exit_code"], 0);
+    let mut stdout_bytes = Vec::new();
+    let mut saw_base64 = false;
+    for event in events.iter().filter(|event| event["stream"] == "stdout") {
+        if let Some(encoded) = event.get("data_base64").and_then(Value::as_str) {
+            saw_base64 = true;
+            stdout_bytes.extend_from_slice(&ucloud_noded::ed25519::decode_base64_strict(encoded).unwrap());
+        } else {
+            stdout_bytes.extend_from_slice(event["data"].as_str().unwrap().as_bytes());
+        }
+    }
+    let mut expected = Vec::new();
+    expected.extend_from_slice(frame_a);
+    expected.extend_from_slice(frame_b);
+    assert!(saw_base64, "binary stdout must emit data_base64: {events:?}");
+    assert_eq!(stdout_bytes, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_stdin_ends_the_input() {
     let manager = manager();
     let (id, _, _) = start(&manager, "wc -c", true, None).await;

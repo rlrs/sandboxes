@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.7 - 2026-12-08 (workers)
+
+- **Binary-safe exec stdin (`application/octet-stream`) and lossless binary stdout/stderr in `ucloud-noded`:**
+  - `runtime/noded/src/exec_front.rs`, `exec/manager.rs`, and `exec/request.rs`: accept `Content-Type: application/octet-stream` raw binary bodies (with optional `?eof=1` query flag) on `POST /v1/exec/{session_id}/stdin` so binary-framed stdio protocols (such as non-managed ACP sessions on dedicated sandboxes) write raw bytes with zero base64 overhead and fail closed on older workers.
+  - `runtime/noded/src/exec/decode.rs` and `exec/manager.rs`: emit `"data_base64"` on `stdout`/`stderr` exec events whenever non-UTF-8 bytes are replaced in `"data"`, preserving exact raw bytes while keeping valid UTF-8 event JSON unchanged.
+  - `runtime/noded/tests/standalone_node.rs`: initialize `CreateConfig.network_relays` in the standalone integration test.
+
 ## 0.11.6 - 2026-12-08 (gateway, workers, builders)
 
 - **Fix EROFS toolkit (`vf-agents`) NBD `EIO` / `SIGBUS` / `503: environment block export failed` under private-network SYN drops:**
