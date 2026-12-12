@@ -29,6 +29,7 @@ from .agent import default_node_id, detect_job_id, fetch_node_agent_heartbeat
 from .autoscaler import (
     AutoscalerPorts,
     CREATE_QUOTA_BACKOFF as CREATE_QUOTA_BACKOFF,
+    PoolReconcileOutcome,
     ProviderObservation as _ProviderObservation,
     apply_prepared_provider_operations as apply_prepared_provider_operations,
     apply_route_reservations_to_heartbeats as apply_route_reservations_to_heartbeats,
@@ -43,8 +44,10 @@ from .autoscaler import (
     partition_storage_native_detachable_stop_job_ids as partition_storage_native_detachable_stop_job_ids,
     probe_nodes as _autoscaler_probe_nodes,
     probe_unreachable_node as _autoscaler_probe_unreachable_node,
+    provider_for_pool as _autoscaler_provider_for_pool,
     quarantine_unverified_guests as _autoscaler_quarantine_unverified_guests,
     quota_blocked_roles as quota_blocked_roles,
+    reconcile_named_pools as _autoscaler_reconcile_named_pools,
     replay_pending_deletes as _autoscaler_replay_pending_deletes,
     run_reconcile_cycle as _autoscaler_run_reconcile_cycle,
     sandbox_pool_nodes as sandbox_pool_nodes,
@@ -1005,25 +1008,12 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
             config.policy.create_target_concurrency_per_node
         ),
         max_http_request_threads=max(64, config.gateway_max_http_request_threads // processes),
-        max_sandbox_resources=(
-            ResourceQuantity(
-                vcpu=max(config.sandbox.resources.vcpu, config.dedicated_sandbox.resources.vcpu),
-                memory_mb=max(
-                    config.sandbox.resources.memory_mb,
-                    config.dedicated_sandbox.resources.memory_mb,
-                ),
-                disk_mb=max(
-                    config.sandbox.resources.disk_mb,
-                    config.dedicated_sandbox.resources.disk_mb,
-                ),
-            )
-            if config.dedicated_sandbox is not None and config.dedicated_sandbox.enabled
-            else config.sandbox.resources
-        ),
+        max_sandbox_resources=_max_sandbox_resources(config),
         wake_consolidation_policy=config.policy,
         telemetry=telemetry,
         process_count=processes,
         reuse_port=processes > 1,
+        gpu_jobs_signer=_gpu_jobs_signer_from_config(config),
     )
     host, port = server.server_address
     print(f"Serving gateway on http://{host}:{port} (process {replica + 1}/{processes})")
@@ -2091,6 +2081,7 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
         if (args.execute and not args.once and config.autoscaler_max_init_per_cycle > 0)
         else None
     )
+    named_pool_providers = _build_named_pool_providers(config)
 
     def assert_process_fence() -> None:
         if process_lock is None or not process_lock.held:
@@ -2164,12 +2155,25 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                     telemetry=telemetry,
                     routing_store=routing_store,
                 )
+                named_pool_outcomes = _reconcile_deployment_named_pools(
+                    config,
+                    providers=named_pool_providers,
+                    demand=demand,
+                    execute=bool(controller_active and execution_requested),
+                    provider_fence=assert_process_fence,
+                )
+                result["namedPools"] = [
+                    outcome.to_dict() for outcome in named_pool_outcomes
+                ]
+                result["rawNamedPoolOutcomes"] = named_pool_outcomes
                 reconcile_span.set_attributes(
                     {
                         "autoscaler.create_count": len(
                             result.get("submittedJobIds", [])
-                        ),
-                        "autoscaler.stop_count": len(result.get("stopJobIds", [])),
+                        )
+                        + sum(len(o.created_ids) for o in named_pool_outcomes),
+                        "autoscaler.stop_count": len(result.get("stopJobIds", []))
+                        + sum(len(o.stopped_ids) for o in named_pool_outcomes),
                     }
                 )
             removed_routes = []
@@ -2178,7 +2182,11 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
             consumed_prepared_builders = []
             if controller_active:
                 removed_routes = _delete_lost_routes(
-                    routing_store, result, config.policy, stale=bool(args.execute),
+                    routing_store,
+                    result,
+                    config.policy,
+                    stale=bool(args.execute),
+                    control_state_file=config.control_state_file(),
                 )
                 if registry_usage_store is not None:
                     for removed_route in removed_routes:
@@ -2187,12 +2195,13 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                             removed_route,
                             deployment_id=config.deployment_id,
                         )
-                if controller_active and result.get(
-                    "sandboxCapacityOperationSucceeded"
-                ):
-                    consumed_pending_demand = routing_store.consume_pending_demand(
-                        capacity_pending_snapshot
-                    )
+                consumed_pending_demand = _consume_autoscaler_pending_demand(
+                    routing_store,
+                    capacity_pending_snapshot,
+                    cpu_succeeded=bool(result.get("sandboxCapacityOperationSucceeded")),
+                    named_pool_outcomes=named_pool_outcomes,
+                    pools=config.pools,
+                )
                 if controller_active and result.get(
                     "builderCapacityOperationSucceeded"
                 ):
@@ -2258,6 +2267,7 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                     "rawBuilderDecision",
                     "rawCreateIntents",
                     "rawBootstrapIntents",
+                    "rawNamedPoolOutcomes",
                 ):
                     printable.pop(key, None)
                 print_json(printable)
@@ -2294,8 +2304,153 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
         telemetry.shutdown()
 
 
+def _gpu_jobs_signer_from_config(config: DeploymentConfig) -> Any | None:
+    from .gpu_jobs import artifact_signer_from_snapshot_store
+
+    return artifact_signer_from_snapshot_store(config.snapshot_store)
+
+
+def _max_sandbox_resources(config: DeploymentConfig) -> ResourceQuantity:
+    candidates = [config.sandbox.resources]
+    if config.dedicated_sandbox is not None and config.dedicated_sandbox.enabled:
+        candidates.append(config.dedicated_sandbox.resources)
+    for pool in config.pools.values():
+        if pool.enabled and pool.mode == "sandbox_node":
+            candidates.append(pool.resources)
+    return ResourceQuantity(
+        vcpu=max(item.vcpu for item in candidates),
+        memory_mb=max(item.memory_mb for item in candidates),
+        disk_mb=max(item.disk_mb for item in candidates),
+    )
+
+
+def _build_named_pool_providers(config: DeploymentConfig) -> dict[str, ComputeProvider]:
+    providers: dict[str, ComputeProvider] = {}
+    for name, pool in sorted(config.pools.items()):
+        if not pool.enabled or pool.provider is None:
+            continue
+        providers[name] = _autoscaler_provider_for_pool(
+            pool, deployment_id=config.deployment_id
+        )
+    return providers
+
+
+def _fetch_queued_gpu_jobs(config: DeploymentConfig) -> list[dict[str, Any]]:
+    token_file = config.gateway_token_file()
+    if not token_file.exists():
+        return []
+    token = read_required_token_file(token_file, "gateway bearer token")
+    url = f"http://127.0.0.1:{config.gateway_port}/v1/gpu-jobs/queue"
+    req = Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="GET",
+    )
+    opener = build_opener(_RejectControlRedirects())
+    try:
+        with opener.open(req, timeout=5.0) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return []
+    jobs = payload.get("queued_jobs")
+    return list(jobs) if isinstance(jobs, list) else []
+
+
+def _reconcile_deployment_named_pools(
+    config: DeploymentConfig,
+    *,
+    providers: dict[str, ComputeProvider],
+    demand: SandboxDemand,
+    execute: bool,
+    provider_fence: Callable[[], None] | None = None,
+) -> list[PoolReconcileOutcome]:
+    enabled_pools = {name: pool for name, pool in config.pools.items() if pool.enabled}
+    if not enabled_pools or not providers:
+        return []
+    heartbeats = ControlStateStore(config.control_state_file()).load_heartbeats()
+    has_job_pool = any(pool.mode == "gpu_job_worker" for pool in enabled_pools.values())
+    queued_jobs = _fetch_queued_gpu_jobs(config) if has_job_pool else []
+    node_token_file = config.node_control_token_file()
+    node_token = (
+        read_required_token_file(node_token_file, "node control bearer token")
+        if execute and node_token_file.exists()
+        else ""
+    )
+    hb_by_job = {hb.job_id: hb for hb in heartbeats.values() if hb.job_id}
+    hb_by_node = {hb.node_id: hb for hb in heartbeats.values() if hb.node_id}
+
+    def drain_node(job_id: str) -> None:
+        hb = hb_by_job.get(job_id) or hb_by_node.get(job_id)
+        if hb is None or not hb.node_url or not node_token:
+            return
+        _post_node_drain(
+            hb.node_url,
+            f"pool-drain:{job_id}",
+            draining=True,
+            bearer_token=node_token,
+        )
+
+    return _autoscaler_reconcile_named_pools(
+        enabled_pools,
+        providers=providers,
+        heartbeats=heartbeats,
+        sandbox_demand=demand,
+        queued_gpu_jobs=queued_jobs,
+        base_policy=config.policy,
+        deployment_id=config.deployment_id,
+        drain_node=drain_node if execute else None,
+        execute=execute,
+        provider_fence=provider_fence,
+    )
+
+
+def _consume_autoscaler_pending_demand(
+    routing_store: RoutingStore,
+    capacity_pending_snapshot: list[Any],
+    *,
+    cpu_succeeded: bool,
+    named_pool_outcomes: list[PoolReconcileOutcome],
+    pools: dict[str, Any],
+) -> list[Any]:
+    if not capacity_pending_snapshot:
+        return []
+    from .models import SandboxPlacementRequest
+    from .pools import select_pool_for_request
+
+    to_consume: list[Any] = []
+    if cpu_succeeded:
+        to_consume.extend(item for item in capacity_pending_snapshot if item.gpu is None)
+    succeeded_pools = {
+        outcome.pool_name for outcome in named_pool_outcomes if outcome.created_ids
+    }
+    if succeeded_pools:
+        enabled_pools = {name: pool for name, pool in pools.items() if pool.enabled}
+        for item in capacity_pending_snapshot:
+            if item.gpu is None:
+                continue
+            req = SandboxPlacementRequest(
+                resources=item.resources,
+                count=1,
+                resource_class=item.resource_class,
+                gpu=item.gpu,
+            )
+            if select_pool_for_request(req, enabled_pools) in succeeded_pools:
+                to_consume.append(item)
+    if not to_consume:
+        return []
+    return routing_store.consume_pending_demand(to_consume)
+
+
 def _delete_lost_routes(
-    routing_store: RoutingStore, result: dict[str, Any], policy: ScalePolicy, *, stale: bool,
+    routing_store: RoutingStore,
+    result: dict[str, Any],
+    policy: ScalePolicy,
+    *,
+    stale: bool,
+    control_state_file: Path | None = None,
 ) -> list[SandboxRoute]:
     """Delete the routes of workers known gone, as node_lost.
 
@@ -2310,13 +2465,28 @@ def _delete_lost_routes(
     ))
     if stale:
         ttl = policy.heartbeat_ttl_seconds
+        now = utc_now()
+        active_job_ids = {
+            node.job_id for node in result["rawNodes"] if not node.job.is_final
+        }
+        active_node_ids = {
+            node.heartbeat.node_id for node in result["rawNodes"]
+            if node.heartbeat is not None and node.heartbeat_fresh
+        }
+        for outcome in result.get("rawNamedPoolOutcomes", ()):
+            active_job_ids.update(outcome.active_job_ids)
+            active_node_ids.update(outcome.active_node_ids)
+        if control_state_file is not None and control_state_file.exists():
+            for hb in ControlStateStore(control_state_file).load_heartbeats().values():
+                if hb.is_fresh(now, ttl):
+                    if hb.job_id:
+                        active_job_ids.add(hb.job_id)
+                    if hb.node_id:
+                        active_node_ids.add(hb.node_id)
         removed.extend(routing_store.delete_stale_sandboxes(
-            active_job_ids={node.job_id for node in result["rawNodes"] if not node.job.is_final},
-            active_node_ids={
-                node.heartbeat.node_id for node in result["rawNodes"]
-                if node.heartbeat is not None and node.heartbeat_fresh
-            },
-            older_than=utc_now() - timedelta(seconds=max(ttl * 3, ttl + 60)),
+            active_job_ids=active_job_ids,
+            active_node_ids=active_node_ids,
+            older_than=now - timedelta(seconds=max(ttl * 3, ttl + 60)),
         ))
     return removed
 

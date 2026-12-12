@@ -1446,9 +1446,28 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 last_failure_reason=last_failure_reason,
             )
 
+    def _gpu_target_uses_environment_roots(self, spec: SandboxSpec) -> bool:
+        """Return False for GPU sandboxes targeting container-pod workers that
+        cannot mount RAFS environment roots (e.g. ucloud-podworker on UCloud/HPC)."""
+        if spec.gpu is None or spec.environment_root is not None or spec.toolkits:
+            return True
+        from .capabilities import ENVIRONMENT_ROOT_CAPABILITY, GPU_CAPABILITY, has_capability
+
+        heartbeats = self.services.heartbeats.store.load_heartbeats()
+        now = utc_now()
+        ttl = self.services.heartbeats.heartbeat_ttl_seconds
+        return any(
+            hb.is_fresh(now, ttl)
+            and has_capability(hb.capabilities, GPU_CAPABILITY)
+            and has_capability(hb.capabilities, ENVIRONMENT_ROOT_CAPABILITY)
+            for hb in heartbeats.values()
+        )
+
     def _resolve_create_spec(self, spec: SandboxSpec, root: Any) -> SandboxSpec | None:
         """Image reference, external import and root dispatch, once per create
         or group; None once an error response is written."""
+        if not self._gpu_target_uses_environment_roots(spec):
+            return spec
         if self.image_recipes is not None and self.image_recipes.has(spec.image):
             status = self._recipe_ensurer().ensure([spec.image])[spec.image]
             root.set_attribute("image_recipe_state", status["state"])
@@ -2943,6 +2962,8 @@ def build_server(
     create_claim_budget: int | None = None,
     pull_targets_manifest: Path | None = None,
     pull_heartbeat_interval_seconds: float = 10.0,
+    gpu_jobs_signer: Any | None = None,
+    gpu_jobs_reap_interval_seconds: float = 10.0,
 ) -> HighBacklogThreadingHTTPServer:
     """One gateway process; ``process_count`` replicas share budgets and port.
 
@@ -3103,7 +3124,15 @@ def build_server(
         api_processes=max(1, int(process_count)),
     )
     BoundHandler.gpu_jobs_service, gpu_jobs_pg_store = _build_gpu_jobs_service(
-        routing_store, deployment_id
+        routing_store,
+        deployment_id,
+        signer=gpu_jobs_signer,
+        base_url=lambda: f"http://{loopback[0]}:{loopback[1]}",
+        gateway_bearer_token=gateway_bearer_token,
+    )
+    gpu_jobs_reaper_stop, gpu_jobs_reaper_thread = _start_gpu_jobs_reaper_thread(
+        BoundHandler.gpu_jobs_service,
+        interval_seconds=gpu_jobs_reap_interval_seconds,
     )
     pull_stop_event, pull_thread = _start_pull_heartbeat_thread(
         pull_targets_manifest,
@@ -3177,6 +3206,10 @@ def build_server(
                     pull_stop_event.set()
                 if pull_thread is not None:
                     pull_thread.join(timeout=2.0)
+                if gpu_jobs_reaper_stop is not None:
+                    gpu_jobs_reaper_stop.set()
+                if gpu_jobs_reaper_thread is not None:
+                    gpu_jobs_reaper_thread.join(timeout=2.0)
                 if gpu_jobs_pg_store is not None:
                     gpu_jobs_pg_store.close()
                 if BoundHandler.services.heartbeats.reaper is not None:
@@ -3212,17 +3245,127 @@ def build_server(
         raise
 
 
-def _build_gpu_jobs_service(routing_store: Any, deployment_id: str) -> tuple[Any, Any]:
+def _gpu_job_lifecycle_notifier(
+    action: str,
+    *,
+    base_url: Callable[[], str],
+    gateway_bearer_token: str,
+) -> Callable[[Any], None]:
+    from threading import Thread
+
+    def _notify(record: Any) -> None:
+        sandbox_id = str(getattr(record, "caller_sandbox_id", "") or "").strip()
+        generation = int(getattr(record, "caller_sandbox_generation", 0) or 0)
+        if not sandbox_id or generation <= 0:
+            return
+        payload = json.dumps(
+            {
+                "generation": generation,
+                "operation_id": f"gpu-job-{action}:{record.job_id}",
+                "request_id": str(record.job_id),
+                "durable_lifecycle": True,
+            }
+        ).encode("utf-8")
+        target = f"{base_url().rstrip('/')}/v1/sandboxes/{quote(sandbox_id, safe='')}/{action}"
+
+        def _send() -> None:
+            req = request.Request(
+                target,
+                data=payload,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {gateway_bearer_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            )
+            try:
+                with request.urlopen(req, timeout=30.0) as response:
+                    response.read()
+            except Exception:
+                pass
+
+        Thread(
+            target=_send,
+            name=f"gpu-job-{action}-{sandbox_id[:16]}",
+            daemon=True,
+        ).start()
+
+    return _notify
+
+
+def _build_gpu_jobs_service(
+    routing_store: Any,
+    deployment_id: str,
+    *,
+    signer: Any | None = None,
+    base_url: Callable[[], str] | None = None,
+    gateway_bearer_token: str = "",
+) -> tuple[Any, Any]:
     from .gpu_jobs import GpuJobService, InMemoryGpuJobStore, PostgresGpuJobStore
 
+    accepted_notifier = (
+        _gpu_job_lifecycle_notifier(
+            "park", base_url=base_url, gateway_bearer_token=gateway_bearer_token
+        )
+        if base_url is not None and gateway_bearer_token
+        else None
+    )
+    result_notifier = (
+        _gpu_job_lifecycle_notifier(
+            "wake", base_url=base_url, gateway_bearer_token=gateway_bearer_token
+        )
+        if base_url is not None and gateway_bearer_token
+        else None
+    )
     if hasattr(routing_store, "pool") and getattr(routing_store.pool, "conninfo", None):
         pg_store = PostgresGpuJobStore(
             routing_store.pool.conninfo,
             deployment_id=deployment_id,
             schema=getattr(routing_store, "schema", "public"),
         )
-        return GpuJobService(pg_store), pg_store
-    return GpuJobService(InMemoryGpuJobStore(deployment_id)), None
+        return (
+            GpuJobService(
+                pg_store,
+                signer=signer,
+                accepted_notifier=accepted_notifier,
+                result_notifier=result_notifier,
+            ),
+            pg_store,
+        )
+    return (
+        GpuJobService(
+            InMemoryGpuJobStore(deployment_id),
+            signer=signer,
+            accepted_notifier=accepted_notifier,
+            result_notifier=result_notifier,
+        ),
+        None,
+    )
+
+
+def _start_gpu_jobs_reaper_thread(
+    service: Any,
+    *,
+    interval_seconds: float,
+) -> tuple[Any, Any]:
+    from threading import Event, Thread
+
+    if service is None or interval_seconds <= 0:
+        return None, None
+    stop_event = Event()
+
+    def _reap_loop() -> None:
+        interval = max(1.0, float(interval_seconds))
+        while not stop_event.wait(interval):
+            try:
+                service.reap_expired_leases()
+            except Exception:
+                pass
+
+    thread = Thread(target=_reap_loop, name="gpu-jobs-reaper", daemon=True)
+    thread.start()
+    return stop_event, thread
 
 
 def _start_pull_heartbeat_thread(

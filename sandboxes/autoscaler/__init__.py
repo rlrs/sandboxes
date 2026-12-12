@@ -21,6 +21,11 @@ from .actions import (
     stop_operation_has_safety_proof,
     successful_create_operation_count,
 )
+from .named_pools import (
+    PoolReconcileOutcome,
+    provider_for_pool,
+    reconcile_named_pools,
+)
 from .observe import (
     ProviderObservation,
     apply_route_reservations_to_heartbeats,
@@ -48,6 +53,7 @@ from .reconcile import run_reconcile_cycle
 __all__ = [
     "AutoscalerPorts",
     "CREATE_QUOTA_BACKOFF",
+    "PoolReconcileOutcome",
     "ProviderObservation",
     "apply_prepared_provider_operations",
     "apply_route_reservations_to_heartbeats",
@@ -71,9 +77,11 @@ __all__ = [
     "partition_storage_native_detachable_stop_job_ids",
     "probe_nodes",
     "probe_unreachable_node",
+    "provider_for_pool",
     "quarantine_unverified_guests",
     "quota_blocked_roles",
     "reconcile_drain_intents",
+    "reconcile_named_pools",
     "reconcile_provider_operation_inventory",
     "replay_pending_deletes",
     "run_reconcile_cycle",

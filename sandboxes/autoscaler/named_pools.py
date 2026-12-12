@@ -50,7 +50,24 @@ class PoolReconcileOutcome:
     created_ids: tuple[str, ...] = ()
     stopped_ids: tuple[str, ...] = ()
     drained_ids: tuple[str, ...] = ()
+    active_job_ids: tuple[str, ...] = ()
+    active_node_ids: tuple[str, ...] = ()
     error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "poolName": self.pool_name,
+            "scaleUpCount": self.plan.scale_up_count,
+            "plannedStopJobIds": list(self.plan.stop_job_ids),
+            "plannedDrainJobIds": list(self.plan.drain_job_ids),
+            "plannedRetireJobIds": list(self.plan.retire_job_ids),
+            "createdIds": list(self.created_ids),
+            "stoppedIds": list(self.stopped_ids),
+            "drainedIds": list(self.drained_ids),
+            "activeJobIds": list(self.active_job_ids),
+            "activeNodeIds": list(self.active_node_ids),
+            "error": self.error,
+        }
 
 
 def provider_for_pool(
@@ -134,6 +151,14 @@ def _build_pool_create_intents(
     return intents
 
 
+def _pool_tunnel_proxy_base_url(pool: WorkerPoolConfig) -> str:
+    if pool.provider is not None:
+        raw = str(pool.provider.settings.get("tunnel_proxy_base_url") or "").strip()
+        if raw:
+            return raw
+    return "http://127.0.0.1:18091"
+
+
 def reconcile_named_pools(
     pools: Mapping[str, WorkerPoolConfig],
     *,
@@ -144,6 +169,8 @@ def reconcile_named_pools(
     base_policy: ScalePolicy,
     deployment_id: str = "",
     drain_node: Callable[[str], Any] | None = None,
+    execute: bool = True,
+    provider_fence: Callable[[], None] | None = None,
     now: datetime | None = None,
 ) -> list[PoolReconcileOutcome]:
     """Reconcile all enabled named pools (both ``sandbox_node`` and ``gpu_job_worker``)."""
@@ -183,29 +210,50 @@ def reconcile_named_pools(
                 now=ts,
             )
             drained: list[str] = []
-            if drain_node is not None:
-                for job_id in plan.drain_job_ids:
-                    drain_node(job_id)
-                    drained.append(job_id)
-
             stopped: list[str] = []
-            if plan.stop_job_ids:
-                stop_res: ProviderMutationResult = provider.terminate(plan.stop_job_ids)
-                if stop_res.status == "accepted":
-                    stopped.extend(stop_res.instance_ids)
-
             created: list[str] = []
-            if plan.scale_up_count > 0:
-                intents = _build_pool_create_intents(
-                    pool,
-                    plan.scale_up_count,
-                    deployment_id=deployment_id,
-                )
-                req = provider.render_create_request(intents)
-                create_res: ProviderMutationResult = provider.create(req)
-                if create_res.status == "accepted":
-                    created.extend(create_res.instance_ids)
 
+            if execute:
+                if drain_node is not None and plan.drain_job_ids:
+                    if provider_fence is not None:
+                        provider_fence()
+                    for job_id in plan.drain_job_ids:
+                        drain_node(job_id)
+                        drained.append(job_id)
+
+                if plan.stop_job_ids:
+                    if provider_fence is not None:
+                        provider_fence()
+                    stop_res: ProviderMutationResult = provider.terminate(
+                        plan.stop_job_ids
+                    )
+                    if stop_res.status == "accepted":
+                        stopped.extend(stop_res.instance_ids)
+
+                if plan.scale_up_count > 0:
+                    if provider_fence is not None:
+                        provider_fence()
+                    intents = _build_pool_create_intents(
+                        pool,
+                        plan.scale_up_count,
+                        deployment_id=deployment_id,
+                        tunnel_proxy_base_url=_pool_tunnel_proxy_base_url(pool),
+                    )
+                    req = provider.render_create_request(intents)
+                    create_res: ProviderMutationResult = provider.create(req)
+                    if create_res.status == "accepted":
+                        created.extend(create_res.instance_ids)
+
+            active_job_ids = tuple(
+                sorted(node.job_id for node in nodes if not node.job.is_final)
+            )
+            active_node_ids = tuple(
+                sorted(
+                    node.heartbeat.node_id
+                    for node in nodes
+                    if node.heartbeat is not None and node.heartbeat_fresh
+                )
+            )
             outcomes.append(
                 PoolReconcileOutcome(
                     pool_name=name,
@@ -213,6 +261,8 @@ def reconcile_named_pools(
                     created_ids=tuple(created),
                     stopped_ids=tuple(stopped),
                     drained_ids=tuple(drained),
+                    active_job_ids=active_job_ids,
+                    active_node_ids=active_node_ids,
                 )
             )
         except Exception as exc:

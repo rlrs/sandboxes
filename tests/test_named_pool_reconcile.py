@@ -58,7 +58,12 @@ class _FakePoolProvider:
         return list(self.instances)
 
     def render_create_request(self, intents: list[InstanceCreateIntent]) -> dict[str, Any]:
-        return {"items": [{"name": i.name, "pool": i.pool} for i in intents]}
+        return {
+            "items": [
+                {"name": i.name, "pool": i.pool, "node_url": i.node_url}
+                for i in intents
+            ]
+        }
 
     def create(self, request: dict[str, Any]) -> ProviderMutationResult:
         self.created_requests.append(request)
@@ -333,6 +338,74 @@ class NamedPoolReconcilerTests(unittest.TestCase):
 
         # ucloud-serverless scales 0 -> 2 for 2 queued serverless GPU jobs.
         self.assertEqual(len(by_pool["ucloud-serverless"].created_ids), 2)
+        self.assertEqual(by_pool["ucloud-mig"].active_job_ids, ("job-expiring", "job-spent"))
+        self.assertEqual(by_pool["ucloud-mig"].active_node_ids, ("ucloud-mig-spent",))
+        summary = by_pool["ucloud-mig"].to_dict()
+        self.assertEqual(summary["poolName"], "ucloud-mig")
+        self.assertEqual(summary["activeJobIds"], ["job-expiring", "job-spent"])
+
+    def test_reconcile_named_pools_dry_run_and_custom_tunnel_base(self) -> None:
+        from sandboxes.providers.base import ProviderConfiguration
+
+        mig_pool = WorkerPoolConfig(
+            name="ucloud-mig",
+            mode="sandbox_node",
+            provider=ProviderConfiguration(
+                kind="ucloud_gpu_container",
+                scope_id="proj-1",
+                settings={"tunnel_proxy_base_url": "http://127.0.0.1:19999"},
+            ),
+            product_id="gpu-nvidia-b200-1-mig.1g",
+            gpu=GpuCapacity(model="nvidia-b200-mig-1g", count=1, vram_mb=20992),
+            min_nodes=0,
+            max_nodes=2,
+            max_sandboxes_per_node=1,
+            terminate_after_sandbox=True,
+        )
+        demand = SandboxDemand(
+            pending_count=1,
+            pending_resources=ResourceQuantity(vcpu=4.0, memory_mb=16384, disk_mb=20480),
+            oldest_pending_seconds=10,
+            oldest_capacity_pending_seconds=10,
+            placement_requests=(
+                SandboxPlacementRequest(
+                    resources=ResourceQuantity(vcpu=4.0, memory_mb=16384, disk_mb=20480),
+                    gpu=GpuSpec(model="nvidia-b200-mig-1g", count=1),
+                ),
+            ),
+        )
+
+        # Dry run computes scale_up_count without mutating provider.
+        dry_provider = _FakePoolProvider([])
+        dry_outcomes = reconcile_named_pools(
+            {"ucloud-mig": mig_pool},
+            providers={"ucloud-mig": dry_provider},
+            heartbeats={},
+            sandbox_demand=demand,
+            base_policy=ScalePolicy(),
+            deployment_id="dep-1",
+            execute=False,
+            now=NOW,
+        )
+        self.assertEqual(dry_outcomes[0].plan.scale_up_count, 1)
+        self.assertEqual(dry_outcomes[0].created_ids, ())
+        self.assertEqual(dry_provider.created_requests, [])
+
+        # Execute mode uses pool.provider.settings["tunnel_proxy_base_url"].
+        live_provider = _FakePoolProvider([])
+        live_outcomes = reconcile_named_pools(
+            {"ucloud-mig": mig_pool},
+            providers={"ucloud-mig": live_provider},
+            heartbeats={},
+            sandbox_demand=demand,
+            base_policy=ScalePolicy(),
+            deployment_id="dep-1",
+            execute=True,
+            now=NOW,
+        )
+        self.assertEqual(len(live_outcomes[0].created_ids), 1)
+        item = live_provider.created_requests[0]["items"][0]
+        self.assertTrue(item["node_url"].startswith("http://127.0.0.1:19999/tunnel/ucloud-mig-"))
 
 
 if __name__ == "__main__":

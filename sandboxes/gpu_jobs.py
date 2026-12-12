@@ -276,6 +276,113 @@ class PrefixArtifactUrlSigner:
         return f"{self._base}/{object_ref.lstrip('/')}?op=get&ttl={ttl_seconds}"
 
 
+class S3ArtifactUrlSigner:
+    """Issues S3v4 presigned PUT/GET URLs for serverless GPU job tarballs."""
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        prefix: str = "",
+        endpoint: str = "",
+        region: str = "",
+        access_key_id: str = "",
+        secret_access_key: str = "",
+        session_token: str = "",
+        force_path_style: bool = False,
+        s3_client: Any | None = None,
+    ) -> None:
+        self.bucket = bucket.strip()
+        if not self.bucket:
+            raise ValueError("S3 bucket is required for GPU job artifact signing")
+        self.prefix = prefix.strip("/")
+        if s3_client is not None:
+            self._client = s3_client
+            return
+        import boto3
+        from botocore.config import Config
+        from .config import normalize_s3_endpoint
+
+        normalized_endpoint = (
+            normalize_s3_endpoint(endpoint, bucket=self.bucket, region=region)
+            if endpoint
+            else None
+        )
+        self._client = boto3.client(
+            "s3",
+            endpoint_url=normalized_endpoint,
+            region_name=region or None,
+            aws_access_key_id=access_key_id or None,
+            aws_secret_access_key=secret_access_key or None,
+            aws_session_token=session_token or None,
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path" if force_path_style else "virtual"},
+            ),
+        )
+
+    def _object_key(self, object_ref: str) -> str:
+        rel = object_ref.lstrip("/")
+        if not rel or any(part in {"", ".", ".."} for part in rel.split("/")):
+            raise ValueError(f"invalid artifact object_ref {object_ref!r}")
+        return f"{self.prefix}/{rel}" if self.prefix else rel
+
+    def sign_upload(self, object_ref: str, *, ttl_seconds: int = 3600) -> str:
+        return str(
+            self._client.generate_presigned_url(
+                "put_object",
+                Params={
+                    "Bucket": self.bucket,
+                    "Key": self._object_key(object_ref),
+                    "ContentType": "application/gzip",
+                },
+                ExpiresIn=max(60, int(ttl_seconds)),
+                HttpMethod="PUT",
+            )
+        )
+
+    def sign_download(self, object_ref: str, *, ttl_seconds: int = 3600) -> str:
+        return str(
+            self._client.generate_presigned_url(
+                "get_object",
+                Params={
+                    "Bucket": self.bucket,
+                    "Key": self._object_key(object_ref),
+                },
+                ExpiresIn=max(60, int(ttl_seconds)),
+                HttpMethod="GET",
+            )
+        )
+
+
+def artifact_signer_from_snapshot_store(
+    snapshot_store: Any | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> S3ArtifactUrlSigner | None:
+    """Build an ``S3ArtifactUrlSigner`` from ``SnapshotStoreConfig`` if S3 credentials exist."""
+
+    import os
+
+    if snapshot_store is None or getattr(snapshot_store, "kind", "") != "s3":
+        return None
+    env = os.environ if environ is None else environ
+    access_key = str(env.get(snapshot_store.access_key_id_env, "")).strip()
+    secret_key = str(env.get(snapshot_store.secret_access_key_env, "")).strip()
+    if not access_key or not secret_key:
+        return None
+    session_token = str(env.get(snapshot_store.security_token_env, "")).strip()
+    return S3ArtifactUrlSigner(
+        bucket=snapshot_store.bucket,
+        prefix=snapshot_store.prefix,
+        endpoint=snapshot_store.endpoint,
+        region=snapshot_store.region,
+        access_key_id=access_key,
+        secret_access_key=secret_key,
+        session_token=session_token,
+    )
+
+
 def worker_matches_gpu_job(
     job: GpuJobRecord,
     *,

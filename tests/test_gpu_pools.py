@@ -479,6 +479,51 @@ class MultiProviderPoolConfigAndAutoscalerTests(unittest.TestCase):
         self.assertEqual(demands["ucloud-b200-serverless"].oldest_pending_seconds, 42)
         self.assertNotIn("ucloud-b200-mig", demands)
 
+    def test_gpu_job_queue_demand_honors_explicit_pool_name(self) -> None:
+        small = WorkerPoolConfig(
+            name="pool-a",
+            mode="gpu_job_worker",
+            gpu=GpuCapacity(model="nvidia-b200", count=1, vram_mb=192000),
+        )
+        large = WorkerPoolConfig(
+            name="pool-b",
+            mode="gpu_job_worker",
+            gpu=GpuCapacity(model="nvidia-b200", count=4, vram_mb=192000),
+        )
+        demands = gpu_job_queue_demand(
+            [
+                {
+                    "pool_name": "pool-b",
+                    "gpu_model": "nvidia-b200",
+                    "gpu_count": 1,
+                    "created_at": (NOW - timedelta(seconds=5)).isoformat(),
+                }
+            ],
+            {"pool-a": small, "pool-b": large},
+            now=NOW,
+        )
+        self.assertEqual(demands["pool-a"].pending_count, 0)
+        self.assertEqual(demands["pool-b"].pending_count, 1)
+
+    def test_single_sandbox_gpu_pool_advertises_dedicated_capability(self) -> None:
+        pool = WorkerPoolConfig(
+            name="ucloud-b200-mig",
+            mode="sandbox_node",
+            gpu=GpuCapacity(model="nvidia-b200-mig-1g", count=1, vram_mb=20992),
+            max_sandboxes_per_node=1,
+        )
+        self.assertIn("dedicated-resources-v1", pool.effective_capabilities)
+        req_caps = sandbox_required_capabilities(
+            {
+                "id": "sbx-ded-gpu",
+                "image": "terminal-ubuntu",
+                "resource_class": "dedicated",
+                "gpu": {"model": "nvidia-b200-mig-1g", "count": 1},
+            }
+        )
+        for cap in req_caps:
+            self.assertIn(cap, pool.effective_capabilities)
+
     def test_instance_create_intent_carries_pool(self) -> None:
         intent = InstanceCreateIntent(
             seed="seed-1",

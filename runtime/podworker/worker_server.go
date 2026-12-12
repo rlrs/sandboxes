@@ -421,6 +421,9 @@ func (s *WorkerServer) HeartbeatPayload() map[string]any {
 			labels["ucloud-sandboxes/gpu-vram-mb"] = strconv.Itoa(s.cfg.GPU.VramMB)
 		}
 	}
+	if s.cfg.MaxSandboxes == 1 {
+		caps = append(caps, "dedicated-resources-v1")
+	}
 	if s.cfg.TerminateAfterSandbox {
 		caps = append(caps, "single-use-node-v1")
 	}
@@ -618,10 +621,7 @@ func (s *WorkerServer) handleCreateSandbox(w http.ResponseWriter, r *http.Reques
 	}
 	image, _ := spec["image"].(string)
 	workdir, _ := spec["workdir"].(string)
-	allowEgress := false
-	if netMode, ok := spec["network_mode"].(string); ok && strings.EqualFold(netMode, "direct") {
-		allowEgress = true
-	}
+	allowEgress := specAllowsEgress(spec)
 
 	if err := s.executor.CreateSandbox(r.Context(), SandboxCreateParams{
 		ID:          sandboxID,
@@ -1252,6 +1252,25 @@ func parseSignal(raw any) syscall.Signal {
 		}
 	}
 	return syscall.SIGTERM
+}
+
+func specAllowsEgress(spec map[string]any) bool {
+	if np, ok := spec["network_policy"].(map[string]any); ok {
+		if egress, ok := np["egress"].(string); ok {
+			trimmed := strings.TrimSpace(egress)
+			if trimmed != "" {
+				return strings.EqualFold(trimmed, "direct")
+			}
+		}
+	}
+	if netMode, ok := spec["network_mode"].(string); ok {
+		trimmed := strings.TrimSpace(netMode)
+		if trimmed != "" {
+			return strings.EqualFold(trimmed, "direct")
+		}
+	}
+	// SandboxNetworkPolicy defaults egress to "direct".
+	return true
 }
 
 func asFloat(raw any, fallback float64) float64 {

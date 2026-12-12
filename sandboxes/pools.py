@@ -8,6 +8,7 @@ import re
 from typing import Any, Literal, Mapping, Sequence
 
 from .capabilities import (
+    DEDICATED_RESOURCES_CAPABILITY,
     GPU_CAPABILITY,
     GPU_ONLY_CAPABILITY,
     SINGLE_USE_NODE_CAPABILITY,
@@ -119,6 +120,12 @@ class WorkerPoolConfig:
         caps: list[str] = list(self.capabilities)
         if self.mode == "sandbox_node" and "sandbox" not in caps:
             caps.append("sandbox")
+        if (
+            self.mode == "sandbox_node"
+            and self.max_sandboxes_per_node == 1
+            and DEDICATED_RESOURCES_CAPABILITY not in caps
+        ):
+            caps.append(DEDICATED_RESOURCES_CAPABILITY)
         if self.gpu is not None:
             for item in (
                 GPU_CAPABILITY,
@@ -423,11 +430,14 @@ def gpu_job_queue_demand(
                 count=int(job.get("gpu_count") or 1),
                 min_vram_mb=int(job.get("min_vram_mb") or 0),
             )
+        requested_pool = str(job.get("pool_name") or job.get("pool") or "").strip()
         candidates = sorted(
             (
                 (pool.gpu.count if pool.gpu else 0, pool.gpu.vram_mb if pool.gpu else 0, name)
                 for name, pool in pools.items()
-                if pool.enabled and pool.matches_gpu_job(gpu)
+                if pool.enabled
+                and (not requested_pool or name == requested_pool)
+                and pool.matches_gpu_job(gpu)
             ),
             key=lambda item: item,
         )

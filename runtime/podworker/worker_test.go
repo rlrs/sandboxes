@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,35 @@ func TestParseNvidiaSMIL(t *testing.T) {
 	if !ok || fullInfo.Model != "nvidia-b200" || fullInfo.Count != 2 {
 		t.Fatalf("unexpected full GPU parse: ok=%v info=%#v", ok, fullInfo)
 	}
+	if err := checkNvidiaSMILOutput(migOut); err != nil {
+		t.Fatalf("expected MIG health check to pass, got %v", err)
+	}
+	if err := checkNvidiaSMILOutput(fullOut); err != nil {
+		t.Fatalf("expected full GPU health check to pass, got %v", err)
+	}
+	if err := checkNvidiaSMILOutput("No devices were found\n"); err == nil {
+		t.Fatal("expected empty nvidia-smi -L output to fail health check")
+	}
+}
+
+func TestSpecAllowsEgress(t *testing.T) {
+	cases := []struct {
+		name string
+		spec map[string]any
+		want bool
+	}{
+		{"default", map[string]any{}, true},
+		{"network_policy_direct", map[string]any{"network_policy": map[string]any{"egress": "direct"}}, true},
+		{"network_policy_relay", map[string]any{"network_policy": map[string]any{"egress": "relay"}}, false},
+		{"legacy_network_mode_direct", map[string]any{"network_mode": "direct"}, true},
+		{"legacy_network_mode_none", map[string]any{"network_mode": "none"}, false},
+		{"policy_overrides_mode", map[string]any{"network_policy": map[string]any{"egress": "direct"}, "network_mode": "none"}, true},
+	}
+	for _, tc := range cases {
+		if got := specAllowsEgress(tc.spec); got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
 
 func TestWorkerHeartbeatCapabilitiesAndLabels(t *testing.T) {
@@ -101,7 +131,15 @@ func TestWorkerHeartbeatCapabilitiesAndLabels(t *testing.T) {
 	for _, c := range hb["capabilities"].([]any) {
 		caps[c.(string)] = true
 	}
-	for _, want := range []string{"sandbox", "gpu-v1", "gpu-only-v1", "gpu-model:nvidia-b200-mig-1g", "container-pod-v1", "single-use-node-v1"} {
+	for _, want := range []string{
+		"sandbox",
+		"gpu-v1",
+		"gpu-only-v1",
+		"gpu-model:nvidia-b200-mig-1g",
+		"container-pod-v1",
+		"dedicated-resources-v1",
+		"single-use-node-v1",
+	} {
 		if !caps[want] {
 			t.Fatalf("missing capability %q in %#v", want, caps)
 		}
@@ -230,26 +268,35 @@ func TestWorkerSandboxLifecycleExecFilesArchiveAndSingleUseExit(t *testing.T) {
 		t.Fatalf("expected 200 raw stdin, got %d", stdinResp.StatusCode)
 	}
 
-	evResp := doAuthed(t, http.MethodGet, ts.URL+"/v1/exec/"+sid+"/events?after=0&wait_ms=2000", nil, "")
-	var evBody map[string]any
-	_ = json.NewDecoder(evResp.Body).Decode(&evBody)
-	_ = evResp.Body.Close()
-	if evBody["status"] != "exited" {
-		t.Fatalf("expected exited status, got %#v", evBody)
-	}
 	foundBin := false
-	for _, rawEv := range evBody["events"].([]any) {
-		ev := rawEv.(map[string]any)
-		if ev["stream"] == "stdout" {
-			b64, _ := ev["data_base64"].(string)
-			decoded, _ := base64.StdEncoding.DecodeString(b64)
-			if bytes.Equal(decoded, rawBin) {
-				foundBin = true
+	afterSeq := int64(0)
+	status := "running"
+	pollDeadline := time.Now().Add(3 * time.Second)
+	for status == "running" && time.Now().Before(pollDeadline) {
+		evResp := doAuthed(t, http.MethodGet, ts.URL+"/v1/exec/"+sid+"/events?after="+strconv.FormatInt(afterSeq, 10)+"&wait_ms=2000", nil, "")
+		var evBody map[string]any
+		_ = json.NewDecoder(evResp.Body).Decode(&evBody)
+		_ = evResp.Body.Close()
+		status, _ = evBody["status"].(string)
+		for _, rawEv := range evBody["events"].([]any) {
+			ev := rawEv.(map[string]any)
+			if seq, ok := ev["sequence"].(float64); ok && int64(seq) > afterSeq {
+				afterSeq = int64(seq)
+			}
+			if ev["stream"] == "stdout" {
+				b64, _ := ev["data_base64"].(string)
+				decoded, _ := base64.StdEncoding.DecodeString(b64)
+				if bytes.Equal(decoded, rawBin) {
+					foundBin = true
+				}
 			}
 		}
 	}
+	if status != "exited" {
+		t.Fatalf("expected exited status, got %q", status)
+	}
 	if !foundBin {
-		t.Fatalf("expected raw binary data_base64 echo in events: %#v", evBody["events"])
+		t.Fatalf("expected raw binary data_base64 echo in events")
 	}
 
 	// 5. Async job start + logs.

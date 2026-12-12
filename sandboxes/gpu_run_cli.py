@@ -175,7 +175,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     job_id = str(job["job_id"])
     upload_url = str(job.get("input_upload_url") or "")
-    if archive_bytes and upload_url:
+    if archive_bytes:
+        if not upload_url:
+            print(
+                f"gpu-run: gateway did not return an input_upload_url for job {job_id}; "
+                "configure S3 artifact signing on the gateway to use --sync",
+                file=sys.stderr,
+            )
+            return 2
         put_req = request.Request(
             upload_url,
             data=archive_bytes,

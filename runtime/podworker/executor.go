@@ -206,19 +206,26 @@ func normalizeGpuModel(raw string) string {
 	return strings.Trim(s, "-")
 }
 
+func checkNvidiaSMILOutput(output string) error {
+	info, ok := parseNvidiaSMIL(output)
+	if !ok || info.Count <= 0 {
+		return errors.New("nvidia-smi returned no GPUs")
+	}
+	return nil
+}
+
 func healthCheckNvidiaSMI(ctx context.Context) error {
 	if _, err := exec.LookPath("nvidia-smi"); err != nil {
 		return nil // Not a GPU host (e.g., local test mode).
 	}
-	cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=uuid,memory.used", "--format=csv,noheader")
+	// Use `nvidia-smi -L` rather than `--query-gpu=memory.used` so unprivileged
+	// MIG pods (where memory queries report `[Insufficient Permissions]`) pass.
+	cmd := exec.CommandContext(ctx, "nvidia-smi", "-L")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nvidia-smi health check failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if strings.TrimSpace(string(out)) == "" {
-		return errors.New("nvidia-smi returned no GPUs")
-	}
-	return nil
+	return checkNvidiaSMILOutput(string(out))
 }
 
 // LocalDirExecutor runs each sandbox inside an isolated directory tree under

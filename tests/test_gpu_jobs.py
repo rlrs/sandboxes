@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import io
+import json
 from pathlib import Path
 import tarfile
 import tempfile
@@ -247,6 +248,116 @@ class ServerlessGpuJobsTests(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(payload))
             with self.assertRaises(ValueError):
                 extract_workspace_tar_gz(evil_buf.getvalue(), dst)
+
+    def test_s3_artifact_signer_and_snapshot_store_factory(self) -> None:
+        from sandboxes.config import SnapshotStoreConfig
+        from sandboxes.gpu_jobs import (
+            S3ArtifactUrlSigner,
+            artifact_signer_from_snapshot_store,
+        )
+
+        class _FakeS3:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def generate_presigned_url(
+                self,
+                operation: str,
+                *,
+                Params: dict[str, str],
+                ExpiresIn: int,
+                HttpMethod: str,
+            ) -> str:
+                self.calls.append(
+                    {
+                        "op": operation,
+                        "params": Params,
+                        "expires": ExpiresIn,
+                        "method": HttpMethod,
+                    }
+                )
+                return f"https://s3.example/{Params['Bucket']}/{Params['Key']}?m={HttpMethod}"
+
+        fake_s3 = _FakeS3()
+        signer = S3ArtifactUrlSigner(
+            bucket="art-bucket",
+            prefix="prod/v1",
+            s3_client=fake_s3,
+        )
+        up = signer.sign_upload("gpu-jobs/gj-1/input.tar.gz", ttl_seconds=900)
+        down = signer.sign_download("gpu-jobs/gj-1/output.tar.gz", ttl_seconds=600)
+        self.assertEqual(up, "https://s3.example/art-bucket/prod/v1/gpu-jobs/gj-1/input.tar.gz?m=PUT")
+        self.assertEqual(down, "https://s3.example/art-bucket/prod/v1/gpu-jobs/gj-1/output.tar.gz?m=GET")
+        with self.assertRaises(ValueError):
+            signer.sign_upload("../escape.tar.gz")
+
+        self.assertIsNone(artifact_signer_from_snapshot_store(SnapshotStoreConfig(kind="registry")))
+        s3_cfg = SnapshotStoreConfig(
+            kind="s3",
+            endpoint="https://fsn1.your-objectstorage.com",
+            bucket="test-bucket",
+            region="fsn1",
+            prefix="sandboxes",
+        )
+        self.assertIsNone(artifact_signer_from_snapshot_store(s3_cfg, environ={}))
+        built = artifact_signer_from_snapshot_store(
+            s3_cfg,
+            environ={
+                s3_cfg.access_key_id_env: "ak-test",
+                s3_cfg.secret_access_key_env: "sk-test",
+            },
+        )
+        self.assertIsNotNone(built)
+        assert built is not None
+        signed = built.sign_upload("gpu-jobs/gj-2/input.tar.gz")
+        self.assertIn("gpu-jobs/gj-2/input.tar.gz", signed)
+        self.assertIn("X-Amz-Signature=", signed)
+
+    def test_gpu_run_cli_sync_fails_loudly_without_upload_url(self) -> None:
+        from http import HTTPStatus
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from sandboxes.gpu_run_cli import main as gpu_run_main
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(length)
+                body = json.dumps({"job_id": "gj-no-url", "state": "queued"}).encode("utf-8")
+                self.send_response(HTTPStatus.CREATED)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            host, port = srv.server_address
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "train.py").write_text("print(1)\n", encoding="utf-8")
+                rc = gpu_run_main(
+                    [
+                        "--gateway-url",
+                        f"http://{host}:{port}",
+                        "--token",
+                        "tok",
+                        "--sync",
+                        tmp,
+                        "--",
+                        "python",
+                        "train.py",
+                    ]
+                )
+                self.assertEqual(rc, 2)
+        finally:
+            srv.shutdown()
+            t.join(timeout=5)
+            srv.server_close()
 
 
 if __name__ == "__main__":
