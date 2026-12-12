@@ -1,20 +1,14 @@
-//! Minimal HTTP/1.1 client for the deployment's private OCI registry
-//! (`sandboxes/managed_registry.py::RegistryClient`).
-//!
-//! Uses `hyper::client::conn::http1` + `tokio::net::TcpStream` already in the
-//! dependency tree. Supports manifest GET/PUT and blob GET/PUT with bounded
-//! reads and redirect following.
+//! Pooled HTTP/HTTPS client for the deployment's private OCI registry
+//! (`sandboxes/managed_registry.py::RegistryClient`), backed by `reqwest`.
 
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::client::conn::http1;
 use hyper::header::{self, HeaderValue};
-use hyper::{Method, Request, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, StatusCode, Uri};
 use serde_json::Value;
-use tokio::net::TcpStream;
+
+use crate::http_util::{build_http_client, read_bounded};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -52,7 +46,8 @@ impl std::error::Error for RegistryHttpError {}
 pub struct RegistryHttpClient {
     base_url: String,
     host_header: String,
-    connect_addr: String,
+    client_get: reqwest::Client,
+    client_no_redirect: reqwest::Client,
 }
 
 impl RegistryHttpClient {
@@ -62,25 +57,23 @@ impl RegistryHttpClient {
             .parse()
             .map_err(|_| RegistryHttpError::Invalid(format!("invalid registry url: {base_url}")))?;
         let scheme = uri.scheme_str().unwrap_or("");
-        if scheme != "http" {
+        if scheme != "http" && scheme != "https" {
             return Err(RegistryHttpError::Invalid(format!(
-                "rust registry client supports http:// private registry origins (got {base_url})"
+                "rust registry client supports http(s):// registry origins (got {base_url})"
             )));
         }
         let authority = uri
             .authority()
             .ok_or_else(|| RegistryHttpError::Invalid(format!("registry url missing authority: {base_url}")))?;
-        let host = authority.host();
-        let port = authority.port_u16().unwrap_or(80);
-        let connect_addr = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+        let client_get = build_http_client(reqwest::redirect::Policy::limited(MAX_REDIRECTS), CONNECT_TIMEOUT)
+            .map_err(RegistryHttpError::Transport)?;
+        let client_no_redirect = build_http_client(reqwest::redirect::Policy::none(), CONNECT_TIMEOUT)
+            .map_err(RegistryHttpError::Transport)?;
         Ok(RegistryHttpClient {
             base_url: trimmed.to_string(),
             host_header: authority.as_str().to_string(),
-            connect_addr,
+            client_get,
+            client_no_redirect,
         })
     }
 
@@ -92,56 +85,38 @@ impl RegistryHttpClient {
         &self.host_header
     }
 
-    async fn send_once(
-        connect_addr: &str,
-        host_header: &str,
+    fn resolve_url(&self, path_or_url: &str) -> String {
+        if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
+            path_or_url.to_string()
+        } else {
+            format!("{}{}", self.base_url, path_or_url)
+        }
+    }
+
+    async fn send(
+        client: &reqwest::Client,
         method: Method,
-        path_and_query: &str,
+        url: &str,
         headers: &[(&str, &str)],
         body: Bytes,
         max_response_bytes: usize,
     ) -> Result<(StatusCode, hyper::HeaderMap, Bytes), RegistryHttpError> {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(connect_addr))
-            .await
-            .map_err(|_| RegistryHttpError::Transport(format!("timed out connecting to registry {connect_addr}")))?
-            .map_err(|e| RegistryHttpError::Transport(format!("cannot connect to registry {connect_addr}: {e}")))?;
-        let _ = stream.set_nodelay(true);
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| RegistryHttpError::Transport(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header(header::HOST, host_header);
-        if !body.is_empty() {
-            builder = builder.header(header::CONTENT_LENGTH, body.len().to_string());
-        }
+        let mut req = client.request(method.clone(), url).timeout(REQUEST_TIMEOUT);
         for (k, v) in headers {
-            builder = builder.header(*k, *v);
+            req = req.header(*k, *v);
         }
-        let req = builder
-            .body(Full::new(body).map_err(|never| match never {}).boxed())
-            .map_err(|e| RegistryHttpError::Invalid(e.to_string()))?;
-
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, sender.send_request(req))
+        if !body.is_empty() {
+            req = req.body(body);
+        }
+        let resp = req.send().await.map_err(|e| RegistryHttpError::Transport(e.to_string()))?;
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        if method == Method::HEAD {
+            return Ok((status, resp_headers, Bytes::new()));
+        }
+        let bytes = read_bounded(resp, max_response_bytes)
             .await
-            .map_err(|_| RegistryHttpError::Transport("registry request timed out".into()))?
-            .map_err(|e| RegistryHttpError::Transport(e.to_string()))?;
-
-        let status = response.status();
-        let resp_headers = response.headers().clone();
-        let bytes = tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            Limited::new(response.into_body(), max_response_bytes).collect(),
-        )
-        .await
-        .map_err(|_| RegistryHttpError::Transport("registry response body timed out".into()))?
-        .map_err(|e| RegistryHttpError::Transport(format!("registry response read failed: {e}")))?
-        .to_bytes();
+            .map_err(RegistryHttpError::Transport)?;
         Ok((status, resp_headers, bytes))
     }
 
@@ -151,61 +126,21 @@ impl RegistryHttpClient {
         accept: Option<&str>,
         max_bytes: usize,
     ) -> Result<(hyper::HeaderMap, Bytes), RegistryHttpError> {
-        let mut current_addr = self.connect_addr.clone();
-        let mut current_host = self.host_header.clone();
-        let mut current_path = path.to_string();
-
-        for _ in 0..=MAX_REDIRECTS {
-            let hdrs: Vec<(&str, &str)> = accept.map(|a| vec![("accept", a)]).unwrap_or_default();
-            let (status, resp_headers, bytes) = Self::send_once(
-                &current_addr,
-                &current_host,
-                Method::GET,
-                &current_path,
-                &hdrs,
-                Bytes::new(),
-                max_bytes,
-            )
-            .await?;
-
-            if status == StatusCode::OK {
-                return Ok((resp_headers, bytes));
-            }
-            if status == StatusCode::NOT_FOUND {
-                return Err(RegistryHttpError::NotFound(current_path));
-            }
-            if matches!(
-                status,
-                StatusCode::MOVED_PERMANENTLY
-                    | StatusCode::FOUND
-                    | StatusCode::SEE_OTHER
-                    | StatusCode::TEMPORARY_REDIRECT
-                    | StatusCode::PERMANENT_REDIRECT
-            ) {
-                let Some(loc) = resp_headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) else {
-                    return Err(RegistryHttpError::Http {
-                        status: status.as_u16(),
-                        message: "redirect missing Location".into(),
-                    });
-                };
-                if loc.starts_with('/') {
-                    current_path = loc.to_string();
-                } else {
-                    let target = RegistryHttpClient::new(loc)?;
-                    let uri: Uri = loc.parse().map_err(|_| RegistryHttpError::Invalid("invalid redirect".into()))?;
-                    current_addr = target.connect_addr;
-                    current_host = target.host_header;
-                    current_path = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| "/".into());
-                }
-                continue;
-            }
-            let snippet = String::from_utf8_lossy(&bytes);
-            return Err(RegistryHttpError::Http {
-                status: status.as_u16(),
-                message: snippet.chars().take(256).collect(),
-            });
+        let url = self.resolve_url(path);
+        let hdrs: Vec<(&str, &str)> = accept.map(|a| vec![("accept", a)]).unwrap_or_default();
+        let (status, resp_headers, bytes) =
+            Self::send(&self.client_get, Method::GET, &url, &hdrs, Bytes::new(), max_bytes).await?;
+        if status == StatusCode::OK {
+            return Ok((resp_headers, bytes));
         }
-        Err(RegistryHttpError::Transport("too many registry redirects".into()))
+        if status == StatusCode::NOT_FOUND {
+            return Err(RegistryHttpError::NotFound(path.to_string()));
+        }
+        let snippet = String::from_utf8_lossy(&bytes);
+        Err(RegistryHttpError::Http {
+            status: status.as_u16(),
+            message: snippet.chars().take(256).collect(),
+        })
     }
 
     /// `RegistryClient.manifest_document(repository, reference)`.
@@ -242,32 +177,15 @@ impl RegistryHttpClient {
 
     /// Upload one blob monotonically (`POST /v2/{repo}/blobs/uploads/` then `PUT`).
     pub async fn put_blob(&self, repository: &str, digest: &str, payload: Bytes) -> Result<(), RegistryHttpError> {
-        // Skip upload if blob already exists (`HEAD`).
-        let head_path = format!("/v2/{repository}/blobs/{digest}");
-        let (status, _, _) = Self::send_once(
-            &self.connect_addr,
-            &self.host_header,
-            Method::HEAD,
-            &head_path,
-            &[],
-            Bytes::new(),
-            4096,
-        )
-        .await?;
+        let head_url = self.resolve_url(&format!("/v2/{repository}/blobs/{digest}"));
+        let (status, _, _) =
+            Self::send(&self.client_no_redirect, Method::HEAD, &head_url, &[], Bytes::new(), 4096).await?;
         if status == StatusCode::OK {
             return Ok(());
         }
-        let start_path = format!("/v2/{repository}/blobs/uploads/");
-        let (status, headers, body) = Self::send_once(
-            &self.connect_addr,
-            &self.host_header,
-            Method::POST,
-            &start_path,
-            &[],
-            Bytes::new(),
-            64 * 1024,
-        )
-        .await?;
+        let start_url = self.resolve_url(&format!("/v2/{repository}/blobs/uploads/"));
+        let (status, headers, body) =
+            Self::send(&self.client_no_redirect, Method::POST, &start_url, &[], Bytes::new(), 64 * 1024).await?;
         if status != StatusCode::ACCEPTED {
             return Err(RegistryHttpError::Http {
                 status: status.as_u16(),
@@ -279,23 +197,11 @@ impl RegistryHttpClient {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| RegistryHttpError::Transport("registry upload start missing Location".into()))?;
         let sep = if location.contains('?') { '&' } else { '?' };
-        let put_url = format!("{location}{sep}digest={digest}");
-        let (addr, host, path) = if put_url.starts_with('/') {
-            (self.connect_addr.clone(), self.host_header.clone(), put_url)
-        } else {
-            let parsed = RegistryHttpClient::new(&put_url)?;
-            let uri: Uri = put_url.parse().map_err(|_| RegistryHttpError::Invalid("invalid upload location".into()))?;
-            (
-                parsed.connect_addr,
-                parsed.host_header,
-                uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| "/".into()),
-            )
-        };
-        let (status, _, body) = Self::send_once(
-            &addr,
-            &host,
+        let put_url = self.resolve_url(&format!("{location}{sep}digest={digest}"));
+        let (status, _, body) = Self::send(
+            &self.client_no_redirect,
             Method::PUT,
-            &path,
+            &put_url,
             &[("content-type", "application/octet-stream")],
             payload,
             64 * 1024,
@@ -318,12 +224,11 @@ impl RegistryHttpClient {
         payload: Bytes,
         media_type: &str,
     ) -> Result<String, RegistryHttpError> {
-        let path = format!("/v2/{repository}/manifests/{reference}");
-        let (status, headers, body) = Self::send_once(
-            &self.connect_addr,
-            &self.host_header,
+        let url = self.resolve_url(&format!("/v2/{repository}/manifests/{reference}"));
+        let (status, headers, body) = Self::send(
+            &self.client_no_redirect,
             Method::PUT,
-            &path,
+            &url,
             &[("content-type", media_type)],
             payload,
             64 * 1024,

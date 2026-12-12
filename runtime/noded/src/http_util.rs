@@ -1,4 +1,7 @@
-//! Shared HTTP response and Bearer-auth helpers for `ucloud-noded` route fronts.
+//! Shared HTTP response, Bearer-auth, and pooled `reqwest` client helpers for `ucloud-noded`.
+
+use std::sync::Once;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -8,6 +11,36 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::Body;
+
+static RUSTLS_INIT: Once = Once::new();
+
+pub fn build_http_client(
+    redirect: reqwest::redirect::Policy,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    RUSTLS_INIT.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .tcp_nodelay(true)
+        .redirect(redirect)
+        .connect_timeout(connect_timeout)
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+pub async fn read_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Result<Bytes, String> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read response body: {e}"))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds {max_bytes} byte limit"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(out))
+}
 
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && bool::from(left.ct_eq(right))

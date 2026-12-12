@@ -9,23 +9,20 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::client::conn::http1;
 use hyper::header;
-use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
 use crate::Body;
 use crate::exec_front::Outcome;
-use crate::http_util::{full, has_bearer, json_response as http_json};
+use crate::http_util::{build_http_client, has_bearer, json_response as http_json, read_bounded};
 use crate::images_front::{ImageCatalog, PullMetrics};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::{DrainState, Phase, is_operation_id};
@@ -627,41 +624,27 @@ impl HeartbeatPusher {
     }
 }
 
+fn heartbeat_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_http_client(reqwest::redirect::Policy::none(), HEARTBEAT_POST_TIMEOUT))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 pub async fn post_heartbeat(url: &str, bearer_token: &str, heartbeat: &Value) -> Result<StatusCode, String> {
-    let uri: Uri = url.parse().map_err(|_| format!("invalid heartbeat url: {url}"))?;
-    let authority = uri.authority().ok_or_else(|| "heartbeat url missing authority".to_string())?;
-    let host = authority.host();
-    let port = authority.port_u16().unwrap_or(80);
-    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/v1/nodes/heartbeat");
-
-    let stream = tokio::time::timeout(HEARTBEAT_POST_TIMEOUT, TcpStream::connect(&addr))
-        .await
-        .map_err(|_| "heartbeat connect timed out".to_string())?
-        .map_err(|e| format!("heartbeat connect failed: {e}"))?;
-    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
     let body = serde_json::to_vec(heartbeat).map_err(|e| e.to_string())?;
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header(header::HOST, authority.as_str())
+    let resp = heartbeat_client()?
+        .post(url)
+        .timeout(HEARTBEAT_POST_TIMEOUT)
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, body.len().to_string())
         .header(header::AUTHORIZATION, format!("Bearer {bearer_token}"))
-        .body(full(body))
-        .map_err(|e| e.to_string())?;
-    let resp = tokio::time::timeout(HEARTBEAT_POST_TIMEOUT, sender.send_request(req))
+        .body(body)
+        .send()
         .await
-        .map_err(|_| "heartbeat POST timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("heartbeat POST failed: {e}"))?;
     let status = resp.status();
-    let resp_bytes = resp.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+    let resp_bytes = read_bounded(resp, 64 * 1024).await.unwrap_or_default();
     if !status.is_success() {
         eprintln!(
             "ucloud-noded: heartbeat push to {url} answered {status}: {}",

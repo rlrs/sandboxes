@@ -1,5 +1,5 @@
 //! Durable snapshot publishers: streaming Unix-socket export consumer,
-//! S3 multipart publisher (pure-Rust SigV4 over `hyper` + `tokio-rustls`),
+//! S3 multipart publisher (SigV4 over pooled `reqwest` + `aws-lc-rs`),
 //! private OCI Registry publisher, and multi-backend `PublisherRouter`.
 
 use std::collections::{HashMap, VecDeque};
@@ -13,21 +13,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::client::conn::http1;
+use hmac::{Hmac, Mac};
 use hyper::header::{self, HeaderMap, HeaderValue};
-use hyper::{Method, Request, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, StatusCode, Uri};
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader as XmlReader, Writer as XmlWriter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 
 use super::compaction::{local_layer_data_bytes, local_layer_identity, snapshot_compaction_start};
 use super::ublk::{SealedLayerDescriptor, UblkBackend};
 use super::{StorageError, canonical_json, is_sha256_digest, random_hex32};
+use crate::http_util::{build_http_client, read_bounded};
 
 pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_CONFIG_MEDIA_TYPE: &str = "application/vnd.ucloud.sandbox.snapshot.v1+json";
@@ -407,94 +405,72 @@ fn utc_amz_date() -> String {
     jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
-fn build_tls_connector() -> TlsConnector {
-    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = tokio_rustls::rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(cfg))
-}
-
 async fn http_send(
-    tls: &TlsConnector,
-    https: bool,
-    connect_addr: &str,
-    sni_host: &str,
-    host_header: &str,
+    client: &reqwest::Client,
+    url: &str,
     method: Method,
-    path_and_query: &str,
     headers: &[(String, String)],
     body: Bytes,
     timeout: Duration,
     max_resp: usize,
 ) -> Result<(StatusCode, HeaderMap, Bytes), StorageError> {
-    let fut = async {
-        let tcp = TcpStream::connect(connect_addr)
-            .await
-            .map_err(|e| StorageError::Node(format!("connect {connect_addr}: {e}")))?;
-        let _ = tcp.set_nodelay(true);
-        let mut req_builder = Request::builder()
-            .method(method.clone())
-            .uri(path_and_query)
-            .header(header::HOST, host_header)
-            .header(header::CONTENT_LENGTH, body.len().to_string());
-        for (k, v) in headers {
-            if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-                req_builder = req_builder.header(name, val);
-            }
+    let mut req = client.request(method.clone(), url).timeout(timeout);
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            req = req.header(name, val);
         }
-        let req = req_builder
-            .body(Full::new(body))
-            .map_err(|e| StorageError::Node(format!("build http request: {e}")))?;
-
-        let resp = if https {
-            let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(sni_host.to_string())
-                .map_err(|e| StorageError::Node(format!("invalid TLS SNI {sni_host}: {e}")))?;
-            let tls_stream = tls
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| StorageError::Node(format!("TLS handshake {sni_host}: {e}")))?;
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tls_stream))
-                .await
-                .map_err(|e| StorageError::Node(format!("http1 handshake: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await.map_err(|e| StorageError::Node(format!("http send: {e}")))?
-        } else {
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| StorageError::Node(format!("http1 handshake: {e}")))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender.send_request(req).await.map_err(|e| StorageError::Node(format!("http send: {e}")))?
-        };
-
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        if method == Method::HEAD {
-            return Ok((status, resp_headers, Bytes::new()));
-        }
-        let bytes = Limited::new(resp.into_body(), max_resp)
-            .collect()
-            .await
-            .map_err(|e| StorageError::Node(format!("read http body: {e}")))?
-            .to_bytes();
-        Ok((status, resp_headers, bytes))
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| StorageError::Node(format!("HTTP request to {host_header} timed out")))?
+    }
+    if !body.is_empty() {
+        req = req.body(body);
+    }
+    let resp = req.send().await.map_err(|e| StorageError::Node(format!("HTTP request to {url} failed: {e}")))?;
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    if method == Method::HEAD {
+        return Ok((status, resp_headers, Bytes::new()));
+    }
+    let bytes = read_bounded(resp, max_resp).await.map_err(StorageError::Node)?;
+    Ok((status, resp_headers, bytes))
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)?;
-    Some(xml[start..start + end].trim().to_string())
+    let mut reader = XmlReader::from_str(xml);
+    let mut in_tag = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == tag.as_bytes() => {
+                in_tag = true;
+                text.clear();
+            }
+            Ok(Event::Text(e)) if in_tag => {
+                text.push_str(&e.unescape().ok()?);
+            }
+            Ok(Event::End(e)) if in_tag && e.local_name().as_ref() == tag.as_bytes() => {
+                return Some(text.trim().to_string());
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+fn build_complete_multipart_xml(parts: &[(usize, String)]) -> Result<Vec<u8>, StorageError> {
+    let mut writer = XmlWriter::new(Vec::new());
+    let map_err = |e: std::io::Error| StorageError::Node(format!("encode multipart XML: {e}"));
+    writer.write_event(Event::Start(BytesStart::new("CompleteMultipartUpload"))).map_err(map_err)?;
+    for (num, etag) in parts {
+        writer.write_event(Event::Start(BytesStart::new("Part"))).map_err(map_err)?;
+        writer.write_event(Event::Start(BytesStart::new("PartNumber"))).map_err(map_err)?;
+        writer.write_event(Event::Text(BytesText::new(&num.to_string()))).map_err(map_err)?;
+        writer.write_event(Event::End(BytesEnd::new("PartNumber"))).map_err(map_err)?;
+        writer.write_event(Event::Start(BytesStart::new("ETag"))).map_err(map_err)?;
+        writer.write_event(Event::Text(BytesText::new(etag))).map_err(map_err)?;
+        writer.write_event(Event::End(BytesEnd::new("ETag"))).map_err(map_err)?;
+        writer.write_event(Event::End(BytesEnd::new("Part"))).map_err(map_err)?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("CompleteMultipartUpload"))).map_err(map_err)?;
+    Ok(writer.into_inner())
 }
 
 #[derive(Debug, Clone)]
@@ -557,15 +533,13 @@ pub struct S3PublisherConfig {
 
 pub struct S3SnapshotPublisher {
     cfg: S3PublisherConfig,
-    https: bool,
-    connect_addr: String,
-    sni_host: String,
+    base_url: String,
     host_header: String,
     path_style: bool,
     hetzner: bool,
     repository: String,
     repo_blob_url: String,
-    tls: TlsConnector,
+    client: reqwest::Client,
     rt: tokio::runtime::Handle,
     pub_sem: Arc<tokio::sync::Semaphore>,
     completed: CompletedUploads,
@@ -590,35 +564,39 @@ impl S3SnapshotPublisher {
         cfg.prefix = cfg.prefix.trim_matches('/').to_string();
         let trimmed = cfg.endpoint.trim().trim_end_matches('/').to_string();
         let uri: Uri = trimmed.parse().map_err(|_| StorageError::Node(format!("invalid S3 endpoint: {}", cfg.endpoint)))?;
-        let https = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
+        let scheme = match uri.scheme_str() {
+            Some("https") => "https",
+            Some("http") => "http",
             _ => return Err(StorageError::Node("S3 endpoint must be http(s)".into())),
         };
         let auth = uri.authority().ok_or_else(|| StorageError::Node("S3 endpoint missing host".into()))?;
         let raw_host = auth.host().to_string();
-        let port = auth.port_u16().unwrap_or(if https { 443 } else { 80 });
+        let port = auth.port_u16();
         let is_ip = raw_host.parse::<std::net::IpAddr>().is_ok() || raw_host == "localhost";
         let path_style = cfg.force_path_style || is_ip;
         let effective_host = if path_style { raw_host.clone() } else { format!("{}.{raw_host}", cfg.bucket) };
-        let host_header = if auth.port_u16().is_some() { format!("{effective_host}:{port}") } else { effective_host.clone() };
-        let connect_addr = if effective_host.contains(':') { format!("[{effective_host}]:{port}") } else { format!("{effective_host}:{port}") };
+        let url_host = if effective_host.contains(':') { format!("[{effective_host}]") } else { effective_host.clone() };
+        let host_header = match port {
+            Some(p) => format!("{url_host}:{p}"),
+            None => url_host,
+        };
+        let base_url = format!("{scheme}://{host_header}");
         let hetzner = raw_host.ends_with(".your-objectstorage.com");
         let repository = format!("{}/{}", cfg.bucket, cfg.prefix);
         let repo_blob_url = format!("s3://{}/{}/managed-layers", cfg.bucket, cfg.prefix);
         let max_pub = cfg.max_concurrent_publications.max(1);
+        let client = build_http_client(reqwest::redirect::Policy::none(), Duration::from_secs(15))
+            .map_err(StorageError::Node)?;
 
         Ok(Self {
             cfg,
-            https,
-            connect_addr,
-            sni_host: effective_host,
+            base_url,
             host_header,
             path_style,
             hetzner,
             repository,
             repo_blob_url,
-            tls: build_tls_connector(),
+            client,
             rt,
             pub_sem: Arc::new(tokio::sync::Semaphore::new(max_pub)),
             completed: CompletedUploads::new(1024),
@@ -698,14 +676,11 @@ impl S3SnapshotPublisher {
             for (k, v) in extra_headers {
                 hdrs.push((k.to_string(), v.to_string()));
             }
+            let url = format!("{}{}", self.base_url, path_and_query);
             let res = self.rt.block_on(http_send(
-                &self.tls,
-                self.https,
-                &self.connect_addr,
-                &self.sni_host,
-                &self.host_header,
+                &self.client,
+                &url,
                 method.clone(),
-                &path_and_query,
                 &hdrs,
                 body.clone(),
                 timeout,
@@ -833,11 +808,7 @@ impl S3SnapshotPublisher {
     }
 
     fn complete_multipart(&self, creds: &S3Credentials, key: &str, upload_id: &str, parts: &[(usize, String)]) -> Result<(), StorageError> {
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for (num, etag) in parts {
-            xml.push_str(&format!("<Part><PartNumber>{num}</PartNumber><ETag>{etag}</ETag></Part>"));
-        }
-        xml.push_str("</CompleteMultipartUpload>");
+        let xml = build_complete_multipart_xml(parts)?;
         let (st, _, b) = self.s3_request(
             creds,
             Method::POST,
@@ -1226,12 +1197,9 @@ pub struct RegistryPublisherConfig {
 
 pub struct RegistrySnapshotPublisher {
     cfg: RegistryPublisherConfig,
-    https: bool,
-    connect_addr: String,
-    sni_host: String,
-    host_header: String,
+    base_url: String,
     repo_blob_url: String,
-    tls: TlsConnector,
+    client: reqwest::Client,
     rt: tokio::runtime::Handle,
     pub_sem: Arc<tokio::sync::Semaphore>,
     completed: CompletedUploads,
@@ -1242,21 +1210,22 @@ impl RegistrySnapshotPublisher {
     pub fn new(cfg: RegistryPublisherConfig, rt: tokio::runtime::Handle) -> Result<Self, StorageError> {
         let base = cfg.registry_url.trim().trim_end_matches('/');
         let uri: Uri = base.parse().map_err(|_| StorageError::Node(format!("invalid registry url: {base}")))?;
-        let https = uri.scheme_str() == Some("https");
+        let scheme = match uri.scheme_str() {
+            Some("https") => "https",
+            Some("http") => "http",
+            _ => return Err(StorageError::Node("registry url must be http(s)".into())),
+        };
         let auth = uri.authority().ok_or_else(|| StorageError::Node("registry url missing host".into()))?;
-        let host = auth.host().to_string();
-        let port = auth.port_u16().unwrap_or(if https { 443 } else { 80 });
-        let connect_addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        let base_url = format!("{scheme}://{}", auth.as_str());
         let repo_blob_url = format!("{base}/v2/{}/blobs", aws_escape(&cfg.repository, true));
         let max_pub = cfg.max_concurrent_publications.max(1);
+        let client = build_http_client(reqwest::redirect::Policy::none(), Duration::from_secs(15))
+            .map_err(StorageError::Node)?;
         Ok(Self {
             cfg,
-            https,
-            connect_addr,
-            sni_host: host,
-            host_header: auth.as_str().to_string(),
+            base_url,
             repo_blob_url,
-            tls: build_tls_connector(),
+            client,
             rt,
             pub_sem: Arc::new(tokio::sync::Semaphore::new(max_pub)),
             completed: CompletedUploads::new(1024),
@@ -1265,22 +1234,20 @@ impl RegistrySnapshotPublisher {
     }
 
     fn reg_req(&self, method: Method, path: &str, headers: &[(String, String)], body: Bytes) -> Result<(StatusCode, HeaderMap, Bytes), StorageError> {
-        let p = if path.starts_with("http://") || path.starts_with("https://") {
-            path.parse::<Uri>()
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            let pq = path
+                .parse::<Uri>()
                 .ok()
                 .and_then(|u| u.path_and_query().map(|pq| pq.as_str().to_string()))
-                .unwrap_or_else(|| path.to_string())
+                .unwrap_or_else(|| path.to_string());
+            format!("{}{}", self.base_url, pq)
         } else {
-            path.to_string()
+            format!("{}{}", self.base_url, path)
         };
         self.rt.block_on(http_send(
-            &self.tls,
-            self.https,
-            &self.connect_addr,
-            &self.sni_host,
-            &self.host_header,
+            &self.client,
+            &url,
             method,
-            &p,
             headers,
             body,
             self.cfg.timeout,
