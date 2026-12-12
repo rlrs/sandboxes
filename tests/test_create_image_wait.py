@@ -6,7 +6,6 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event
 from unittest.mock import Mock, patch
-from urllib.request import Request
 
 from sandboxes import control_plane as cp
 from sandboxes.gateway import node_rpc
@@ -68,16 +67,10 @@ class CreateImageWaitTests(unittest.TestCase):
             release.set()
 
     def test_long_pull_read_timeout_does_not_allow_long_connection_or_pool_wait(self):
-        with patch.object(node_rpc._NODE_HTTP_POOL, "request") as send:
-            node_rpc._open_node_request(
-                Request("http://worker/v1/images/pull", data=b"{}"),
-                timeout=1800,
-                authenticated=True,
-            )
-        options = send.call_args.kwargs
-        self.assertEqual(options["pool_timeout"], 5)
-        self.assertEqual(options["timeout"].connect_timeout, 5)
-        self.assertEqual(options["timeout"].read_timeout, 1800)
+        timeout = node_rpc._httpx_timeout(1800)
+        self.assertEqual(timeout.pool, 5)
+        self.assertEqual(timeout.connect, 5)
+        self.assertEqual(timeout.read, 1800)
 
     def test_only_workers_with_an_unknown_cache_cost_an_image_probe(self):
         handler = object.__new__(cp.ControlPlaneHandler)

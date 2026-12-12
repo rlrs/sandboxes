@@ -188,7 +188,7 @@ class GatewayDiskPressureTests(unittest.TestCase):
                     with request.urlopen(req, timeout=5) as response:
                         return response.status, json.loads(response.read()), {}
                 except error.HTTPError as exc:
-                    return exc.code, json.loads(exc.read()), dict(exc.headers)
+                    return exc.code, json.loads(exc.read()), exc.headers
 
     def test_builds_are_refused_before_dispatch_above_the_refuse_threshold(self) -> None:
         full = RegistryDiskMonitor(

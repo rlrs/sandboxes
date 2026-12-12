@@ -38,8 +38,7 @@
  },
  "test_control_plane.py": {
   "new": 1,
-  "private": 9,
-  "private_patch": 1
+  "private": 9
  },
  "test_control_transport.py": {
   "private": 4,
@@ -48,7 +47,7 @@
  "test_create_image_wait.py": {
   "clock": 2,
   "new": 1,
-  "private": 10,
+  "private": 9,
   "sleep": 1,
   "test_import": 2
  },
@@ -98,13 +97,8 @@
   "private": 5,
   "test_import": 2
  },
- "test_gateway_event_proxy.py": {
-  "clock": 4,
-  "private": 9,
-  "sleep": 1
- },
  "test_gateway_job_reads.py": {
-  "private": 4,
+  "private": 2,
   "private_patch": 2
  },
  "test_gateway_processes.py": {
@@ -217,9 +211,6 @@
  "test_mount_status.py": {
   "private": 2,
   "private_patch": 2
- },
- "test_node_http_async.py": {
-  "private": 14
  },
  "test_nydusd_spike.py": {
   "private": 3,

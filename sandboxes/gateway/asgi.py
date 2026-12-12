@@ -1,0 +1,769 @@
+"""FastAPI + uvicorn ASGI transport for the sandbox gateway.
+
+Replaces BaseHTTPRequestHandler / HighBacklogThreadingHTTPServer and the
+socket-hijacking AsyncGatewayResponses bridge with native ASGI concurrency:
+- Sync domain logic (routing, heartbeats, placement decisions) runs in
+  Starlette/anyio's worker threadpool.
+- Long-lived worker polls (exec events, held job reads), buffered uploads,
+  streaming file/archive downloads, and queued placement responses run natively
+  as async coroutines on uvicorn's event loop via httpx.AsyncClient.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from http import HTTPStatus
+import io
+import json
+import socket
+import threading
+from typing import Any
+from urllib.parse import urlparse
+
+import anyio
+from fastapi import FastAPI, Request
+from fastapi.responses import Response, StreamingResponse
+import httpx
+from opentelemetry.trace import SpanKind
+import uvicorn
+
+from ..build_context_store import ContentLengthReader
+from ..http_server import (
+    DEFAULT_MAX_JSON_BODY_BYTES,
+    RequestBodyTooLargeError,
+    _normalized_http_route,
+)
+from ..telemetry import Telemetry, trace_id_hex
+from .node_rpc import (
+    DEFAULT_MAX_PROXY_ERROR_BYTES,
+    DEFAULT_MAX_PROXY_RESPONSE_BYTES,
+    DEFAULT_PROXY_TIMEOUT_SECONDS,
+    PROXY_STREAM_CHUNK_BYTES,
+    ProxiedResponse,
+    _httpx_timeout,
+    async_proxy,
+    finalize_proxied_response,
+    make_async_node_client,
+    node_transport_error_response,
+    proxy_content_length,
+    proxy_response_too_large,
+)
+
+_HOP_BY_HOP_RESPONSE_HEADERS = frozenset({
+    "connection",
+    "transfer-encoding",
+    "content-length",
+    "keep-alive",
+})
+
+
+class CaseInsensitiveHeaders:
+    """Minimal case-insensitive header mapping matching HTTPMessage's surface."""
+
+    def __init__(self, pairs: Any) -> None:
+        if hasattr(pairs, "items"):
+            raw = list(pairs.items())
+        else:
+            raw = list(pairs)
+        self._pairs: list[tuple[str, str]] = [(str(k), str(v)) for k, v in raw]
+        self._by_lower: dict[str, str] = {}
+        for k, v in self._pairs:
+            self._by_lower[k.lower()] = v
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._by_lower.get(key.lower(), default)
+
+    def __getitem__(self, key: str) -> str:
+        return self._by_lower[key.lower()]
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key.lower() in self._by_lower
+
+    def items(self) -> list[tuple[str, str]]:
+        return list(self._pairs)
+
+    def keys(self) -> list[str]:
+        return [k for k, _ in self._pairs]
+
+    def __iter__(self):
+        return iter(self.keys())
+
+
+class _AsgiBodyReader:
+    """Synchronous file-like adapter pulling request body chunks from ASGI."""
+
+    def __init__(self, request: Request) -> None:
+        self._iter = request.stream().__aiter__()
+        self._buf = bytearray()
+        self._eof = False
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size < 0:
+            while not self._eof:
+                chunk = anyio.from_thread.run(self._next_chunk)
+                if chunk is None:
+                    self._eof = True
+                else:
+                    self._buf.extend(chunk)
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while len(self._buf) < size and not self._eof:
+            chunk = anyio.from_thread.run(self._next_chunk)
+            if chunk is None:
+                self._eof = True
+            else:
+                self._buf.extend(chunk)
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+    async def _next_chunk(self) -> bytes | None:
+        try:
+            return await self._iter.__anext__()
+        except StopAsyncIteration:
+            return None
+
+
+@dataclass
+class _DeferredNodeRpc:
+    url: str
+    method: str
+    headers: dict[str, str]
+    body: bytes | None = None
+    timeout: float = DEFAULT_PROXY_TIMEOUT_SECONDS
+    event_poll: bool = False
+    held_read: bool = False
+    release: Callable[[], None] | None = None
+    project: Callable[[int, Any, bytes], tuple[int, Any, bytes]] | None = None
+    trace_headers: dict[str, str] | None = None
+    telemetry: Telemetry | None = None
+
+
+@dataclass
+class _DeferredProvider:
+    provider: Callable[[], Awaitable[tuple[int, Any, bytes]]]
+    release: Callable[[], None] | None = None
+    trace_headers: dict[str, str] | None = None
+    telemetry: Telemetry | None = None
+
+
+@dataclass
+class _DeferredStreamDownload:
+    url: str
+    method: str
+    headers: dict[str, str]
+    body: Any = None
+    timeout: float = DEFAULT_PROXY_TIMEOUT_SECONDS
+    on_success: Callable[[], None] | None = None
+
+
+class GatewayExchange:
+    """Per-request state & response collector (replaces BaseHTTPRequestHandler)."""
+
+    allow_http_keep_alive: bool = False
+    max_json_body_bytes: int = DEFAULT_MAX_JSON_BODY_BYTES
+    telemetry: Telemetry | None = None
+
+    def __init__(
+        self,
+        *,
+        method: str,
+        path: str,
+        headers: CaseInsensitiveHeaders,
+        rfile: Any,
+        server: Any = None,
+    ) -> None:
+        self.command = method
+        self.path = path
+        self.headers = headers
+        self.rfile = rfile
+        self.server = server
+        self.request = self  # Compatible with handlers passing `self.request` to defer_proxy_response.
+        self.close_connection = not self.allow_http_keep_alive
+        self._request_body_consumed = False
+        self._status: int | None = None
+        self._response_headers: list[tuple[str, str]] = []
+        self._response_body: bytes = b""
+        self._deferred: _DeferredNodeRpc | _DeferredProvider | _DeferredStreamDownload | None = None
+
+    def _request_content_length(self, *, max_bytes: int) -> int:
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("Transfer-Encoding is not supported; use Content-Length")
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            raise ValueError("Content-Length header is required")
+        try:
+            length = int(length_header)
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            raise ValueError("Content-Length cannot be negative")
+        if length > max_bytes:
+            raise RequestBodyTooLargeError(f"request body exceeds the {max_bytes} byte limit")
+        return length
+
+    def _read_raw_body(self, *, max_bytes: int) -> bytes:
+        cached = getattr(self, "_placement_request_body", None)
+        if cached is not None:
+            self._placement_request_body = None
+            if len(cached) > max_bytes:
+                raise ValueError("placement request exceeds body budget")
+            self._request_body_consumed = True
+            return cached
+        length = self._request_content_length(max_bytes=max_bytes)
+        body = self.rfile.read(length) if length else b""
+        if len(body) != length:
+            raise ValueError("request body ended before Content-Length bytes were read")
+        self._request_body_consumed = True
+        return body
+
+    def _read_json_body(self) -> object:
+        raw = self._read_raw_body(max_bytes=self.max_json_body_bytes).decode("utf-8")
+        if not raw:
+            raise ValueError("empty request body")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON: {exc}") from exc
+
+    def _write_json(
+        self,
+        payload: dict[str, Any],
+        *,
+        status: int = HTTPStatus.OK,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+        self._write_bytes(encoded, "application/json", status=status, headers=headers)
+
+    def _write_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        *,
+        status: int = HTTPStatus.OK,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self._status = int(status)
+        hdrs = [("Content-Type", content_type)]
+        if headers:
+            hdrs.extend((str(k), str(v)) for k, v in headers.items())
+        self._response_headers = hdrs
+        self._response_body = body
+
+    def _write_empty(self, status: int) -> None:
+        self._status = int(status)
+        self._response_headers = []
+        self._response_body = b""
+
+    def _send_proxied_response(
+        self,
+        response: ProxiedResponse,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        status, headers, body = finalize_proxied_response(response)
+        overridden = {k.lower() for k in (extra_headers or {})}
+        out_headers = [
+            (k, v)
+            for k, v in headers.items()
+            if k.lower() not in _HOP_BY_HOP_RESPONSE_HEADERS and k.lower() not in overridden
+        ]
+        if extra_headers:
+            out_headers.extend((str(k), str(v)) for k, v in extra_headers.items())
+        self._status = int(status)
+        self._response_headers = out_headers
+        self._response_body = body
+
+    def _store_build_context(self, digest: str) -> None:
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0]
+        if content_type.strip().lower() != "application/gzip":
+            self.close_connection = True
+            self._write_json(
+                {"error": "build contexts require Content-Type: application/gzip"},
+                status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+            )
+            return
+        try:
+            length = self._request_content_length(max_bytes=self.build_context_store.max_blob_bytes)
+            result = self.build_context_store.put_with_status(
+                digest,
+                ContentLengthReader(self.rfile, length),
+                content_length=length,
+            )
+            self.build_context_store.gc(protected=(digest,))
+        except RequestBodyTooLargeError as exc:
+            self.close_connection = True
+            self._write_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        except (OSError, ValueError) as exc:
+            self.close_connection = True
+            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        self._write_json(
+            {"digest": digest, "size": length, "deduplicated": result.deduplicated},
+            status=HTTPStatus.OK if result.deduplicated else HTTPStatus.CREATED,
+        )
+
+    def _defer_proxy(self, deferred: _DeferredNodeRpc | _DeferredProvider | _DeferredStreamDownload) -> None:
+        self._deferred = deferred
+
+    def _as_tuple(self) -> tuple[int, dict[str, str], bytes]:
+        status = self._status if self._status is not None else int(HTTPStatus.INTERNAL_SERVER_ERROR)
+        headers = dict(self._response_headers)
+        headers.setdefault("Content-Length", str(len(self._response_body)))
+        return status, headers, self._response_body
+
+
+def _build_starlette_headers(
+    pairs: list[tuple[str, str]],
+    *,
+    close_connection: bool,
+    trace_id: str | None,
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for k, v in pairs:
+        if k.lower() in _HOP_BY_HOP_RESPONSE_HEADERS:
+            continue
+        headers[k] = v
+    if trace_id and not any(k.lower() == "x-ucloud-trace-id" for k in headers):
+        headers["X-UCloud-Trace-Id"] = trace_id
+    if close_connection:
+        headers["Connection"] = "close"
+    return headers
+
+
+def _build_gateway_response(
+    status: int,
+    header_pairs: list[tuple[str, str]],
+    body: bytes,
+    *,
+    close_connection: bool,
+    trace_id: str | None,
+) -> Response:
+    headers = _build_starlette_headers(
+        header_pairs, close_connection=close_connection, trace_id=trace_id,
+    )
+    return Response(content=body, status_code=int(status), headers=headers)
+
+
+async def _execute_deferred(
+    deferred: _DeferredNodeRpc | _DeferredProvider | _DeferredStreamDownload,
+    *,
+    client: httpx.AsyncClient,
+    close_connection: bool,
+    trace_id: str | None,
+) -> Response:
+    if isinstance(deferred, _DeferredStreamDownload):
+        return await _execute_streaming_download(
+            deferred, client=client, close_connection=close_connection, trace_id=trace_id,
+        )
+    release = deferred.release
+    try:
+        if isinstance(deferred, _DeferredProvider):
+            status, raw_headers, body = await deferred.provider()
+            header_pairs = list(raw_headers.items()) if hasattr(raw_headers, "items") else list(raw_headers)
+            return _build_gateway_response(
+                status, header_pairs, body, close_connection=close_connection, trace_id=trace_id,
+            )
+        proxied = await async_proxy(
+            client,
+            method=deferred.method,
+            url=deferred.url,
+            headers=deferred.headers,
+            body=deferred.body,
+            timeout_seconds=deferred.timeout,
+            response_limit=DEFAULT_MAX_PROXY_RESPONSE_BYTES,
+        )
+        status, headers_dict, body = finalize_proxied_response(proxied)
+        if deferred.project is not None:
+            status, projected_headers, body = await anyio.to_thread.run_sync(
+                deferred.project, status, headers_dict, body,
+            )
+            header_pairs = (
+                list(projected_headers.items())
+                if hasattr(projected_headers, "items")
+                else list(projected_headers)
+            )
+        else:
+            header_pairs = list(headers_dict.items())
+        return _build_gateway_response(
+            status, header_pairs, body, close_connection=close_connection, trace_id=trace_id,
+        )
+    finally:
+        if release is not None:
+            release()
+
+
+async def _execute_streaming_download(
+    deferred: _DeferredStreamDownload,
+    *,
+    client: httpx.AsyncClient,
+    close_connection: bool,
+    trace_id: str | None,
+) -> Response:
+    try:
+        req = client.build_request(
+            deferred.method,
+            deferred.url,
+            headers=deferred.headers,
+            content=deferred.body,
+            timeout=_httpx_timeout(deferred.timeout),
+        )
+        upstream = await client.send(req, stream=True)
+    except (httpx.HTTPError, OSError) as exc:
+        status, hdrs, body = finalize_proxied_response(node_transport_error_response(exc))
+        return _build_gateway_response(
+            status, list(hdrs.items()), body, close_connection=close_connection, trace_id=trace_id,
+        )
+
+    if upstream.status_code >= 400:
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in upstream.aiter_bytes(PROXY_STREAM_CHUNK_BYTES):
+                total += len(chunk)
+                if total > DEFAULT_MAX_PROXY_ERROR_BYTES:
+                    status, hdrs, body = finalize_proxied_response(
+                        proxy_response_too_large(DEFAULT_MAX_PROXY_ERROR_BYTES)
+                    )
+                    return _build_gateway_response(
+                        status, list(hdrs.items()), body,
+                        close_connection=close_connection, trace_id=trace_id,
+                    )
+                chunks.append(chunk)
+            proxied = ProxiedResponse(upstream.status_code, dict(upstream.headers), b"".join(chunks))
+            status, hdrs, body = finalize_proxied_response(proxied)
+            return _build_gateway_response(
+                status, list(hdrs.items()), body, close_connection=close_connection, trace_id=trace_id,
+            )
+        finally:
+            await upstream.aclose()
+
+    try:
+        content_length = proxy_content_length(upstream.headers)
+    except ValueError as exc:
+        await upstream.aclose()
+        payload = json.dumps({"error": f"invalid upstream node response: {exc}"}, sort_keys=True).encode("utf-8")
+        return _build_gateway_response(
+            HTTPStatus.BAD_GATEWAY, [("Content-Type", "application/json")], payload,
+            close_connection=close_connection, trace_id=trace_id,
+        )
+
+    if deferred.on_success is not None:
+        await anyio.to_thread.run_sync(deferred.on_success)
+
+    resp_headers = _build_starlette_headers(
+        list(upstream.headers.items()),
+        close_connection=close_connection or content_length is None,
+        trace_id=trace_id,
+    )
+    if content_length is not None:
+        resp_headers["Content-Length"] = str(content_length)
+
+    async def body_iter():
+        try:
+            async for chunk in upstream.aiter_bytes(PROXY_STREAM_CHUNK_BYTES):
+                if chunk:
+                    yield chunk
+        finally:
+            await upstream.aclose()
+
+    return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=resp_headers)
+
+
+def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewayServer) -> FastAPI:
+    """Create the FastAPI ASGI app wired to ``handler_cls`` and ``server``."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        server._node_client = make_async_node_client()
+        telemetry = getattr(handler_cls, "telemetry", None)
+        if telemetry is not None and telemetry.enabled:
+            telemetry.observe_event_loop_lag(asyncio.get_running_loop(), "gateway-http-io")
+        try:
+            yield
+        finally:
+            client = server._node_client
+            server._node_client = None
+            if client is not None:
+                await client.aclose()
+
+    app = FastAPI(title="ucloud-sandbox-gateway", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+    async def dispatch_all(request: Request, full_path: str = "") -> Response:
+        raw_path = request.scope.get("raw_path")
+        path_part = raw_path.decode("latin-1") if raw_path else ("/" + full_path)
+        query_bytes = request.scope.get("query_string", b"")
+        target_path = f"{path_part}?{query_bytes.decode('latin-1')}" if query_bytes else path_part
+        headers = CaseInsensitiveHeaders(request.headers.items())
+        method = request.method.upper()
+        telemetry = getattr(handler_cls, "telemetry", None)
+
+        def run_sync_handler() -> GatewayExchange:
+            ex = handler_cls(
+                method=method,
+                path=target_path,
+                headers=headers,
+                rfile=_AsgiBodyReader(request),
+                server=server,
+            )
+            ex.dispatch()
+            return ex
+
+        if telemetry is None or not telemetry.enabled:
+            ex = await anyio.to_thread.run_sync(run_sync_handler)
+            return await _finish_exchange(ex, server=server, trace_id=None)
+
+        route, object_attributes = _normalized_http_route(urlparse(target_path).path)
+        attributes: dict[str, Any] = {
+            "http.request.method": method,
+            "http.route": route,
+            "url.path": urlparse(target_path).path,
+            **object_attributes,
+        }
+        content_length = headers.get("Content-Length")
+        if content_length and content_length.isdigit():
+            attributes["http.request.body.size"] = int(content_length)
+        with telemetry.span(
+            f"{method} {route}",
+            metric_operation="http.server.request",
+            kind=SpanKind.SERVER,
+            parent_context=telemetry.extracted_context(dict(headers.items())),
+            attributes=attributes,
+        ) as span:
+            trace_id = trace_id_hex()
+            ex = await anyio.to_thread.run_sync(run_sync_handler)
+            response = await _finish_exchange(ex, server=server, trace_id=trace_id)
+            span.set_attribute("http.response.status_code", response.status_code)
+            if response.status_code >= 500:
+                span.status = "error"
+            return response
+
+    return app
+
+
+async def _finish_exchange(
+    ex: GatewayExchange,
+    *,
+    server: UvicornGatewayServer,
+    trace_id: str | None,
+) -> Response:
+    if ex._deferred is not None:
+        client = server._node_client
+        if client is None:
+            client = make_async_node_client()
+            server._node_client = client
+        task_id = id(ex)
+        server._active_deferred.add(task_id)
+        try:
+            return await _execute_deferred(
+                ex._deferred,
+                client=client,
+                close_connection=ex.close_connection,
+                trace_id=trace_id,
+            )
+        finally:
+            server._active_deferred.discard(task_id)
+    status = ex._status if ex._status is not None else int(HTTPStatus.NOT_FOUND)
+    body = ex._response_body if ex._status is not None else b'{"error": "not found"}'
+    headers = ex._response_headers if ex._status is not None else [("Content-Type", "application/json")]
+    return _build_gateway_response(
+        status, headers, body, close_connection=ex.close_connection, trace_id=trace_id,
+    )
+
+
+def _bind_tcp_socket(host: str, port: int, *, reuse_port: bool = False) -> socket.socket:
+    bind_host = host or "0.0.0.0"
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if reuse_port and hasattr(socket, "SO_REUSEPORT"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    try:
+        sock.bind((bind_host, port))
+        sock.listen(4096)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+class UvicornGatewayServer:
+    """HTTP server lifecycle wrapper around FastAPI + uvicorn with pre-bound socket."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        handler_cls: type[GatewayExchange],
+        *,
+        reuse_port: bool = False,
+        max_request_threads: int = 512,
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
+        self.RequestHandlerClass = handler_cls
+        self._sock = _bind_tcp_socket(host, port, reuse_port=reuse_port)
+        addr = self._sock.getsockname()
+        self.server_address: tuple[str, int] = (str(addr[0]), int(addr[1]))
+        self.server_port: int = int(addr[1])
+        self._max_request_threads = max(16, int(max_request_threads))
+        self._on_close = on_close
+        self._closed = False
+        self._should_exit = False
+        self._lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._stopped.set()
+        self._uvicorn_server: uvicorn.Server | None = None
+        self._node_client: httpx.AsyncClient | None = None
+        self._active_deferred: set[int] = set()
+        self.app = create_gateway_app(handler_cls, self)
+
+    @property
+    def active_deferred_count(self) -> int:
+        return len(self._active_deferred)
+
+    def defer_proxy_response(
+        self,
+        exchange: Any,
+        *,
+        url: str | None = None,
+        headers: dict[str, str] | None = None,
+        trace_headers: dict[str, str] | None = None,
+        telemetry: Telemetry | None = None,
+        method: str = "GET",
+        body: bytes | None = None,
+        event_poll: bool = True,
+        release: Callable[[], None] | None = None,
+        response_provider: Callable[[], Awaitable[tuple[int, Any, bytes]]] | None = None,
+        timeout: float | None = None,
+        held_read: bool = False,
+        project: Callable[[int, Any, bytes], tuple[int, Any, bytes]] | None = None,
+    ) -> None:
+        if response_provider is not None:
+            exchange._defer_proxy(
+                _DeferredProvider(
+                    provider=response_provider,
+                    release=release,
+                    trace_headers=trace_headers,
+                    telemetry=telemetry,
+                )
+            )
+            return
+        if not url:
+            raise ValueError("deferred proxy response requires url or response_provider")
+        exchange._defer_proxy(
+            _DeferredNodeRpc(
+                url=url,
+                method=method,
+                headers=dict(headers or {}),
+                body=body,
+                timeout=DEFAULT_PROXY_TIMEOUT_SECONDS if timeout is None else float(timeout),
+                event_poll=event_poll,
+                held_read=held_read,
+                release=release,
+                project=project,
+                trace_headers=trace_headers,
+                telemetry=telemetry,
+            )
+        )
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        del poll_interval
+        is_main = threading.current_thread() is threading.main_thread()
+        config = uvicorn.Config(
+            self.app,
+            log_config=None,
+            access_log=False,
+            lifespan="on",
+            timeout_keep_alive=5,
+            timeout_graceful_shutdown=5,
+        )
+        uv_server = uvicorn.Server(config)
+        if not is_main:
+            uv_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        with self._lock:
+            if self._should_exit:
+                return
+            self._uvicorn_server = uv_server
+            self._stopped.clear()
+        try:
+            async def _serve() -> None:
+                limiter = anyio.to_thread.current_default_thread_limiter()
+                limiter.total_tokens = max(limiter.total_tokens, self._max_request_threads)
+                await uv_server.serve(sockets=[self._sock])
+
+            asyncio.run(_serve())
+        finally:
+            with self._lock:
+                self._uvicorn_server = None
+            self._stopped.set()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._should_exit = True
+            uv = self._uvicorn_server
+        if uv is not None:
+            uv.should_exit = True
+        self._stopped.wait(timeout=10.0)
+
+    def server_close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._should_exit = True
+            uv = self._uvicorn_server
+        if uv is not None:
+            uv.should_exit = True
+        self._stopped.wait(timeout=10.0)
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        if self._on_close is not None:
+            self._on_close()
+
+
+def dispatch_in_process_command(
+    handler_cls: type[GatewayExchange],
+    server: Any,
+    command: dict[str, Any],
+) -> tuple[int, dict[str, str], bytes]:
+    """Run a claimed placement command directly on an in-memory GatewayExchange."""
+    from ..shared_control.placement_queue import CLAIM_HEADER, COMMAND_HEADER
+
+    class CommandExchange(handler_cls):  # type: ignore[valid-type, misc]
+        placement_worker = True
+        placement_queue = None
+        async_proxy_enabled = False
+
+    body = bytes(command["body"])
+    headers = CaseInsensitiveHeaders({
+        **command["headers"],
+        "Host": "placement",
+        "Authorization": "Bearer " + handler_cls.gateway_bearer_token,
+        COMMAND_HEADER: str(command["command_id"]),
+        CLAIM_HEADER: str(command["claim_token"]),
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+    })
+    try:
+        ex = CommandExchange(
+            method="POST",
+            path=str(command["path"]),
+            headers=headers,
+            rfile=io.BytesIO(body),
+            server=server,
+        )
+        ex.dispatch()
+        return ex._as_tuple()
+    except Exception as exc:
+        raise ConnectionError("placement command failed in process") from exc

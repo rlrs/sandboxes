@@ -1,4 +1,4 @@
-"""Gateway-to-worker HTTP: pools, bounded proxy RPCs and their error contract."""
+"""Gateway-to-worker HTTP: httpx pools, bounded proxy RPCs and their error contract."""
 
 from __future__ import annotations
 
@@ -6,17 +6,13 @@ from http import HTTPStatus
 import json
 import socket
 from typing import Any, Callable
-from urllib import error, request
 from urllib.parse import urlparse
 
-import urllib3
-from urllib3.exceptions import HTTPError as Urllib3HTTPError
-from urllib3.exceptions import EmptyPoolError
+import httpx
 
 from ..http_contract import match_sandbox_http_route
-from ..http_server import DEFAULT_MAX_HTTP_REQUEST_THREADS, RequestBodyStream, TRANSFER_CHUNK_BYTES
+from ..http_server import RequestBodyStream
 from ..telemetry import Telemetry
-
 
 DEFAULT_PROXY_TIMEOUT_SECONDS = 60
 NODE_CONNECT_TIMEOUT_SECONDS = 5
@@ -24,7 +20,17 @@ DEFAULT_MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_PROXY_ERROR_BYTES = 1024 * 1024
 PROXY_STREAM_CHUNK_BYTES = 64 * 1024
 NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN = 128
-NODE_HTTP_POOL_ORIGINS = 64
+
+_HOP_BY_HOP_REQUEST_HEADERS = frozenset({
+    "host",
+    "content-length",
+    "connection",
+    "transfer-encoding",
+    "authorization",
+    "proxy-authorization",
+    "x-ucloud-sandbox-token",
+    "x-ucloud-admission-wait",  # The gateway's own, never a client's.
+})
 
 
 class ProxyResponseTooLargeError(RuntimeError):
@@ -53,216 +59,239 @@ class ProxiedResponse:
         return decoded if isinstance(decoded, dict) else {}
 
 
-_NODE_HTTP_POOL = urllib3.PoolManager(
-    num_pools=NODE_HTTP_POOL_ORIGINS,
-    maxsize=NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN,
-    block=True,
-    retries=False,
-)
-# Long-lived agent/tool event polls must not consume the connections needed to
-# upload files, launch tools, or perform lifecycle calls on the same worker.
-_NODE_EXEC_EVENT_HTTP_POOL = urllib3.PoolManager(
-    num_pools=NODE_HTTP_POOL_ORIGINS,
-    maxsize=256,
-    block=True,
-    retries=False,
-)
-# Uploads spend most of their time moving bytes. Do not let them exhaust the
-# control/exec connection pool. maxsize here limits retained connections only;
-# the existing HTTP request admission bounds active transfer threads.
-_NODE_FILE_UPLOAD_HTTP_POOL = urllib3.PoolManager(
-    # Match the framed reader: urllib3 otherwise asks for only 16 KiB per
-    # send, multiplying Python/socket handoffs during concurrent uploads.
-    blocksize=TRANSFER_CHUNK_BYTES,
-    num_pools=NODE_HTTP_POOL_ORIGINS,
-    maxsize=DEFAULT_MAX_HTTP_REQUEST_THREADS,
-    block=False,
-    retries=False,
-)
+class PreparedNodeRequest:
+    """Normalized gateway-to-worker HTTP request passed to sync or async httpx."""
+
+    __slots__ = ("full_url", "method", "headers", "data")
+
+    def __init__(
+        self,
+        full_url: str,
+        *,
+        method: str,
+        headers: dict[str, str],
+        data: Any = None,
+    ) -> None:
+        self.full_url = full_url
+        self.method = method
+        self.headers = headers
+        self.data = data
+
+    def get_method(self) -> str:
+        return self.method
+
+    def header_items(self) -> list[tuple[str, str]]:
+        return list(self.headers.items())
 
 
-def node_request_headers(req, *, allow_body_keep_alive=False):
-    headers = dict(req.header_items())
-    if req.data is not None and (
+_SYNC_LIMITS = httpx.Limits(
+    max_connections=512,
+    max_keepalive_connections=NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN,
+    keepalive_expiry=30.0,
+)
+_SYNC_CLIENT = httpx.Client(follow_redirects=False, limits=_SYNC_LIMITS)
+
+
+def make_async_node_client(*, max_connections: int = 1024) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        follow_redirects=False,
+        limits=httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN,
+            keepalive_expiry=30.0,
+        ),
+    )
+
+
+def _stream_chunks(body: RequestBodyStream):
+    while True:
+        chunk = body.read(PROXY_STREAM_CHUNK_BYTES)
+        if not chunk:
+            break
+        yield chunk
+
+
+def node_request_headers(
+    req: PreparedNodeRequest | Any, *, allow_body_keep_alive: bool = False,
+) -> dict[str, str]:
+    headers = dict(req.header_items()) if hasattr(req, "header_items") else dict(req.headers)
+    if getattr(req, "data", None) is not None and (
         not allow_body_keep_alive or isinstance(req.data, RequestBodyStream)
     ):
-        # Only a completely consumed framed body to the worker just resolved
-        # may reuse its connection; streaming uploads stay self-contained.
         headers["Connection"] = "close"
+    if isinstance(getattr(req, "data", None), RequestBodyStream):
+        headers["Content-Length"] = str(req.data.length)
     return headers
 
 
-def _open_node_request(
-    req: request.Request,
-    *,
-    timeout: float,
-    authenticated: bool = False,
-    allow_body_keep_alive: bool = False,
-    buffer_response_bytes: int | None = None,
-) -> Any:
-    # Authenticated node calls must never carry the deployment credential to a
-    # redirect target selected by a compromised node endpoint.
-    if authenticated:
-        try:
-            headers = node_request_headers(req, allow_body_keep_alive=allow_body_keep_alive)
-            path = urlparse(req.full_url).path
-            if buffer_response_bytes is not None and not isinstance(req.data, RequestBodyStream):
-                from ..node_http_async import node_http_pool
-                from .job_reads import job_read_wait_ms
-                return node_http_pool.request(
-                    req.get_method(), req.full_url, headers=headers, body=req.data,
-                    timeout=timeout, connect_timeout=min(timeout, NODE_CONNECT_TIMEOUT_SECONDS),
-                    response_limit=buffer_response_bytes,
-                    event_poll=(req.get_method() == "GET" and path.startswith("/v1/exec/")
-                                and path.endswith("/events")),
-                    held_read=job_read_wait_ms(
-                        match_sandbox_http_route(req.get_method(), path), req.full_url,
-                    ) is not None,
-                )
-            pool = (
-                _NODE_FILE_UPLOAD_HTTP_POOL
-                if isinstance(req.data, RequestBodyStream)
-                else _NODE_EXEC_EVENT_HTTP_POOL
-                if req.get_method() == "GET"
-                and path.startswith("/v1/exec/")
-                and path.endswith("/events")
-                else _NODE_HTTP_POOL
-            )
-            return pool.request(
-                req.get_method(),
-                req.full_url,
-                body=req.data,
-                headers=headers,
-                redirect=False,
-                retries=False,
-                preload_content=False,
-                pool_timeout=min(timeout, NODE_CONNECT_TIMEOUT_SECONDS),
-                timeout=urllib3.Timeout(
-                    connect=min(timeout, NODE_CONNECT_TIMEOUT_SECONDS), read=timeout
-                ),
-            )
-        except Urllib3HTTPError as exc:
-            raise error.URLError(exc) from exc
-    return request.urlopen(req, timeout=timeout)
-
-
 def build_request(
-    node_url: str, path: str, *, method: str, body: Any, forwarded_headers: Any,
-    extra_headers: dict[str, str] | None, node_token: str, telemetry: Telemetry | None,
-) -> request.Request:
+    node_url: str,
+    path: str,
+    *,
+    method: str,
+    body: Any,
+    forwarded_headers: Any,
+    extra_headers: dict[str, str] | None,
+    node_token: str,
+    telemetry: Telemetry | None,
+) -> PreparedNodeRequest:
     """Forward client headers but never a public credential to a worker."""
+    overridden = {k.lower() for k in (extra_headers or {})}
     headers = {
         key: value
         for key, value in forwarded_headers.items()
-        if key.lower() not in {
-            "host", "content-length", "connection",
-            "authorization", "proxy-authorization", "x-ucloud-sandbox-token",
-            "x-ucloud-admission-wait",  # The gateway's own, never a client's.
-        }
+        if key.lower() not in _HOP_BY_HOP_REQUEST_HEADERS and key.lower() not in overridden
     }
     headers.update(extra_headers or {})
-    # Public gateway credentials are never node credentials. Override any
-    # caller-provided auth header with the private control-plane credential.
     for key in list(headers):
         if key.lower() in {"authorization", "proxy-authorization", "x-ucloud-sandbox-token"}:
             del headers[key]
     headers["Authorization"] = f"Bearer {node_token}"
     if telemetry is not None:
         telemetry.inject(headers)
-    return request.Request(
-        node_url.rstrip("/") + path, data=body, method=method, headers=headers)
+    return PreparedNodeRequest(
+        node_url.rstrip("/") + path,
+        method=method,
+        headers=headers,
+        data=body,
+    )
+
+
+def _httpx_timeout(timeout_seconds: float) -> httpx.Timeout:
+    connect = min(float(timeout_seconds), float(NODE_CONNECT_TIMEOUT_SECONDS))
+    return httpx.Timeout(connect=connect, read=float(timeout_seconds), write=float(timeout_seconds), pool=connect)
+
+
+def _read_httpx_bounded(response: httpx.Response, *, max_bytes: int) -> bytes:
+    content_length = proxy_content_length(response.headers)
+    if content_length is not None and content_length > max_bytes:
+        raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes(PROXY_STREAM_CHUNK_BYTES):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _aread_httpx_bounded(response: httpx.Response, *, max_bytes: int) -> bytes:
+    content_length = proxy_content_length(response.headers)
+    if content_length is not None and content_length > max_bytes:
+        raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes(PROXY_STREAM_CHUNK_BYTES):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def proxy(
-    proxied: request.Request, node_url: str, path: str, *, method: str, body: Any,
-    timeout_seconds: float, telemetry: Telemetry, allow_body_keep_alive: bool,
+    proxied: PreparedNodeRequest,
+    node_url: str,
+    path: str,
+    *,
+    method: str,
+    body: Any,
+    timeout_seconds: float,
+    telemetry: Telemetry,
+    allow_body_keep_alive: bool,
     on_upload_consumed: Callable[[], None],
 ) -> ProxiedResponse:
-    """One bounded worker RPC; the caller owns the request's transport flags."""
-
+    """One bounded synchronous worker RPC via httpx."""
     proxy_attributes = _node_proxy_span_attributes(method, path, node_url)
-    if isinstance(body, RequestBodyStream):
+    is_stream = isinstance(body, RequestBodyStream)
+    if is_stream:
         proxy_attributes.update({"upload.streaming": True, "upload.bytes": body.length})
+    headers = node_request_headers(proxied, allow_body_keep_alive=allow_body_keep_alive)
+    content = _stream_chunks(body) if is_stream else body
     try:
-        with telemetry.span(
-            "gateway.node_response_headers", attributes=proxy_attributes,
-        ) as headers_span:
-            try:
-                response = _open_node_request(
-                    proxied, timeout=timeout_seconds, authenticated=True,
-                    buffer_response_bytes=DEFAULT_MAX_PROXY_RESPONSE_BYTES,
-                    allow_body_keep_alive=allow_body_keep_alive,
-                )
-            finally:
-                if isinstance(body, RequestBodyStream):
+        with telemetry.span("gateway.node_response_headers", attributes=proxy_attributes) as headers_span:
+            with _SYNC_CLIENT.stream(
+                method,
+                proxied.full_url,
+                headers=headers,
+                content=content,
+                timeout=_httpx_timeout(timeout_seconds),
+            ) as response:
+                if is_stream:
                     headers_span.set_attribute("upload.received_bytes", body.length - body.remaining)
                     if body.remaining == 0:
-                        # The framed upload was consumed even though it did
-                        # not use _read_raw_body. Avoid treating its socket
-                        # as an early rejection that still needs draining.
                         on_upload_consumed()
-            headers_span.set_attribute("http.response.status_code", response.status)
-        with response:
-            try:
-                with telemetry.span("gateway.node_response_body", attributes={
-                    **proxy_attributes, "http.response.status_code": response.status,
-                }) as body_span:
-                    response_body = read_bounded_proxy_body(
-                        response, max_bytes=DEFAULT_MAX_PROXY_RESPONSE_BYTES)
-                    body_span.set_attribute("http.response.body.size", len(response_body))
-            except ProxyResponseTooLargeError:
-                return proxy_response_too_large(DEFAULT_MAX_PROXY_RESPONSE_BYTES)
-            return ProxiedResponse(response.status, response.headers, response_body)
-    except error.HTTPError as exc:
-        try:
-            with telemetry.span("gateway.node_response_body", attributes={
-                **proxy_attributes, "http.response.status_code": exc.code,
-            }) as body_span:
-                response_body = read_bounded_proxy_body(
-                    exc, max_bytes=DEFAULT_MAX_PROXY_ERROR_BYTES)
-                body_span.set_attribute("http.response.body.size", len(response_body))
-        except ProxyResponseTooLargeError:
-            return proxy_response_too_large(DEFAULT_MAX_PROXY_ERROR_BYTES)
-        return ProxiedResponse(exc.code, exc.headers, response_body)
+                headers_span.set_attribute("http.response.status_code", response.status_code)
+                limit = (
+                    DEFAULT_MAX_PROXY_ERROR_BYTES
+                    if response.status_code >= 400
+                    else DEFAULT_MAX_PROXY_RESPONSE_BYTES
+                )
+                try:
+                    with telemetry.span(
+                        "gateway.node_response_body",
+                        attributes={**proxy_attributes, "http.response.status_code": response.status_code},
+                    ) as body_span:
+                        response_body = _read_httpx_bounded(response, max_bytes=limit)
+                        body_span.set_attribute("http.response.body.size", len(response_body))
+                except ProxyResponseTooLargeError:
+                    return proxy_response_too_large(limit)
+                return ProxiedResponse(response.status_code, dict(response.headers), response_body)
     except ValueError as exc:
-        if not isinstance(body, RequestBodyStream):
+        if not is_stream:
             raise
         return ProxiedResponse(
             HTTPStatus.BAD_REQUEST,
             {"Content-Type": "application/json"},
             json.dumps({"error": str(exc)}).encode(),
         )
-    except error.URLError as exc:
-        return node_transport_error_response(exc.reason)
-    except (OSError, Urllib3HTTPError) as exc:
-        # With preload_content=False, read/protocol failures can occur
-        # after headers, outside _open_node_request's exception wrapper.
+    except (httpx.HTTPError, OSError) as exc:
         return node_transport_error_response(exc)
 
 
-def async_proxy_response(response, transport_error):
-    """Apply the normal bounded/error contract to a completed async RPC."""
-    if transport_error is not None:
-        proxied = node_transport_error_response(transport_error)
-    else:
-        with response:
-            body = response.read()
-            proxied = (proxy_response_too_large(DEFAULT_MAX_PROXY_RESPONSE_BYTES)
-                       if len(body) > DEFAULT_MAX_PROXY_RESPONSE_BYTES
-                       else ProxiedResponse(response.status, response.headers, body))
+async def async_proxy(
+    client: httpx.AsyncClient,
+    *,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None = None,
+    timeout_seconds: float = DEFAULT_PROXY_TIMEOUT_SECONDS,
+    response_limit: int = DEFAULT_MAX_PROXY_RESPONSE_BYTES,
+) -> ProxiedResponse:
+    """One bounded asynchronous worker RPC via httpx.AsyncClient."""
+    try:
+        async with client.stream(
+            method,
+            url,
+            headers=headers,
+            content=body,
+            timeout=_httpx_timeout(timeout_seconds),
+        ) as response:
+            limit = DEFAULT_MAX_PROXY_ERROR_BYTES if response.status_code >= 400 else response_limit
+            try:
+                response_body = await _aread_httpx_bounded(response, max_bytes=limit)
+            except ProxyResponseTooLargeError:
+                return proxy_response_too_large(limit)
+            return ProxiedResponse(response.status_code, dict(response.headers), response_body)
+    except (httpx.HTTPError, OSError) as exc:
+        return node_transport_error_response(exc)
+
+
+def finalize_proxied_response(proxied: ProxiedResponse) -> tuple[int, dict[str, str], bytes]:
+    """Apply the structured non-JSON error contract to a ProxiedResponse."""
     structured = structured_proxy_error(proxied)
     if structured is not None:
         return proxied.status, {"Content-Type": "application/json"}, json.dumps(structured).encode()
-    return proxied.status, proxied.headers, proxied.body
+    return proxied.status, dict(proxied.headers), proxied.body
 
 
-def _node_proxy_span_attributes(
-    method: str,
-    path: str,
-    node_url: str,
-) -> dict[str, str]:
-    """Return bounded-cardinality attributes for gateway-to-node phases."""
-
+def _node_proxy_span_attributes(method: str, path: str, node_url: str) -> dict[str, str]:
     parsed_path = urlparse(path).path
     sandbox_route = match_sandbox_http_route(method, parsed_path)
     if sandbox_route is not None:
@@ -282,9 +311,7 @@ def _node_proxy_span_attributes(
 
 
 def node_transport_error_response(reason: object) -> ProxiedResponse:
-    if isinstance(reason, EmptyPoolError):
-        # urllib3 failed to acquire a connection: no request bytes were sent.
-        # Preserve that certainty so mutations can retry safely.
+    if isinstance(reason, httpx.PoolTimeout):
         return ProxiedResponse(
             HTTPStatus.SERVICE_UNAVAILABLE,
             {"Content-Type": "application/json", "Retry-After": "1"},
@@ -296,7 +323,8 @@ def node_transport_error_response(reason: object) -> ProxiedResponse:
         )
     message = str(reason)
     lowered = message.lower()
-    if isinstance(reason, socket.gaierror) or any(
+    cause = getattr(reason, "__cause__", None) or getattr(reason, "__context__", None)
+    if isinstance(reason, socket.gaierror) or isinstance(cause, socket.gaierror) or any(
         marker in lowered
         for marker in (
             "name resolution",
@@ -311,7 +339,10 @@ def node_transport_error_response(reason: object) -> ProxiedResponse:
             "suspended and resuming"
         )
         kind = "dns"
-    elif isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in lowered:
+    elif (
+        isinstance(reason, (TimeoutError, socket.timeout, httpx.TimeoutException))
+        or "timed out" in lowered
+    ):
         status = HTTPStatus.GATEWAY_TIMEOUT
         code = "node_request_timeout"
         error_message = "sandbox node request timed out"
@@ -321,13 +352,7 @@ def node_transport_error_response(reason: object) -> ProxiedResponse:
         code = "node_transport_error"
         error_message = f"sandbox node request failed: {message}"
         kind = "transport"
-    body = json.dumps(
-        {
-            "error": error_message,
-            "code": code,
-            "retryable": True,
-        }
-    ).encode("utf-8")
+    body = json.dumps({"error": error_message, "code": code, "retryable": True}).encode("utf-8")
     return ProxiedResponse(
         status,
         {"Content-Type": "application/json"},
@@ -337,18 +362,12 @@ def node_transport_error_response(reason: object) -> ProxiedResponse:
 
 
 def proxy_response_too_large(max_bytes: int) -> ProxiedResponse:
-    body = json.dumps(
-        {
-            "error": "upstream sandbox node response exceeded the gateway limit",
-            "max_bytes": max_bytes,
-            "retryable": False,
-        }
-    ).encode("utf-8")
-    return ProxiedResponse(
-        HTTPStatus.BAD_GATEWAY,
-        {"Content-Type": "application/json"},
-        body,
-    )
+    body = json.dumps({
+        "error": "upstream sandbox node response exceeded the gateway limit",
+        "max_bytes": max_bytes,
+        "retryable": False,
+    }).encode("utf-8")
+    return ProxiedResponse(HTTPStatus.BAD_GATEWAY, {"Content-Type": "application/json"}, body)
 
 
 def proxy_content_length(headers: Any) -> int | None:
@@ -367,9 +386,7 @@ def proxy_content_length(headers: Any) -> int | None:
 def read_bounded_proxy_body(response: Any, *, max_bytes: int) -> bytes:
     content_length = proxy_content_length(response.headers)
     if content_length is not None and content_length > max_bytes:
-        raise ProxyResponseTooLargeError(
-            f"upstream response exceeds the {max_bytes} byte limit"
-        )
+        raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -378,9 +395,7 @@ def read_bounded_proxy_body(response: Any, *, max_bytes: int) -> bytes:
             break
         total += len(chunk)
         if total > max_bytes:
-            raise ProxyResponseTooLargeError(
-                f"upstream response exceeds the {max_bytes} byte limit"
-            )
+            raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
         chunks.append(chunk)
     return b"".join(chunks)
 

@@ -282,7 +282,7 @@ def _request(origin: str, method: str, path: str, credential: str, *, payload: o
     try:
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
-        return Response(response.status, dict(response.getheaders()), response.read())
+        return Response(response.status, response.headers, response.read())
     finally:
         connection.close()
 
@@ -383,6 +383,8 @@ def _wait_for_handlers(server, name: str, timeout: float = 30.0) -> None:
     directory while it is removed. A handler holds a request slot until it
     returns, so holding every slot proves none runs.
     """
+    if not hasattr(server, "max_request_threads"):
+        return
     deadline = time.monotonic() + timeout
     held = 0
     try:

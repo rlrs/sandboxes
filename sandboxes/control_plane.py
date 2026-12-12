@@ -42,12 +42,17 @@ from .worker_receipts import (
 from .admission import FairCapacity
 from .build_context_store import (
     BuildContextBlobStore,
-    BuildContextHttpHandler,
     build_context_digest_from_path,
 )
 from .deployment import service_health
 # Patch node transport via node_rpc; its pools, limits and opener are not imported here.
 from .gateway import node_rpc
+from .gateway.asgi import (
+    GatewayExchange,
+    UvicornGatewayServer,
+    _DeferredStreamDownload,
+    dispatch_in_process_command,
+)
 from .gateway.auth import is_sdk_api_request, token_matches
 from .gateway.build_service import BuildDispatch
 from .gateway.create import (
@@ -61,10 +66,8 @@ from .gateway.image_resolution import (
     image_reference_kind_from_headers,
 )
 from .gateway.node_rpc import (
-    DEFAULT_MAX_PROXY_ERROR_BYTES, DEFAULT_PROXY_TIMEOUT_SECONDS, NODE_CONNECT_TIMEOUT_SECONDS,
-    PROXY_STREAM_CHUNK_BYTES, ProxiedResponse, ProxyResponseTooLargeError, async_proxy_response,
-    node_request_headers, node_transport_error_response, proxy_content_length,
-    proxy_response_too_large, read_bounded_proxy_body, structured_proxy_error,
+    DEFAULT_PROXY_TIMEOUT_SECONDS, ProxiedResponse,
+    node_request_headers, node_transport_error_response,
 )
 from .gateway.registry_refs import (
     RegistryImageReferenceUnavailable, managed_registry_build_tag, registry_operation_lease_owner,
@@ -79,11 +82,7 @@ from .gateway.request_parsing import (
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.services import GatewayServices, build_services
 from .gateway.state import GatewayRuntimeState
-from .http_server import (
-    DEFAULT_MAX_JSON_BODY_BYTES,
-    HighBacklogThreadingHTTPServer,
-    traced_http_request,
-)
+from .http_server import DEFAULT_MAX_JSON_BODY_BYTES
 from .http_contract import SandboxHttpRoute, match_sandbox_http_route
 from .images import (
     DockerImageRuntime,
@@ -251,7 +250,7 @@ def _create_image_pull_pending_response() -> ProxiedResponse:
 
 
 
-class ControlPlaneHandler(BuildContextHttpHandler):
+class ControlPlaneHandler(GatewayExchange):
     routing_store: RoutingStore
     gateway_bearer_token: str
     sandbox_api_token: str
@@ -272,6 +271,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     wake_consolidation_policy: ScalePolicy = ScalePolicy()
     server_version = "ucloud-sandboxes-control-plane/0.1"
     dispatch_environment_roots = False
+    async_proxy_enabled = True
     # Toolkit layers (docs/images.md); None without a signing key.
     toolkit_composer = None
     sandbox_builds = None
@@ -279,7 +279,18 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     image_recipe_contexts = None
     gpu_jobs_service = None
 
-    @traced_http_request
+    def dispatch(self) -> None:
+        handler = {
+            "GET": self.do_GET,
+            "POST": self.do_POST,
+            "PUT": self.do_PUT,
+            "DELETE": self.do_DELETE,
+        }.get(self.command)
+        if handler is None:
+            self._write_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        handler()
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if self.path == "/healthz":
@@ -362,7 +373,6 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
-    @traced_http_request
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/v1/nodes/heartbeat":
@@ -403,14 +413,11 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             return False
         status, payload = result
         if payload is None:
-            self.send_response(int(status))
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._write_empty(int(status))
             return True
         self._write_json(payload, status=status)
         return True
 
-    @traced_http_request
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
         if not self._check_authorized():
@@ -423,7 +430,6 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
-    @traced_http_request
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
         if not self._check_authorized():
@@ -431,15 +437,6 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if self._route_to_nodes(parsed.path):
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-
-    def _read_raw_body(self, *, max_bytes):
-        cached = getattr(self, '_placement_request_body', None)
-        if cached is not None:
-            self._placement_request_body = None
-            if len(cached)>max_bytes:
-                raise ValueError('placement request exceeds body budget')
-            return cached
-        return super()._read_raw_body(max_bytes=max_bytes)
 
     def _defer_placement(self,kind,sandbox_id,path,body):
         headers={key:self.headers[key] for key in
@@ -2359,7 +2356,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
         if (self.command == "GET" and urlparse(self.path).path.endswith("/events")
-                and self.async_responses is not None):
+                and self.async_proxy_enabled):
             # This route has one transport selected at server bootstrap. After
             # parsing/auth/authoritative resolution, only asynchronous I/O remains.
             if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
@@ -2384,7 +2381,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         memory budget. If that budget is occupied, retain the handler's bounded
         synchronous path; never queue/replay a mutation after dispatch.
         """
-        if self.async_responses is None:
+        if not self.async_proxy_enabled:
             return False
         weight = max(1, len(body)) if body is not None else 0
         limiter = self.upload_memory_limiter
@@ -2740,129 +2737,18 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         on_success: Callable[[], None] | None = None,
     ) -> None:
         proxied = self._build_proxy_request(
-            node_url,
-            path,
-            method=method,
-            body=body,
-            extra_headers=extra_headers,
+            node_url, path, method=method, body=body, extra_headers=extra_headers,
         )
-        try:
-            response = node_rpc._open_node_request(
-                proxied,
+        self._defer_proxy(
+            _DeferredStreamDownload(
+                url=proxied.full_url,
+                method=method,
+                headers=node_request_headers(proxied),
+                body=body,
                 timeout=timeout_seconds,
-                authenticated=True,
+                on_success=on_success,
             )
-        except error.HTTPError as exc:
-            try:
-                response_body = read_bounded_proxy_body(
-                    exc,
-                    max_bytes=DEFAULT_MAX_PROXY_ERROR_BYTES,
-                )
-            except ProxyResponseTooLargeError:
-                proxied_error = proxy_response_too_large(DEFAULT_MAX_PROXY_ERROR_BYTES)
-            else:
-                proxied_error = ProxiedResponse(exc.code, exc.headers, response_body)
-            self._send_proxied_response(proxied_error)
-            return
-        except error.URLError as exc:
-            self._send_proxied_response(node_transport_error_response(exc.reason))
-            return
-        except OSError as exc:
-            self._send_proxied_response(node_transport_error_response(exc))
-            return
-
-        with response:
-            if response.status >= 400:
-                try:
-                    response_body = read_bounded_proxy_body(
-                        response,
-                        max_bytes=DEFAULT_MAX_PROXY_ERROR_BYTES,
-                    )
-                except ProxyResponseTooLargeError:
-                    proxied_error = proxy_response_too_large(
-                        DEFAULT_MAX_PROXY_ERROR_BYTES
-                    )
-                else:
-                    proxied_error = ProxiedResponse(
-                        response.status,
-                        response.headers,
-                        response_body,
-                    )
-                self._send_proxied_response(proxied_error)
-                return
-            try:
-                content_length = proxy_content_length(response.headers)
-            except ValueError as exc:
-                self._write_json(
-                    {"error": f"invalid upstream node response: {exc}"},
-                    status=HTTPStatus.BAD_GATEWAY,
-                )
-                return
-            if on_success is not None:
-                on_success()
-            self.send_response(response.status)
-            self._copy_streaming_response_headers(
-                response.headers,
-                content_length=content_length,
-            )
-            self.end_headers()
-            while chunk := response.read(PROXY_STREAM_CHUNK_BYTES):
-                self.wfile.write(chunk)
-
-    def _send_proxied_response(
-        self,
-        response: ProxiedResponse,
-        *,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        structured_error = structured_proxy_error(response)
-        if structured_error is not None:
-            self._write_json(structured_error, status=response.status)
-            return
-        self.send_response(response.status)
-        self._copy_response_headers(
-            response.headers,
-            len(response.body),
-            extra_headers=extra_headers,
         )
-        self.end_headers()
-        self.wfile.write(response.body)
-
-    def _copy_response_headers(
-        self,
-        headers: Any,
-        content_length: int,
-        *,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        overridden = {key.lower() for key in (extra_headers or {})}
-        for key, value in headers.items():
-            if key.lower() in {
-                "connection",
-                "transfer-encoding",
-                "content-length",
-                *overridden,
-            }:
-                continue
-            self.send_header(key, value)
-        for key, value in (extra_headers or {}).items():
-            self.send_header(key, value)
-        self.send_header("Content-Length", str(content_length))
-
-    def _copy_streaming_response_headers(
-        self,
-        headers: Any,
-        *,
-        content_length: int | None,
-    ) -> None:
-        for key, value in headers.items():
-            if key.lower() in {"connection", "transfer-encoding", "content-length"}:
-                continue
-            self.send_header(key, value)
-        if content_length is None:
-            self.close_connection = True
-        else:
-            self.send_header("Content-Length", str(content_length))
 
     def _check_authorized(self) -> bool:
         if token_matches(self.headers, self.gateway_bearer_token, allow_ucloud_sandbox_header=True):
@@ -2934,7 +2820,7 @@ def build_server(
     pull_heartbeat_interval_seconds: float = 10.0,
     gpu_jobs_signer: Any | None = None,
     gpu_jobs_reap_interval_seconds: float = 10.0,
-) -> HighBacklogThreadingHTTPServer:
+) -> UvicornGatewayServer:
     """One gateway process; ``process_count`` replicas share budgets and port.
 
     With a placement queue, it runs ``create_claim_budget`` queued creates at
@@ -3128,89 +3014,49 @@ def build_server(
     BoundHandler.sandbox_create_busy_sampler = GatewayBusySampler(metrics_store)
     BoundHandler.create_image_pull_tasks = CreateImagePullTasks(ENVIRONMENT_ATTACH_WAIT_SECONDS)
     BoundHandler.telemetry = resolved_telemetry
-    from .gateway_response_proxy import AsyncGatewayResponses
-    async_responses = (AsyncGatewayResponses(
-        response_policy=async_proxy_response,
-        response_limit=node_rpc.DEFAULT_MAX_PROXY_RESPONSE_BYTES,
-        timeout=DEFAULT_PROXY_TIMEOUT_SECONDS,
-        connect_timeout=NODE_CONNECT_TIMEOUT_SECONDS,
-    ) if async_proxy_responses else None)
-    BoundHandler.async_responses = async_responses
-    if resolved_telemetry.enabled:
-        from .node_http_async import node_http_pool
-        node_http_pool.call_soon(lambda: resolved_telemetry.observe_event_loop_lag(
-            asyncio.get_running_loop(), "node-http-io"))
-    class GatewayHTTPServer(HighBacklogThreadingHTTPServer):
-        def __init__(self, *args, **kwargs):
-            self._detached_proxy_requests = {}
-            super().__init__(*args, **kwargs)
+    BoundHandler.async_proxy_enabled = bool(async_proxy_responses)
 
-        def defer_proxy_response(self, request, **kwargs):
-            with self._overload_lock:
-                self._detached_proxy_requests[request] = kwargs
+    def _cleanup_resources() -> None:
+        if pull_stop_event is not None:
+            pull_stop_event.set()
+        if pull_thread is not None:
+            pull_thread.join(timeout=2.0)
+        if gpu_jobs_reaper_stop is not None:
+            gpu_jobs_reaper_stop.set()
+        if gpu_jobs_reaper_thread is not None:
+            gpu_jobs_reaper_thread.join(timeout=2.0)
+        if gpu_jobs_pg_store is not None:
+            gpu_jobs_pg_store.close()
+        if BoundHandler.services.heartbeats.reaper is not None:
+            BoundHandler.services.heartbeats.reaper.close()
+        if fleet_reader is not None:
+            fleet_reader.close()
+        if placement_queue is not None:
+            asyncio.run(placement_queue.close())
+        metrics_store.close()
 
-        def shutdown_request(self, request):
-            with self._overload_lock:
-                deferred = self._detached_proxy_requests.pop(request, None)
-                if deferred is not None:
-                    self._consumed_requests.discard(request)
-            if deferred is not None:
-                # finish_request has closed handler reader/writer wrappers.
-                # Transfer the original descriptor now: no duplicated fd and no
-                # overlap between blocking parser and asynchronous socket I/O.
-                try:
-                    async_responses.start(request, **deferred)
-                except (OSError, RuntimeError):
-                    pass  # start owns/cleans the socket even on submission failure.
-                return
-            super().shutdown_request(request)
-
-        def server_close(self):
-            if async_responses is not None:
-                async_responses.close()
-            try:
-                super().server_close()
-            finally:
-                if pull_stop_event is not None:
-                    pull_stop_event.set()
-                if pull_thread is not None:
-                    pull_thread.join(timeout=2.0)
-                if gpu_jobs_reaper_stop is not None:
-                    gpu_jobs_reaper_stop.set()
-                if gpu_jobs_reaper_thread is not None:
-                    gpu_jobs_reaper_thread.join(timeout=2.0)
-                if gpu_jobs_pg_store is not None:
-                    gpu_jobs_pg_store.close()
-                if BoundHandler.services.heartbeats.reaper is not None:
-                    BoundHandler.services.heartbeats.reaper.close()
-                if fleet_reader is not None:
-                    fleet_reader.close()
-                if placement_queue is not None:
-                    from .node_http_async import node_http_pool
-                    node_http_pool.submit(placement_queue.close()).result(timeout=10)
-                metrics_store.close()
-
-    GatewayHTTPServer.reuse_port = bool(reuse_port)
     try:
-        server = GatewayHTTPServer(
-            (host, port), BoundHandler, max_request_threads=max_http_request_threads,
+        server = UvicornGatewayServer(
+            host,
+            port,
+            BoundHandler,
+            reuse_port=bool(reuse_port),
+            max_request_threads=max_http_request_threads,
+            on_close=_cleanup_resources,
         )
         loopback[1] = server.server_address[1]
         if placement_queue is not None:
-            # Creates leave the loopback: every API process claims queued
-            # creates and groups; the placement process claims wakes only.
-            # Closing the queue's loop cancels the claim loop.
             from .shared_control.placement_queue import InProcessPlacementWorker, create_concurrency
             BoundHandler.placement_claims = InProcessPlacementWorker(
                 PlacementQueue(routing_store.pool.conninfo, deployment_id, schema=routing_store.schema,
                                max_connections=process_pool_share(16)),
-                dispatch=_command_dispatch(BoundHandler, server),
+                dispatch=lambda command: dispatch_in_process_command(BoundHandler, server, command),
                 create_concurrency=create_concurrency(BoundHandler.wake_consolidation_policy, max(1, process_count))
                 if create_claim_budget is None else create_claim_budget)
             placement_queue.start(BoundHandler.placement_claims.run(asyncio.Event()))
         return server
     except BaseException:
-        metrics_store.close()
+        _cleanup_resources()
         raise
 
 
@@ -3372,54 +3218,6 @@ def _start_pull_heartbeat_thread(
     thread = Thread(target=_pull_loop, name="pull-heartbeats", daemon=True)
     thread.start()
     return stop_event, thread
-
-
-def _command_dispatch(handler_class, server):
-    """Run a claimed placement command on this process's own handler.
-
-    It is the placement process's handler: it enters the command fence and
-    never queues again. Only the socket differs: the request is read from
-    memory and the answer is parsed from memory.
-    """
-    from http.client import HTTPResponse
-    from io import BytesIO
-    from types import SimpleNamespace
-    from .shared_control.placement_queue import CLAIM_HEADER, COMMAND_HEADER
-
-    class CommandHandler(handler_class):
-        placement_worker = True
-        placement_queue = None
-        async_responses = None
-
-        def setup(self) -> None:
-            self.rfile, self.wfile = self.request
-
-        def finish(self) -> None:
-            pass
-
-    def dispatch(command: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
-        body = bytes(command["body"])
-        headers = {
-            **command["headers"], "Host": "placement",
-            "Authorization": "Bearer " + handler_class.gateway_bearer_token,
-            COMMAND_HEADER: str(command["command_id"]), CLAIM_HEADER: str(command["claim_token"]),
-            "Content-Type": "application/json", "Content-Length": str(len(body)),
-        }
-        head = f"POST {command['path']} HTTP/1.1\r\n" + "".join(
-            f"{key}: {value}\r\n" for key, value in headers.items()) + "\r\n"
-        written = BytesIO()
-        try:
-            CommandHandler((BytesIO(head.encode("latin-1") + body), written), ("127.0.0.1", 0), server)
-            response = HTTPResponse(SimpleNamespace(  # type: ignore[arg-type]
-                makefile=lambda _mode: BytesIO(written.getvalue())))
-            response.begin()
-            return response.status, dict(response.getheaders()), response.read()
-        except Exception as exc:
-            # As a loopback handler's crash dropped its connection: the queue
-            # retries the command until its deadline.
-            raise ConnectionError("placement command failed in process") from exc
-
-    return dispatch
 
 
 def _loopback_image_import(build_context_store, gateway_bearer_token, base_url):

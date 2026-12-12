@@ -173,15 +173,14 @@ class GatewayJobReadTests(unittest.TestCase):
 
 class HeldJobReadTests(GatewayJobReadTests):
     def test_held_reads_release_handler_threads_and_keep_health_responsive(self):
-        responses = self.handler.async_responses
         deadlines = []
-        start = responses.start
+        orig_defer = self.gateway.defer_proxy_response
 
-        def recording_start(request, **kwargs):
+        def recording_defer(exchange, **kwargs):
             deadlines.append((kwargs.get("timeout"), kwargs.get("held_read")))
-            return start(request, **kwargs)
+            return orig_defer(exchange, **kwargs)
 
-        responses.start = recording_start
+        self.gateway.defer_proxy_response = recording_defer
         paths = []
         for index in range(64):
             if index % 2:
@@ -195,7 +194,7 @@ class HeldJobReadTests(GatewayJobReadTests):
         # 64 held reads exceed the two-thread HTTP admission pool.
         status, _headers, _body = self.read(self.get("/healthz"))
         self.assertEqual(status, 200)
-        self.assertEqual(len(responses._pending), 64)
+        self.assertEqual(self.gateway.active_deferred_count, 64)
         self.assertEqual(len(deadlines), 64)
         self.assertIn((DEFAULT_PROXY_TIMEOUT_SECONDS + 20, True), deadlines)
         self.assertIn((DEFAULT_PROXY_TIMEOUT_SECONDS + 0.001, True), deadlines)
@@ -229,7 +228,7 @@ class HeldJobReadTests(GatewayJobReadTests):
         self.answers["/v1/sandboxes/s/jobs/job-1?wait_ms=soon"] = (400, {"error": "wait_ms"})
         status, _headers, body = self.read(self.get("/v1/sandboxes/s/jobs/job-1?wait_ms=soon"))
         self.assertEqual((status, body), (400, {"error": "wait_ms"}))
-        self.assertEqual(self.handler.async_responses._pending, {})
+        self.assertEqual(self.gateway.active_deferred_count, 0)
 
     def test_held_log_records_are_validated_like_status_records(self):
         self.release.set()

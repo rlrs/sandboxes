@@ -25,7 +25,12 @@ dependencies = [
 exclude-newer = "2026-08-07T10:10:16.296145Z"
 
 [project.optional-dependencies]
-postgres = ["psycopg[binary,pool]>=3.2,<4"]
+postgres = [
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "psycopg[binary,pool]>=3.2,<4",
+    "uvicorn>=0.32,<1",
+]
 
 [project.scripts]
 sandboxes = "sandboxes.cli:main"

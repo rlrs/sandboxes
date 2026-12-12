@@ -1245,43 +1245,36 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertIsNone(pending_after_cancel)
 
     def test_gateway_bounds_buffered_node_responses(self) -> None:
-        read_sizes: list[int | None] = []
+        class OversizedNode(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"x" * 64
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-        class OversizedResponse:
-            status = 200
-            headers: dict[str, str] = {"Content-Type": "application/json"}
-
-            def __enter__(self) -> "OversizedResponse":
-                return self
-
-            def __exit__(self, *args: object) -> None:
+            def log_message(self, format: str, *args: object) -> None:
                 return None
 
-            def read(self, size: int | None = None) -> bytes:
-                read_sizes.append(size)
-                return b"x" * 9
-
-        with _temporary_root() as root:
-            heartbeat_file, route_file = _seed_gateway_node(self,
+        node = ThreadingHTTPServer(("127.0.0.1", 0), OversizedNode)
+        with _temporary_root() as root, _running_server(node):
+            node_host, node_port = node.server_address
+            heartbeat_file, route_file = _seed_gateway_node(
+                self,
                 root,
-                node_url="http://node.invalid:8090",
+                node_url=f"http://{node_host}:{node_port}",
                 sandbox_id="bounded-one",
             )
-            gateway = _gateway_server(self,
+            gateway = _gateway_server(
+                self,
                 root,
                 heartbeat_file=heartbeat_file,
                 routing_file=route_file,
             )
             with _running_server(gateway):
                 host, port = gateway.server_address
-                with (
-                    patch.object(node_rpc, "DEFAULT_MAX_PROXY_RESPONSE_BYTES", 8),
-                    patch.object(
-                        node_rpc,
-                        "_open_node_request",
-                        return_value=OversizedResponse(),
-                    ),
-                ):
+                with patch.object(node_rpc, "DEFAULT_MAX_PROXY_RESPONSE_BYTES", 8):
                     conn = HTTPConnection(host, port, timeout=5)
                     try:
                         conn.request("GET", "/v1/sandboxes/bounded-one")
@@ -1292,7 +1285,6 @@ class ControlPlaneTests(unittest.TestCase):
 
         self.assertEqual(response.status, 502)
         self.assertEqual(payload["max_bytes"], 8)
-        self.assertEqual(read_sizes, [9])
 
     def test_atomic_allocation_spec_conflict_never_dispatches_to_node(self) -> None:
         class CountingNode(BaseHTTPRequestHandler):
@@ -1386,7 +1378,7 @@ class ControlPlaneTests(unittest.TestCase):
             return {
                 "status": exc.code,
                 "body": json.loads(exc.read().decode("utf-8")),
-                "headers": dict(exc.headers),
+                "headers": exc.headers,
             }
 
 

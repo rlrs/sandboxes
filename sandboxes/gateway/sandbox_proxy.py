@@ -1112,7 +1112,7 @@ class SandboxProxy:
         http_route: SandboxHttpRoute | None,
         wait_ms: int,
     ) -> bool:
-        if ex.async_responses is None or (
+        if not getattr(ex, "async_proxy_enabled", True) or (
             ex.headers.get("Transfer-Encoding")
             or ex.headers.get("Content-Length", "0") != "0"
         ):

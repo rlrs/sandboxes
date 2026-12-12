@@ -66,7 +66,6 @@ from .config import DEFAULT_INSTALL_ROOT, DeploymentConfig
 from .control_state import (
     ControlStateStore,
 )
-from .control_plane import build_server
 from .heartbeat_sender import DEFAULT_HEARTBEAT_INTERVAL_SECONDS, HeartbeatSenderConfig
 from .deployment import (
     AGENT_VERSION_LABEL,
@@ -928,6 +927,7 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
                     + ("placement" if placement_role else f"gateway-{replica}")},
     )
     listen_port = config.gateway_port + 1 if placement_role else (args.port if args.port is not None else config.gateway_port)
+    from .control_plane import build_server
     server = build_server(
         '127.0.0.1' if placement_role else args.host,
         listen_port,
@@ -980,27 +980,42 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
     replicas = _start_gateway_replicas(server, processes) if processes > 1 and replica == 0 else None
     if replica > 0:
         _exit_when_orphaned()
-    placement_task=None
-    placement_stop=None
+    placement_thread = None
+    placement_loop = None
+    placement_stop = None
     if placement_role:
         import asyncio
-        from .node_http_async import node_http_pool
-        from .shared_control.placement_queue import PlacementQueue,PlacementQueueWorker
-        routing=server.RequestHandlerClass.routing_store
-        placement_store=PlacementQueue(routing.pool.conninfo,config.deployment_id,schema=routing.schema)
-        placement_stop=asyncio.Event()
-        # API processes claim creates and groups themselves; this one, wakes.
-        worker=PlacementQueueWorker(placement_store,origin=f'http://127.0.0.1:{port}',
-            token=server.RequestHandlerClass.gateway_bearer_token,kinds=("wake",))
-        placement_task=node_http_pool.submit(worker.run(placement_stop))
+        from .shared_control.placement_queue import PlacementQueue, PlacementQueueWorker
+        routing = server.RequestHandlerClass.routing_store
+        placement_store = PlacementQueue(routing.pool.conninfo, config.deployment_id, schema=routing.schema)
+        worker = PlacementQueueWorker(
+            placement_store,
+            origin=f"http://127.0.0.1:{port}",
+            token=server.RequestHandlerClass.gateway_bearer_token,
+            kinds=("wake",),
+        )
+        placement_loop = asyncio.new_event_loop()
+        placement_stop = asyncio.Event()
+
+        def _run_placement_worker() -> None:
+            asyncio.set_event_loop(placement_loop)
+            try:
+                placement_loop.run_until_complete(worker.run(placement_stop))
+            finally:
+                placement_loop.close()
+
+        placement_thread = threading.Thread(
+            target=_run_placement_worker, name="placement-worker", daemon=True,
+        )
+        placement_thread.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("Stopping gateway.")
     finally:
-        if placement_task is not None:
-            node_http_pool.call_soon(placement_stop.set)
-            placement_task.result(timeout=15)
+        if placement_thread is not None and placement_loop is not None and placement_stop is not None:
+            placement_loop.call_soon_threadsafe(placement_stop.set)
+            placement_thread.join(timeout=15)
         server.server_close()
         if replicas is not None:
             replicas.stop()
