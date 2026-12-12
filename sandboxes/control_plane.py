@@ -115,7 +115,6 @@ from .models import (
     utc_now,
 )
 from .control_state import ControlStateStore
-from .wake_admission import WakeAdmission
 from .wake_placement import (
     WakePlacement, WakeUnavailable,
 )
@@ -2138,9 +2137,6 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     def _write_missing_sandbox_route(self, sandbox_id: str) -> None:
         self.services.sandbox_proxy.write_missing_sandbox_route(self, sandbox_id)
 
-    def _write_absent_route(self, sandbox_id: str) -> None:
-        self.services.sandbox_proxy.write_absent_route(self, sandbox_id)
-
     def _route_sandbox_request_admitted(self, sandbox_id: str, path: str) -> None:
         self.services.sandbox_proxy.route_sandbox_request_admitted(
             self,
@@ -2326,14 +2322,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             clear_error=clear_error,
         )
 
-    def _read_worker_heartbeat(self, node_url: str) -> Any:
-        return self.services.sandbox_proxy.read_worker_heartbeat(self, node_url)
-
     def _refresh_worker(self, heartbeat: NodeHeartbeat) -> NodeHeartbeat | None:
         return self.services.sandbox_proxy.refresh_worker(self, heartbeat)
-
-    def _refresh_wake_capacity(self, route: SandboxRoute) -> None:
-        self.services.sandbox_proxy.refresh_wake_capacity(self, route)
 
     def _wake_placement(self) -> WakePlacement:
         return self.services.sandbox_proxy.wake_placement(
@@ -2343,18 +2333,12 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             ),
             finish_detach=self._finish_sandbox_detach,
             relocate=self._relocate_sandbox,
-            refresh_capacity=self._refresh_wake_capacity,
-            reserve_local=self._reserve_local_wake,
+            refresh_capacity=lambda route: self.services.sandbox_proxy.refresh_wake_capacity(self, route),
+            reserve_local=lambda route: self.services.sandbox_proxy.reserve_local_wake(self, route),
         )
-
-    def _reserve_local_wake(self, route):
-        return self.services.sandbox_proxy.reserve_local_wake(self, route)
 
     def _write_wake_unavailable(self, outcome: WakeUnavailable) -> None:
         self.services.sandbox_proxy.write_wake_unavailable(self, outcome)
-
-    def _wake_admission(self) -> WakeAdmission:
-        return self.services.sandbox_proxy.wake_admission(self)
 
     def _reserve_local_wake_batch(self, batch):
         return self.services.sandbox_proxy.reserve_local_wake_batch(self, batch)
@@ -2578,18 +2562,6 @@ class ControlPlaneHandler(BuildContextHttpHandler):
                 "retryable": False,
             }
         return self.services.images.resolve(self, image, reference_kind=reference_kind)
-
-    def _image_cache_candidates(
-        self,
-        *,
-        resources: ResourceQuantity,
-        sandbox_nodes_only: bool,
-    ) -> list[NodeHeartbeat]:
-        return self.services.builds.image_cache_candidates(
-            self,
-            resources=resources,
-            sandbox_nodes_only=sandbox_nodes_only,
-        )
 
     def _select_builder_node(
         self, *, image_id: str = "", reserve: bool = False,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -19,7 +18,7 @@ from .guest_paths import (
     validate_setup_path,
     validate_workspace_path,
 )
-from .models import GpuSpec, ResourceQuantity, utc_now
+from .models import GpuSpec, ResourceQuantity
 
 
 SANDBOX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -749,56 +748,6 @@ class SandboxSpec:
 
 
 @dataclass(frozen=True)
-class SandboxRecord:
-    spec: SandboxSpec
-    container_name: str
-    state: str
-    created_at: datetime
-    updated_at: datetime
-    generation: int
-    operation_id: str
-    spec_hash: str
-    # A parked managed-process sandbox's exact job record at park
-    # (docs/architecture.md); None otherwise.
-    managed_process: dict[str, Any] | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = {
-            "id": self.spec.id,
-            "image": self.spec.image,
-            "labels": dict(self.spec.labels),
-            "spec": self.spec.to_dict(),
-            "container_name": self.container_name,
-            "state": self.state,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
-            "generation": self.generation,
-            "operation_id": self.operation_id,
-            "spec_hash": self.spec_hash or sandbox_spec_fingerprint(self.spec),
-        }
-        if self.spec.ssh.enabled and self.spec.ssh.host_port is not None:
-            payload["ssh"] = {
-                "host": self.spec.ssh.host,
-                "port": self.spec.ssh.host_port,
-                "user": self.spec.ssh.user,
-                "command": (
-                    f"ssh -p {self.spec.ssh.host_port} "
-                    f"{self.spec.ssh.user}@{self.spec.ssh.host}"
-                ),
-            }
-        if self.managed_process is not None:
-            payload["managed_process"] = dict(self.managed_process)
-        return payload
-
-    def is_expired(self, now: datetime | None = None) -> bool:
-        if self.spec.ttl_seconds is None:
-            return False
-        return (now or utc_now()) >= self.created_at + timedelta(
-            seconds=self.spec.ttl_seconds
-        )
-
-
-@dataclass(frozen=True)
 class NodeDrainState:
     draining: bool = False
     token: str = ""
@@ -837,7 +786,7 @@ class NodeDrainState:
 
 @dataclass(frozen=True)
 class SandboxActivitySnapshot:
-    records: tuple[SandboxRecord, ...]
+    records: tuple[Any, ...]
     active_sandboxes: int
     used_resources: ResourceQuantity
     reserved_resources: ResourceQuantity

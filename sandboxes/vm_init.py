@@ -248,7 +248,6 @@ class VmInitOptions:
     direct_idle_park_seconds: float = 0.0
     direct_ram_memory_backing: bool = False
     direct_pause_tier_zswap: bool = False
-    direct_node_rust_admission: bool = False
     direct_node_standalone_rust: bool = True
     direct_workspace_initial_grant_mb: int = 0
     environment_registry_url: str = ""
@@ -481,7 +480,6 @@ class _VmInitRenderContext:
     runtime_packages_python: str
     runtime_kernel_modules_python: str
     runtime_kernel_modules_shell: str
-    storage_publication_args: str
     telemetry_args: str
     writable_disk_mb: int
     direct_agent_command: str
@@ -578,11 +576,6 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
     version_flags = (
         " --agent-version ${UCLOUD_AGENT_VERSION} --init-version ${UCLOUD_INIT_VERSION}"
     )
-    storage_publication_args = (
-        " --snapshot-backend ${UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND}"
-        " --snapshot-registry-url ${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}"
-        " --snapshot-repository ${UCLOUD_STORAGE_NATIVE_REPOSITORY}"
-    )
     telemetry_args = (
         ' --telemetry-otlp-endpoint "${UCLOUD_TELEMETRY_OTLP_ENDPOINT}"'
         ' --telemetry-cloud-provider "${UCLOUD_TELEMETRY_CLOUD_PROVIDER}"'
@@ -594,15 +587,6 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         " --telemetry-max-export-batch-size "
         "${UCLOUD_TELEMETRY_MAX_EXPORT_BATCH_SIZE}"
     )
-    if options.storage_native_snapshot_backend == "s3":
-        storage_publication_args += (
-            " --snapshot-s3-endpoint ${UCLOUD_STORAGE_NATIVE_S3_ENDPOINT}"
-            " --snapshot-s3-bucket ${UCLOUD_STORAGE_NATIVE_S3_BUCKET}"
-            " --snapshot-s3-region ${UCLOUD_STORAGE_NATIVE_S3_REGION}"
-            " --snapshot-s3-prefix ${UCLOUD_STORAGE_NATIVE_S3_PREFIX}"
-            " --snapshot-s3-credential-process "
-            "${UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS}"
-        )
     if options.role == "sandbox":
         writable_disk_mb = (
             int(options.total_resources.disk_mb)
@@ -915,7 +899,6 @@ fi
         runtime_packages_python=runtime_packages_python,
         runtime_kernel_modules_python=runtime_kernel_modules_python,
         runtime_kernel_modules_shell=runtime_kernel_modules_shell,
-        storage_publication_args=storage_publication_args,
         telemetry_args=telemetry_args,
         writable_disk_mb=writable_disk_mb,
         direct_agent_command=direct_agent_command,
@@ -2425,7 +2408,6 @@ def _validate_core_vm_init_options(options: VmInitOptions) -> None:
     for name in (
         "direct_ram_memory_backing",
         "direct_pause_tier_zswap",
-        "direct_node_rust_admission",
         "direct_node_standalone_rust",
         "dedicated_enabled",
         "dedicated_only",

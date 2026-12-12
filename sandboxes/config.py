@@ -306,10 +306,6 @@ class SandboxPoolConfig:
     direct_ram_memory_backing: bool = True
     # zswap ahead of the pause tier's swap: only for measured compressible heaps.
     direct_pause_tier_zswap: bool = False
-    # Node admission moves to noded (docs/architecture.md); step 3c.0
-    # adds noded's internal socket and the agent's hello on it, and noded's
-    # resident sampling of managed sandboxes for the agent (3b).
-    direct_node_rust_admission: bool = False
     # Split workspaces start with an XFS filesystem this large and grow online
     # toward disk_mb (docs/architecture.md). 0 formats full-size workspaces.
     direct_workspace_initial_grant_mb: int = 512
@@ -335,10 +331,10 @@ class SandboxPoolConfig:
         if isinstance(raw, dict):
             raw = {"network_relays": {}, "direct_ram_memory_backing": True,
                    "direct_pause_tier_zswap": False,
-                   "direct_node_rust_admission": False,
                    "direct_workspace_initial_grant_mb": cls.direct_workspace_initial_grant_mb,
                    "storage_native_max_concurrent_prepares": 0,
                    **raw}
+            raw.pop("direct_node_rust_admission", None)
             for name in RETIRED_NODED_FLAGS:
                 if raw.pop(name, True) is not True:
                     raise ValueError(f"sandbox.{name} is retired and must be true or absent: "
@@ -402,8 +398,7 @@ class SandboxPoolConfig:
             )
         if result.swap_gb < 1:
             raise ValueError("the pause tier requires sandbox.swap_gb")
-        for name in ("direct_ram_memory_backing",
-                     "direct_pause_tier_zswap", "direct_node_rust_admission"):
+        for name in ("direct_ram_memory_backing", "direct_pause_tier_zswap"):
             if not isinstance(getattr(result, name), bool):
                 raise ValueError(f"sandbox.{name} must be a boolean")
         grant = result.direct_workspace_initial_grant_mb

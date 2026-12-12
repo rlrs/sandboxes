@@ -28,7 +28,6 @@ from .autoscaler import (
     AutoscalerPorts,
     CREATE_QUOTA_BACKOFF as CREATE_QUOTA_BACKOFF,
     PoolReconcileOutcome,
-    ProviderObservation as _ProviderObservation,
     apply_prepared_provider_operations as apply_prepared_provider_operations,
     apply_route_reservations_to_heartbeats as apply_route_reservations_to_heartbeats,
     apply_route_reservations_to_nodes as apply_route_reservations_to_nodes,
@@ -38,7 +37,6 @@ from .autoscaler import (
     delete_stuck_starts as _autoscaler_delete_stuck_starts,
     demand_with_build_warm_resources as demand_with_build_warm_resources,
     is_managed_compute_instance as is_managed_compute_instance,
-    observe_provider_nodes as _autoscaler_observe_provider_nodes,
     partition_storage_native_detachable_stop_job_ids as partition_storage_native_detachable_stop_job_ids,
     probe_nodes as _autoscaler_probe_nodes,
     probe_unreachable_node as _autoscaler_probe_unreachable_node,
@@ -139,12 +137,10 @@ from .registry import (
 from .routing import (
     open_routing_store,
     cold_offload_fence,
-    ProgramRequestState,
     RoutingStore,
     SandboxRoute,
     sandbox_demand_from_routing_state,
 )
-from .stuck_starts import StuckStart
 from .telemetry import Telemetry, TelemetrySettings
 from .providers.ucloud.api import (
     SessionStore,
@@ -1248,50 +1244,11 @@ def _control_opener():
     return opener
 
 
-def _post_bounded_json(
+def _request_bounded_json(
+    method: str,
     base_url: str,
     path: str,
-    payload: dict[str, Any],
-    *,
-    bearer_token: str | None,
-    invalid_url_error: str,
-    empty_token_error: str,
-    timeout_seconds: float,
-    response_name: str,
-) -> tuple[dict[str, Any], Any]:
-    base_url = str(base_url).strip().rstrip("/")
-    parsed = urlparse(base_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(invalid_url_error)
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    if bearer_token is not None:
-        bearer_token = bearer_token.strip()
-        if not bearer_token:
-            raise ValueError(empty_token_error)
-        headers["Authorization"] = f"Bearer {bearer_token}"
-    inject(headers)
-    req = Request(
-        f"{base_url}{path}",
-        data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with _control_opener().open(
-        req,
-        timeout=timeout_seconds,
-    ) as response:
-        body = response.read(_MAX_CONTROL_RESPONSE_BYTES + 1)
-        if len(body) > _MAX_CONTROL_RESPONSE_BYTES:
-            raise ValueError(f"{response_name} response exceeds 1 MiB")
-        decoded = json.loads(body.decode("utf-8")) if body else {}
-        if not isinstance(decoded, dict):
-            raise ValueError(f"{response_name} response must be a JSON object")
-        return decoded, response.headers
-
-
-def _delete_bounded_json(
-    base_url: str,
-    path: str,
+    payload: dict[str, Any] | None = None,
     *,
     bearer_token: str | None,
     invalid_url_error: str,
@@ -1305,21 +1262,18 @@ def _delete_bounded_json(
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(invalid_url_error)
     headers = {"Accept": "application/json", **(extra_headers or {})}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if bearer_token is not None:
         bearer_token = bearer_token.strip()
         if not bearer_token:
             raise ValueError(empty_token_error)
         headers["Authorization"] = f"Bearer {bearer_token}"
     inject(headers)
-    req = Request(
-        f"{base_url}{path}",
-        headers=headers,
-        method="DELETE",
-    )
-    with _control_opener().open(
-        req,
-        timeout=timeout_seconds,
-    ) as response:
+    req = Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    with _control_opener().open(req, timeout=timeout_seconds) as response:
         body = response.read(_MAX_CONTROL_RESPONSE_BYTES + 1)
         if len(body) > _MAX_CONTROL_RESPONSE_BYTES:
             raise ValueError(f"{response_name} response exceeds 1 MiB")
@@ -1327,6 +1281,14 @@ def _delete_bounded_json(
         if not isinstance(decoded, dict):
             raise ValueError(f"{response_name} response must be a JSON object")
         return decoded, response.headers
+
+
+def _post_bounded_json(base_url: str, path: str, payload: dict[str, Any], **kwargs: Any) -> tuple[dict[str, Any], Any]:
+    return _request_bounded_json("POST", base_url, path, payload, **kwargs)
+
+
+def _delete_bounded_json(base_url: str, path: str, **kwargs: Any) -> tuple[dict[str, Any], Any]:
+    return _request_bounded_json("DELETE", base_url, path, None, **kwargs)
 
 
 def cmd_init_vm(args: argparse.Namespace) -> int:
@@ -2209,34 +2171,8 @@ def _post_gateway_sandbox_migration(
     )[0]
 
 
-def _apply_soft_drain(
-    decision: Any,
-    nodes: list[SandboxNode],
-    *,
-    control_state: ControlStateStore,
-    policy: ScalePolicy,
-    route_reservations: dict[str, tuple[SandboxRoute, ...]],
-    blocked_job_ids: set[str],
-    pending_wake_sandbox_ids: set[str],
-    gateway_url: str,
-    bearer_token: str | None,
-    execute: bool,
-    assert_provider_fence: Callable[[], None],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    return _autoscaler_apply_soft_drain(
-        decision,
-        nodes,
-        control_state=control_state,
-        policy=policy,
-        route_reservations=route_reservations,
-        blocked_job_ids=blocked_job_ids,
-        pending_wake_sandbox_ids=pending_wake_sandbox_ids,
-        gateway_url=gateway_url,
-        bearer_token=bearer_token,
-        execute=execute,
-        assert_provider_fence=assert_provider_fence,
-        post_migration=_post_gateway_sandbox_migration,
-    )
+def _apply_soft_drain(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    return _autoscaler_apply_soft_drain(*args, post_migration=_post_gateway_sandbox_migration, **kwargs)
 
 
 def _post_gateway_sandbox_detach(
@@ -2282,115 +2218,34 @@ def _delete_gateway_sandbox(
 _PENDING_DELETE_REPLAY_TIMEOUT_SECONDS = 30.0
 
 
-def _delete_stuck_starts(
-    items: list[StuckStart], *, bearer_token: str,
-) -> list[dict[str, Any]]:
+def _delete_stuck_starts(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
     return _autoscaler_delete_stuck_starts(
-        items,
-        bearer_token=bearer_token,
-        delete_node_sandbox=_delete_bounded_json,
-        timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
+        *args, delete_node_sandbox=_delete_bounded_json, timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS, **kwargs
     )
 
 
-def _replay_pending_deletes(
-    routes: list[SandboxRoute], *, skip_job_ids: set[str], provider_state: AutoscalerStateStore,
-    deployment_id: str, budget: int, gateway_url: str, bearer_token: str | None,
-) -> list[dict[str, Any]]:
+def _replay_pending_deletes(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
     return _autoscaler_replay_pending_deletes(
-        routes,
-        skip_job_ids=skip_job_ids,
-        provider_state=provider_state,
-        deployment_id=deployment_id,
-        budget=budget,
-        gateway_url=gateway_url,
-        bearer_token=bearer_token,
-        delete_gateway_sandbox=_delete_gateway_sandbox,
-        timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
+        *args, delete_gateway_sandbox=_delete_gateway_sandbox, timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS, **kwargs
     )
 
 
 def _probe_unreachable_node(
-    heartbeat: NodeHeartbeat,
-    bearer_token: str | None,
-    heartbeat_ttl_seconds: int = 60,
+    heartbeat: NodeHeartbeat, bearer_token: str | None, heartbeat_ttl_seconds: int = 60,
 ) -> tuple[NodeHeartbeat | None, bool]:
     return _autoscaler_probe_unreachable_node(
-        heartbeat,
-        bearer_token,
-        heartbeat_ttl_seconds,
-        fetch_heartbeat=fetch_node_agent_heartbeat,
+        heartbeat, bearer_token, heartbeat_ttl_seconds, fetch_heartbeat=fetch_node_agent_heartbeat
     )
 
 
 def _probe_nodes(
     heartbeats: dict[str, NodeHeartbeat], bearer_token: str | None, ttl_seconds: int,
 ) -> dict[str, tuple[NodeHeartbeat | None, bool]]:
-    return _autoscaler_probe_nodes(
-        heartbeats,
-        bearer_token,
-        ttl_seconds,
-        probe_one=_probe_unreachable_node,
-    )
+    return _autoscaler_probe_nodes(heartbeats, bearer_token, ttl_seconds, probe_one=_probe_unreachable_node)
 
 
-def _quarantine_unverified_guests(
-    jobs: list[ProviderInstance],
-    heartbeats: dict[str, NodeHeartbeat],
-    *,
-    control_state: ControlStateStore,
-    policy: ScalePolicy,
-    deployment_id: str,
-    route_reservations: dict[str, tuple[SandboxRoute, ...]],
-    execution_authorized: bool,
-    bearer_token: str | None,
-    routing_store: RoutingStore | None = None,
-    retired_routes: list[SandboxRoute] | None = None,
-) -> tuple[list[ProviderInstance], dict[str, NodeHeartbeat]]:
-    return _autoscaler_quarantine_unverified_guests(
-        jobs,
-        heartbeats,
-        control_state=control_state,
-        policy=policy,
-        deployment_id=deployment_id,
-        route_reservations=route_reservations,
-        execution_authorized=execution_authorized,
-        bearer_token=bearer_token,
-        routing_store=routing_store,
-        retired_routes=retired_routes,
-        probe_nodes_fn=_probe_nodes,
-    )
-
-
-def _observe_provider_nodes(
-    *,
-    jobs: list[ProviderInstance],
-    provider: ComputeProvider,
-    provider_state: AutoscalerStateStore | None,
-    control_state: ControlStateStore,
-    policy: ScalePolicy,
-    deployment_id: str,
-    route_reservations: dict[str, tuple[SandboxRoute, ...]],
-    execution_authorized: bool,
-    retrieve_history: bool,
-    node_control_bearer_token: str | None = None,
-    routing_store: RoutingStore | None = None,
-) -> _ProviderObservation:
-    return _autoscaler_observe_provider_nodes(
-        jobs=jobs,
-        provider=provider,
-        provider_state=provider_state,
-        control_state=control_state,
-        policy=policy,
-        deployment_id=deployment_id,
-        route_reservations=route_reservations,
-        execution_authorized=execution_authorized,
-        retrieve_history=retrieve_history,
-        node_control_bearer_token=node_control_bearer_token,
-        routing_store=routing_store,
-        probe_nodes_fn=_probe_nodes,
-        quarantine_fn=_quarantine_unverified_guests,
-    )
+def _quarantine_unverified_guests(*args: Any, **kwargs: Any) -> tuple[list[ProviderInstance], dict[str, NodeHeartbeat]]:
+    return _autoscaler_quarantine_unverified_guests(*args, probe_nodes_fn=_probe_nodes, **kwargs)
 
 
 def _autoscaler_ports() -> AutoscalerPorts:
@@ -2419,46 +2274,8 @@ def _autoscaler_ports() -> AutoscalerPorts:
     )
 
 
-def run_reconcile_cycle(
-    config: DeploymentConfig,
-    args: argparse.Namespace,
-    *,
-    provider: ComputeProvider | None = None,
-    demand: SandboxDemand,
-    pending_image_builds: int | None = None,
-    prepared_builder_count: int | None = None,
-    metrics_store: MetricsStore | None = None,
-    provider_state: AutoscalerStateStore | None = None,
-    provider_mutations_allowed: bool = False,
-    route_reservations: dict[str, tuple[SandboxRoute, ...]] | None = None,
-    sandbox_routes: tuple[SandboxRoute, ...] = (),
-    program_requests: tuple[ProgramRequestState, ...] = (),
-    pending_wake_sandbox_ids: set[str] | None = None,
-    bootstrap_coordinator: _VmBootstrapCoordinator | None = None,
-    provider_fence: Callable[[], None] | None = None,
-    telemetry: Telemetry | None = None,
-    routing_store: RoutingStore | None = None,
-) -> dict[str, Any]:
-    return _autoscaler_run_reconcile_cycle(
-        config,
-        args,
-        ports=_autoscaler_ports(),
-        provider=provider,
-        demand=demand,
-        pending_image_builds=pending_image_builds,
-        prepared_builder_count=prepared_builder_count,
-        metrics_store=metrics_store,
-        provider_state=provider_state,
-        provider_mutations_allowed=provider_mutations_allowed,
-        route_reservations=route_reservations,
-        sandbox_routes=sandbox_routes,
-        program_requests=program_requests,
-        pending_wake_sandbox_ids=pending_wake_sandbox_ids,
-        bootstrap_coordinator=bootstrap_coordinator,
-        provider_fence=provider_fence,
-        telemetry=telemetry,
-        routing_store=routing_store,
-    )
+def run_reconcile_cycle(config: DeploymentConfig, args: argparse.Namespace, **kwargs: Any) -> dict[str, Any]:
+    return _autoscaler_run_reconcile_cycle(config, args, ports=_autoscaler_ports(), **kwargs)
 
 
 def _execute_bootstrap_phase(
@@ -3431,89 +3248,30 @@ def node_to_dict(node: Any) -> dict[str, Any]:
     return raw
 
 
+def _camel_key(name: str) -> str:
+    parts = name.split("_")
+    return parts[0] + "".join(part.title() for part in parts[1:])
+
+
 def scale_decision_to_dict(decision: Any) -> dict[str, Any]:
-    return {
-        "actions": [asdict(action) for action in decision.actions],
-        "readyNodes": decision.ready_nodes,
-        "provisioningNodes": decision.provisioning_nodes,
-        "unreachableNodes": decision.unreachable_nodes,
-        "totalNodes": decision.total_nodes,
-        "pendingResources": decision.pending_resources.to_dict(),
-        "suppressedPendingResources": (decision.suppressed_pending_resources.to_dict()),
-        "pendingCount": decision.pending_count,
-        "suppressedPendingCount": decision.suppressed_pending_count,
-        "preparedResources": decision.prepared_resources.to_dict(),
-        "desiredResources": decision.desired_resources.to_dict(),
-        "projectedFreeResources": decision.projected_free_resources.to_dict(),
-        "resourceDeficit": decision.resource_deficit.to_dict(),
-        "liveSignals": (
-            decision.live_signals.to_dict()
-            if decision.live_signals is not None
-            else None
-        ),
-        "pressureScaleUp": decision.pressure_scale_up,
-        "createPressureScaleUp": decision.create_pressure_scale_up,
-        "effectiveScaleDownIdleSeconds": (decision.effective_scale_down_idle_seconds),
-        "softDrainJobId": decision.soft_drain_job_id,
-        "softDrainSelected": decision.soft_drain_selected,
-        "softDrainClearJobIds": list(decision.soft_drain_clear_job_ids),
-        "reasons": list(decision.reasons),
-    }
+    raw: dict[str, Any] = {}
+    for key, value in decision.__dict__.items():
+        if key == "actions":
+            value = [asdict(action) for action in value]
+        elif hasattr(value, "to_dict"):
+            value = value.to_dict()
+        elif isinstance(value, tuple):
+            value = list(value)
+        raw[_camel_key(key)] = value
+    return raw
 
 
 def dashboard_scale_policy_to_dict(policy: ScalePolicy) -> dict[str, Any]:
     """Expose non-secret effective knobs needed to explain scale decisions."""
-
-    return {
-        "min_nodes": policy.min_nodes,
-        "max_nodes": policy.max_nodes,
-        "warm_resources": policy.warm_resources.to_dict(),
-        "max_create_per_cycle": policy.max_create_per_cycle,
-        "max_stop_per_cycle": policy.max_stop_per_cycle,
-        "max_provisioning_nodes": policy.max_provisioning_nodes,
-        "provisioning_capacity_weight": policy.provisioning_capacity_weight,
-        "stale_provisioning_after_seconds": (policy.stale_provisioning_after_seconds),
-        "max_cpu_check_ms": policy.max_cpu_check_ms,
-        "stale_provisioning_capacity_weight": (
-            policy.stale_provisioning_capacity_weight
-        ),
-        "unreachable_stop_after_seconds": policy.unreachable_stop_after_seconds,
-        "scale_down_idle_seconds": policy.scale_down_idle_seconds,
-        "builder_scale_down_idle_seconds": policy.builder_scale_down_idle_seconds,
-        "heartbeat_ttl_seconds": policy.heartbeat_ttl_seconds,
-        "live_pressure_enabled": policy.live_pressure_enabled,
-        "live_pressure_window_seconds": policy.live_pressure_window_seconds,
-        "live_pressure_min_samples": policy.live_pressure_min_samples,
-        "live_pressure_fresh_seconds": policy.live_pressure_fresh_seconds,
-        "target_cpu_utilization": policy.target_cpu_utilization,
-        "target_memory_utilization": policy.target_memory_utilization,
-        "max_memory_psi_full_avg10": policy.max_memory_psi_full_avg10,
-        "max_io_psi_full_avg10": policy.max_io_psi_full_avg10,
-        "target_storage_queue_utilization": (policy.target_storage_queue_utilization),
-        "create_pressure_enabled": policy.create_pressure_enabled,
-        "create_pressure_window_seconds": policy.create_pressure_window_seconds,
-        "create_pressure_min_samples": policy.create_pressure_min_samples,
-        "create_pressure_fresh_seconds": policy.create_pressure_fresh_seconds,
-        "create_target_concurrency_per_node": (
-            policy.create_target_concurrency_per_node
-        ),
-        "create_pressure_max_headroom_nodes": (
-            policy.create_pressure_max_headroom_nodes
-        ),
-        "pressure_scale_down_cooldown_seconds": (
-            policy.pressure_scale_down_cooldown_seconds
-        ),
-        "provisioning_latency_lookback_seconds": (
-            policy.provisioning_latency_lookback_seconds
-        ),
-        "provisioning_scale_down_multiplier": (
-            policy.provisioning_scale_down_multiplier
-        ),
-        "drain_on_park_enabled": policy.drain_on_park_enabled,
-        "drain_on_park_moves_per_cycle": policy.drain_on_park_moves_per_cycle,
-        "drain_on_park_with_pending_enabled": policy.drain_on_park_with_pending_enabled,
-        "default_node_resources": policy.default_node_resources.to_dict(),
-    }
+    raw = asdict(policy)
+    raw["warm_resources"] = policy.warm_resources.to_dict()
+    raw["default_node_resources"] = policy.default_node_resources.to_dict()
+    return raw
 
 
 def print_json(value: object) -> None:
@@ -4000,7 +3758,6 @@ def vm_init_options_for_job(
             role == "sandbox" and config.sandbox.direct_ram_memory_backing
         ),
         direct_pause_tier_zswap=role == "sandbox" and config.sandbox.direct_pause_tier_zswap,
-        direct_node_rust_admission=role == "sandbox" and config.sandbox.direct_node_rust_admission,
         direct_node_standalone_rust=role == "sandbox",
         direct_workspace_initial_grant_mb=(
             config.sandbox.direct_workspace_initial_grant_mb if role == "sandbox" else 0
@@ -4026,75 +3783,43 @@ def vm_init_options_for_job(
     )
 
 
+_VM_INIT_PUBLIC_FIELDS = (
+    "job_id", "heartbeat_url", "heartbeat_bearer_token_file", "node_control_bearer_token_file",
+    "service_user", "init_authorized_keys", "work_dir", "state_dir", "package_spec",
+    "package_sha256", "node_agent_host", "node_agent_port", "deployment_id",
+    "telemetry_otlp_endpoint", "telemetry_cloud_provider", "telemetry_cloud_machine_type",
+    "telemetry_trace_sample_ratio", "telemetry_export_interval_ms", "telemetry_export_timeout_ms",
+    "telemetry_max_queue_size", "telemetry_max_export_batch_size", "ssh_port_start",
+    "ssh_port_end", "docker_quota_image_gb", "swap_gb", "docker_insecure_registries",
+    "registry_mirrors", "host_aliases", "role", "direct_runsc_commit", "direct_network",
+    "direct_network_allow_tcp", "direct_ram_memory_backing", "direct_pause_tier_zswap",
+    "direct_node_standalone_rust", "direct_workspace_initial_grant_mb",
+    "storage_native_registry_url", "storage_native_repository", "storage_native_snapshot_backend",
+    "storage_native_s3_endpoint", "storage_native_s3_bucket", "storage_native_s3_region",
+    "storage_native_s3_prefix", "storage_native_cache_gb", "storage_native_pool_low_watermark",
+    "storage_native_pool_high_watermark", "storage_native_max_ublk_devices",
+    "storage_native_max_concurrent_publications", "direct_disk_headroom_mb",
+    "direct_max_concurrent_restores", "direct_max_concurrent_startups", "direct_idle_park_seconds",
+    "max_concurrent_image_pulls", "heartbeat_interval_seconds",
+)
+
+
 def vm_init_options_to_dict(options: VmInitOptions) -> dict[str, Any]:
-    return {
-        "jobId": options.job_id,
+    raw = {
+        _camel_key(name): (list(val) if isinstance(val, tuple) else val)
+        for name in _VM_INIT_PUBLIC_FIELDS
+        for val in (getattr(options, name),)
+    }
+    raw.update({
         "nodeId": options.normalized_node_id(),
-        "heartbeatUrl": options.heartbeat_url,
-        "heartbeatBearerTokenFile": options.heartbeat_bearer_token_file,
-        "nodeControlBearerTokenFile": options.node_control_bearer_token_file,
-        "serviceUser": options.service_user,
-        "initAuthorizedKeys": list(options.init_authorized_keys),
-        "workDir": options.work_dir,
-        "stateDir": options.state_dir,
-        "packageSpec": options.package_spec,
-        "packageSha256": options.package_sha256,
-        "nodeAgentHost": options.node_agent_host,
-        "nodeAgentPort": options.node_agent_port,
         "nodeUrl": options.advertised_node_url(),
-        "deploymentId": options.deployment_id,
-        "telemetryOtlpEndpoint": options.telemetry_otlp_endpoint,
-        "telemetryCloudProvider": options.telemetry_cloud_provider,
-        "telemetryCloudMachineType": options.telemetry_cloud_machine_type,
-        "telemetryTraceSampleRatio": options.telemetry_trace_sample_ratio,
-        "telemetryExportIntervalMs": options.telemetry_export_interval_ms,
-        "telemetryExportTimeoutMs": options.telemetry_export_timeout_ms,
-        "telemetryMaxQueueSize": options.telemetry_max_queue_size,
-        "telemetryMaxExportBatchSize": options.telemetry_max_export_batch_size,
-        "sshPortStart": options.ssh_port_start,
-        "sshPortEnd": options.ssh_port_end,
         "totalResources": options.total_resources.to_dict(),
-        "dockerQuotaImageGb": options.docker_quota_image_gb,
-        "swapGb": options.swap_gb,
-        "dockerInsecureRegistries": list(options.docker_insecure_registries),
-        "registryMirrors": list(options.registry_mirrors),
-        "hostAliases": list(options.host_aliases),
-        "role": options.role,
-        "directRunscCommit": options.direct_runsc_commit,
-        "directNetwork": options.direct_network,
-        "directNetworkAllowTcp": list(options.direct_network_allow_tcp),
         "networkRelays": dict(options.network_relays or {}),
-        "directRamMemoryBacking": options.direct_ram_memory_backing,
-        "directPauseTierZswap": options.direct_pause_tier_zswap,
-        "directNodeRustAdmission": options.direct_node_rust_admission,
-        "directNodeStandaloneRust": options.direct_node_standalone_rust,
-        "directWorkspaceInitialGrantMb": options.direct_workspace_initial_grant_mb,
-        "storageNativeRegistryUrl": options.storage_native_registry_url,
-        "storageNativeRepository": options.storage_native_repository,
-        "storageNativeSnapshotBackend": options.storage_native_snapshot_backend,
-        "storageNativeS3Endpoint": options.storage_native_s3_endpoint,
-        "storageNativeS3Bucket": options.storage_native_s3_bucket,
-        "storageNativeS3Region": options.storage_native_s3_region,
-        "storageNativeS3Prefix": options.storage_native_s3_prefix,
-        "storageNativeCacheGb": options.storage_native_cache_gb,
-        "storageNativePoolLowWatermark": (options.storage_native_pool_low_watermark),
-        "storageNativePoolHighWatermark": (options.storage_native_pool_high_watermark),
-        "storageNativeMaxUblkDevices": options.storage_native_max_ublk_devices,
-        "storageNativeMaxConcurrentPublications": (
-            options.storage_native_max_concurrent_publications
-        ),
-        "storageNativeMaxConcurrentPrepares": (
-            options.storage_native_prepare_concurrency()
-        ),
-        "directDiskHeadroomMb": options.direct_disk_headroom_mb,
-        "directMaxConcurrentRestores": options.direct_max_concurrent_restores,
-        "directMaxConcurrentStartups": options.direct_max_concurrent_startups,
-        "directIdleParkSeconds": options.direct_idle_park_seconds,
-        "maxConcurrentImagePulls": options.max_concurrent_image_pulls,
-        "heartbeatIntervalSeconds": options.heartbeat_interval_seconds,
+        "storageNativeMaxConcurrentPrepares": options.storage_native_prepare_concurrency(),
         "capabilities": list(options.capabilities()),
         "labels": dict(options.labels or {}),
-    }
+    })
+    return raw
 
 
 def resource_quantity_from_args(args: argparse.Namespace) -> ResourceQuantity:
