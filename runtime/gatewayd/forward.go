@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -15,16 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-)
 
-const (
-	socks5Version      = 0x05
-	socks5AuthNone     = 0x00
-	socks5CmdConnect   = 0x01
-	socks5AtypIPv4     = 0x01
-	socks5AtypDomain   = 0x03
-	socks5AtypIPv6     = 0x04
-	socks5ReplySuccess = 0x00
+	"golang.org/x/net/proxy"
 )
 
 // ForwardSiteConfig configures one gateway-initiated forward proxy site
@@ -138,9 +127,16 @@ func (h *ForwardHub) AddSite(cfg ForwardSiteConfig) error {
 	}
 	dialFn := baseDialer.DialContext
 	if cfg.Scheme == "socks5" {
-		proxyAddr := cfg.ProxyAddr
-		dialFn = func(ctx context.Context, _network, addr string) (net.Conn, error) {
-			return dialSOCKS5(ctx, baseDialer, proxyAddr, addr)
+		socksDialer, err := proxy.SOCKS5("tcp", cfg.ProxyAddr, nil, baseDialer)
+		if err != nil {
+			return fmt.Errorf("configure socks5 dialer for site %q: %w", cfg.Name, err)
+		}
+		if ctxDialer, ok := socksDialer.(proxy.ContextDialer); ok {
+			dialFn = ctxDialer.DialContext
+		} else {
+			dialFn = func(_ context.Context, network, addr string) (net.Conn, error) {
+				return socksDialer.Dial(network, addr)
+			}
 		}
 	}
 	site.transport = &http.Transport{
@@ -305,110 +301,4 @@ func NewInternalProxyHandler(tunnels *TunnelHub, forwards *ForwardHub) http.Hand
 			})
 		}
 	})
-}
-
-// dialSOCKS5 performs a minimal RFC 1928 SOCKS5 CONNECT handshake using remote
-// hostname resolution (ATYP=0x03) so the gateway never needs local DNS for
-// internal HPC compute node hostnames (e.g. JUPITER compute nodes behind a
-// login-node `ssh -N -D` tunnel).
-func dialSOCKS5(ctx context.Context, dialer *net.Dialer, proxyAddr, targetAddr string) (net.Conn, error) {
-	host, portStr, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		return nil, err
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return nil, fmt.Errorf("invalid target port %q", portStr)
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
-	if err != nil {
-		return nil, err
-	}
-	// Apply handshake deadline bounded by ctx or 15s.
-	deadline := time.Now().Add(15 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
-
-	// 1. Greeting: version 5, 1 method (no authentication).
-	if _, err := conn.Write([]byte{socks5Version, 1, socks5AuthNone}); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	var greetResp [2]byte
-	if _, err := io.ReadFull(conn, greetResp[:]); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 greeting read: %w", err)
-	}
-	if greetResp[0] != socks5Version || greetResp[1] != socks5AuthNone {
-		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 proxy rejected no-auth method (ver=%d method=%d)", greetResp[0], greetResp[1])
-	}
-
-	// 2. CONNECT request.
-	req := make([]byte, 0, 7+len(host))
-	req = append(req, socks5Version, socks5CmdConnect, 0x00)
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			req = append(req, socks5AtypIPv4)
-			req = append(req, ip4...)
-		} else {
-			req = append(req, socks5AtypIPv6)
-			req = append(req, ip.To16()...)
-		}
-	} else {
-		if len(host) > 255 {
-			_ = conn.Close()
-			return nil, errors.New("socks5 target hostname exceeds 255 bytes")
-		}
-		req = append(req, socks5AtypDomain, byte(len(host)))
-		req = append(req, host...)
-	}
-	var portBuf [2]byte
-	binary.BigEndian.PutUint16(portBuf[:], uint16(port))
-	req = append(req, portBuf[:]...)
-	if _, err := conn.Write(req); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	// 3. CONNECT reply.
-	var hdr [4]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 connect reply read: %w", err)
-	}
-	if hdr[0] != socks5Version {
-		_ = conn.Close()
-		return nil, fmt.Errorf("unexpected socks5 reply version %d", hdr[0])
-	}
-	if hdr[1] != socks5ReplySuccess {
-		_ = conn.Close()
-		return nil, fmt.Errorf("socks5 connect to %s failed with reply code 0x%02x", targetAddr, hdr[1])
-	}
-	var addrLen int
-	switch hdr[3] {
-	case socks5AtypIPv4:
-		addrLen = 4
-	case socks5AtypIPv6:
-		addrLen = 16
-	case socks5AtypDomain:
-		var lenByte [1]byte
-		if _, err := io.ReadFull(conn, lenByte[:]); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		addrLen = int(lenByte[0])
-	default:
-		_ = conn.Close()
-		return nil, fmt.Errorf("unsupported socks5 reply atyp 0x%02x", hdr[3])
-	}
-	discard := make([]byte, addrLen+2)
-	if _, err := io.ReadFull(conn, discard); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	_ = conn.SetDeadline(time.Time{})
-	return conn, nil
 }

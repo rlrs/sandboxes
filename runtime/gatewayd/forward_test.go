@@ -3,11 +3,11 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -79,7 +79,7 @@ func handleFakeSOCKS5Conn(client net.Conn, hostMap map[string]string) {
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 
-	dialAddr := fmt.Sprintf("%s:%d", host, port)
+	dialAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	if mapped, ok := hostMap[host]; ok {
 		dialAddr = mapped
 	}

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -96,24 +95,29 @@ class S3Presigner:
     def url(self, key, *, method="GET", expires=86400, now=None):
         if not 1 <= expires <= 7 * 86400:
             raise ValueError("presigned URL lifetime must be within SigV4's seven days")
+        from botocore.auth import S3SigV4QueryAuth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+
         origin = urlsplit(self.endpoint)
         host = origin.netloc if self.path_style else f"{self.bucket}.{origin.netloc}"
         path = ("/" + quote(self.bucket, safe="") if self.path_style else "") + "/" + quote(key, safe="/-_.~")
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() if now is None else now))
-        scope = f"{stamp[:8]}/{self.region}/s3/aws4_request"
-        query = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{self.access_key_id}/{scope}",
-                 "X-Amz-Date": stamp, "X-Amz-Expires": str(expires), "X-Amz-SignedHeaders": "host"}
-        if self.security_token:
-            query["X-Amz-Security-Token"] = self.security_token
-        canonical_query = "&".join(f"{quote(name, safe='-_.~')}={quote(value, safe='-_.~')}"
-                                   for name, value in sorted(query.items()))
-        canonical = "\n".join((method, path, canonical_query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"))
-        signed = "\n".join(("AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()))
-        key_bytes = ("AWS4" + self.secret_access_key).encode()
-        for part in (stamp[:8], self.region, "s3", "aws4_request"):
-            key_bytes = hmac.new(key_bytes, part.encode(), hashlib.sha256).digest()
-        signature = hmac.new(key_bytes, signed.encode(), hashlib.sha256).hexdigest()
-        return f"{origin.scheme}://{host}{path}?{canonical_query}&X-Amz-Signature={signature}"
+        request = AWSRequest(method=method, url=f"{origin.scheme}://{host}{path}")
+        creds = Credentials(
+            self.access_key_id,
+            self.secret_access_key,
+            self.security_token or None,
+        )
+        signer = S3SigV4QueryAuth(creds, "s3", self.region, expires=expires)
+        if now is None:
+            signer.add_auth(request)
+        else:
+            request.context["timestamp"] = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+            signer._modify_request_before_signing(request)
+            canonical = signer.canonical_request(request)
+            signature = signer.signature(signer.string_to_sign(request, canonical), request)
+            signer._inject_signature_to_request(request, signature)
+        return request.url
 
 
 def redact(url):
