@@ -19,10 +19,15 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Response, StatusCode};
+use axum::routing::{get, put};
+use axum::{Router, middleware};
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use hyper::header::{self, HeaderName, HeaderValue};
-use hyper::{Method, Request, Response, StatusCode};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
@@ -30,8 +35,8 @@ use tokio::sync::Semaphore;
 use crate::Body;
 use crate::environment::describe_environment;
 use crate::exec_fence::{ExecFence, Fenced};
-use crate::exec_front::{Outcome, running};
-use crate::http_util::{full, has_bearer, json_response, retryable_503};
+use crate::exec_front::running;
+use crate::http_util::{full, json_response, not_found, require_bearer, retryable_503};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::{Phase, SandboxSpec, validate_guest_path};
 use crate::upload_archive::{
@@ -393,81 +398,18 @@ pub async fn run_bounded_exec(
 
 // --- Route parsing, query decoding, and HTTP front ---
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FileRoute {
-    Environment(String),
-    Download(String),
-    UploadFile(String),
-    UploadArchive(String),
+#[derive(Debug, Default, Deserialize)]
+struct FilePathQuery {
+    path: Option<String>,
 }
 
-fn percent_decode(raw: &str, plus_as_space: bool) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' if plus_as_space => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = hex_val(bytes[i + 1])?;
-                let lo = hex_val(bytes[i + 2])?;
-                out.push((hi << 4) | lo);
-                i += 3;
-            }
-            b'%' => return None,
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
+impl FilePathQuery {
+    fn trimmed(self) -> Option<String> {
+        self.path.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
     }
-    String::from_utf8(out).ok()
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_route(method: &Method, path: &str) -> Option<FileRoute> {
-    let rest = path.strip_prefix("/v1/sandboxes/")?;
-    let (raw_id, suffix) = rest.split_once('/')?;
-    if raw_id.is_empty() || suffix.contains('/') {
-        return None;
-    }
-    let sandbox_id = percent_decode(raw_id, false)?;
-    if sandbox_id.is_empty() || sandbox_id.contains('/') {
-        return None;
-    }
-    match (method, suffix) {
-        (&Method::GET, "environment") => Some(FileRoute::Environment(sandbox_id)),
-        (&Method::GET, "files") => Some(FileRoute::Download(sandbox_id)),
-        (&Method::PUT, "files") => Some(FileRoute::UploadFile(sandbox_id)),
-        (&Method::PUT, "archive") => Some(FileRoute::UploadArchive(sandbox_id)),
-        _ => None,
-    }
-}
-
-fn file_path_from_query(query: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(k, true).as_deref() == Some("path") {
-            let decoded = percent_decode(v, true)?;
-            let trimmed = decoded.trim();
-            return (!trimmed.is_empty()).then(|| trimmed.to_string());
-        }
-    }
-    None
 }
 
 pub struct FilesFront {
@@ -526,59 +468,97 @@ impl FilesFront {
             .clone()
     }
 
-    pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        if parse_route(request.method(), request.uri().path()).is_none() {
-            return false;
-        }
-        if !has_bearer(request, &self.token) {
-            return false;
-        }
-        if request.headers().contains_key(header::TRANSFER_ENCODING) {
-            return false;
-        }
-        self.node.ready()
+    pub fn router(self: Arc<Self>) -> Router {
+        let token = self.token.clone();
+        Router::new()
+            .route(
+                "/v1/sandboxes/{sandbox_id}/environment",
+                get(|State(f): State<Arc<Self>>, Path(sid): Path<String>, headers: HeaderMap| async move {
+                    if !f.accepts(&sid, &headers) {
+                        return not_found();
+                    }
+                    f.handle_environment(&sid).await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/files",
+                get(
+                    |State(f): State<Arc<Self>>,
+                     Path(sid): Path<String>,
+                     headers: HeaderMap,
+                     query: Result<Query<FilePathQuery>, QueryRejection>| async move {
+                        if !f.accepts(&sid, &headers) {
+                            return not_found();
+                        }
+                        f.handle_download(&sid, query.ok().and_then(|Query(q)| q.trimmed())).await
+                    },
+                )
+                .put(
+                    |State(f): State<Arc<Self>>,
+                     Path(sid): Path<String>,
+                     headers: HeaderMap,
+                     query: Result<Query<FilePathQuery>, QueryRejection>,
+                     body: Body| async move {
+                        if !f.accepts(&sid, &headers) {
+                            return not_found();
+                        }
+                        f.handle_upload(&sid, headers, query.ok().and_then(|Query(q)| q.trimmed()), body, false)
+                            .await
+                    },
+                ),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/archive",
+                put(
+                    |State(f): State<Arc<Self>>,
+                     Path(sid): Path<String>,
+                     headers: HeaderMap,
+                     query: Result<Query<FilePathQuery>, QueryRejection>,
+                     body: Body| async move {
+                        if !f.accepts(&sid, &headers) {
+                            return not_found();
+                        }
+                        f.handle_upload(&sid, headers, query.ok().and_then(|Query(q)| q.trimmed()), body, true)
+                            .await
+                    },
+                ),
+            )
+            .route_layer(middleware::from_fn_with_state(token, require_bearer))
+            .with_state(self)
     }
 
-    pub async fn handle(&self, request: Request<Body>) -> Outcome {
-        let Some(route) = parse_route(request.method(), request.uri().path()) else {
-            return Outcome::Forward(request);
-        };
-        match route {
-            FileRoute::Environment(sandbox_id) => self.handle_environment(request, &sandbox_id).await,
-            FileRoute::Download(sandbox_id) => self.handle_download(request, &sandbox_id).await,
-            FileRoute::UploadFile(sandbox_id) => self.handle_upload(request, &sandbox_id, false).await,
-            FileRoute::UploadArchive(sandbox_id) => self.handle_upload(request, &sandbox_id, true).await,
-        }
+    fn accepts(&self, sandbox_id: &str, headers: &HeaderMap) -> bool {
+        !sandbox_id.is_empty()
+            && !sandbox_id.contains('/')
+            && !headers.contains_key(header::TRANSFER_ENCODING)
+            && self.node.ready()
     }
 
-    async fn handle_environment(&self, request: Request<Body>, sandbox_id: &str) -> Outcome {
+    async fn handle_environment(&self, sandbox_id: &str) -> Response<Body> {
         match self.node.lookup(sandbox_id).await {
             FileLookup::Owned(target) => {
-                Outcome::Response(json_response(StatusCode::OK, json!({"environment": describe_environment(&target.spec)}), &[]))
+                json_response(StatusCode::OK, json!({"environment": describe_environment(&target.spec)}), &[])
             }
-            FileLookup::NotFound => {
-                Outcome::Response(json_response(StatusCode::NOT_FOUND, json!({"error": "sandbox not found"}), &[]))
-            }
-            FileLookup::Forward(_) => Outcome::Forward(request),
+            FileLookup::NotFound => json_response(StatusCode::NOT_FOUND, json!({"error": "sandbox not found"}), &[]),
+            FileLookup::Forward(_) => not_found(),
         }
     }
 
-    async fn handle_download(&self, request: Request<Body>, sandbox_id: &str) -> Outcome {
-        let query = request.uri().query().unwrap_or("");
-        let Some(container_path) = file_path_from_query(query) else {
-            return Outcome::Response(json_response(
+    async fn handle_download(&self, sandbox_id: &str, container_path: Option<String>) -> Response<Body> {
+        let Some(container_path) = container_path else {
+            return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "path query parameter is required"}),
                 &[],
-            ));
+            );
         };
         if let Err(error) = validate_guest_path("sandbox file path", &container_path) {
-            return Outcome::Response(json_response(StatusCode::BAD_REQUEST, json!({"error": error}), &[]));
+            return json_response(StatusCode::BAD_REQUEST, json!({"error": error}), &[]);
         }
         let target = match self.require_live_target(self.node.lookup(sandbox_id).await) {
             Ok(target) => target,
-            Err(Some(resp)) => return Outcome::Response(resp),
-            Err(None) => return Outcome::Forward(request),
+            Err(Some(resp)) => return resp,
+            Err(None) => return not_found(),
         };
         let max_bytes = self.node.max_file_body_bytes();
         let argv = if target.static_helper {
@@ -597,10 +577,10 @@ impl FilesFront {
         let permit = match tokio::time::timeout(self.node.admission_wait(), slots.acquire_owned()).await {
             Ok(Ok(permit)) => permit,
             _ => {
-                return Outcome::Response(retryable_503(
+                return retryable_503(
                     "node file read admission wait deadline exceeded",
                     "node_startup_busy",
-                ));
+                );
             }
         };
         let result = self
@@ -621,67 +601,68 @@ impl FilesFront {
                 if let Ok(val) = HeaderValue::from_str(&container_path) {
                     headers.insert(HeaderName::from_static("x-sandbox-path"), val);
                 }
-                Outcome::Response(response)
+                response
             }
-            Ok(res) => Outcome::Response(json_response(
+            Ok(res) => json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": format!("sandbox file read failed with exit {}", res.exit_code)}),
                 &[],
-            )),
-            Err(FileExecError::Forward(_)) => Outcome::Forward(request),
-            Err(FileExecError::Conflict(msg)) => {
-                Outcome::Response(json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]))
-            }
+            ),
+            Err(FileExecError::Forward(_)) => not_found(),
+            Err(FileExecError::Conflict(msg)) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
             Err(FileExecError::OutputTooLarge(msg)) => {
-                Outcome::Response(json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[]))
+                json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[])
             }
-            Err(FileExecError::Failed(msg)) => {
-                Outcome::Response(json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]))
-            }
+            Err(FileExecError::Failed(msg)) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
         }
     }
 
-    async fn handle_upload(&self, request: Request<Body>, sandbox_id: &str, archive: bool) -> Outcome {
-        let query = request.uri().query().unwrap_or("");
-        let Some(container_path) = file_path_from_query(query) else {
-            return Outcome::Response(json_response(
+    async fn handle_upload(
+        &self,
+        sandbox_id: &str,
+        headers: HeaderMap,
+        container_path: Option<String>,
+        mut body: Body,
+        archive: bool,
+    ) -> Response<Body> {
+        let Some(container_path) = container_path else {
+            return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "path query parameter is required"}),
                 &[],
-            ));
+            );
         };
         let max_bytes = self.node.max_file_body_bytes();
-        let size = match parse_content_length(request.headers(), max_bytes) {
+        let size = match parse_content_length(&headers, max_bytes) {
             Ok(size) => size,
-            Err((status, msg)) => return Outcome::Response(json_response(status, json!({"error": msg}), &[])),
+            Err((status, msg)) => return json_response(status, json!({"error": msg}), &[]),
         };
         let target = match self.require_live_target(self.node.lookup(sandbox_id).await) {
             Ok(target) => target,
-            Err(Some(resp)) => return Outcome::Response(resp),
-            Err(None) => return Outcome::Forward(request),
+            Err(Some(resp)) => return resp,
+            Err(None) => return not_found(),
         };
-        if let Some(raw_gen) = request.headers().get(SANDBOX_GENERATION_HEADER) {
+        if let Some(raw_gen) = headers.get(SANDBOX_GENERATION_HEADER) {
             let parsed_gen = raw_gen.to_str().ok().and_then(|s| s.trim().parse::<i64>().ok());
             match parsed_gen {
                 None => {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::BAD_REQUEST,
                         json!({"error": "invalid sandbox generation header"}),
                         &[],
-                    ));
+                    );
                 }
                 Some(supplied) if supplied != target.generation => {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::CONFLICT,
                         json!({"error": "file operation no longer owns direct sandbox generation"}),
                         &[],
-                    ));
+                    );
                 }
                 Some(_) => {}
             }
         }
 
-        let (parts, mut body) = request.into_parts();
         let small_bytes: Option<Bytes>;
         let staged_input;
 
@@ -689,123 +670,123 @@ impl FilesFront {
             let mut collected = Vec::with_capacity(size as usize);
             while let Some(frame) = body.frame().await {
                 let Ok(frame) = frame else {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::BAD_REQUEST,
                         json!({"error": "request body ended before Content-Length bytes were read"}),
                         &[],
-                    ));
+                    );
                 };
                 if let Ok(data) = frame.into_data() {
                     if collected.len() + data.len() > size as usize {
-                        return Outcome::Response(json_response(
+                        return json_response(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             json!({"error": "request body exceeds maximum allowed size"}),
                             &[],
-                        ));
+                        );
                     }
                     collected.extend_from_slice(&data);
                 }
             }
             if collected.len() as u64 != size {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({"error": "request body ended before Content-Length bytes were read"}),
                     &[],
-                ));
+                );
             }
             small_bytes = Some(Bytes::from(collected));
             staged_input = None;
         } else {
             let Some(spool) = self.node.upload_spool() else {
-                return Outcome::Response(retryable_503("upload staging is unavailable", "node_startup_busy"));
+                return retryable_503("upload staging is unavailable", "node_startup_busy");
             };
             let mut staged = match spool.staging(size) {
                 Ok(staged) => staged,
                 Err(ArchiveError::SpoolSpace(msg)) => {
                     // Drain bounded body before answering 503 so clients do not see a reset.
                     while let Some(Ok(_)) = body.frame().await {}
-                    return Outcome::Response(retryable_503(&msg, "node_startup_busy"));
+                    return retryable_503(&msg, "node_startup_busy");
                 }
                 Err(err) => {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         json!({"error": err.to_string()}),
                         &[],
-                    ));
+                    );
                 }
             };
             let mut written_total: u64 = 0;
             while let Some(frame) = body.frame().await {
                 let Ok(frame) = frame else {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::BAD_REQUEST,
                         json!({"error": "request body ended before Content-Length bytes were read"}),
                         &[],
-                    ));
+                    );
                 };
                 if let Ok(data) = frame.into_data() {
                     if written_total + data.len() as u64 > size {
-                        return Outcome::Response(json_response(
+                        return json_response(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             json!({"error": "request body exceeds maximum allowed size"}),
                             &[],
-                        ));
+                        );
                     }
                     if let Err(err) = staged.file.write_all(&data) {
                         if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
                             while let Some(Ok(_)) = body.frame().await {}
-                            return Outcome::Response(retryable_503(
+                            return retryable_503(
                                 "node upload staging is waiting for disk space",
                                 "node_startup_busy",
-                            ));
+                            );
                         }
-                        return Outcome::Response(json_response(
+                        return json_response(
                             StatusCode::SERVICE_UNAVAILABLE,
                             json!({"error": err.to_string()}),
                             &[],
-                        ));
+                        );
                     }
                     staged.consume_reservation(data.len() as u64);
                     written_total += data.len() as u64;
                 }
             }
             if written_total != size {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({"error": "request body ended before Content-Length bytes were read"}),
                     &[],
-                ));
+                );
             }
             if let Err(err) = staged.file.seek(SeekFrom::Start(0)) {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": err.to_string()}),
                     &[],
-                ));
+                );
             }
             small_bytes = None;
             staged_input = Some(staged);
         }
 
         if archive {
-            self.finish_archive_upload(parts, &target, &container_path, size, max_bytes, small_bytes, staged_input)
+            self.finish_archive_upload(&target, &container_path, size, max_bytes, small_bytes, staged_input)
                 .await
         } else {
-            self.finish_file_upload(parts, &target, &container_path, size, small_bytes, staged_input).await
+            self.finish_file_upload(&target, &container_path, size, small_bytes, staged_input)
+                .await
         }
     }
 
     async fn finish_file_upload(
         &self,
-        parts: hyper::http::request::Parts,
         target: &FileTarget,
         container_path: &str,
         size: u64,
         small_bytes: Option<Bytes>,
         staged_input: Option<crate::upload_archive::ManagedStagedFile>,
-    ) -> Outcome {
+    ) -> Response<Body> {
         if let Err(error) = validate_guest_path("sandbox file path", container_path) {
-            return Outcome::Response(json_response(StatusCode::BAD_REQUEST, json!({"error": error}), &[]));
+            return json_response(StatusCode::BAD_REQUEST, json!({"error": error}), &[]);
         }
         let argv = if target.static_helper {
             vec![
@@ -824,17 +805,17 @@ impl FilesFront {
                 container_path.to_string(),
             ]
         };
-        let forward_copy = small_bytes.clone();
+        let has_small = small_bytes.is_some();
         let stdin = match (small_bytes, staged_input) {
             (Some(bytes), None) => ExecStdin::Bytes(bytes),
             (None, Some(staged)) => match staged.file.try_clone() {
                 Ok(file) => ExecStdin::File(file),
                 Err(err) => {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         json!({"error": err.to_string()}),
                         &[],
-                    ));
+                    );
                 }
             },
             _ => unreachable!(),
@@ -844,50 +825,44 @@ impl FilesFront {
             .exec_file(target, target.generation, argv, stdin, MAX_HELPER_OUTPUT_BYTES, MAX_HELPER_OUTPUT_BYTES)
             .await
         {
-            Ok(res) if res.exit_code == 0 => Outcome::Response(json_response(
+            Ok(res) if res.exit_code == 0 => json_response(
                 StatusCode::OK,
                 json!({"ok": true, "sandbox_id": target.sandbox_id, "path": container_path, "size": size}),
                 &[],
-            )),
-            Ok(res) => Outcome::Response(json_response(
+            ),
+            Ok(res) => json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": format!("sandbox file write failed with exit {}", res.exit_code)}),
                 &[],
-            )),
+            ),
             Err(FileExecError::Forward(_)) => {
-                if let Some(bytes) = forward_copy {
-                    Outcome::Forward(Request::from_parts(parts, full(bytes)))
+                if has_small {
+                    not_found()
                 } else {
-                    Outcome::Response(retryable_503("direct sandbox is unavailable", "node_active_exec_deferred"))
+                    retryable_503("direct sandbox is unavailable", "node_active_exec_deferred")
                 }
             }
-            Err(FileExecError::Conflict(msg)) => {
-                Outcome::Response(json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]))
-            }
+            Err(FileExecError::Conflict(msg)) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
             Err(FileExecError::OutputTooLarge(msg)) => {
-                Outcome::Response(json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[]))
+                json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[])
             }
-            Err(FileExecError::Failed(msg)) => {
-                Outcome::Response(json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]))
-            }
+            Err(FileExecError::Failed(msg)) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finish_archive_upload(
         &self,
-        parts: hyper::http::request::Parts,
         target: &FileTarget,
         container_path: &str,
         size: u64,
         max_bytes: u64,
         small_bytes: Option<Bytes>,
         staged_input: Option<crate::upload_archive::ManagedStagedFile>,
-    ) -> Outcome {
+    ) -> Response<Body> {
         if let Err(error) = validate_guest_path("sandbox archive directory", container_path) {
-            return Outcome::Response(json_response(StatusCode::BAD_REQUEST, json!({"error": error}), &[]));
+            return json_response(StatusCode::BAD_REQUEST, json!({"error": error}), &[]);
         }
-        let forward_copy = small_bytes.clone();
+        let has_small = small_bytes.is_some();
         let spool = self.node.upload_spool();
         let planned = tokio::task::spawn_blocking(move || {
             let source = match (&small_bytes, &staged_input) {
@@ -909,27 +884,27 @@ impl FilesFront {
         let (plan, normalized) = match planned {
             Ok(Ok(pair)) => pair,
             Ok(Err(ArchiveError::Invalid(msg))) => {
-                return Outcome::Response(json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]));
+                return json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]);
             }
             Ok(Err(ArchiveError::TooLarge(msg))) => {
-                return Outcome::Response(json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[]));
+                return json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[]);
             }
             Ok(Err(ArchiveError::SpoolSpace(msg))) => {
-                return Outcome::Response(retryable_503(&msg, "node_startup_busy"));
+                return retryable_503(&msg, "node_startup_busy");
             }
             Ok(Err(ArchiveError::Io(err))) => {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": err.to_string()}),
                     &[],
-                ));
+                );
             }
             Err(err) => {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": err.to_string()}),
                     &[],
-                ));
+                );
             }
         };
 
@@ -962,11 +937,11 @@ impl FilesFront {
                 let cloned = match staged.file.try_clone() {
                     Ok(file) => file,
                     Err(err) => {
-                        return Outcome::Response(json_response(
+                        return json_response(
                             StatusCode::SERVICE_UNAVAILABLE,
                             json!({"error": err.to_string()}),
                             &[],
-                        ));
+                        );
                     }
                 };
                 _staged_guard = Some(staged);
@@ -979,7 +954,7 @@ impl FilesFront {
             .exec_file(target, target.generation, argv, stdin, MAX_HELPER_OUTPUT_BYTES, MAX_HELPER_OUTPUT_BYTES)
             .await
         {
-            Ok(res) if res.exit_code == 0 => Outcome::Response(json_response(
+            Ok(res) if res.exit_code == 0 => json_response(
                 StatusCode::OK,
                 json!({
                     "ok": true,
@@ -991,10 +966,10 @@ impl FilesFront {
                     "bytes": plan.total_bytes,
                 }),
                 &[],
-            )),
+            ),
             Ok(res) => {
                 if !target.static_helper && archive_helper_unsupported(res.exit_code, &res.stderr) {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::NOT_IMPLEMENTED,
                         json!({
                             "error": "this sandbox cannot extract archives; upload files one by one",
@@ -1002,38 +977,34 @@ impl FilesFront {
                             "retryable": false,
                         }),
                         &[],
-                    ));
+                    );
                 }
                 let stderr_text = String::from_utf8_lossy(&res.stderr);
                 let trimmed = stderr_text.trim();
                 let tail: String = trimmed.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
-                Outcome::Response(json_response(
+                json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": format!("sandbox archive extraction failed with exit {}: {}", res.exit_code, tail)}),
                     &[],
-                ))
+                )
             }
             Err(FileExecError::Forward(_)) => {
-                if let Some(bytes) = forward_copy {
-                    Outcome::Forward(Request::from_parts(parts, full(bytes)))
+                if has_small {
+                    not_found()
                 } else {
-                    Outcome::Response(retryable_503("direct sandbox is unavailable", "node_active_exec_deferred"))
+                    retryable_503("direct sandbox is unavailable", "node_active_exec_deferred")
                 }
             }
-            Err(FileExecError::Conflict(msg)) => {
-                Outcome::Response(json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]))
-            }
+            Err(FileExecError::Conflict(msg)) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
             Err(FileExecError::OutputTooLarge(msg)) => {
-                Outcome::Response(json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[]))
+                json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[])
             }
-            Err(FileExecError::Failed(msg)) => {
-                Outcome::Response(json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]))
-            }
+            Err(FileExecError::Failed(msg)) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
         }
     }
 }
 
-fn parse_content_length(headers: &hyper::HeaderMap, max_bytes: u64) -> Result<u64, (StatusCode, &'static str)> {
+fn parse_content_length(headers: &HeaderMap, max_bytes: u64) -> Result<u64, (StatusCode, &'static str)> {
     let raw = match headers.get(header::CONTENT_LENGTH) {
         None => return Ok(0),
         Some(value) => value.to_str().map_err(|_| (StatusCode::BAD_REQUEST, "invalid Content-Length header"))?,
@@ -1043,25 +1014,4 @@ fn parse_content_length(headers: &hyper::HeaderMap, max_bytes: u64) -> Result<u6
         return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds maximum allowed size"));
     }
     Ok(parsed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_file_routes_and_query_paths() {
-        assert_eq!(parse_route(&Method::GET, "/v1/sandboxes/sb-1/environment"), Some(FileRoute::Environment("sb-1".into())));
-        assert_eq!(parse_route(&Method::GET, "/v1/sandboxes/sb-1/files"), Some(FileRoute::Download("sb-1".into())));
-        assert_eq!(parse_route(&Method::PUT, "/v1/sandboxes/sb-1/files"), Some(FileRoute::UploadFile("sb-1".into())));
-        assert_eq!(parse_route(&Method::PUT, "/v1/sandboxes/sb-1/archive"), Some(FileRoute::UploadArchive("sb-1".into())));
-        assert_eq!(parse_route(&Method::POST, "/v1/sandboxes/sb-1/files"), None);
-        assert_eq!(parse_route(&Method::GET, "/v1/sandboxes/sb-1/exec"), None);
-        assert_eq!(parse_route(&Method::GET, "/v1/sandboxes/a%2Fb/files"), None);
-
-        assert_eq!(file_path_from_query("path=%2Fwork%2Fhello+world.txt"), Some("/work/hello world.txt".into()));
-        assert_eq!(file_path_from_query("foo=1&path=/a/b"), Some("/a/b".into()));
-        assert_eq!(file_path_from_query("path=   "), None);
-        assert_eq!(file_path_from_query(""), None);
-    }
 }

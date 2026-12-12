@@ -11,27 +11,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::extract::{Path, State};
+use axum::http::header::{self, HeaderMap, HeaderValue};
+use axum::http::{Response, StatusCode, Uri};
+use axum::routing::{get, post};
+use axum::{Router, middleware};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::header::{self, HeaderValue};
-use hyper::{Method, Request, Response, StatusCode};
 use serde_json::Value;
 
 use crate::Body;
 use crate::exec::{ExecError, ExecLimits, ExecManager, ExecRequest, Reply, StartTimings, runsc_exec_argv};
 use crate::exec_fence::{ActivityLease, ExecFence, Fenced};
-use crate::http_util::{full, has_bearer};
+use crate::http_util::{full, not_found, require_bearer};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::Phase;
 use crate::warden::Sandbox;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_PREFIX_HEADER: &str = "x-ucloud-exec-session-prefix";
-
-pub enum Outcome {
-    Response(Response<Body>),
-    Forward(Request<Body>),
-}
 
 pub struct ExecFront {
     node: Arc<NodePipeline>,
@@ -52,19 +50,12 @@ fn respond(reply: Reply) -> Response<Body> {
     response
 }
 
-fn is_octet_stream(headers: &hyper::HeaderMap) -> bool {
+fn is_octet_stream(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/octet-stream"))
-}
-
-/// `/v1/exec/{sid}` and its sub-routes: (sid, sub-route).
-fn session_route(path: &str) -> Option<(&str, &str)> {
-    let rest = path.strip_prefix("/v1/exec/")?;
-    let (sid, sub) = rest.split_once('/').unwrap_or((rest, ""));
-    (!sid.is_empty()).then_some((sid, sub))
 }
 
 /// `MemAvailable` in MiB (or `memory_available_mb` from `metrics_override_file` in test harnesses).
@@ -128,100 +119,153 @@ impl ExecFront {
         same.then_some(&self.node)
     }
 
-    pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        let path = request.uri().path();
-        let start = request.method() == Method::POST && path.starts_with("/v1/sandboxes/") && path.ends_with("/exec");
-        let session = session_route(path).is_some();
-        if !(start || session) {
-            return false;
-        }
-        if !has_bearer(request, &self.token) {
-            return false;
-        }
-        if request.headers().contains_key(header::TRANSFER_ENCODING) {
-            return false;
-        }
-        if start && self.node().is_none() {
-            return false;
-        }
-        true
-    }
-
-    pub async fn handle(&self, request: Request<Body>) -> Outcome {
-        let path = request.uri().path().to_string();
-        let query = request.uri().query().unwrap_or("").to_string();
-        let method = request.method().clone();
-        if let Some((sid, sub)) = session_route(&path) {
-            let sid = sid.to_string();
-            if !self.manager.owns(&sid) {
-                return Outcome::Response(respond(Reply::new(404, serde_json::json!({"error": "exec session not found"}))));
-            }
-            let reply = match (method, sub) {
-                (Method::GET, "") => self.manager.get(&sid),
-                (Method::GET, "events") => self.manager.events(&sid, &query).await,
-                (Method::POST, "close-stdin") => self.manager.close_stdin(&sid).await,
-                (Method::POST, "stdin" | "signal") => {
-                    let (parts, body) = request.into_parts();
-                    let bytes = match Limited::new(body, MAX_BODY_BYTES).collect().await {
-                        Ok(collected) => collected.to_bytes(),
-                        Err(_) => return Outcome::Forward(Request::from_parts(parts, full(Bytes::new()))),
-                    };
-                    if sub == "stdin" {
-                        if is_octet_stream(&parts.headers) {
-                            self.manager.stdin_raw(&sid, &bytes, crate::exec::query_bool(&query, "eof")).await
-                        } else {
-                            self.manager.stdin(&sid, &bytes).await
+    pub fn router(self: Arc<Self>) -> Router {
+        let token = self.token.clone();
+        Router::new()
+            .route(
+                "/v1/sandboxes/{sandbox_id}/exec",
+                post(
+                    |State(f): State<Arc<Self>>,
+                     uri: Uri,
+                     Path(sandbox_id): Path<String>,
+                     headers: HeaderMap,
+                     body: Body| async move {
+                        if headers.contains_key(header::TRANSFER_ENCODING)
+                            || uri.path().contains('%')
+                            || sandbox_id.contains('/')
+                        {
+                            return not_found();
                         }
-                    } else {
-                        self.manager.signal(&sid, &bytes).await
+                        let query = uri.query().unwrap_or("");
+                        f.start(sandbox_id, headers, query, body).await
+                    },
+                ),
+            )
+            .route(
+                "/v1/exec/{sid}",
+                get(|State(f): State<Arc<Self>>, Path(sid): Path<String>, headers: HeaderMap| async move {
+                    if headers.contains_key(header::TRANSFER_ENCODING) {
+                        return not_found();
                     }
-                }
-                _ => return Outcome::Forward(request),
-            };
-            return Outcome::Response(respond(reply));
-        }
-        self.start(request, &path, &query).await
+                    if !f.manager.owns(&sid) {
+                        return respond(Reply::new(404, serde_json::json!({"error": "exec session not found"})));
+                    }
+                    respond(f.manager.get(&sid))
+                }),
+            )
+            .route(
+                "/v1/exec/{sid}/events",
+                get(
+                    |State(f): State<Arc<Self>>,
+                     uri: Uri,
+                     Path(sid): Path<String>,
+                     headers: HeaderMap| async move {
+                        if headers.contains_key(header::TRANSFER_ENCODING) {
+                            return not_found();
+                        }
+                        if !f.manager.owns(&sid) {
+                            return respond(Reply::new(404, serde_json::json!({"error": "exec session not found"})));
+                        }
+                        let query = uri.query().unwrap_or("");
+                        respond(f.manager.events(&sid, query).await)
+                    },
+                ),
+            )
+            .route(
+                "/v1/exec/{sid}/close-stdin",
+                post(|State(f): State<Arc<Self>>, Path(sid): Path<String>, headers: HeaderMap| async move {
+                    if headers.contains_key(header::TRANSFER_ENCODING) {
+                        return not_found();
+                    }
+                    if !f.manager.owns(&sid) {
+                        return respond(Reply::new(404, serde_json::json!({"error": "exec session not found"})));
+                    }
+                    respond(f.manager.close_stdin(&sid).await)
+                }),
+            )
+            .route(
+                "/v1/exec/{sid}/stdin",
+                post(
+                    |State(f): State<Arc<Self>>,
+                     uri: Uri,
+                     Path(sid): Path<String>,
+                     headers: HeaderMap,
+                     body: Body| async move {
+                        f.session_post(&sid, "stdin", headers, uri.query().unwrap_or(""), body).await
+                    },
+                ),
+            )
+            .route(
+                "/v1/exec/{sid}/signal",
+                post(
+                    |State(f): State<Arc<Self>>,
+                     uri: Uri,
+                     Path(sid): Path<String>,
+                     headers: HeaderMap,
+                     body: Body| async move {
+                        f.session_post(&sid, "signal", headers, uri.query().unwrap_or(""), body).await
+                    },
+                ),
+            )
+            .route_layer(middleware::from_fn_with_state(token, require_bearer))
+            .with_state(self)
     }
 
-    async fn start(&self, request: Request<Body>, path: &str, query: &str) -> Outcome {
+    async fn session_post(&self, sid: &str, sub: &str, headers: HeaderMap, query: &str, body: Body) -> Response<Body> {
+        if headers.contains_key(header::TRANSFER_ENCODING) {
+            return not_found();
+        }
+        if !self.manager.owns(sid) {
+            return respond(Reply::new(404, serde_json::json!({"error": "exec session not found"})));
+        }
+        let bytes = match Limited::new(body, MAX_BODY_BYTES).collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return not_found(),
+        };
+        let reply = if sub == "stdin" {
+            if is_octet_stream(&headers) {
+                self.manager.stdin_raw(sid, &bytes, crate::exec::query_bool(query, "eof")).await
+            } else {
+                self.manager.stdin(sid, &bytes).await
+            }
+        } else {
+            self.manager.signal(sid, &bytes).await
+        };
+        respond(reply)
+    }
+
+    async fn start(&self, sandbox_id: String, headers: HeaderMap, query: &str, body: Body) -> Response<Body> {
+        let Some(node) = self.node().cloned() else {
+            return not_found();
+        };
         let timings = StartTimings::now();
-        let (parts, body) = request.into_parts();
         let bytes = match Limited::new(body, MAX_BODY_BYTES).collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(_) => {
                 let reply = Reply::new(400, serde_json::json!({"error": "request body ended before Content-Length bytes were read"}));
-                return Outcome::Response(respond(reply));
+                return respond(reply);
             }
         };
-        let forward = |bytes: Bytes| Outcome::Forward(Request::from_parts(parts.clone(), full(bytes)));
-        // Sandbox ids are plain; an escaped or nested path is the agent's.
-        let sandbox_id = path.trim_start_matches("/v1/sandboxes/").trim_end_matches("/exec").to_string();
-        if sandbox_id.contains(['%', '/']) {
-            return forward(bytes);
-        }
-        let prefix = parts.headers.get(SESSION_PREFIX_HEADER).and_then(|value| value.to_str().ok());
+        let prefix = headers.get(SESSION_PREFIX_HEADER).and_then(|value| value.to_str().ok());
         let exec = match ExecRequest::parse(&sandbox_id, &bytes, query, prefix) {
             Ok(exec) => exec,
-            Err(err) => return Outcome::Response(respond(err.reply())),
+            Err(err) => return respond(err.reply()),
         };
         if let Err(err) = exec.check_direct() {
-            return Outcome::Response(respond(err.reply()));
+            return respond(err.reply());
         }
         if exec.tty {
-            return Outcome::Response(respond(Reply::new(
+            return respond(Reply::new(
                 400,
                 serde_json::json!({"error": "interactive tty exec is not supported"}),
-            )));
+            ));
         }
-        let Some(node) = self.node().cloned() else {
-            return forward(bytes);
-        };
         match self.launch(&node, exec, timings).await {
-            Ok(reply) => Outcome::Response(respond(reply)),
-            Err(Decline::Reply(reply)) => Outcome::Response(respond(reply)),
+            Ok(reply) => respond(reply),
+            Err(Decline::Reply(reply)) => respond(reply),
             Err(Decline::Forward(reason)) => {
                 forwarded(reason);
-                forward(bytes)
+                not_found()
             }
         }
     }

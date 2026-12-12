@@ -43,25 +43,29 @@ pub mod timings;
 pub mod upload_archive;
 pub mod warden;
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
+use axum::extract::Query;
+use axum::extract::rejection::QueryRejection;
+use axum::http::{HeaderMap, Request, Response, Uri};
+use axum::routing::MethodRouter;
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Semaphore;
+use tower::ServiceExt;
 
-use crate::http_util::{has_bearer, json_response};
+use crate::control_front::SandboxListQuery;
+use crate::http_util::{has_bearer_headers, not_found, unauthorized};
 
-pub type Body = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
+pub type Body = axum::body::Body;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -81,14 +85,6 @@ impl Config {
             shutdown_grace: Duration::from_secs(20),
         }
     }
-}
-
-fn not_found() -> Response<Body> {
-    json_response(StatusCode::NOT_FOUND, serde_json::json!({"error": "not found"}), &[])
-}
-
-fn unauthorized() -> Response<Body> {
-    json_response(StatusCode::UNAUTHORIZED, serde_json::json!({"error": "unauthorized"}), &[])
 }
 
 /// The daemon's HTTP route fronts.
@@ -113,6 +109,66 @@ impl Fronts {
             node.shutdown().await;
         }
     }
+
+    pub fn router(&self) -> Router {
+        let mut router = Router::new();
+        if let Some(front) = self.heartbeat.clone() {
+            router = router.merge(front.router());
+        }
+        if let Some(front) = self.images.clone() {
+            router = router.merge(front.router());
+        }
+        if self.control.is_some() || self.create.is_some() {
+            let mut sandboxes = MethodRouter::new();
+            if let Some(control) = self.control.clone() {
+                sandboxes = sandboxes.get(
+                    move |headers: HeaderMap, query: Result<Query<SandboxListQuery>, QueryRejection>| {
+                        let control = control.clone();
+                        async move { control.handle_list(headers, query).await }
+                    },
+                );
+            }
+            if let Some(create) = self.create.clone() {
+                sandboxes = sandboxes.post(move |headers: HeaderMap, body: Body| {
+                    let create = create.clone();
+                    async move { create.handle_create(headers, body).await }
+                });
+            }
+            router = router.route("/v1/sandboxes", sandboxes);
+        }
+        if let Some(front) = self.control.clone() {
+            router = router.merge(front.delete_router());
+        }
+        if let Some(front) = self.lifecycle.clone() {
+            router = router.merge(front.router());
+        }
+        if let Some(front) = self.jobs.clone() {
+            router = router.merge(front.router());
+        }
+        if let Some(front) = self.files.clone() {
+            router = router.merge(front.router());
+        }
+        if let Some(front) = self.exec.clone() {
+            router = router.merge(front.router());
+        }
+        let fallback_token = self.standalone_token.clone();
+        let fallback = move |uri: Uri, headers: HeaderMap| {
+            let token = fallback_token.clone();
+            async move { fallback_response(&uri, &headers, token.as_ref()) }
+        };
+        router
+            .method_not_allowed_fallback(fallback.clone())
+            .fallback(fallback)
+    }
+}
+
+fn fallback_response(uri: &Uri, headers: &HeaderMap, standalone_token: Option<&Bytes>) -> Response<Body> {
+    if let Some(tok) = standalone_token {
+        if uri.path().starts_with("/v1/") && !has_bearer_headers(headers, tok) {
+            return unauthorized();
+        }
+    }
+    not_found()
 }
 
 /// The front door's listen backlog. Linux caps it at `net.core.somaxconn`.
@@ -139,6 +195,7 @@ pub async fn serve_with(
     fronts: Fronts,
     shutdown: impl Future<Output = ()>,
 ) {
+    let router = fronts.router();
     let slots = Arc::new(Semaphore::new(config.max_connections));
     let graceful = GracefulShutdown::new();
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -163,72 +220,10 @@ pub async fn serve_with(
             () = &mut shutdown => break,
         };
         let _ = stream.set_nodelay(true);
-        let fronts = fronts.clone();
+        let router = router.clone();
         let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-            let fronts = fronts.clone();
-            async move {
-                let fallback = |req: Request<Body>| -> Result<Response<Body>, Infallible> {
-                    if let Some(tok) = fronts.standalone_token.as_ref() {
-                        if req.uri().path().starts_with("/v1/") && !has_bearer(&req, tok) {
-                            return Ok(unauthorized());
-                        }
-                    }
-                    Ok(not_found())
-                };
-                let request = request.map(|body| body.boxed());
-                if request.uri().path().starts_with("/internal/") {
-                    return Ok(not_found());
-                }
-                if let Some(front) = fronts.heartbeat.as_ref().filter(|f| f.intercepts(&request)) {
-                    return match front.handle(request).await {
-                        exec_front::Outcome::Response(r) => Ok(r),
-                        exec_front::Outcome::Forward(req) => fallback(req),
-                    };
-                }
-                if let Some(front) = fronts.images.as_ref().filter(|f| f.intercepts(&request)) {
-                    return match front.handle(request).await {
-                        exec_front::Outcome::Response(r) => Ok(r),
-                        exec_front::Outcome::Forward(req) => fallback(req),
-                    };
-                }
-                if let Some(front) = fronts.control.as_ref().filter(|f| f.intercepts(&request)) {
-                    return match front.handle(request).await {
-                        exec_front::Outcome::Response(r) => Ok(r),
-                        exec_front::Outcome::Forward(req) => fallback(req),
-                    };
-                }
-                if let Some(front) = fronts.lifecycle.as_ref().filter(|f| f.intercepts(&request)) {
-                    return match front.handle(request).await {
-                        exec_front::Outcome::Response(r) => Ok(r),
-                        exec_front::Outcome::Forward(req) => fallback(req),
-                    };
-                }
-                if let Some(front) = fronts.jobs.as_ref().filter(|f| f.intercepts(&request)) {
-                    return match front.handle(request).await {
-                        exec_front::Outcome::Response(r) => Ok(r),
-                        exec_front::Outcome::Forward(req) => fallback(req),
-                    };
-                }
-                if let Some(front) = fronts.files.as_ref().filter(|f| f.intercepts(&request)) {
-                    return match front.handle(request).await {
-                        exec_front::Outcome::Response(r) => Ok(r),
-                        exec_front::Outcome::Forward(req) => fallback(req),
-                    };
-                }
-                if let Some(front) = fronts.exec.as_ref().filter(|f| f.intercepts(&request)) {
-                    return match front.handle(request).await {
-                        exec_front::Outcome::Response(r) => Ok(r),
-                        exec_front::Outcome::Forward(req) => fallback(req),
-                    };
-                }
-                match fronts.create {
-                    Some(front) if front.intercepts(&request) => match front.handle(request).await {
-                        create::Outcome::Response(r) => Ok(r),
-                        create::Outcome::Forward(req) => fallback(req),
-                    },
-                    _ => fallback(request),
-                }
-            }
+            let router = router.clone();
+            async move { router.oneshot(request.map(Body::new)).await }
         });
         let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), service));
         tokio::spawn(async move {

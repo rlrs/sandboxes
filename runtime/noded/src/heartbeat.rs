@@ -12,17 +12,18 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::extract::State;
+use axum::http::{Response, StatusCode, header};
+use axum::routing::{get, post};
+use axum::{Router, middleware};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::header;
-use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::Body;
-use crate::exec_front::Outcome;
-use crate::http_util::{build_http_client, has_bearer, json_response as http_json, read_bounded};
+use crate::http_util::{build_http_client, json_response as http_json, read_bounded, require_bearer};
 use crate::images_front::{ImageCatalog, PullMetrics};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::{DrainState, Phase, is_operation_id};
@@ -127,91 +128,88 @@ impl HeartbeatFront {
         durable.saturating_add(transient)
     }
 
-    fn authorized<B>(&self, request: &Request<B>) -> bool {
-        has_bearer(request, &self.token)
-    }
-
-    pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        match (request.method(), request.uri().path()) {
-            (&Method::GET, "/healthz") => true,
-            (&Method::GET, "/v1/heartbeat") | (&Method::POST, "/v1/drain") => true,
-            _ => false,
-        }
-    }
-
-    pub async fn handle(&self, request: Request<Body>) -> Outcome {
-        match (request.method(), request.uri().path()) {
-            (&Method::GET, "/healthz") => Outcome::Response(json_response(
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "service": "node-agent",
-                    "version": self.config.agent_version,
+    pub fn router(self: Arc<Self>) -> Router {
+        let token = self.token.clone();
+        let authed = Router::new()
+            .route(
+                "/v1/heartbeat",
+                get(|State(front): State<Arc<Self>>| async move {
+                    let hb = front.sample_heartbeat_json().await;
+                    json_response(StatusCode::OK, json!({"heartbeat": hb}))
                 }),
-            )),
-            (&Method::GET, "/v1/heartbeat") => {
-                if !self.authorized(&request) {
-                    return Outcome::Response(unauthorized());
-                }
-                let hb = self.sample_heartbeat_json().await;
-                Outcome::Response(json_response(StatusCode::OK, json!({"heartbeat": hb})))
-            }
-            (&Method::POST, "/v1/drain") => {
-                if !self.authorized(&request) {
-                    return Outcome::Response(unauthorized());
-                }
-                self.handle_drain(request).await
-            }
-            _ => Outcome::Forward(request),
-        }
+            )
+            .route(
+                "/v1/drain",
+                post(|State(front): State<Arc<Self>>, body: Body| async move {
+                    front.handle_drain(body).await
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(token, require_bearer))
+            .with_state(self.clone());
+        Router::new()
+            .route(
+                "/healthz",
+                get(|State(front): State<Arc<Self>>| async move {
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "service": "node-agent",
+                            "version": front.config.agent_version,
+                        }),
+                    )
+                }),
+            )
+            .with_state(self)
+            .merge(authed)
     }
 
-    async fn handle_drain(&self, request: Request<Body>) -> Outcome {
-        let bytes = match Limited::new(request.into_body(), MAX_BODY_BYTES).collect().await {
+    async fn handle_drain(&self, body: Body) -> Response<Body> {
+        let bytes = match Limited::new(body, MAX_BODY_BYTES).collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(_) => {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({"error": "invalid drain payload"}),
-                ));
+                );
             }
         };
         let raw: Value = match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) if v.is_object() => v,
             _ => {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({"error": "drain payload must be a JSON object"}),
-                ));
+                );
             }
         };
         let obj = raw.as_object().unwrap();
         if obj.len() != 2 || !obj.contains_key("draining") || !obj.contains_key("token") {
-            return Outcome::Response(json_response(
+            return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "drain payload has an invalid schema"}),
-            ));
+            );
         }
         let Some(token) = obj.get("token").and_then(Value::as_str).map(str::trim) else {
-            return Outcome::Response(json_response(
+            return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "drain token must be a string"}),
-            ));
+            );
         };
         let Some(draining) = obj.get("draining").and_then(Value::as_bool) else {
-            return Outcome::Response(json_response(
+            return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "draining must be a boolean"}),
-            ));
+            );
         };
         if token.is_empty() || !is_operation_id(token) {
-            return Outcome::Response(json_response(
+            return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "drain token contains unsupported characters"}),
-            ));
+            );
         }
         match self.configure_drain(token, draining) {
-            Ok(snap) => Outcome::Response(json_response(
+            Ok(snap) => json_response(
                 StatusCode::OK,
                 json!({
                     "drain": {
@@ -230,8 +228,8 @@ impl HeartbeatFront {
                         "ready": snap.ready,
                     }
                 }),
-            )),
-            Err((status, msg)) => Outcome::Response(json_response(status, json!({"error": msg}))),
+            ),
+            Err((status, msg)) => json_response(status, json!({"error": msg})),
         }
     }
 
@@ -666,8 +664,4 @@ fn monotonic_ns() -> i64 {
 
 fn json_response(status: StatusCode, payload: Value) -> Response<Body> {
     http_json(status, payload, &[])
-}
-
-fn unauthorized() -> Response<Body> {
-    http_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}), &[("WWW-Authenticate", "Bearer")])
 }

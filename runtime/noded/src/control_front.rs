@@ -14,13 +14,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Response, StatusCode};
+use axum::routing::delete;
+use axum::{Router, middleware};
 use bytes::Bytes;
-use hyper::{Method, Request, StatusCode};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Body;
-use crate::exec_front::Outcome;
-use crate::http_util::{has_bearer, json_response};
+use crate::http_util::{has_bearer_headers, json_response, not_found, require_bearer, unauthorized};
 use crate::node_pipeline::{DeleteError, NodePipeline};
 use crate::registry::{Phase, is_operation_id};
 use crate::sandbox_record::{is_expired_at, now_utc_ns, sandbox_record_json};
@@ -215,79 +219,12 @@ impl ControlNode for NodeControl {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ControlRoute {
-    List,
-    Delete(String),
+#[derive(Debug, Default, Deserialize)]
+pub struct SandboxListQuery {
+    pub sandbox_id: Option<String>,
 }
 
-fn percent_decode(raw: &str, plus_as_space: bool) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' if plus_as_space => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = hex_val(bytes[i + 1])?;
-                let lo = hex_val(bytes[i + 2])?;
-                out.push((hi << 4) | lo);
-                i += 3;
-            }
-            b'%' => return None,
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_route(method: &Method, path: &str) -> Option<ControlRoute> {
-    match method {
-        &Method::GET if path == "/v1/sandboxes" => Some(ControlRoute::List),
-        &Method::DELETE if path.starts_with("/v1/sandboxes/") => {
-            let raw_id = path.strip_prefix("/v1/sandboxes/")?;
-            if raw_id.contains('/') {
-                return None;
-            }
-            let id = percent_decode(raw_id, false)?;
-            Some(ControlRoute::Delete(id))
-        }
-        _ => None,
-    }
-}
-
-fn sandbox_id_query(query: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(k, true).as_deref() == Some("sandbox_id") {
-            let decoded = percent_decode(v, true)?;
-            if !decoded.is_empty() {
-                return Some(decoded);
-            }
-        }
-    }
-    None
-}
-
-fn parse_delete_headers(headers: &hyper::HeaderMap) -> Result<(i64, String), String> {
+fn parse_delete_headers(headers: &HeaderMap) -> Result<(i64, String), String> {
     let Some(gen_raw) = headers.get(SANDBOX_GENERATION_HEADER) else {
         return Err(
             "X-UCloud-Sandbox-Generation and X-UCloud-Sandbox-Operation-Id must be supplied together".into(),
@@ -343,81 +280,96 @@ impl ControlFront {
         })
     }
 
-    pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        if parse_route(request.method(), request.uri().path()).is_none() {
-            return false;
-        }
-        if !has_bearer(request, &self.token) {
-            return false;
-        }
-        self.node.ready()
+    /// Registers `DELETE /v1/sandboxes/` and `DELETE /v1/sandboxes/{sandbox_id}`.
+    /// `GET /v1/sandboxes` is combined with `CreateFront`'s `POST /v1/sandboxes`
+    /// in `Fronts::router` so both share one Axum path entry.
+    pub fn delete_router(self: Arc<Self>) -> Router {
+        let token = self.token.clone();
+        Router::new()
+            .route(
+                "/v1/sandboxes/",
+                delete(|State(front): State<Arc<Self>>, headers: HeaderMap| async move {
+                    front.handle_delete(String::new(), headers).await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}",
+                delete(
+                    |State(front): State<Arc<Self>>, Path(sandbox_id): Path<String>, headers: HeaderMap| async move {
+                        front.handle_delete(sandbox_id, headers).await
+                    },
+                ),
+            )
+            .route_layer(middleware::from_fn_with_state(token, require_bearer))
+            .with_state(self)
     }
 
-    pub async fn handle(&self, request: Request<Body>) -> Outcome {
-        let Some(route) = parse_route(request.method(), request.uri().path()) else {
-            return Outcome::Forward(request);
+    pub async fn handle_list(
+        &self,
+        headers: HeaderMap,
+        query: Result<Query<SandboxListQuery>, QueryRejection>,
+    ) -> Response<Body> {
+        if !has_bearer_headers(&headers, &self.token) {
+            return unauthorized();
+        }
+        if !self.node.ready() {
+            return not_found();
+        }
+        let sandbox_id = query
+            .ok()
+            .and_then(|Query(q)| q.sandbox_id)
+            .filter(|id| !id.is_empty());
+        let outcome = match sandbox_id {
+            Some(id) => self.node.get_sandbox(&id).await,
+            None => self.node.list_sandboxes().await,
         };
-        match route {
-            ControlRoute::List => {
-                let outcome = match sandbox_id_query(request.uri().query().unwrap_or("")) {
-                    Some(id) => self.node.get_sandbox(&id).await,
-                    None => self.node.list_sandboxes().await,
-                };
-                match outcome {
-                    ListOutcome::Sandboxes(sandboxes) => {
-                        Outcome::Response(json_response(StatusCode::OK, json!({"sandboxes": sandboxes}), &[]))
-                    }
-                    ListOutcome::Single {
-                        sandboxes,
-                        node_epoch,
-                        activity_epoch,
-                    } => Outcome::Response(json_response(
-                        StatusCode::OK,
-                        json!({
-                            "sandboxes": sandboxes,
-                            "node_epoch": node_epoch,
-                            "activity_epoch": activity_epoch,
-                        }),
-                        &[],
-                    )),
-                    ListOutcome::Forward(_) => Outcome::Forward(request),
-                }
+        match outcome {
+            ListOutcome::Sandboxes(sandboxes) => json_response(StatusCode::OK, json!({"sandboxes": sandboxes}), &[]),
+            ListOutcome::Single {
+                sandboxes,
+                node_epoch,
+                activity_epoch,
+            } => json_response(
+                StatusCode::OK,
+                json!({
+                    "sandboxes": sandboxes,
+                    "node_epoch": node_epoch,
+                    "activity_epoch": activity_epoch,
+                }),
+                &[],
+            ),
+            ListOutcome::Forward(_) => not_found(),
+        }
+    }
+
+    async fn handle_delete(&self, sandbox_id: String, headers: HeaderMap) -> Response<Body> {
+        if !self.node.ready() {
+            return not_found();
+        }
+        if sandbox_id.is_empty() {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "sandbox id is required"}),
+                &[],
+            );
+        }
+        let (generation, _op_id) = match parse_delete_headers(&headers) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]);
             }
-            ControlRoute::Delete(sandbox_id) => {
-                if sandbox_id.is_empty() {
-                    return Outcome::Response(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({"error": "sandbox id is required"}),
-                        &[],
-                    ));
-                }
-                let (generation, _op_id) = match parse_delete_headers(request.headers()) {
-                    Ok(pair) => pair,
-                    Err(msg) => {
-                        return Outcome::Response(json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]));
-                    }
-                };
-                match self.node.delete_sandbox(&sandbox_id, generation).await {
-                    DeleteOutcome::Deleted(record) => {
-                        Outcome::Response(json_response(StatusCode::OK, json!({"deleted": record}), &[]))
-                    }
-                    DeleteOutcome::Conflict(msg) => {
-                        Outcome::Response(json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]))
-                    }
-                    DeleteOutcome::Busy(msg) => Outcome::Response(json_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error": msg, "error_code": "memory_publication_draining", "retryable": true}),
-                        &[("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
-                    )),
-                    DeleteOutcome::Invalid(msg) => {
-                        Outcome::Response(json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]))
-                    }
-                    DeleteOutcome::Failed(msg) => {
-                        Outcome::Response(json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]))
-                    }
-                    DeleteOutcome::Forward(_) => Outcome::Forward(request),
-                }
-            }
+        };
+        match self.node.delete_sandbox(&sandbox_id, generation).await {
+            DeleteOutcome::Deleted(record) => json_response(StatusCode::OK, json!({"deleted": record}), &[]),
+            DeleteOutcome::Conflict(msg) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
+            DeleteOutcome::Busy(msg) => json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": msg, "error_code": "memory_publication_draining", "retryable": true}),
+                &[("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
+            ),
+            DeleteOutcome::Invalid(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]),
+            DeleteOutcome::Failed(msg) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
+            DeleteOutcome::Forward(_) => not_found(),
         }
     }
 }
@@ -425,19 +377,11 @@ impl ControlFront {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyper::header::HeaderValue;
+    use axum::http::header::HeaderValue;
 
     #[test]
-    fn parses_control_routes_and_delete_headers() {
-        assert_eq!(parse_route(&Method::GET, "/v1/sandboxes"), Some(ControlRoute::List));
-        assert_eq!(parse_route(&Method::DELETE, "/v1/sandboxes/sb-1"), Some(ControlRoute::Delete("sb-1".into())));
-        assert_eq!(parse_route(&Method::DELETE, "/v1/sandboxes/"), Some(ControlRoute::Delete(String::new())));
-        assert_eq!(parse_route(&Method::DELETE, "/v1/sandboxes/sb-1/extra"), None);
-        assert_eq!(parse_route(&Method::POST, "/v1/sandboxes"), None);
-        assert_eq!(sandbox_id_query("sandbox_id=sb-1"), Some("sb-1".into()));
-        assert_eq!(sandbox_id_query(""), None);
-
-        let mut hdrs = hyper::HeaderMap::new();
+    fn parses_delete_headers() {
+        let mut hdrs = HeaderMap::new();
         assert!(parse_delete_headers(&hdrs).is_err());
         hdrs.insert(SANDBOX_GENERATION_HEADER, HeaderValue::from_static("2"));
         hdrs.insert(SANDBOX_OPERATION_ID_HEADER, HeaderValue::from_static("op-del-1"));

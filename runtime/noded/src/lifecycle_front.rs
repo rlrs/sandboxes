@@ -13,15 +13,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Response, StatusCode, Uri};
+use axum::routing::post;
+use axum::{Router, middleware};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::Body;
 use crate::commit_export::CommitRefused;
-use crate::exec_front::Outcome;
-use crate::http_util::{has_bearer, json_response};
+use crate::http_util::{json_response, not_found, require_bearer};
 use crate::registry::is_operation_id;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -56,38 +58,6 @@ pub trait LifecycleNode: Send + Sync {
     fn import_migration(&self, raw: Value) -> BoxFuture<Result<Value, LifecycleError>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LifecycleRoute {
-    Park(String),
-    Wake(String),
-    SnapshotPublish(String),
-    PublishParked(String),
-    EvictPublished(String),
-    CommitExport(String),
-    MigrationImport,
-}
-
-fn parse_route(method: &Method, path: &str) -> Option<LifecycleRoute> {
-    if method == Method::POST && path == "/v1/migrations/import" {
-        return Some(LifecycleRoute::MigrationImport);
-    }
-    let rest = path.strip_prefix("/v1/sandboxes/")?;
-    let (id, suffix) = rest.split_once('/')?;
-    if id.is_empty() || id.contains('%') {
-        return None;
-    }
-    let sid = id.to_string();
-    match (method, suffix) {
-        (&Method::POST, "park") => Some(LifecycleRoute::Park(sid)),
-        (&Method::POST, "wake") => Some(LifecycleRoute::Wake(sid)),
-        (&Method::POST, "snapshot/publish") => Some(LifecycleRoute::SnapshotPublish(sid)),
-        (&Method::POST, "publish-parked") => Some(LifecycleRoute::PublishParked(sid)),
-        (&Method::POST, "evict-published") => Some(LifecycleRoute::EvictPublished(sid)),
-        (&Method::POST, "commit-export") => Some(LifecycleRoute::CommitExport(sid)),
-        _ => None,
-    }
-}
-
 pub struct LifecycleFront {
     node: Arc<dyn LifecycleNode>,
     token: Bytes,
@@ -101,13 +71,8 @@ impl LifecycleFront {
         })
     }
 
-    pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        parse_route(request.method(), request.uri().path()).is_some() && has_bearer(request, &self.token)
-    }
-
-    fn check_expected_node_epoch<B>(&self, request: &Request<B>) -> Result<(), LifecycleError> {
-        let Some(expected) = request
-            .headers()
+    fn check_expected_node_epoch(&self, headers: &HeaderMap) -> Result<(), LifecycleError> {
+        let Some(expected) = headers
             .get("x-ucloud-expected-node-epoch")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
@@ -126,36 +91,83 @@ impl LifecycleFront {
         Ok(())
     }
 
-    pub async fn handle(&self, request: Request<Body>) -> Outcome {
-        let Some(route) = parse_route(request.method(), request.uri().path()) else {
-            return Outcome::Forward(request);
-        };
-        if let Err(err) = self.check_expected_node_epoch(&request) {
-            return Outcome::Response(error_response(err));
-        }
-        let result = match route {
-            LifecycleRoute::Park(sid) => self.handle_park(&sid, request).await,
-            LifecycleRoute::Wake(sid) => self.handle_wake(&sid, request).await,
-            LifecycleRoute::SnapshotPublish(sid) => self.handle_snapshot_publish(&sid, request).await,
-            LifecycleRoute::PublishParked(sid) => self.handle_publish_parked(&sid, request).await,
-            LifecycleRoute::EvictPublished(sid) => self.handle_evict_published(&sid, request).await,
-            LifecycleRoute::CommitExport(sid) => match read_json(request).await {
-                Ok(raw) => self.node.commit_export(&sid, raw).await,
-                Err(e) => Err(e),
-            },
-            LifecycleRoute::MigrationImport => match read_json(request).await {
-                Ok(raw) => self.node.import_migration(raw).await.map(|v| (StatusCode::CREATED, v)),
-                Err(e) => Err(e),
-            },
-        };
-        Outcome::Response(match result {
-            Ok((status, payload)) => json_response(status, payload, &[]),
-            Err(err) => error_response(err),
-        })
+    pub fn router(self: Arc<Self>) -> Router {
+        let token = self.token.clone();
+        Router::new()
+            .route(
+                "/v1/migrations/import",
+                post(|State(f): State<Arc<Self>>, headers: HeaderMap, body: Body| async move {
+                    f.finish(headers, None, async {
+                        let raw = read_json(body).await?;
+                        f.node.import_migration(raw).await.map(|v| (StatusCode::CREATED, v))
+                    })
+                    .await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/park",
+                post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
+                    f.finish(headers, Some((&uri, &sid)), f.handle_park(&sid, body)).await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/wake",
+                post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
+                    f.finish(headers, Some((&uri, &sid)), f.handle_wake(&sid, body)).await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/snapshot/publish",
+                post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
+                    f.finish(headers, Some((&uri, &sid)), f.handle_snapshot_publish(&sid, body)).await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/publish-parked",
+                post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
+                    f.finish(headers, Some((&uri, &sid)), f.handle_publish_parked(&sid, body)).await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/evict-published",
+                post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
+                    f.finish(headers, Some((&uri, &sid)), f.handle_evict_published(&sid, body)).await
+                }),
+            )
+            .route(
+                "/v1/sandboxes/{sandbox_id}/commit-export",
+                post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
+                    f.finish(headers, Some((&uri, &sid)), async {
+                        let raw = read_json(body).await?;
+                        f.node.commit_export(&sid, raw).await
+                    })
+                    .await
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(token, require_bearer))
+            .with_state(self)
     }
 
-    async fn handle_park(&self, sid: &str, req: Request<Body>) -> Result<(StatusCode, Value), LifecycleError> {
-        let raw = read_json(req).await?;
+    async fn finish<F>(&self, headers: HeaderMap, sandbox: Option<(&Uri, &str)>, fut: F) -> Response<Body>
+    where
+        F: Future<Output = Result<(StatusCode, Value), LifecycleError>>,
+    {
+        if let Some((uri, sid)) = sandbox {
+            if sid.is_empty() || uri.path().contains('%') {
+                return not_found();
+            }
+        }
+        if let Err(err) = self.check_expected_node_epoch(&headers) {
+            return error_response(err);
+        }
+        match fut.await {
+            Ok((status, payload)) => json_response(status, payload, &[]),
+            Err(err) => error_response(err),
+        }
+    }
+
+    async fn handle_park(&self, sid: &str, body: Body) -> Result<(StatusCode, Value), LifecycleError> {
+        let raw = read_json(body).await?;
         let obj = raw.as_object().ok_or_else(|| LifecycleError::BadRequest("park payload must be a JSON object".into()))?;
         let op = obj
             .get("operation_id")
@@ -170,8 +182,8 @@ impl LifecycleFront {
         self.node.park(sid, op, background).await
     }
 
-    async fn handle_wake(&self, sid: &str, req: Request<Body>) -> Result<(StatusCode, Value), LifecycleError> {
-        let raw = read_json(req).await?;
+    async fn handle_wake(&self, sid: &str, body: Body) -> Result<(StatusCode, Value), LifecycleError> {
+        let raw = read_json(body).await?;
         let obj = raw.as_object().ok_or_else(|| LifecycleError::BadRequest("wake payload must be a JSON object".into()))?;
         let generation = obj
             .get("generation")
@@ -187,8 +199,8 @@ impl LifecycleFront {
         self.node.wake(sid, generation, op).await.map(|v| (StatusCode::OK, v))
     }
 
-    async fn handle_snapshot_publish(&self, sid: &str, req: Request<Body>) -> Result<(StatusCode, Value), LifecycleError> {
-        let raw = read_json(req).await?;
+    async fn handle_snapshot_publish(&self, sid: &str, body: Body) -> Result<(StatusCode, Value), LifecycleError> {
+        let raw = read_json(body).await?;
         let obj = raw.as_object().ok_or_else(|| LifecycleError::BadRequest("publication requires a generation".into()))?;
         let generation = obj
             .get("generation")
@@ -198,8 +210,8 @@ impl LifecycleFront {
         self.node.request_snapshot_publication(sid, generation).await.map(|v| (StatusCode::ACCEPTED, v))
     }
 
-    async fn handle_publish_parked(&self, sid: &str, req: Request<Body>) -> Result<(StatusCode, Value), LifecycleError> {
-        let raw = read_json(req).await?;
+    async fn handle_publish_parked(&self, sid: &str, body: Body) -> Result<(StatusCode, Value), LifecycleError> {
+        let raw = read_json(body).await?;
         let obj = raw.as_object().ok_or_else(|| LifecycleError::BadRequest("parked publication payload must be a JSON object".into()))?;
         if obj.len() != 3 {
             return Err(LifecycleError::BadRequest("parked publication payload has an invalid schema".into()));
@@ -213,8 +225,8 @@ impl LifecycleFront {
         self.node.publish_parked(sid, generation, create_op, spec_hash).await.map(|v| (StatusCode::OK, v))
     }
 
-    async fn handle_evict_published(&self, sid: &str, req: Request<Body>) -> Result<(StatusCode, Value), LifecycleError> {
-        let raw = read_json(req).await?;
+    async fn handle_evict_published(&self, sid: &str, body: Body) -> Result<(StatusCode, Value), LifecycleError> {
+        let raw = read_json(body).await?;
         let obj = raw.as_object().ok_or_else(|| LifecycleError::BadRequest("published eviction payload must be a JSON object".into()))?;
         if obj.len() != 2 {
             return Err(LifecycleError::BadRequest("published eviction payload has an invalid schema".into()));
@@ -228,8 +240,8 @@ impl LifecycleFront {
     }
 }
 
-async fn read_json(request: Request<Body>) -> Result<Value, LifecycleError> {
-    let bytes = Limited::new(request.into_body(), MAX_BODY_BYTES)
+async fn read_json(body: Body) -> Result<Value, LifecycleError> {
+    let bytes = Limited::new(body, MAX_BODY_BYTES)
         .collect()
         .await
         .map_err(|_| LifecycleError::BadRequest("invalid request body".into()))?
@@ -315,8 +327,10 @@ fn error_response(err: LifecycleError) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{Method, Request, header};
+    use tower::ServiceExt;
+
     use crate::http_util::full;
-    use hyper::header;
 
     struct BootFencedFakeNode {
         epoch: String,
@@ -351,10 +365,11 @@ mod tests {
 
     #[tokio::test]
     async fn expected_node_epoch_header_rejects_stale_boot_and_accepts_matching_or_omitted() {
-        let front = LifecycleFront::new(
+        let app = LifecycleFront::new(
             Arc::new(BootFencedFakeNode { epoch: "boot-2".into() }),
             "secret",
-        );
+        )
+        .router();
 
         let make_wake = |expected: Option<&str>| {
             let mut builder = Request::builder()
@@ -370,9 +385,7 @@ mod tests {
         };
 
         // Mismatched boot epoch -> 409 Conflict with node_epoch_mismatch before executing wake!
-        let Outcome::Response(resp) = front.handle(make_wake(Some("boot-1"))).await else {
-            panic!("expected response");
-        };
+        let resp = app.clone().oneshot(make_wake(Some("boot-1"))).await.unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["error_code"], "node_epoch_mismatch");
@@ -380,15 +393,11 @@ mod tests {
         assert_eq!(body["retryable"], true);
 
         // Matching boot epoch -> 200 OK
-        let Outcome::Response(resp) = front.handle(make_wake(Some("boot-2"))).await else {
-            panic!("expected response");
-        };
+        let resp = app.clone().oneshot(make_wake(Some("boot-2"))).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Omitted header (rolling upgrade from older gateway) -> 200 OK
-        let Outcome::Response(resp) = front.handle(make_wake(None)).await else {
-            panic!("expected response");
-        };
+        let resp = app.oneshot(make_wake(None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
 }

@@ -3,10 +3,11 @@
 use std::sync::Once;
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Request, Response, StatusCode};
+use axum::middleware::Next;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::header::{self, HeaderName, HeaderValue};
-use hyper::{Request, Response, StatusCode};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
@@ -46,17 +47,20 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
-pub fn has_bearer<B>(request: &Request<B>, token: &[u8]) -> bool {
-    let supplied = request
-        .headers()
+pub fn has_bearer_headers(headers: &HeaderMap, token: &[u8]) -> bool {
+    let supplied = headers
         .get(header::AUTHORIZATION)
         .map(|v| v.as_bytes())
         .and_then(|v| v.strip_prefix(b"Bearer "));
     supplied.is_some_and(|s| !s.is_empty() && constant_time_eq(s, token))
 }
 
+pub fn has_bearer<B>(request: &Request<B>, token: &[u8]) -> bool {
+    has_bearer_headers(request.headers(), token)
+}
+
 pub fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
+    Body::from(bytes.into())
 }
 
 pub fn json_response(status: StatusCode, payload: Value, extra_headers: &[(&str, &str)]) -> Response<Body> {
@@ -71,6 +75,30 @@ pub fn json_response(status: StatusCode, payload: Value, extra_headers: &[(&str,
         }
     }
     response
+}
+
+pub fn not_found() -> Response<Body> {
+    json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}), &[])
+}
+
+pub fn unauthorized() -> Response<Body> {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "unauthorized"}),
+        &[("WWW-Authenticate", "Bearer")],
+    )
+}
+
+pub async fn require_bearer(
+    State(token): State<Bytes>,
+    request: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    if has_bearer(&request, &token) {
+        next.run(request).await
+    } else {
+        unauthorized()
+    }
 }
 
 pub fn retryable_503(message: &str, code: &str) -> Response<Body> {

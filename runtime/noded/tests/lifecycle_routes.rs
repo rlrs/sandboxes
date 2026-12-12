@@ -111,7 +111,7 @@ async fn start_mock_registry() -> (SocketAddr, Arc<Mutex<HashMap<String, Vec<u8>
                         let path = req.uri().path().to_string();
                         let query = req.uri().query().unwrap_or("").to_string();
                         if method == Method::POST && path.ends_with("/blobs/uploads/") {
-                            let mut resp = Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed());
+                            let mut resp = Response::new(Body::empty());
                             *resp.status_mut() = StatusCode::ACCEPTED;
                             resp.headers_mut().insert(
                                 header::LOCATION,
@@ -123,11 +123,11 @@ async fn start_mock_registry() -> (SocketAddr, Arc<Mutex<HashMap<String, Vec<u8>
                             let digest = query.strip_prefix("digest=").unwrap_or("").to_string();
                             let body = req.into_body().collect().await.unwrap().to_bytes();
                             blobs.lock().unwrap().insert(digest, body.to_vec());
-                            let mut resp = Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed());
+                            let mut resp = Response::new(Body::empty());
                             *resp.status_mut() = StatusCode::CREATED;
                             return Ok(resp);
                         }
-                        let mut resp = Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed());
+                        let mut resp = Response::new(Body::empty());
                         *resp.status_mut() = StatusCode::NOT_FOUND;
                         Ok(resp)
                     }

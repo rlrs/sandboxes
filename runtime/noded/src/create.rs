@@ -17,16 +17,16 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use axum::http::header::{self, HeaderMap, HeaderValue};
+use axum::http::{Response, StatusCode};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::header::{self, HeaderMap, HeaderValue};
-use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Map, Value, json};
 
 use crate::Body;
 use crate::admission::ledger::Shape;
 use crate::admission::service::{AdmissionService, Refusal};
-use crate::http_util::{full, has_bearer};
+use crate::http_util::{full, has_bearer_headers, not_found, unauthorized};
 use crate::timings::Timings;
 
 pub const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
@@ -160,12 +160,6 @@ fn refused(refusal: Refusal) -> Response<Body> {
     json_response(StatusCode::SERVICE_UNAVAILABLE, Bytes::from(body.to_string()), &headers)
 }
 
-pub enum Outcome {
-    Response(Response<Body>),
-    /// Not ours: send this request to the agent.
-    Forward(Request<Body>),
-}
-
 pub struct StandaloneCreate {
     pub node: Arc<crate::node_pipeline::NodePipeline>,
     pub heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
@@ -243,35 +237,31 @@ impl CreateFront {
         })
     }
 
-    pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        if request.method() != Method::POST || request.uri().path() != "/v1/sandboxes" {
-            return false;
+    pub async fn handle_create(&self, headers: HeaderMap, body: Body) -> Response<Body> {
+        if !has_bearer_headers(&headers, &self.token) {
+            return unauthorized();
         }
-        let headers = request.headers();
         if headers.contains_key(header::TRANSFER_ENCODING) {
-            return false;
+            return not_found();
         }
-        let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+        let length = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
         if !length.is_some_and(|length| length > 0 && length <= MAX_BODY_BYTES) {
-            return false;
+            return not_found();
         }
-        has_bearer(request, &self.token)
-    }
-
-    pub async fn handle(self: &Arc<Self>, request: Request<Body>) -> Outcome {
         let started = Instant::now();
-        let (parts, body) = request.into_parts();
         let bytes = match Limited::new(body, MAX_BODY_BYTES as usize).collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(_) => {
                 let body = json!({"error": "request body ended before Content-Length bytes were read"});
-                return Outcome::Response(json_response(StatusCode::BAD_REQUEST, Bytes::from(body.to_string()), &HeaderMap::new()));
+                return json_response(StatusCode::BAD_REQUEST, Bytes::from(body.to_string()), &HeaderMap::new());
             }
         };
         let read_request_ms = started.elapsed().as_millis() as u64;
-        Outcome::Response(
-            self.handle_standalone(&self.standalone, bytes, &parts.headers, read_request_ms, started).await,
-        )
+        self.handle_standalone(&self.standalone, bytes, &headers, read_request_ms, started)
+            .await
     }
 
     fn error(&self, error: CreateError) -> Response<Body> {

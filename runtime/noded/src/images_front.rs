@@ -15,17 +15,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use axum::extract::State;
+use axum::http::{Response, StatusCode};
+use axum::routing::{get, post};
+use axum::{Router, middleware};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::Body;
-use crate::exec_front::Outcome;
-use crate::http_util::{has_bearer, json_response};
+use crate::http_util::{json_response, require_bearer};
 use crate::image::{EnvironmentResolver, ImageError, ImageStore, manifest_digest_from_image_ref};
 use crate::sandbox_record::{format_utc_timestamp, now_utc_ns};
 
@@ -224,54 +226,55 @@ impl ImagesFront {
         }
     }
 
-    pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        let matched = matches!(
-            (request.method(), request.uri().path()),
-            (&Method::GET, "/v1/images") | (&Method::POST, "/v1/images/pull")
-        );
-        matched && has_bearer(request, &self.token)
+    pub fn router(self: Arc<Self>) -> Router {
+        let token = self.token.clone();
+        Router::new()
+            .route(
+                "/v1/images",
+                get(|State(front): State<Arc<Self>>| async move {
+                    let images: Vec<Value> = front.catalog.list().iter().map(ImageRecord::to_dict).collect();
+                    json_response(StatusCode::OK, json!({"images": images}), &[])
+                }),
+            )
+            .route(
+                "/v1/images/pull",
+                post(|State(front): State<Arc<Self>>, body: Body| async move {
+                    front.handle_pull(body).await
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(token, require_bearer))
+            .with_state(self)
     }
 
-    pub async fn handle(&self, request: Request<Body>) -> Outcome {
-        match (request.method(), request.uri().path()) {
-            (&Method::GET, "/v1/images") => {
-                let images: Vec<Value> = self.catalog.list().iter().map(ImageRecord::to_dict).collect();
-                Outcome::Response(json_response(StatusCode::OK, json!({"images": images}), &[]))
-            }
-            (&Method::POST, "/v1/images/pull") => self.handle_pull(request).await,
-            _ => Outcome::Forward(request),
-        }
-    }
-
-    async fn handle_pull(&self, request: Request<Body>) -> Outcome {
+    async fn handle_pull(&self, body: Body) -> Response<Body> {
         let started = Instant::now();
-        let bytes = match Limited::new(request.into_body(), MAX_BODY_BYTES).collect().await {
+        let bytes = match Limited::new(body, MAX_BODY_BYTES).collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(_) => {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({"error": "invalid image pull request body"}),
                     &[],
-                ));
+                );
             }
         };
         let raw: Value = match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) if v.is_object() => v,
             _ => {
-                return Outcome::Response(json_response(
+                return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({"error": "image pull payload must be a JSON object"}),
                     &[],
-                ));
+                );
             }
         };
         let image = raw.get("image").and_then(Value::as_str).unwrap_or("").trim().to_string();
         if image.is_empty() {
-            return Outcome::Response(json_response(
+            return json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "image is required"}),
                 &[],
-            ));
+            );
         }
         let image_id = raw
             .get("id")
@@ -286,7 +289,7 @@ impl ImagesFront {
             .map(str::to_string);
 
         if !self.puller.admission_open() {
-            return Outcome::Response(json_response(
+            return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({
                     "error": "direct node admission is closed",
@@ -294,7 +297,7 @@ impl ImagesFront {
                     "retryable": true,
                 }),
                 &[("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
-            ));
+            );
         }
 
         let wait_started = Instant::now();
@@ -325,7 +328,7 @@ impl ImagesFront {
                     manifest_digest: manifest_digest_from_image_ref(&image).unwrap_or_default(),
                 };
                 if let Err(err) = self.catalog.upsert(record.clone()) {
-                    return Outcome::Response(json_response(
+                    return json_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         json!({
                             "error": err.to_string(),
@@ -333,9 +336,9 @@ impl ImagesFront {
                             "retryable": true,
                         }),
                         &[],
-                    ));
+                    );
                 }
-                Outcome::Response(json_response(
+                json_response(
                     StatusCode::CREATED,
                     json!({
                         "image": record.to_dict(),
@@ -347,14 +350,14 @@ impl ImagesFront {
                         },
                     }),
                     &[],
-                ))
+                )
             }
-            Err(PullError::AdmissionClosed(msg)) => Outcome::Response(json_response(
+            Err(PullError::AdmissionClosed(msg)) => json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": msg, "error_code": "node_admission_closed", "retryable": true}),
                 &[("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
-            )),
-            Err(PullError::Invalid(msg)) => Outcome::Response(json_response(
+            ),
+            Err(PullError::Invalid(msg)) => json_response(
                 StatusCode::BAD_REQUEST,
                 json!({
                     "error": msg,
@@ -364,8 +367,8 @@ impl ImagesFront {
                     },
                 }),
                 &[],
-            )),
-            Err(PullError::Failed(msg)) => Outcome::Response(json_response(
+            ),
+            Err(PullError::Failed(msg)) => json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({
                     "error": msg,
@@ -378,7 +381,7 @@ impl ImagesFront {
                     },
                 }),
                 &[],
-            )),
+            ),
         }
     }
 }

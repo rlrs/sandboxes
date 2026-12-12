@@ -52,7 +52,7 @@ async fn start_mock_gateway() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
                         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                             hbs.lock().unwrap().push(val);
                         }
-                        let mut resp = Response::new(Full::new(Bytes::from_static(b"{\"ok\":true}")).map_err(|n| match n {}).boxed());
+                        let mut resp = Response::new(Body::from(Bytes::from_static(b"{\"ok\":true}")));
                         *resp.status_mut() = StatusCode::OK;
                         Ok::<Response<Body>, hyper::Error>(resp)
                     }
