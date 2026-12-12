@@ -98,7 +98,6 @@ from .managed_registry import (
     registry_repository_tag_from_image_ref,
 )
 from .metrics import (
-    BufferedMetricsStore,
     GatewayBusySampler,
     MetricsStore,
     build_metrics_snapshot,
@@ -2970,7 +2969,7 @@ def build_server(
     store.load_heartbeats()
     routing_store = open_routing_store(routing_file)
     routing_store.telemetry = resolved_telemetry
-    metrics_store = BufferedMetricsStore(metrics_file)
+    metrics_store = MetricsStore(metrics_file)
     from .build_history import BuildHistoryStore
     build_history = BuildHistoryStore(metrics_file.with_name("build-history.sqlite"))
     registry_usage_store = (

@@ -203,9 +203,6 @@
   "test_import": 1
  },
  "test_metrics.py": {
-  "clock": 3,
-  "private": 4,
-  "private_patch": 2,
   "test_import": 2
  },
  "test_migration_runtime_eligibility.py": {
