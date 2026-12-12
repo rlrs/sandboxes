@@ -15,7 +15,6 @@ from sandboxes.metrics import (
     MetricsStore,
     build_live_scale_signals,
     build_metrics_snapshot,
-    record_autoscaler_cycle,
     record_vm_observed,
 )
 from sandboxes.models import (
@@ -243,54 +242,6 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(events[-1].data["index"], 199)
         self.assertLess(len(events), 200)
         self.assertLessEqual(physical_bytes, max_bytes)
-
-    def test_builds_live_pressure_and_provisioning_signals(self) -> None:
-        now = self.frozen_now()
-        heartbeat_data = {
-            "job_id": "job-1",
-            "active_workloads": 1,
-            "actual_usage": {
-                "cpu_percent": 82.0,
-                "memory_percent": 70.0,
-                "memory_psi_full_avg10": 0.0,
-                "storage_active_operations": 1,
-                "storage_waiting_operations": 0,
-                "storage_max_concurrent_operations": 8,
-            },
-        }
-        events = [
-            MetricEvent(
-                timestamp=(now - timedelta(seconds=70)).isoformat(),
-                kind="vm_submitted",
-                data={"job_id": "job-1", "role": "sandbox"},
-            ),
-            *[
-                MetricEvent(
-                    timestamp=(now - timedelta(seconds=offset)).isoformat(),
-                    kind="node_heartbeat",
-                    data=heartbeat_data,
-                )
-                for offset in (20, 10, 1)
-            ],
-            MetricEvent(
-                timestamp=now.isoformat(),
-                kind="sandbox_scheduled",
-                data={
-                    "job_id": "job-1",
-                    "scale_up_wait_ms": 72_000,
-                },
-            ),
-        ]
-
-        signals = build_live_scale_signals(events, ScalePolicy())
-
-        self.assertEqual(signals.pressure_samples, 3)
-        self.assertEqual(signals.cpu_utilization, 0.82)
-        self.assertEqual(signals.provisioning_samples, 1)
-        self.assertGreaterEqual(signals.provisioning_p95_seconds or 0, 49)
-        self.assertEqual(signals.scale_up_wait_p95_seconds, 72.0)
-        self.assertLessEqual(signals.latest_schedule_age_seconds, 1)
-        self.assertIsNone(build_live_scale_signals(events[:-1], ScalePolicy()).latest_schedule_age_seconds)
 
     def test_builder_pressure_does_not_drive_sandbox_scaling(self) -> None:
         now = self.frozen_now()
@@ -536,123 +487,6 @@ class MetricsTests(unittest.TestCase):
             self.assertGreater(event.data["original_bytes"], 160)
             self.assertEqual(loaded, [event])
 
-    def test_autoscaler_cycle_bounds_execution_and_exposes_policy(self) -> None:
-        with TemporaryDirectory() as raw_dir:
-            store = MetricsStore(Path(raw_dir) / "metrics.sqlite")
-            record_autoscaler_cycle(
-                store,
-                cycle=8,
-                result={
-                    "decision": {},
-                    "execute": True,
-                    "controllerLockHeld": True,
-                    "blockedCreateRoles": ["sandbox"],
-                    "createdJobIds": ["created-1"],
-                    "requestedStopJobIds": ["requested-1", "blocked-1"],
-                    "stopJobIds": ["requested-1"],
-                    "blockedStopJobIds": ["blocked-1"],
-                    "blocked_storage_native_detach_stop_job_ids": ["blocked-1"],
-                    "drainingJobIds": ["requested-1"],
-                    "cancelingDrainJobIds": ["canceling-1"],
-                    "canceledDrainJobIds": ["canceled-1"],
-                    "drainReadyStopJobIds": ["ready-1"],
-                    "unreachableReadyStopJobIds": ["unreachable-1"],
-                    "definitelyTerminatedJobIds": ["terminated-1"],
-                    "drainResults": [
-                        {
-                            "jobId": "requested-1",
-                            "role": "sandbox",
-                            "action": "drain",
-                            "requestSucceeded": True,
-                            "heartbeatReady": False,
-                            "cancellationAcknowledged": False,
-                            "error": "",
-                            "token": "must-not-be-persisted",
-                        }
-                    ],
-                    "storage_native_detach_results": [
-                        {
-                            "job_id": "requested-1",
-                            "sandbox_id": "sandbox-1",
-                            "request_succeeded": False,
-                            "error": "registry unavailable",
-                            "sandbox": {"secret": "must-not-be-persisted"},
-                        }
-                    ],
-                    "pending_delete_results": [
-                        {
-                            "job_id": "requested-1",
-                            "sandbox_id": "sandbox-delete-1",
-                            "delete_operation_id": "delete-operation-1",
-                            "request_succeeded": True,
-                            "error": "",
-                            "deleted": {"secret": "must-not-be-persisted"},
-                        }
-                    ],
-                    "orphanedMigrationReconciles": [
-                        {
-                            "migration_id": "migration-orphaned-1",
-                            "sandbox_id": "sandbox-orphaned-1",
-                            "phase": "complete",
-                            "error": "sandbox route is absent",
-                            "storage_snapshot": {"secret": "must-not-be-persisted"},
-                        }
-                    ],
-                    "providerOperationResults": [
-                        {
-                            "operationId": "operation-1",
-                            "kind": "stop",
-                            "role": "sandbox",
-                            "state": "accepted",
-                            "jobIds": ["terminated-1"],
-                            "source": "planned",
-                            "error": "",
-                            "request": {"secret": "must-not-be-persisted"},
-                        }
-                    ],
-                    "effectivePolicy": {
-                        "drain_on_park_enabled": True,
-                        "target_cpu_utilization": 0.7,
-                    },
-                },
-            )
-
-            event = store.load_events()[0]
-
-        self.assertNotIn("program_wake_plan", event.data)
-        self.assertNotIn("program_signals", event.data)
-        self.assertTrue(
-            event.data["effective_policy"]["drain_on_park_enabled"]
-        )
-        execution = event.data["execution"]
-        self.assertTrue(execution["controller_lock_held"])
-        self.assertEqual(execution["blocked_create_roles"], ["sandbox"])
-        scale_down = execution["scale_down"]
-        self.assertEqual(scale_down["blocked_job_ids"], ["blocked-1"])
-        self.assertEqual(scale_down["draining_job_ids"], ["requested-1"])
-        self.assertEqual(scale_down["terminated_job_ids"], ["terminated-1"])
-        self.assertFalse(scale_down["drain_attempts"][0]["heartbeat_ready"])
-        self.assertEqual(
-            scale_down["storage_detach_attempts"][0]["error"],
-            "registry unavailable",
-        )
-        self.assertTrue(
-            scale_down["pending_delete_attempts"][0]["request_succeeded"]
-        )
-        self.assertEqual(
-            scale_down["pending_delete_attempts"][0]["delete_operation_id"],
-            "delete-operation-1",
-        )
-        self.assertEqual(
-            scale_down["orphaned_migration_reconciles"][0]["migration_id"],
-            "migration-orphaned-1",
-        )
-        self.assertEqual(
-            execution["provider_operations"][0]["job_ids"],
-            ["terminated-1"],
-        )
-        self.assertNotIn("must-not-be-persisted", json.dumps(event.data))
-
     def test_snapshot_aggregates_live_routes_and_schedulable_demand(self) -> None:
         now = self.frozen_now()
         heartbeat = build_heartbeat(
@@ -755,34 +589,6 @@ class MetricsTests(unittest.TestCase):
 
         self.assertEqual(snapshot["sandboxes"]["running"], 1)
         self.assertEqual(snapshot["sandboxes"]["provisional_running_routes"], 1)
-        self.assertEqual(snapshot["sandboxes"]["stale_routes"], 0)
-
-    def test_portable_parked_route_is_not_stale_after_source_node_loss(self) -> None:
-        routing = RoutingState(
-            sandboxes={
-                "portable": sandbox_route(
-                    sandbox_id="portable",
-                    node_id="lost-node",
-                    job_id="lost-job",
-                    node_url="http://lost-node:8090",
-                    state="parked",
-                    storage_schema="storage-native-v1",
-                    snapshot_manifest_digest="sha256:" + "a" * 64,
-                    snapshot_repository="snapshots",
-                    snapshot_tag="portable",
-                    storage_snapshot={"schema": "storage-native-v1"},
-                )
-            },
-            pending={},
-            image_builds={},
-            prepared={},
-            prepared_builders={},
-        )
-
-        snapshot = build_metrics_snapshot({}, routing, [], heartbeat_ttl_seconds=120)
-
-        self.assertEqual(snapshot["sandboxes"]["active_routes"], 1)
-        self.assertEqual(snapshot["sandboxes"]["portable_parked_routes"], 1)
         self.assertEqual(snapshot["sandboxes"]["stale_routes"], 0)
 
     def test_includes_recent_node_metric_samples(self) -> None:

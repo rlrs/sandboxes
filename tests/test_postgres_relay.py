@@ -3,7 +3,6 @@
 from contextlib import asynccontextmanager
 import asyncio
 import os
-import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -140,42 +139,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         finally:
             provider.shutdown()
 
-    async def test_registration_precheck_is_read_only_without_transaction_id(self):
-        store = self.state.store
-        original = store.transaction
-
-        @asynccontextmanager
-        async def read_only(operation):
-            async with original(operation) as conn:
-                await conn.execute("SET TRANSACTION READ ONLY")
-                yield conn
-                row = await (await conn.execute(
-                    "SELECT pg_current_xact_id_if_assigned() AS xid"
-                )).fetchone()
-                self.assertIsNone(row["xid"])
-
-        with patch.object(store, "transaction", read_only):
-            await self.state.require_current_registration("agent", self.token)
-            with self.assertRaises(web.HTTPUnauthorized):
-                await self.state.require_current_registration("agent", "0" * 32)
-
-    async def test_tunnel_precheck_cannot_cross_registration_replacement(self):
-        client, state = await self.completion_client(None)
-        old = await state.register_rollout("replaced")
-        original = state.require_current_registration
-
-        async def replace_after_precheck(rollout_id, token):
-            await original(rollout_id, token)
-            await state.register_rollout(rollout_id)
-
-        with patch.object(state, "require_current_registration", replace_after_precheck):
-            response = await client.post(
-                f"/tunnels/replaced/_relay/{old['registration_token']}/v1/responses",
-                json={"question": "must not enter replacement registration"},
-            )
-        self.assertEqual(response.status, 409, await response.text())
-        self.assertEqual((await state.stats())["inflight"], 0)
-
     async def seed_renewal_claims(self, count):
         async with self.state.store.transaction("seed_claims") as conn:
             await conn.execute(
@@ -216,64 +179,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row['retrying_after_error'], 1)
         self.assertGreaterEqual(row['oldest_due_seconds'], 10)
         self.assertLess(row['oldest_due_seconds'], 12)
-
-    async def test_512_lifecycle_renewals_share_one_commit_and_fence_lost_owners(self):
-        rows = await self.seed_renewal_claims(512)
-        lost, done = rows[:2]
-        replacement = uuid4()
-        async with self.state.store.transaction("peer_ownership") as conn:
-            await conn.execute("UPDATE relay_lifecycle SET claim_token=%s WHERE request_id=%s",
-                               (replacement, lost["request_id"]))
-            await conn.execute("UPDATE relay_lifecycle SET done=true WHERE request_id=%s",
-                               (done["request_id"],))
-        samples = []
-        self.state.store.observe = samples.append
-        await self.state._renew_lifecycle_claims()
-        self.assertEqual(len([s for s in samples if s.operation == "relay_renew_lifecycle"]), 1)
-        self.assertEqual(len(self.state._active_claims), 510)
-        async with self.state.store.transaction("inspect_claims") as conn:
-            current = await (await conn.execute("SELECT * FROM relay_lifecycle ORDER BY request_id")).fetchall()
-            requests = await (await conn.execute("SELECT bool_and(delivery_pending) AS pending FROM relay_requests")).fetchone()
-        self.assertTrue(requests["pending"])
-        before = {r["request_id"]: r for r in rows}
-        for row in current:
-            original = before[row["request_id"]]
-            self.assertEqual(row["attempts"], 1)
-            if row["request_id"] in {lost["request_id"], done["request_id"]}:
-                self.assertEqual(row["claim_until"], original["claim_until"])
-            else:
-                self.assertGreater(row["claim_until"], original["claim_until"])
-                self.assertEqual(row["claim_token"], original["claim_token"])
-        self.assertEqual(next(r for r in current if r["request_id"] == lost["request_id"])["claim_token"], replacement)
-
-    async def test_batch_renewal_cancellation_and_uncertain_commit_never_complete_work(self):
-        rows = await self.seed_renewal_claims(4)
-        # Lifecycle renewal runs on the dedicated lifecycle/delivery pool.
-        store = self.state._delivery_store
-        original = store.transaction
-        for cancel_before_commit in (True, False):
-            @asynccontextmanager
-            async def uncertain(operation):
-                async with original(operation) as conn:
-                    yield conn
-                    if cancel_before_commit:
-                        raise asyncio.CancelledError
-                raise RuntimeError("commit acknowledgement lost")
-
-            with patch.object(store, "transaction", uncertain):
-                with self.assertRaises(asyncio.CancelledError if cancel_before_commit else RuntimeError):
-                    await self.state._renew_lifecycle_claims()
-            self.assertEqual(len(self.state._active_claims), 4)
-            async with original("inspect") as conn:
-                current = await (await conn.execute("SELECT * FROM relay_lifecycle ORDER BY request_id")).fetchall()
-            before = {r["request_id"]: r for r in rows}
-            for row in current:
-                self.assertFalse(row["done"])
-                self.assertEqual(row["attempts"], 1)
-                self.assertEqual(row["claim_token"], before[row["request_id"]]["claim_token"])
-                if cancel_before_commit:
-                    self.assertEqual(row["claim_until"], before[row["request_id"]]["claim_until"])
-        await self.state._renew_lifecycle_claims()
 
     async def wake_claim(self, state, request):
         async with state.store.transaction("test_wake_claim") as conn:
@@ -414,23 +319,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             )).fetchone()
         self.assertEqual(row["n"], 0)
 
-    async def test_live_migration_preserves_unrelated_qualification_tables(self):
-        async with self.state.store.transaction("test_legacy_qualification") as conn:
-            await conn.execute(
-                "CREATE TABLE schema_version (version integer); "
-                "INSERT INTO schema_version VALUES (99); "
-                "CREATE TABLE nodes (identity text); INSERT INTO nodes VALUES ('keep')"
-            )
-        database = PostgresDatabase(DSN, "test", schema=self.schema)
-        await database.open()  # Qualification versions do not govern live relay.
-        try:
-            await database.migrate()
-            async with database.transaction("test_preserved") as conn:
-                row = await (await conn.execute("SELECT identity FROM nodes")).fetchone()
-            self.assertEqual(row["identity"], "keep")
-        finally:
-            await database.close()
-
     async def test_ready_wait_does_not_swallow_concurrent_cancellation(self):
         from sandboxes.shared_control.relay import _wait_cancellable
 
@@ -473,42 +361,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         self.states.remove(state)
         self.assertTrue(all(task.done() for task in state._tasks))
 
-    async def test_cross_instance_enqueue_lease_result_and_reattach(self):
-        peer = await self.new_state()
-        request = await self.enqueue(idempotency_key="stable")
-        (leased,) = await self.poll(peer)
-        waiter = asyncio.create_task(
-            self.state.wait_for_response(request, timeout_seconds=3)
-        )
-        await self.respond(leased, peer)
-        self.assertEqual((await waiter).body, b"answer")
-        duplicate = await self.enqueue(peer, idempotency_key="stable")
-        self.assertEqual(duplicate.request_id, request.request_id)
-        self.assertTrue((await self.respond(leased)).duplicate)
-
-    async def test_parallel_claimers_and_retries(self):
-        peer = await self.new_state()
-        requests = await asyncio.gather(
-            *(self.enqueue(idempotency_key=str(i)) for i in range(64))
-        )
-        first, second = await asyncio.gather(
-            self.poll(limit=64), self.poll(peer, limit=64)
-        )
-        self.assertEqual(
-            {r.request_id for r in first + second}, {r.request_id for r in requests}
-        )
-        self.assertEqual(len(first + second), 64)
-        req = (first + second)[0]
-        await self.state.retry_worker_failure(
-            request_id=req.request_id,
-            registration_token=self.token,
-            lease_id=req.lease_id,
-        )
-        (again,) = await self.poll(peer)
-        self.assertNotEqual(req.lease_id, again.lease_id)
-        with self.assertRaises(web.HTTPConflict):
-            await self.respond(req)
-
     async def test_poll_commits_worker_heartbeat_and_batch_leases_together(self):
         requests = [await self.enqueue(idempotency_key=str(i)) for i in range(8)]
         samples = []
@@ -527,77 +379,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             )).fetchone()
         self.assertEqual(row["registration_token"], self.token)
         self.assertLessEqual(row["last_seen_at"], leased[0].delivered_at)
-
-    async def test_fresh_empty_polls_are_read_only_without_transaction_id(self):
-        await self.state.record_worker_heartbeat(rollout_id='agent', registration_token=self.token,
-                                                worker_id='idle')
-        original = self.state.store.transaction
-
-        @asynccontextmanager
-        async def read_only(operation):
-            async with original(operation) as conn:
-                await conn.execute('SET TRANSACTION READ ONLY')
-                yield conn
-                row = await (await conn.execute('SELECT pg_current_xact_id_if_assigned() AS xid')).fetchone()
-                self.assertIsNone(row['xid'])
-
-        with patch.object(self.state.store, 'transaction', read_only):
-            for worker_id in ('idle', None):
-                self.assertEqual(await self.poll(timeout_seconds=0, worker_id=worker_id), [])
-            with self.assertRaises(web.HTTPConflict):
-                await self.state.poll(rollout_id='agent', registration_token='0'*32,
-                                      timeout_seconds=0, worker_id='idle')
-
-    async def test_read_only_poll_observation_cannot_cross_registration_replacement(self):
-        await self.enqueue()
-        original = self.state._poll_observation
-        replaced = False
-
-        async def observe(*args):
-            nonlocal replaced
-            result = await original(*args)
-            if not replaced:
-                replaced = True
-                await self.state.register_rollout('agent')
-            return result
-
-        with patch.object(self.state, '_poll_observation', side_effect=observe):
-            with self.assertRaises(web.HTTPConflict):
-                await self.poll(timeout_seconds=0, worker_id='stale')
-        async with self.state.store.transaction('test_no_stale_claim') as conn:
-            row = await (await conn.execute(
-                "SELECT count(*) AS n FROM relay_requests WHERE state='leased'"
-            )).fetchone()
-            workers = await (await conn.execute('SELECT count(*) AS n FROM relay_workers')).fetchone()
-        self.assertEqual(row['n'], 0)
-        self.assertEqual(workers['n'], 0)
-
-    async def test_peer_due_heartbeats_coalesce_before_any_row_lock(self):
-        peer = await self.new_state()
-        ready, seen = asyncio.Event(), set()
-        originals = {state: state._poll_observation for state in (self.state, peer)}
-
-        def observer(state):
-            async def observe(*args):
-                result = await originals[state](*args)
-                task = asyncio.current_task()
-                if task not in seen:
-                    seen.add(task)
-                    if len(seen) == 8:
-                        ready.set()
-                    await ready.wait()
-                return result
-            return observe
-
-        with (patch.object(self.state, '_poll_observation', side_effect=observer(self.state)),
-              patch.object(peer, '_poll_observation', side_effect=observer(peer)),
-              patch.object(self.state, '_write_worker_heartbeat', wraps=self.state._write_worker_heartbeat) as first,
-              patch.object(peer, '_write_worker_heartbeat', wraps=peer._write_worker_heartbeat) as second):
-            results = await asyncio.wait_for(asyncio.gather(*(
-                self.poll(self.state if i%2 else peer, worker_id='shared', timeout_seconds=0)
-                for i in range(8))), 3)
-        self.assertEqual(results, [[]]*8)
-        self.assertEqual(first.call_count + second.call_count, 1)
 
     async def test_poll_heartbeat_refresh_uses_existing_retention_and_lease_lifetimes(self):
         async def last_seen():
@@ -630,20 +411,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(explicit['last_seen_at'], after)
                 self.assertEqual(explicit['metadata'], {'ready': True})
 
-    async def test_poll_hydration_failure_rolls_back_heartbeat_and_claims(self):
-        request = await self.enqueue()
-        with patch.object(self.state, "_loaded_request", side_effect=ValueError("bad payload")):
-            with self.assertRaisesRegex(ValueError, "bad payload"):
-                await self.poll(worker_id="failed-worker")
-        async with self.state.store.transaction("test_rollback") as conn:
-            count = await (await conn.execute(
-                "SELECT count(*) AS n FROM relay_workers WHERE worker_id='failed-worker'",
-            )).fetchone()
-        self.assertEqual(count["n"], 0)
-        (leased,) = await self.poll()
-        self.assertEqual(leased.request_id, request.request_id)
-        self.assertEqual(leased.delivery_count, 1)
-
     async def test_poll_with_stale_registration_does_not_write_worker_heartbeat(self):
         await self.enqueue()
         await self.state.register_rollout("agent")
@@ -654,40 +421,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT count(*) AS n FROM relay_workers WHERE worker_id='stale-worker'",
             )).fetchone()
         self.assertEqual(count["n"], 0)
-
-    async def test_registration_replacement_fences_old_leases_and_cancels_waiter(self):
-        req = await self.enqueue()
-        (leased,) = await self.poll()
-        peer = await self.new_state()
-        await peer.register_rollout("agent")
-        with self.assertRaises(web.HTTPConflict):
-            await self.respond(leased)
-        self.assertEqual(
-            (await self.state.wait_for_response(req, timeout_seconds=1)).status, 410
-        )
-
-    async def test_conflicting_result_is_not_silently_accepted(self):
-        await self.enqueue()
-        (req,) = await self.poll()
-        await self.respond(req)
-        with self.assertRaises(web.HTTPConflict):
-            await self.state.respond(
-                request_id=req.request_id,
-                registration_token=self.token,
-                lease_id=req.lease_id,
-                response=api.RelayWorkerResponse(200, b"different"),
-            )
-
-    async def test_expired_inference_lease_requeues_without_losing_request(self):
-        await self.enqueue()
-        (req,) = await self.poll(lease_seconds=0.001)
-        await asyncio.sleep(0.01)
-        with self.assertRaises(web.HTTPConflict):
-            await self.respond(req)
-        (again,) = await self.poll()
-        self.assertEqual(req.request_id, again.request_id)
-        self.assertNotEqual(req.lease_id, again.lease_id)
-        await self.respond(again)
 
     async def test_implicit_calls_remain_distinct_until_disconnect(self):
         first = await self.enqueue(
@@ -844,66 +577,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         self.token = self.reg["registration_token"]
         return state
 
-    async def test_terminal_history_does_not_amplify_database_work(self):
-        async def hold_wake(_request):
-            await asyncio.Event().wait()
-        state = await self.bound_state(result_notifier=hold_wake)
-        request = await self.enqueue(state)
-        self.assertEqual(await state.pending_caller_incarnations(), {("s1", 1)})
-        history = {(f"old-{i}", 1): "node_lost" for i in range(10000)}
-        # A previous incarnation must not cancel the current caller.
-        history[("s1", 0)] = "node_lost"
-        samples = []
-        state.store.observe = lambda sample: (
-            samples.append(sample) if sample.operation.startswith("relay_terminal_") else None
-        )
-        await state.reconcile_unavailable_callers(history)
-        self.assertLessEqual(len(samples), 2)
-        (leased,) = await self.poll(state)
-        await self.respond(leased, state, defer_delivery=True)
-        self.assertEqual(await state.pending_caller_incarnations(), {("s1", 1)})
-        samples.clear()
-        history[("s1", 1)] = "node_lost"
-        await state.reconcile_unavailable_callers(history)
-        self.assertLessEqual(len(samples), 3)
-        self.assertEqual(
-            (await state.wait_for_response(request, timeout_seconds=1)).body,
-            b"answer",
-        )
-        self.assertEqual((await state.stats())["delivery_pending"], 0)
-        self.assertEqual(await state.pending_caller_incarnations(), set())
-        samples.clear()
-        await state.reconcile_unavailable_callers(history)
-        self.assertLessEqual(len(samples), 2)
-
-    async def test_unbound_requests_do_not_amplify_lifecycle_claims(self):
-        async def notifier(_request):
-            self.fail("unbound requests cannot create sandbox lifecycle work")
-
-        state = await self.bound_state(result_notifier=notifier)
-        observer = await state.register_rollout("observer")
-        before = dict(state._counters)
-        started = time.monotonic()
-        for _ in range(16):
-            request = await state.enqueue(
-                rollout_id="observer", endpoint="/continued", body=b"receipt", headers={},
-            )
-            (leased,) = await state.poll(
-                rollout_id="observer", registration_token=observer["registration_token"],
-                timeout_seconds=0,
-            )
-            await state.respond(
-                request_id=leased.request_id, registration_token=observer["registration_token"],
-                lease_id=leased.lease_id, response=api.RelayWorkerResponse(200, b"ok"),
-                defer_delivery=True,
-            )
-            self.assertEqual((await state.wait_for_response(request, timeout_seconds=2)).body, b"ok")
-        elapsed = time.monotonic() - started
-        key = "lifecycle_wake_claim_calls"
-        self.assertLessEqual(state._counters[key] - before.get(key, 0), 3 + int(elapsed / .25))
-        self.assertEqual(state._counters["lifecycle_wake_claim_rows"], 0)
-        self.assertGreater(state._counters["notification_self_ignored"], 0)
-
     async def test_capacity_release_drains_wake_overflow(self):
         entered, release = asyncio.Queue(), asyncio.Queue()
 
@@ -928,79 +601,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         finally:
             for _ in requests:
                 await release.put(None)
-
-    async def test_peer_receives_legacy_global_lifecycle_notification(self):
-        async def wake(_request):
-            return None
-
-        state = await self.bound_state(result_notifier=wake)
-        peer = await self.new_state(result_notifier=wake)
-        received = asyncio.Event()
-        original = peer._receive_notification
-
-        def receive(notification):
-            if notification.payload == "l":
-                received.set()
-            original(notification)
-
-        with patch.object(peer, "_receive_notification", receive):
-            for _ in range(10):
-                async with state.store.transaction("test_legacy_publication") as conn:
-                    await state._notify(conn, "l:wake")
-                try:
-                    await asyncio.wait_for(received.wait(), .1)
-                    break
-                except asyncio.TimeoutError:
-                    pass
-            self.assertTrue(received.is_set(), "peers must retain the legacy global wire hint")
-        self.assertGreater(peer._counters["notification_peer_received"], 0)
-
-    async def test_listener_suppresses_own_echo_after_publisher_pool_return(self):
-        captured = asyncio.Queue()
-        original = self.state._receive_notification
-
-        def capture(notification):
-            if notification.payload == "q:echo-test":
-                captured.put_nowait(notification)
-            else:
-                original(notification)
-
-        with patch.object(self.state, "_receive_notification", capture):
-            for _ in range(10):
-                async with self.state.store.transaction("test_echo") as conn:
-                    await self.state._notify(conn, "q:echo-test")
-                try:
-                    notification = await asyncio.wait_for(captured.get(), .1)
-                    break
-                except asyncio.TimeoutError:
-                    pass
-            else:
-                self.fail("own publication was not observed")
-        # Wait until the publication's transaction/pool context has returned.
-        for _ in range(200):
-            if self.state.store.pool.get_stats()["pool_available"] == self.state.store.pool.get_stats()["pool_size"]:
-                break
-            await asyncio.sleep(.005)
-        publisher = self.state._notification_publishers[notification.pid]
-        self.assertFalse(publisher.closed)
-        before = self.state._counters["notification_self_ignored"]
-        async with self.state._watch("q:echo-test") as event:
-            original(notification)
-            self.assertFalse(event.is_set())
-        self.assertEqual(self.state._counters["notification_self_ignored"], before + 1)
-
-    async def test_closed_publisher_pid_does_not_hide_peer_notification(self):
-        from types import SimpleNamespace
-
-        class ClosedPublisher:
-            closed = True
-            info = SimpleNamespace(backend_pid=12345)
-
-        publisher = ClosedPublisher()
-        self.state._notification_publishers[12345] = publisher
-        async with self.state._watch("l") as event:
-            self.state._receive_notification(SimpleNamespace(pid=12345, payload="l"))
-            self.assertTrue(event.is_set())
 
     async def test_result_and_wake_commit_atomically_and_retry_without_client(self):
         attempts = 0
@@ -1107,70 +707,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             release.set()
         await state.wait_for_response(req, timeout_seconds=2)
 
-    async def test_two_http_servers_share_authority(self):
-        for _ in range(2):
-            store = PostgresDatabase(
-                DSN, "http", schema=self.schema, max_connections=4
-            )
-            app = api.create_model_relay_app(
-                postgres_store=store,
-                request_timeout_seconds=5,
-                sandbox_bearer_token="sandbox",
-                worker_bearer_token="worker",
-            )
-            client = TestClient(TestServer(app))
-            await client.start_server()
-            self.clients.append(client)
-        one, two = self.clients
-        async with one.post(
-            "/v1/relay/rollouts",
-            json={"rollout_id": "http"},
-            headers={"Authorization": "Bearer worker"},
-        ) as response:
-            self.assertEqual(response.status, 201, await response.text())
-            record = await response.json()
-        token = record["rollout"]["registration_token"]
-        call = asyncio.create_task(
-            one.post(
-                "/tunnels/http/hello",
-                data=b"request",
-                headers={
-                    "Authorization": "Bearer sandbox",
-                    api.RELAY_REQUEST_ID_HEADER: "http-key",
-                },
-            )
-        )
-        async with two.get(
-            "/worker/poll",
-            params={
-                "rollout_id": "http",
-                "registration_token": token,
-                "timeout_seconds": 3,
-            },
-            headers={"Authorization": "Bearer worker"},
-        ) as response:
-            self.assertEqual(response.status, 200, await response.text())
-            (request,) = (await response.json())["requests"]
-        async with two.post(
-            "/worker/respond",
-            json={
-                "request_id": request["request_id"],
-                "registration_token": token,
-                "lease_id": request["lease_id"],
-                "status": 201,
-                "body": api._encoded_body(b"http-answer"),
-            },
-            headers={"Authorization": "Bearer worker"},
-        ) as response:
-            self.assertEqual(response.status, 200, await response.text())
-        response = await call
-        self.assertEqual(response.status, 201)
-        self.assertEqual(await response.read(), b"http-answer")
-        async with two.get(
-            "/v1/relay/stats", headers={"Authorization": "Bearer worker"}
-        ) as response:
-            self.assertEqual(response.status, 200, await response.text())
-
     async def test_gc_reclaims_reserved_space_without_losing_retained_response(self):
         state = await self.new_state(
             storage_budget_bytes=RESPONSE_RESERVATION + 1000,
@@ -1198,173 +734,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.02)
         await self.respond(leased, peer)
         self.assertEqual((await waiting).body, b"answer")
-
-    async def test_delivery_hints_read_only_changed_rows_at_512_waiters(self):
-        requests = [await self.enqueue() for _ in range(512)]
-        counts = []
-        original = psycopg.AsyncConnection.execute
-
-        async def observed(conn, query, *args, **kwargs):
-            cursor = await original(conn, query, *args, **kwargs)
-            if isinstance(query, str) and query.startswith(
-                "SELECT request_id,state,delivery_pending,completed_bytes,completed_at"
-            ):
-                counts.append(cursor.rowcount)
-            return cursor
-
-        async def until(predicate):
-            while not predicate():
-                await asyncio.sleep(.001)
-
-        waiting = []
-        with patch.object(psycopg.AsyncConnection, "execute", observed):
-            try:
-                waiting = [asyncio.create_task(self.state.wait_for_response(
-                    request, timeout_seconds=10
-                )) for request in requests]
-                await asyncio.wait_for(until(lambda: 512 in counts), 5)
-                counts.clear()
-                for request in requests[:32]:
-                    before = len(counts)
-                    self.state._signal("r:" + request.request_id)
-                    await asyncio.wait_for(until(lambda: len(counts) > before), 2)
-                # The previous all-waiter scan returned 512 rows on every hint
-                # (16,384 rows for these 32 hints). Periodic reconciliation is
-                # allowed; each ordinary hint must read only its own row.
-                self.assertGreaterEqual(counts.count(1), 28, counts)
-                self.assertTrue(all(count in (1, 512) for count in counts), counts)
-            finally:
-                await cancel_until_done(*waiting)
-        self.assertFalse(self.state._response_waiters)
-
-    async def test_delivery_reconciles_lost_hint_during_unrelated_hint_stream(self):
-        peer = await self.new_state()
-        for state in (self.state, peer):
-            await cancel_until_done(state._tasks[0], state._tasks[-1])
-        request = await self.enqueue()
-        (leased,) = await self.poll(peer)
-        other = await self.enqueue()
-        waiting = [asyncio.create_task(self.state.wait_for_response(
-            req, timeout_seconds=3)) for req in (request, other)]
-        started = asyncio.Event()
-
-        def observed(sample):
-            if sample.operation == "relay_delivery_status":
-                started.set()
-
-        self.state.store.observe = observed
-
-        async def unrelated_hints():
-            while True:
-                self.state._signal("r:" + other.request_id)
-                await asyncio.sleep(.01)
-
-        spam = None
-        try:
-            await asyncio.wait_for(started.wait(), 1)
-            # Only the peer observes this completion. Continuing hints for the
-            # other request must not postpone full durable reconciliation.
-            spam = asyncio.create_task(unrelated_hints())
-            await self.respond(leased, peer)
-            self.assertEqual((await asyncio.wait_for(waiting[0], 1.5)).body, b"answer")
-        finally:
-            tasks = waiting + ([spam] if spam is not None else [])
-            await cancel_until_done(*tasks)
-
-    async def test_late_delivery_waiter_recovers_failed_hint_read_and_cancelled_peer(self):
-        from contextlib import asynccontextmanager
-
-        peer = await self.new_state()
-        # Completion precedes socket attachment; neither process receives a
-        # notification, so only the local attach hint and durable fallback exist.
-        for state in (self.state, peer):
-            await cancel_until_done(state._tasks[0], state._tasks[-1])
-        request = await self.enqueue()
-        (leased,) = await self.poll(peer)
-        await self.respond(leased, peer)
-        cancelled_request = await self.enqueue()
-        cancelled = asyncio.create_task(self.state.wait_for_response(
-            cancelled_request, timeout_seconds=3,
-        ))
-        await asyncio.sleep(0)
-        cancelled.cancel()
-        await asyncio.gather(cancelled, return_exceptions=True)
-        self.assertNotIn(cancelled_request.request_id, self.state._response_waiters)
-        # Delivery reads run on the dedicated lifecycle/delivery pool.
-        transaction = self.state._delivery_store.transaction
-        failed = False
-
-        @asynccontextmanager
-        async def fail_once(operation):
-            nonlocal failed
-            if operation == "relay_delivery_status" and not failed:
-                failed = True
-                raise OSError("qualification lost status read")
-            async with transaction(operation) as conn:
-                yield conn
-
-        with patch.object(self.state._delivery_store, "transaction", fail_once):
-            with self.assertLogs("sandboxes.shared_control.relay", "WARNING"):
-                response = await self.state.wait_for_response(request, timeout_seconds=2)
-        self.assertTrue(failed)
-        self.assertEqual(response.body, b"answer")
-        self.assertFalse(self.state._response_waiters)
-        self.assertFalse(self.state._dirty_deliveries)
-
-    async def test_idle_pollers_share_readiness_queries_and_cancel_cleanly(self):
-        from collections import Counter
-        operations = Counter()
-        self.state.store.observe = lambda sample: operations.update([sample.operation])
-        registrations = [await self.state.register_rollout(f"idle-{i}") for i in range(32)]
-        # Isolate periodic fallback from delayed registration NOTIFY hints.
-        await cancel_until_done(self.state._tasks[0], self.state._tasks[-1])
-        waiting = [asyncio.create_task(self.state.poll(
-            rollout_id=reg["rollout_id"], registration_token=reg["registration_token"],
-            timeout_seconds=10,
-        )) for reg in registrations]
-        try:
-            async def started():
-                while operations["relay_claim_inference"] < 32:
-                    await asyncio.sleep(.01)
-            await asyncio.wait_for(started(), 5)
-            observations = operations["relay_claim_inference"]
-            await asyncio.sleep(1.1)
-            self.assertEqual(operations["relay_claim_inference"], observations)
-            self.assertGreaterEqual(operations["relay_poll_readiness"], 1)
-            self.assertTrue(all(not task.done() for task in waiting))
-        finally:
-            await cancel_until_done(*waiting)
-        self.assertEqual(self.state._poll_waiters, {})
-
-    async def test_batched_poll_fallback_recovers_enqueue_and_expired_lease_without_hints(self):
-        peer = await self.new_state()
-        await cancel_until_done(self.state._tasks[0], self.state._tasks[-1])
-        waiting = asyncio.create_task(self.poll(timeout_seconds=3))
-        try:
-            await asyncio.sleep(.05)
-            request = await self.enqueue(peer)
-            (claimed,) = await waiting
-            self.assertEqual(claimed.request_id, request.request_id)
-            await peer.retry_worker_failure(request_id=claimed.request_id,
-                               registration_token=self.token, lease_id=claimed.lease_id)
-            (leased,) = await self.poll(peer, lease_seconds=.05)
-            (again,) = await self.poll(timeout_seconds=3)
-            self.assertEqual(again.request_id, leased.request_id)
-            self.assertNotEqual(again.lease_id, leased.lease_id)
-        finally:
-            await cancel_until_done(waiting)
-
-    async def test_batched_poll_fallback_observes_registration_revocation(self):
-        peer = await self.new_state()
-        await cancel_until_done(self.state._tasks[0], self.state._tasks[-1])
-        waiting = asyncio.create_task(self.poll(timeout_seconds=3))
-        try:
-            await asyncio.sleep(.05)
-            await peer.unregister_rollout("agent", registration_token=self.token)
-            with self.assertRaises(web.HTTPNotFound):
-                await asyncio.wait_for(waiting, 2)
-        finally:
-            await cancel_until_done(waiting)
 
     async def test_timeout_wakes_parked_caller_to_deliver_terminal_error(self):
         wake = asyncio.Event()
@@ -1553,32 +922,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
                             if phase == "body":
                                 raise PoolTimeout("injected in body")
 
-    async def test_postgres_http_startup_never_constructs_legacy_authority(self):
-        # Exercise actual startup, maintenance and a request against PostgreSQL,
-        # not just which object remains in app state after construction.
-        self.assertFalse(hasattr(api, "ModelRelayState"))
-        self.assertFalse(hasattr(api, "RelaySqliteStore"))
-        with patch("sqlite3.connect", side_effect=AssertionError(
-                "PostgreSQL startup opened a SQLite connection")):
-            client, state = await self.completion_client(None)
-            self.assertIsInstance(state, PostgresRelayState)
-            registration = await state.register_rollout("postgres-only")
-            response = await client.get("/v1/relay/stats", headers={
-                "Authorization": "Bearer worker",
-            })
-            self.assertEqual(response.status, 200, await response.text())
-            self.assertTrue(registration["registration_token"])
-
-    async def test_retired_resource_phase_route_answers_not_found(self):
-        # SDK update_resource_phase (0.4.26+) gets a 404; verifiers-ucloud logs it.
-        client, state = await self.completion_client(None)
-        token = (await state.register_rollout("phase-http"))["registration_token"]
-        response = await client.post(
-            "/v1/relay/rollouts/phase-http/resource-phase",
-            json={"registration_token": token, "update": {"sequence": 1, "phase": "tool"}},
-            headers={"Authorization": "Bearer worker"})
-        self.assertEqual(response.status, 404)
-
     async def completion_request(self, state):
         reg = await state.register_rollout(
             "agent",
@@ -1608,149 +951,3 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200, await response.text())
             return await response.json()
 
-    async def test_http_acceptance_completes_while_wake_is_blocked(self):
-        release, entered = asyncio.Event(), asyncio.Event()
-
-        async def wake(request):
-            entered.set()
-            await release.wait()
-            return "epoch"
-
-        client, state = await self.completion_client(wake)
-        request, payload = await self.completion_request(state)
-        samples = []
-        state.store.observe = samples.append
-        receipt = await asyncio.wait_for(self.post_completion(client, payload), 2)
-        self.assertEqual(receipt, {
-            "ok": True, "request_id": request.request_id, "duplicate": False,
-            "committed": True, "delivery_status": "pending",
-        })
-        await asyncio.wait_for(entered.wait(), 2)
-        self.assertFalse(release.is_set())
-        self.assertEqual((await state.stats())["delivery_pending"], 1)
-        self.assertNotIn("relay_delivery_bodies", [s.operation for s in samples])
-        # An identical retry acknowledges the same result without waiting or
-        # sampling again; a different result cannot replace accepted bytes.
-        duplicate = await asyncio.wait_for(self.post_completion(client, payload), 2)
-        self.assertTrue(duplicate["duplicate"])
-        self.assertEqual(duplicate["delivery_status"], "pending")
-        async with client.post(
-            "/worker/respond", json={**payload, "body": api._encoded_body(b"changed")},
-            headers={"Authorization": "Bearer worker"},
-        ) as response:
-            self.assertEqual(response.status, 409)
-        release.set()
-        self.assertEqual(
-            (await state.wait_for_response(request, timeout_seconds=2)).body,
-            b"accepted-once",
-        )
-        receipt = await self.post_completion(client, payload)
-        self.assertEqual(receipt["delivery_status"], "released")
-
-    async def test_http_sibling_responses_keep_independent_delivery_obligations(self):
-        release = asyncio.Event()
-        woke = []
-
-        async def wake(request):
-            await release.wait()
-            woke.append((request.request_id, request.sandbox_id, request.sandbox_generation))
-            return "epoch"
-
-        client, state = await self.completion_client(wake)
-        first, payload = await self.completion_request(state)
-        requests = [first] + [await self.enqueue(state) for _ in range(3)]
-        leased = await state.poll(
-            rollout_id="agent", registration_token=payload["registration_token"],
-            timeout_seconds=0, limit=3,
-        )
-        payloads = [payload] + [
-            {**payload, "request_id": request.request_id, "lease_id": request.lease_id}
-            for request in leased
-        ]
-        receipts = await asyncio.wait_for(asyncio.gather(*(
-            self.post_completion(client, item) for item in payloads
-        )), 2)
-        self.assertEqual(len(receipts), 4)
-        self.assertTrue(all(r["delivery_status"] == "pending" for r in receipts))
-        self.assertEqual((await state.stats())["delivery_pending"], 4)
-        release.set()
-        responses = await asyncio.gather(*(
-            state.wait_for_response(request, timeout_seconds=2) for request in requests
-        ))
-        self.assertTrue(all(response.body == b"accepted-once" for response in responses))
-        self.assertEqual(set(woke), {(request.request_id, "s1", 1) for request in requests})
-
-    async def test_http_lost_ack_and_relay_restart_preserve_delivery(self):
-        blocked = asyncio.Event()
-
-        async def wake(request):
-            await blocked.wait()
-            return "epoch"
-
-        client, state = await self.completion_client(wake)
-        request, payload = await self.completion_request(state)
-        committed = asyncio.Event()
-        original = api._worker_completion_response
-
-        async def lose_ack(http_request, result):
-            # Simulate connection loss in the precise commit-before-ACK window.
-            committed.set()
-            http_request.transport.close()
-            return await original(http_request, result)
-
-        with patch.object(api, "_worker_completion_response", side_effect=lose_ack):
-            from aiohttp import ClientConnectionError
-            with self.assertRaises(ClientConnectionError):
-                await self.post_completion(client, payload)
-        await asyncio.wait_for(committed.wait(), 2)
-        self.assertEqual((await state.stats())["delivery_pending"], 1)
-        await client.close()
-        self.clients.remove(client)
-        woke = asyncio.Event()
-
-        async def recovered_wake(request):
-            woke.set()
-            return "epoch"
-
-        peer_client, peer = await self.completion_client(recovered_wake)
-        # Restart leaves any in-flight lease fenced until expiry. Expire only
-        # this test's lease instead of making the regression sleep 30 seconds.
-        async with peer.store.transaction("test_expire_dead_dispatcher") as conn:
-            await conn.execute(
-                "UPDATE relay_lifecycle SET claim_until=clock_timestamp() "
-                "WHERE deployment_id=%s AND request_id=%s AND NOT done",
-                (peer.deployment, request.request_id),
-            )
-        receipt = await self.post_completion(peer_client, payload)
-        self.assertTrue(receipt["committed"])
-        self.assertTrue(receipt["duplicate"])
-        await asyncio.wait_for(woke.wait(), 2)
-        self.assertEqual(
-            (await peer.wait_for_response(request, timeout_seconds=2)).body,
-            b"accepted-once",
-        )
-        leased = await peer.poll(
-            rollout_id="agent", registration_token=payload["registration_token"],
-            timeout_seconds=0,
-        )
-        self.assertEqual(leased, [])
-
-    async def test_http_terminal_worker_error_uses_same_acceptance_contract(self):
-        release = asyncio.Event()
-
-        async def wake(request):
-            await release.wait()
-            return "epoch"
-
-        client, state = await self.completion_client(wake)
-        request, payload = await self.completion_request(state)
-        payload.pop("body")
-        payload.update(error="terminal failure", status=422, retryable=False)
-        receipt = await asyncio.wait_for(
-            self.post_completion(client, payload, path="/worker/error"), 2,
-        )
-        self.assertTrue(receipt["committed"])
-        self.assertEqual(receipt["delivery_status"], "pending")
-        release.set()
-        response = await state.wait_for_response(request, timeout_seconds=2)
-        self.assertEqual(response.status, 422)

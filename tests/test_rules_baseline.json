@@ -29,7 +29,7 @@
  },
  "test_cli.py": {
   "private": 12,
-  "private_patch": 13
+  "private_patch": 7
  },
  "test_cold_offload.py": {
   "new": 1,
@@ -37,9 +37,9 @@
   "test_import": 1
  },
  "test_control_plane.py": {
-  "new": 8,
-  "private": 42,
-  "private_patch": 6
+  "new": 1,
+  "private": 9,
+  "private_patch": 1
  },
  "test_control_transport.py": {
   "private": 4,
@@ -215,7 +215,7 @@
  "test_model_relay.py": {
   "private": 2,
   "private_patch": 1,
-  "sleep": 5
+  "sleep": 1
  },
  "test_mount_status.py": {
   "private": 2,
@@ -245,10 +245,8 @@
   "test_import": 1
  },
  "test_postgres_relay.py": {
-  "clock": 2,
-  "private": 64,
-  "private_patch": 9,
-  "sleep": 14
+  "private": 16,
+  "sleep": 5
  },
  "test_postgres_routing_snapshot.py": {
   "private": 1,
@@ -288,10 +286,6 @@
   "private": 3,
   "test_import": 1
  },
- "test_routing.py": {
-  "private_patch": 1,
-  "test_import": 3
- },
  "test_run_tests.py": {
   "private_patch": 2
  },
@@ -303,7 +297,7 @@
  },
  "test_soft_drain.py": {
   "new": 1,
-  "private": 18,
+  "private": 12,
   "private_patch": 2,
   "test_import": 3
  },

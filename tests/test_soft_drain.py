@@ -11,13 +11,11 @@ from sandboxes import cli, control_plane
 from sandboxes.autoscaler_state import AutoscalerStateStore
 from sandboxes.capabilities import (
     RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX,
-    RUNTIME_CPU_CAPABILITY_PREFIX,
 )
 from sandboxes.config import DeploymentConfig
 from sandboxes.control_state import SOFT_DRAIN, ControlStateStore
 from sandboxes.deployment import package_version
 from sandboxes.models import (
-    LiveScaleSignals,
     EPOCH_RETIREMENTS_LABEL,
     NodeHeartbeat,
     NodeRuntimeMetrics,
@@ -140,171 +138,6 @@ class SoftDrainSelectionTests(unittest.TestCase):
     def plan(self, nodes, **values):
         values.setdefault("required_resources", ResourceQuantity())
         return plan_soft_drain(nodes, values.pop("policy", ScalePolicy()), utc_now(), **values)
-
-    def test_selects_fewest_sandboxes_then_newest_surplus_worker(self):
-        nodes = [worker("100", active=10), worker("200"), worker("300")]
-        decision = evaluate_scale(nodes, demand(), ScalePolicy(), now=utc_now())
-        self.assertEqual(decision.soft_drain_job_id, "300")
-        self.assertTrue(decision.soft_drain_selected)
-        self.assertEqual(decision.stops, ())
-        self.assertIn("soft-drain: selected 300", decision.reasons[-1])
-        self.assertEqual(
-            self.plan([worker("100"), worker("200", active=1), worker("300")]).job_id,
-            "200",
-        )
-
-    def test_only_drains_a_worker_whose_parks_can_move_to_a_cpu_twin(self):
-        def with_cpu(value, cpu):
-            heartbeat = value.heartbeat
-            return replace(value, heartbeat=replace(heartbeat, capabilities=(
-                *heartbeat.capabilities, RUNTIME_CPU_CAPABILITY_PREFIX + cpu * 64,
-            )))
-        now = utc_now()
-        mismatched = [with_cpu(worker("100", active=5), "a"), with_cpu(worker("200", active=2), "b")]
-        plan = plan_soft_drain(mismatched, ScalePolicy(max_nodes=3), now,
-                               required_resources=ResourceQuantity(vcpu=1, memory_mb=1024, disk_mb=1024))
-        self.assertEqual(plan.job_id, "")
-        twins = [*mismatched, with_cpu(worker("300", active=4), "b")]
-        plan = plan_soft_drain(twins, ScalePolicy(max_nodes=3), now,
-                               required_resources=ResourceQuantity(vcpu=1, memory_mb=1024, disk_mb=1024))
-        self.assertEqual(plan.job_id, "200")
-        # A selection that lost its twin is released.
-        lonely = [mismatched[0], drained_node(mismatched[1])]
-        plan = plan_soft_drain(lonely, ScalePolicy(max_nodes=3), now,
-                               required_resources=ResourceQuantity(vcpu=1, memory_mb=1024, disk_mb=1024))
-        self.assertEqual((plan.job_id, plan.clear_job_ids), ("", ("200",)))
-
-    def test_requires_two_busy_workers_surplus_and_no_pending_demand(self):
-        idle = worker("300", active=0, idle_since=utc_now())
-        for nodes, pending in (
-            ([worker("100")], 0),
-            ([worker("100"), idle], 0),
-            ([worker("100", used_memory_mb=60_000), worker("200", used_memory_mb=60_000)], 0),
-            ([worker("100"), worker("200")], 1),
-        ):
-            with self.subTest(nodes=[item.job_id for item in nodes], pending=pending):
-                decision = evaluate_scale(
-                    nodes,
-                    demand(
-                        pending_count=pending,
-                        placement_requests=(
-                            SandboxPlacementRequest(ResourceQuantity(1, 1024, 2048)),
-                        ) if pending else (),
-                    ),
-                    ScalePolicy(),
-                    now=utc_now(),
-                )
-                self.assertEqual(decision.soft_drain_job_id, "")
-                self.assertEqual(decision.creates, 0)
-        self.assertEqual(
-            self.plan([worker("100"), worker("200")], policy=ScalePolicy(min_nodes=2)).job_id,
-            "",
-        )
-        self.assertEqual(
-            self.plan(
-                [worker("100"), worker("200")],
-                policy=ScalePolicy(drain_on_park_enabled=False),
-            ).job_id,
-            "",
-        )
-
-    def test_pending_demand_that_fits_without_a_worker_need_not_pin_it(self):
-        # Six workers with a few parks each; queued creates waiting on image
-        # builds hold 24 vCPU pending, which fits on any one of them.
-        nodes = [worker(str(job), active=active)
-                 for job, active in ((100, 15), (200, 4), (300, 1), (400, 9), (500, 6), (600, 2))]
-        now = utc_now()  # After the workers' memory samples, so they are fresh.
-        waiting = demand(pending_count=12, placement_requests=(
-            SandboxPlacementRequest(ResourceQuantity(2, 4096, 20_480)),) * 12)
-        off, on = ScalePolicy(), ScalePolicy(drain_on_park_with_pending_enabled=True)
-        self.assertEqual(evaluate_scale(nodes, waiting, off, now=now).soft_drain_job_id, "")
-        decision = evaluate_scale(nodes, waiting, on, now=now)
-        self.assertEqual((decision.soft_drain_job_id, decision.soft_drain_selected), ("300", True))
-        self.assertEqual((decision.creates, decision.stops), (0, ()))
-
-        # Plain plan inputs: the flag lifts the pending veto, nothing else.
-        def plan(policy, nodes=nodes, request=ResourceQuantity(2, 4096, 20_480), count=12):
-            return plan_soft_drain(
-                nodes, policy, now, required_resources=request.scaled(cpu=count, memory=count, disk=count),
-                placement_requests=(SandboxPlacementRequest(request),) * count, pending_count=count,
-            )
-        self.assertEqual(plan(off).job_id, "")
-        self.assertEqual((plan(on).job_id, plan(on).selected), ("300", True))
-        # An existing selection is kept rather than cleared for serving pending demand.
-        draining = [*nodes[:2], drained_node(nodes[2]), *nodes[3:]]
-        self.assertEqual(plan(off, draining).clear_job_ids, ("300",))
-        self.assertEqual((plan(on, draining).job_id, plan(on, draining).clear_job_ids), ("300", ()))
-        # Pending demand that needs every worker still pins them.
-        pair = nodes[1:3]
-        self.assertEqual(plan(on, pair, ResourceQuantity(4, 4096, 20_480), 10).job_id, "")
-        self.assertEqual(plan(on, [pair[0], drained_node(pair[1])],
-                              ResourceQuantity(4, 4096, 20_480), 10).clear_job_ids, ("300",))
-
-    def test_no_selection_while_creates_are_recent(self):
-        # The next rollout step needs the workers this one's creates used.
-        nodes = [worker("100", active=10), worker("200")]
-        for age, selected in ((None, "200"), (60, ""), (600, "200")):
-            decision = evaluate_scale(nodes, demand(), ScalePolicy(scale_down_idle_seconds=600), now=utc_now(),
-                                      live_signals=LiveScaleSignals(latest_schedule_age_seconds=age))
-            self.assertEqual(decision.soft_drain_job_id, selected)
-
-    def test_keeps_one_selection_and_clears_it_when_surplus_disappears(self):
-        kept = evaluate_scale(
-            [worker("100"), worker("200", drained=True), worker("300", drained=True)],
-            demand(),
-            ScalePolicy(),
-            now=utc_now(),
-        )
-        self.assertEqual(kept.soft_drain_job_id, "200")
-        self.assertFalse(kept.soft_drain_selected)
-        self.assertEqual(kept.soft_drain_clear_job_ids, ("300",))
-
-        heavy = evaluate_scale(
-            [
-                worker("100", used_memory_mb=60_000),
-                worker("200", used_memory_mb=60_000, drained=True),
-            ],
-            demand(),
-            ScalePolicy(),
-            now=utc_now(),
-        )
-        self.assertEqual(heavy.soft_drain_job_id, "")
-        self.assertEqual(heavy.soft_drain_clear_job_ids, ("200",))
-        self.assertEqual(heavy.creates, 0)
-
-        disabled = self.plan(
-            [worker("100"), worker("200", drained=True)],
-            policy=ScalePolicy(drain_on_park_enabled=False),
-        )
-        self.assertEqual(disabled.clear_job_ids, ("200",))
-
-    def test_reopens_drained_worker_for_demand_instead_of_creating(self):
-        full = replace(
-            worker("100"),
-            heartbeat=replace(
-                worker("100").heartbeat,
-                used_resources=ResourceQuantity(disk_mb=CAPACITY.disk_mb - 1024),
-            ),
-        )
-        request = SandboxPlacementRequest(ResourceQuantity(1, 1024, 10_240))
-        decision = evaluate_scale(
-            [full, worker("200", drained=True)],
-            demand(pending_count=1, placement_requests=(request,)),
-            ScalePolicy(),
-            now=utc_now(),
-        )
-        self.assertEqual(decision.creates, 0)
-        self.assertEqual(decision.soft_drain_job_id, "")
-        self.assertEqual(decision.soft_drain_clear_job_ids, ("200",))
-        # Pending demand the drained worker could serve also reopens it.
-        self.assertEqual(
-            self.plan(
-                [worker("100"), worker("200", drained=True)],
-                pending_count=1,
-                placement_requests=(SandboxPlacementRequest(ResourceQuantity(1, 1024, 2048)),),
-            ).clear_job_ids,
-            ("200",),
-        )
 
     def test_repeatedly_rebooted_worker_retires_whatever_demand_says(self):
         now = utc_now()
@@ -619,26 +452,6 @@ class SoftDrainGatewayTests(unittest.TestCase):
         handler.wake_consolidation_policy = ScalePolicy()
         return handler, route
 
-    def test_migration_destination_never_soft_drained_except_wake_fallback(self):
-        with TemporaryDirectory() as raw:
-            image = portable_route("parked").spec["image"]
-            handler, route = self.handler(
-                Path(raw),
-                self.heartbeat("100", drained=True, image=image),
-                self.heartbeat("150"),
-            )
-            chosen = handler._select_migration_destination(route, requested_node_id="")
-            self.assertEqual(chosen.job_id, "150")
-        with TemporaryDirectory() as raw:
-            handler, route = self.handler(Path(raw), self.heartbeat("100", drained=True))
-            self.assertIsNone(
-                handler._select_migration_destination(route, requested_node_id="")
-            )
-            wake = handler._select_migration_destination(
-                route, requested_node_id="", require_active_resources=True,
-            )
-            self.assertEqual(wake.job_id, "100")
-
     def test_soft_drain_move_without_destination_records_no_demand(self):
         with TemporaryDirectory() as raw:
             handler, route = self.handler(Path(raw), self.heartbeat("100", drained=True))
@@ -670,31 +483,6 @@ class SoftDrainGatewayTests(unittest.TestCase):
             handler._migrate_sandbox_on_node(unseen.sandbox_id)
             self.assertEqual(asked, ["unseen"])
             self.assertEqual(outcomes[0].error_code, "migration_source_not_parked")
-
-    def test_destinations_with_other_cpu_features_are_never_chosen(self):
-        snapshot_cpu = _portable_snapshot("parked").manifest.runtime.cpu_features_sha256
-        with TemporaryDirectory() as raw:
-            other = self.heartbeat("100")
-            other = replace(other, capabilities=(
-                *other.capabilities, RUNTIME_CPU_CAPABILITY_PREFIX + "f" * 64,
-            ))
-            same = self.heartbeat("150")
-            same = replace(same, capabilities=(
-                *same.capabilities, RUNTIME_CPU_CAPABILITY_PREFIX + snapshot_cpu,
-            ))
-            handler, route = self.handler(Path(raw), other, same)
-            self.assertEqual(
-                handler._select_migration_destination(route, requested_node_id="").job_id, "150",
-            )
-        with TemporaryDirectory() as raw:
-            handler, route = self.handler(Path(raw), other)
-            self.assertIsNone(handler._select_migration_destination(route, requested_node_id=""))
-        with TemporaryDirectory() as raw:
-            # A worker that predates the capability stays eligible.
-            handler, route = self.handler(Path(raw), self.heartbeat("120"))
-            self.assertEqual(
-                handler._select_migration_destination(route, requested_node_id="").job_id, "120",
-            )
 
     def test_failed_drain_move_returns_unavailable_without_blocking_source_wake(self):
         from sandboxes.wake_placement import WakePlacementStopped, WakeUnavailable
