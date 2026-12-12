@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ use crate::Body;
 use crate::environment::describe_environment;
 use crate::exec_fence::{ExecFence, Fenced};
 use crate::exec_front::{Outcome, running};
+use crate::http_util::{full, has_bearer, json_response, retryable_503};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::{Phase, SandboxSpec, validate_guest_path};
 use crate::upload_archive::{
@@ -107,12 +108,12 @@ pub trait FileNode: Send + Sync {
 }
 
 pub struct NodeFiles {
-    node: Arc<OnceLock<Arc<NodePipeline>>>,
+    node: Arc<NodePipeline>,
     spool: OnceLock<Arc<UploadSpool>>,
 }
 
 impl NodeFiles {
-    pub fn new(node: Arc<OnceLock<Arc<NodePipeline>>>) -> Self {
+    pub fn new(node: Arc<NodePipeline>) -> Self {
         NodeFiles { node, spool: OnceLock::new() }
     }
 }
@@ -131,36 +132,34 @@ fn available_mib(override_file: Option<&std::path::Path>) -> Option<u64> {
 
 impl FileNode for NodeFiles {
     fn ready(&self) -> bool {
-        self.node.get().is_some()
+        true
     }
 
     fn max_file_body_bytes(&self) -> u64 {
-        self.node.get().map_or(256 * 1024 * 1024, |n| n.config().max_file_body_bytes)
+        self.node.config().max_file_body_bytes
     }
 
     fn max_read_concurrency(&self) -> usize {
-        self.node.get().map_or(8, |n| n.config().admission.max_concurrent_startups.max(1))
+        self.node.config().admission.max_concurrent_startups.max(1)
     }
 
     fn admission_wait(&self) -> Duration {
-        let secs = self.node.get().map_or(30.0, |n| n.config().exec.admission_wait_seconds);
+        let secs = self.node.config().exec.admission_wait_seconds;
         Duration::from_secs_f64(if secs.is_finite() && secs >= 0.0 { secs } else { 30.0 })
     }
 
     fn upload_spool(&self) -> Option<Arc<UploadSpool>> {
-        let node = self.node.get()?;
         Some(
             self.spool
-                .get_or_init(|| Arc::new(UploadSpool::new(node.config().state_root.join("upload-staging"))))
+                .get_or_init(|| Arc::new(UploadSpool::new(self.node.config().state_root.join("upload-staging"))))
                 .clone(),
         )
     }
 
     fn lookup(&self, sandbox_id: &str) -> BoxFuture<FileLookup> {
-        let cell = self.node.clone();
+        let node = self.node.clone();
         let id = sandbox_id.to_string();
         Box::pin(async move {
-            let Some(node) = cell.get().cloned() else { return FileLookup::Forward("node not ready") };
             let since = Instant::now();
             let result = tokio::task::spawn_blocking(move || {
                 let reg = node.registry().get(&id);
@@ -212,12 +211,9 @@ impl FileNode for NodeFiles {
         max_stdout: usize,
         max_stderr: usize,
     ) -> BoxFuture<Result<FileExecResult, FileExecError>> {
-        let cell = self.node.clone();
+        let node = self.node.clone();
         let target = target.clone();
         Box::pin(async move {
-            let Some(node) = cell.get().cloned() else {
-                return Err(FileExecError::Forward("node not ready"));
-            };
             let config = node.config().exec.clone();
             // Generation check BEFORE taking the shared fence (matches Python `_file_fence`).
             let check_node = node.clone();
@@ -474,36 +470,6 @@ fn file_path_from_query(query: &str) -> Option<String> {
     None
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
-fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
-}
-
-fn json_response(status: StatusCode, payload: Value, extra_headers: &[(&str, &str)]) -> Response<Body> {
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::new(full(body));
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    for (name, value) in extra_headers {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
-            headers.insert(name, value);
-        }
-    }
-    response
-}
-
-fn retryable_503(message: &str, code: &str) -> Response<Body> {
-    json_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({"error": message, "error_code": code, "retryable": true}),
-        &[("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
-    )
-}
-
 pub struct FilesFront {
     node: Arc<dyn FileNode>,
     token: Bytes,
@@ -511,7 +477,7 @@ pub struct FilesFront {
 }
 
 impl FilesFront {
-    pub fn standalone(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str) -> Arc<Self> {
+    pub fn standalone(node: Arc<NodePipeline>, token: &str) -> Arc<Self> {
         Self::with_node(Arc::new(NodeFiles::new(node)), token)
     }
 
@@ -560,20 +526,11 @@ impl FilesFront {
             .clone()
     }
 
-    fn authorized<B>(&self, request: &Request<B>) -> bool {
-        let supplied = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .map(|v| v.as_bytes())
-            .and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|supplied| !supplied.is_empty() && constant_time_eq(supplied, &self.token))
-    }
-
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
         if parse_route(request.method(), request.uri().path()).is_none() {
             return false;
         }
-        if !self.authorized(request) {
+        if !has_bearer(request, &self.token) {
             return false;
         }
         if request.headers().contains_key(header::TRANSFER_ENCODING) {

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Map, Value, json};
@@ -37,6 +37,7 @@ use crate::Body;
 use crate::admission::port::{AdmissionPort, BindError, LaunchError};
 pub use crate::exec_front::Outcome;
 use crate::exec_fence::{ExecFence, Fenced};
+use crate::http_util::{full, has_bearer};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::Phase;
 use crate::warden::Sandbox;
@@ -169,12 +170,8 @@ fn query_int(value: &str) -> Option<i64> {
     crate::exec::py_int(value)
 }
 
-fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
-}
-
 fn reply(status: u16, body: Value) -> Response<Body> {
-    let mut response = Response::new(full(crate::exec::json::dumps(&body)));
+    let mut response = Response::new(full(crate::pyjson::dumps_ordered(&body)));
     *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
@@ -360,10 +357,6 @@ pub struct JobFront {
     limits: JobLimits,
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
 /// Run blocking work off the reactor.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(work).await.ok()
@@ -398,16 +391,11 @@ impl JobFront {
             .clone()
     }
 
-    fn authorized<B>(&self, request: &Request<B>) -> bool {
-        let supplied = request.headers().get(header::AUTHORIZATION).map(|v| v.as_bytes()).and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|supplied| !supplied.is_empty() && constant_time_eq(supplied, &self.token))
-    }
-
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
         if route(request.method(), request.uri().path()).is_none() {
             return false;
         }
-        if !self.authorized(request) {
+        if !has_bearer(request, &self.token) {
             forwarded("not authorized");
             return false;
         }
@@ -729,7 +717,7 @@ enum ControlError {
 /// The daemon's node: ownership from the registry, liveness from the
 /// journal, and `ctl` exchanges under the exec fences.
 pub struct NodeJobs {
-    pub node: Arc<OnceLock<Arc<NodePipeline>>>,
+    pub node: Arc<NodePipeline>,
 }
 
 impl NodeJobs {
@@ -748,7 +736,7 @@ impl NodeJobs {
 
 impl JobNode for NodeJobs {
     fn lookup(&self, sandbox_id: &str) -> Lookup {
-        let Some(node) = self.node.get() else { return Lookup::Forward("node not configured") };
+        let node = &self.node;
         let Ok(Some(registration)) = node.registry().get(sandbox_id) else { return Lookup::Forward("not registered") };
         if registration.phase != Phase::Owned {
             return Lookup::Forward("not an owned registration");
@@ -764,7 +752,6 @@ impl JobNode for NodeJobs {
             memory_directory: registration.memory_directory.clone(),
             spec_sha256: registration.spec_sha256(),
         };
-        // RUNNING with live authority, its sentry alive; a pause marker is fine.
         if !crate::exec_front::running(node, &sandbox) {
             return Lookup::Forward("not running");
         }
@@ -777,14 +764,13 @@ impl JobNode for NodeJobs {
     }
 
     fn controls(&self) -> bool {
-        self.node.get().is_some()
+        true
     }
 
     fn control(&self, incarnation: &Incarnation, request: Vec<u8>, guest_timeout_ms: u64, timeout: Duration)
     -> BoxFuture<Result<ControlOutput, ControlFailure>> {
-        let (cell, incarnation) = (self.node.clone(), incarnation.clone());
+        let (node, incarnation) = (self.node.clone(), incarnation.clone());
         Box::pin(async move {
-            let node = cell.get().cloned().ok_or(ControlFailure::Forward("node not configured"))?;
             let config = node.config().exec.clone();
             // The exec start's fences: A held for the exchange keeps pauses
             // and parks out; the warden flock spans it, as in Python.

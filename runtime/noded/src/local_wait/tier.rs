@@ -26,80 +26,34 @@ use crate::pause::PauseTier;
 use crate::registry::{Phase, Registration, Registry};
 use crate::warden::Sandbox;
 
-/// Open and flock without blocking; `None` when busy. Retries while the lock
-/// landed on an inode the path no longer names (delete unlinks A, then T).
 #[cfg(test)]
 pub(crate) fn try_lock(path: &Path, operation: libc::c_int) -> io::Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    loop {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path)?;
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(libc::EWOULDBLOCK) => Ok(None),
-                _ => Err(error),
-            };
-        }
-        let held = file.metadata()?;
-        match std::fs::symlink_metadata(path) {
-            Ok(current) if (current.dev(), current.ino()) == (held.dev(), held.ino()) => return Ok(Some(file)),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
+    crate::exec_fence::locked(path, operation)
 }
 
 /// A pause's hold: T and A exclusively. Released on drop (A first).
-pub type Exclusive = crate::pause_policy::fence::ExclusiveHold;
+pub type Exclusive = crate::exec_fence::ExclusiveHold;
 
-/// The phase-2a exec fence's files (`<runtime_root>/warden-locks/.<id>.transition`
-/// and `.<id>.activity`), as a pauser takes them.
+/// Thin wrapper over [`ExecFence`] for local-wait pause/thaw transitions.
 #[derive(Clone, Debug)]
-pub struct WaitFence {
-    pause: crate::pause_policy::fence::PauseFence,
-    exec: ExecFence,
-}
+pub struct WaitFence(ExecFence);
 
 impl WaitFence {
-    /// `directory`: the warden lock directory (`ExecConfig::warden_locks_dir`).
     pub fn new(directory: impl Into<PathBuf>) -> WaitFence {
-        let directory = directory.into();
-        WaitFence { exec: ExecFence::new(&directory), pause: crate::pause_policy::fence::PauseFence::new(directory) }
+        WaitFence(ExecFence::new(directory))
     }
 
-    /// T `LOCK_EX|LOCK_NB`, then A `LOCK_EX|LOCK_NB`; `None` when either is
-    /// busy (Python's `SandboxBusyError`). The pause policy's fence: A is
-    /// never created by a pause, since its mtime is the activity clock.
     pub fn try_exclusive(&self, sandbox_id: &str) -> io::Result<Option<Exclusive>> {
-        self.pause.try_exclusive(sandbox_id)
+        self.0.try_exclusive(sandbox_id)
     }
 
-    /// An exec's fence: T shared then A shared, non-blocking, T released.
     pub fn try_shared(&self, sandbox_id: &str) -> io::Result<Fenced> {
-        self.exec.acquire(sandbox_id)
+        self.0.acquire(sandbox_id)
     }
 }
 
-/// The journal says RUNNING with live authority and its sentry is the
-/// process it names (pid and start ticks).
 fn live_running(record: &Map<String, Value>, proc_root: &Path) -> bool {
-    let field = |name: &str| record.get(name);
-    if field("state").and_then(Value::as_str) != Some("running") || field("authority").and_then(Value::as_str) != Some("live") {
-        return false;
-    }
-    let pid = field("sentry_pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok());
-    let (Some(pid), Some(ticks)) = (pid, field("sentry_start_time_ticks").and_then(Value::as_u64)) else { return false };
-    crate::runsc::start_time_ticks(proc_root, pid).is_ok_and(|now| now == ticks)
+    crate::pause_policy::engine::running_and_alive(record, proc_root)
 }
 
 /// Pause and thaw through the pause tier, under the fence.

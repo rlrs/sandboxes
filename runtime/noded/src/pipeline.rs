@@ -148,19 +148,6 @@ pub struct ExecConfig {
     pub admission_wait_seconds: f64,
 }
 
-impl CreateConfig {
-    /// Node-wide reasons the daemon cannot create at all.
-    pub fn refusal(&self) -> Option<&'static str> {
-        if self.dns_named_egress {
-            Some("DNS-named egress endpoints stay with the agent")
-        } else if self.environment.is_none() {
-            Some("the legacy image store stays with the agent")
-        } else {
-            None
-        }
-    }
-}
-
 /// Whether one request is within what the daemon creates:
 /// direct or relay egress, and a known top-level shape.
 pub fn spec_supported(spec: &Map<String, Value>) -> bool {

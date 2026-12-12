@@ -18,79 +18,6 @@ use sha2::{Digest, Sha256};
 use crate::fsutil::{euid, fsync_dir};
 use crate::image::{MaterializedRootfs, MountProbe, mount_present};
 use crate::oci::MEMORY_DIRECTORY_ANNOTATION;
-use crate::pyjson::number_repr;
-
-// ---------------------------------------------------------------------------
-// Python json.dumps
-
-fn write_string(text: &str, out: &mut String) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (' '..='~').contains(&c) => out.push(c),
-            c => {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                }
-            }
-        }
-    }
-    out.push('"');
-}
-
-fn write_json(value: &Value, indent: Option<usize>, level: usize, out: &mut String) {
-    let newline = |out: &mut String, level: usize| {
-        if let Some(width) = indent {
-            out.push('\n');
-            out.push_str(&" ".repeat(width * level));
-        }
-    };
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        Value::Number(number) => out.push_str(&number_repr(number)),
-        Value::String(text) => write_string(text, out),
-        Value::Array(items) if items.is_empty() => out.push_str("[]"),
-        Value::Object(map) if map.is_empty() => out.push_str("{}"),
-        Value::Array(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                newline(out, level + 1);
-                write_json(item, indent, level + 1, out);
-            }
-            newline(out, level);
-            out.push(']');
-        }
-        Value::Object(map) => {
-            // Code point order is UTF-8 byte order.
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (index, key) in keys.into_iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                newline(out, level + 1);
-                write_string(key, out);
-                out.push_str(if indent.is_some() { ": " } else { ":" });
-                write_json(&map[key], indent, level + 1, out);
-            }
-            newline(out, level);
-            out.push('}');
-        }
-    }
-}
 
 /// `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
 pub fn json_canonical(value: &Value) -> String {
@@ -99,9 +26,7 @@ pub fn json_canonical(value: &Value) -> String {
 
 /// `json.dumps(value, indent=2, sort_keys=True)`.
 pub fn json_indent2(value: &Value) -> String {
-    let mut out = String::new();
-    write_json(value, Some(2), 0, &mut out);
-    out
+    crate::pyjson::dumps_indent2(value)
 }
 
 // ---------------------------------------------------------------------------

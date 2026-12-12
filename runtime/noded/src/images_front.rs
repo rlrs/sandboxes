@@ -16,9 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::header::{self, HeaderName, HeaderValue};
-use hyper::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Limited};
+use hyper::{Method, Request, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,6 +25,7 @@ use tokio::sync::Semaphore;
 
 use crate::Body;
 use crate::exec_front::Outcome;
+use crate::http_util::{has_bearer, json_response};
 use crate::image::{EnvironmentResolver, ImageError, ImageStore, manifest_digest_from_image_ref};
 use crate::sandbox_record::{format_utc_timestamp, now_utc_ns};
 
@@ -224,21 +224,12 @@ impl ImagesFront {
         }
     }
 
-    fn authorized<B>(&self, request: &Request<B>) -> bool {
-        let supplied = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .map(|v| v.as_bytes())
-            .and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|s| !s.is_empty() && constant_time_eq(s, &self.token))
-    }
-
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
         let matched = matches!(
             (request.method(), request.uri().path()),
             (&Method::GET, "/v1/images") | (&Method::POST, "/v1/images/pull")
         );
-        matched && self.authorized(request)
+        matched && has_bearer(request, &self.token)
     }
 
     pub async fn handle(&self, request: Request<Body>) -> Outcome {
@@ -390,26 +381,4 @@ impl ImagesFront {
             )),
         }
     }
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
-fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
-}
-
-fn json_response(status: StatusCode, payload: Value, extra_headers: &[(&str, &str)]) -> Response<Body> {
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::new(full(body));
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    for (name, value) in extra_headers {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
-            headers.insert(name, value);
-        }
-    }
-    response
 }

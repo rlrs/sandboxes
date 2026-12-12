@@ -14,6 +14,7 @@ pub mod files_front;
 pub mod fsutil;
 pub mod guest;
 pub mod heartbeat;
+pub mod http_util;
 pub mod image;
 pub mod images_front;
 pub mod jobs;
@@ -50,16 +51,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Semaphore;
 
-pub type Body = BoxBody<Bytes, hyper::Error>;
+use crate::http_util::{has_bearer, json_response};
+
+pub type Body = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -82,40 +84,11 @@ impl Config {
 }
 
 fn not_found() -> Response<Body> {
-    let body = Full::new(Bytes::from_static(b"{\"error\":\"not found\"}"))
-        .map_err(|never| match never {})
-        .boxed();
-    let mut response = Response::new(body);
-    *response.status_mut() = StatusCode::NOT_FOUND;
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    response
+    json_response(StatusCode::NOT_FOUND, serde_json::json!({"error": "not found"}), &[])
 }
 
 fn unauthorized() -> Response<Body> {
-    let body = Full::new(Bytes::from_static(b"{\"error\":\"unauthorized\"}"))
-        .map_err(|never| match never {})
-        .boxed();
-    let mut response = Response::new(body);
-    *response.status_mut() = StatusCode::UNAUTHORIZED;
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    response
-}
-
-fn has_valid_bearer<B>(request: &Request<B>, token: &[u8]) -> bool {
-    let supplied = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .map(|v| v.as_bytes())
-        .and_then(|v| v.strip_prefix(b"Bearer "));
-    supplied.is_some_and(|s| {
-        s.len() == token.len()
-            && !s.is_empty()
-            && s.iter().zip(token).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
-    })
+    json_response(StatusCode::UNAUTHORIZED, serde_json::json!({"error": "unauthorized"}), &[])
 }
 
 /// The daemon's HTTP route fronts.
@@ -129,14 +102,14 @@ pub struct Fronts {
     pub images: Option<Arc<images_front::ImagesFront>>,
     pub jobs: Option<Arc<jobs::JobFront>>,
     pub lifecycle: Option<Arc<lifecycle_front::LifecycleFront>>,
-    pub node: Option<Arc<std::sync::OnceLock<Arc<node_pipeline::NodePipeline>>>>,
+    pub node: Option<Arc<node_pipeline::NodePipeline>>,
     /// Bearer token enforced on unmatched `/v1/*` routes.
     pub standalone_token: Option<Bytes>,
 }
 
 impl Fronts {
     pub async fn shutdown(&self) {
-        if let Some(node) = self.node.as_ref().and_then(|cell| cell.get()) {
+        if let Some(node) = self.node.as_ref() {
             node.shutdown().await;
         }
     }
@@ -196,7 +169,7 @@ pub async fn serve_with(
             async move {
                 let fallback = |req: Request<Body>| -> Result<Response<Body>, Infallible> {
                     if let Some(tok) = fronts.standalone_token.as_ref() {
-                        if req.uri().path().starts_with("/v1/") && !has_valid_bearer(&req, tok) {
+                        if req.uri().path().starts_with("/v1/") && !has_bearer(&req, tok) {
                             return Ok(unauthorized());
                         }
                     }

@@ -44,11 +44,6 @@ struct FakeLifecycle {
 }
 
 impl LifecycleNode for FakeLifecycle {
-    fn ssh(&self, sandbox_id: &str) -> BoxFuture<Result<Value, LifecycleError>> {
-        self.calls.lock().unwrap().push(format!("ssh:{sandbox_id}"));
-        Box::pin(async { Err(LifecycleError::Conflict("direct runsc sandboxes do not expose ssh access".into())) })
-    }
-
     fn park(&self, sandbox_id: &str, operation_id: &str, background: bool) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
         self.calls.lock().unwrap().push(format!("park:{sandbox_id}:{operation_id}:{background}"));
         let sid = sandbox_id.to_string();
@@ -183,10 +178,6 @@ async fn lifecycle_routes_and_commit_export_work_end_to_end() {
         fronts,
         async move { let _ = stop_rx.await; },
     ));
-
-    // SSH returns 409 conflict
-    let (st, _) = send(addr, Method::GET, "/v1/sandboxes/sb-1/ssh", None).await;
-    assert_eq!(st, StatusCode::CONFLICT);
 
     // Park & Wake
     let (st, body) = send(addr, Method::POST, "/v1/sandboxes/sb-1/park", Some(json!({"operation_id": "op-park-1"}))).await;

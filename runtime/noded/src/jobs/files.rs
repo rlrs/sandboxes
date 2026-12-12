@@ -506,7 +506,7 @@ mod tests {
             updated_at: "2026-10-11T20:00:02.000001+00:00".into(),
         };
         assert_eq!(
-            crate::exec::json::dumps(&record.to_json()),
+            crate::pyjson::dumps_ordered(&record.to_json()),
             r#"{"sandbox_id":"sb","sandbox_generation":3,"job_id":"job-1","spec_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"running","pid":42,"started_at":"2026-10-11T20:00:00.12345678Z","completed_at":"","exit_code":null,"signal":0,"stdout_bytes":0,"stderr_bytes":0,"stdout_truncated":false,"stderr_truncated":false,"sequence":2,"updated_at":"2026-10-11T20:00:02.000001+00:00","cursor":"2.0.0"}"#
         );
     }

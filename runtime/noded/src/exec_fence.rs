@@ -64,11 +64,33 @@ fn open(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
+/// T and A held exclusively; dropping releases A first, then T.
+#[derive(Debug)]
+pub struct ExclusiveHold {
+    activity: Option<File>,
+    transition: File,
+}
+
+impl ExclusiveHold {
+    pub fn release(self) {
+        let ExclusiveHold { activity, transition } = self;
+        drop(activity);
+        drop(transition);
+    }
+}
+
 /// Open and flock without blocking; `None` when busy. Retries while the lock
 /// landed on an inode the path no longer names.
-fn locked(path: &Path, operation: libc::c_int) -> std::io::Result<Option<File>> {
+fn locked_with(path: &Path, operation: libc::c_int, create: bool) -> std::io::Result<Option<File>> {
     loop {
-        let file = open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)?;
         // SAFETY: a valid descriptor.
         if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
@@ -85,6 +107,10 @@ fn locked(path: &Path, operation: libc::c_int) -> std::io::Result<Option<File>> 
             Err(error) => return Err(error),
         }
     }
+}
+
+pub(crate) fn locked(path: &Path, operation: libc::c_int) -> std::io::Result<Option<File>> {
+    locked_with(path, operation, true)
 }
 
 /// A held exclusive T lock for a lifecycle transition (e.g. delete).
@@ -144,6 +170,35 @@ impl ExecFence {
         let Some(_transition) = locked(&transition, libc::LOCK_SH)? else { return Ok(Fenced::Busy) };
         let Some(file) = locked(&activity, libc::LOCK_SH)? else { return Ok(Fenced::Busy) };
         Ok(Fenced::Held(ActivityLease { file }))
+    }
+
+    /// T, then A, both exclusive and non-blocking: `None` when a transition
+    /// or any activity holds either (or the id cannot name the files).
+    pub fn try_exclusive(&self, sandbox_id: &str) -> std::io::Result<Option<ExclusiveHold>> {
+        let (Some(transition), Some(activity)) = (self.path(sandbox_id, "transition"), self.path(sandbox_id, "activity")) else {
+            return Ok(None);
+        };
+        let transition = match locked_with(&transition, libc::LOCK_EX, true) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::fsutil::ensure_private_dir(&self.directory)?;
+                locked_with(&transition, libc::LOCK_EX, true)?
+            }
+            other => other?,
+        };
+        let Some(transition) = transition else { return Ok(None) };
+        let activity = match locked_with(&activity, libc::LOCK_EX, false) {
+            Ok(Some(activity)) => Some(activity),
+            Ok(None) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Some(ExclusiveHold { activity, transition }))
+    }
+
+    /// A's last touch in wall-clock seconds; `None` without the file.
+    pub fn activity_mtime(&self, sandbox_id: &str) -> Option<f64> {
+        let meta = std::fs::symlink_metadata(self.path(sandbox_id, "activity")?).ok()?;
+        Some(meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9)
     }
 
     /// Exclusive T lock (allow_shared=true, for delete): blocks until any

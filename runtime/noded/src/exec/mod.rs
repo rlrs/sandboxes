@@ -20,7 +20,6 @@
 mod argv;
 mod decode;
 mod error;
-pub mod json;
 mod manager;
 mod request;
 mod time;

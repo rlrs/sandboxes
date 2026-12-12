@@ -38,7 +38,7 @@ use tokio::task::JoinHandle;
 
 use super::decode::Utf8Decoder;
 use super::error::{ExecError, Reply};
-use super::json::encoded_str_len;
+use crate::pyjson::encoded_str_len;
 use super::request::{EventsQuery, ExecRequest, StdinRequest, parse_signal, py_repr};
 use super::time::isoformat;
 

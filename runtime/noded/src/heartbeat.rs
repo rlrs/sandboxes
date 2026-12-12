@@ -9,13 +9,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::client::conn::http1;
-use hyper::header::{self, HeaderValue};
+use hyper::header;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ use tokio::sync::Notify;
 
 use crate::Body;
 use crate::exec_front::Outcome;
+use crate::http_util::{full, has_bearer, json_response as http_json};
 use crate::images_front::{ImageCatalog, PullMetrics};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::{DrainState, Phase, is_operation_id};
@@ -76,7 +77,7 @@ pub struct DrainSnapshot {
 
 pub struct HeartbeatFront {
     config: HeartbeatConfig,
-    node: Arc<OnceLock<Arc<NodePipeline>>>,
+    node: Option<Arc<NodePipeline>>,
     catalog: Option<Arc<ImageCatalog>>,
     pull_metrics_fn: Arc<dyn Fn() -> PullMetrics + Send + Sync>,
     token: Bytes,
@@ -90,7 +91,7 @@ pub struct HeartbeatFront {
 impl HeartbeatFront {
     pub fn new(
         config: HeartbeatConfig,
-        node: Arc<OnceLock<Arc<NodePipeline>>>,
+        node: Option<Arc<NodePipeline>>,
         catalog: Option<Arc<ImageCatalog>>,
         pull_metrics_fn: Arc<dyn Fn() -> PullMetrics + Send + Sync>,
         token: &str,
@@ -123,19 +124,14 @@ impl HeartbeatFront {
         let transient = self.activity_epoch_base.fetch_add(1, Ordering::SeqCst) + 1;
         let durable = self
             .node
-            .get()
+            .as_ref()
             .and_then(|n| n.registry().activity_revision().ok())
             .unwrap_or(0);
         durable.saturating_add(transient)
     }
 
     fn authorized<B>(&self, request: &Request<B>) -> bool {
-        let supplied = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .map(|v| v.as_bytes())
-            .and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|s| !s.is_empty() && constant_time_eq(s, &self.token))
+        has_bearer(request, &self.token)
     }
 
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
@@ -250,7 +246,7 @@ impl HeartbeatFront {
                 return Err((StatusCode::CONFLICT, "node is draining with another token".into()));
             }
             if !current.draining {
-                if let Some(admission) = self.node.get().and_then(|n| n.admission()) {
+                if let Some(admission) = self.node.as_ref().and_then(|n| n.admission()) {
                     admission.close();
                 }
                 let state = DrainState {
@@ -269,7 +265,7 @@ impl HeartbeatFront {
                 return Err((StatusCode::CONFLICT, "node is not draining with this token".into()));
             }
             if current.draining {
-                if let Some(admission) = self.node.get().and_then(|n| n.admission()) {
+                if let Some(admission) = self.node.as_ref().and_then(|n| n.admission()) {
                     admission.open_admission();
                 }
                 let state = DrainState {
@@ -288,7 +284,7 @@ impl HeartbeatFront {
     }
 
     fn load_drain(&self) -> DrainState {
-        if let Some(node) = self.node.get() {
+        if let Some(node) = self.node.as_ref() {
             if let Ok(state) = node.registry().load_drain() {
                 return state;
             }
@@ -297,7 +293,7 @@ impl HeartbeatFront {
     }
 
     fn save_drain(&self, state: &DrainState) -> Result<(), (StatusCode, String)> {
-        if let Some(node) = self.node.get() {
+        if let Some(node) = self.node.as_ref() {
             node.registry()
                 .save_drain(state)
                 .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
@@ -309,7 +305,7 @@ impl HeartbeatFront {
 
     fn drain_snapshot_locked(&self, mut drain: DrainState) -> DrainSnapshot {
         let (inventory_count, active_sandboxes, creating_count, reserved_vcpu, reserved_memory_mb, reserved_disk_mb, durable_rev) =
-            if let Some(node) = self.node.get() {
+            if let Some(node) = self.node.as_ref() {
                 let snap = node.registry().snapshot().ok();
                 let durable_rev = snap.as_ref().map_or(0, |s| s.activity_revision);
                 let mut count = 0usize;
@@ -349,7 +345,7 @@ impl HeartbeatFront {
 
         let active_ops = self
             .node
-            .get()
+            .as_ref()
             .and_then(|n| n.admission())
             .map_or(0, |a| a.held());
         let active_creates = active_ops.max(creating_count);
@@ -382,7 +378,7 @@ impl HeartbeatFront {
             let mut inventory = Vec::new();
             let mut used_disk_mb = 0i64;
             let mut extra_reserved: u64 = 0;
-            if let Some(node) = self.node.get() {
+            if let Some(node) = self.node.as_ref() {
                 if let Some(mem) = node.memory() {
                     if let Ok(bytes) = mem.hard_reserved_bytes() {
                         extra_reserved = extra_reserved.saturating_add(bytes);
@@ -445,15 +441,15 @@ impl HeartbeatFront {
             }
             let mem_root = self
                 .node
-                .get()
+                .as_ref()
                 .and_then(|n| n.config().application_memory_root.clone());
             let workspace_grant_mb = self
                 .node
-                .get()
+                .as_ref()
                 .map_or(0, |n| n.config().workspace_initial_grant_mb.max(0) as u64);
             let demonstrated_memory = self
                 .node
-                .get()
+                .as_ref()
                 .is_some_and(|n| n.config().demonstrated_memory);
             (
                 drain_snap,
@@ -466,7 +462,7 @@ impl HeartbeatFront {
             )
         };
 
-        let storage_metrics = if let Some(node) = self.node.get() {
+        let storage_metrics = if let Some(node) = self.node.as_ref() {
             match tokio::time::timeout(
                 Duration::from_secs(5),
                 node.storage().get_metrics(serde_json::Map::new()),
@@ -500,7 +496,7 @@ impl HeartbeatFront {
             workspace_grant_mb,
             demonstrated_memory,
         );
-        if let Some(override_path) = self.node.get().and_then(|n| n.config().metrics_override_file.as_deref()) {
+        if let Some(override_path) = self.node.as_ref().and_then(|n| n.config().metrics_override_file.as_deref()) {
             if let Ok(bytes) = std::fs::read(override_path) {
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
                     if parsed.is_null() {
@@ -519,7 +515,7 @@ impl HeartbeatFront {
             .map_or_else(Vec::new, |c| c.cached_refs());
         let now = format_utc_timestamp(now_utc_ns());
         let (total_vcpu, total_memory_mb, used_vcpu, used_memory_mb) =
-            if let Some(usage) = self.node.get().and_then(|n| n.dedicated_pool()).map(|p| p.snapshot()) {
+            if let Some(usage) = self.node.as_ref().and_then(|n| n.dedicated_pool()).map(|p| p.snapshot()) {
                 (
                     usage.total_vcpus as f64,
                     usage.total_memory_mb as i64,
@@ -658,7 +654,7 @@ pub async fn post_heartbeat(url: &str, bearer_token: &str, heartbeat: &Value) ->
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CONTENT_LENGTH, body.len().to_string())
         .header(header::AUTHORIZATION, format!("Bearer {bearer_token}"))
-        .body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed())
+        .body(full(body))
         .map_err(|e| e.to_string())?;
     let resp = tokio::time::timeout(HEARTBEAT_POST_TIMEOUT, sender.send_request(req))
         .await
@@ -685,24 +681,10 @@ fn monotonic_ns() -> i64 {
     }
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
-fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
-}
-
 fn json_response(status: StatusCode, payload: Value) -> Response<Body> {
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::new(full(body));
-    *response.status_mut() = status;
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    response
+    http_json(status, payload, &[])
 }
 
 fn unauthorized() -> Response<Body> {
-    let mut response = json_response(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
-    response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+    http_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}), &[("WWW-Authenticate", "Bearer")])
 }

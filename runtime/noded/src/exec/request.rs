@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(request.initial_wait, Some(0.05));
         assert_eq!(request.session_prefix.as_deref(), Some("p"));
         assert_eq!(
-            crate::exec::json::dumps(&request.spec_json()),
+            crate::pyjson::dumps_ordered(&request.spec_json()),
             r#"{"sandbox_id":"sbx","command":["sh","-c","echo hi"],"env":{"B":"2","A":"1"},"working_dir":null,"stdin":false,"tty":false}"#
         );
         request.check_direct().unwrap();

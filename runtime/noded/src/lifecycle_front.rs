@@ -14,14 +14,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::header::{self, HeaderName, HeaderValue};
+use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::Body;
 use crate::commit_export::CommitRefused;
 use crate::exec_front::Outcome;
+use crate::http_util::{has_bearer, json_response};
 use crate::registry::is_operation_id;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -47,7 +47,6 @@ pub trait LifecycleNode: Send + Sync {
     fn node_epoch(&self) -> Option<String> {
         None
     }
-    fn ssh(&self, sandbox_id: &str) -> BoxFuture<Result<Value, LifecycleError>>;
     fn park(&self, sandbox_id: &str, operation_id: &str, background: bool) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>>;
     fn wake(&self, sandbox_id: &str, generation: i64, operation_id: &str) -> BoxFuture<Result<Value, LifecycleError>>;
     fn request_snapshot_publication(&self, sandbox_id: &str, generation: i64) -> BoxFuture<Result<Value, LifecycleError>>;
@@ -59,7 +58,6 @@ pub trait LifecycleNode: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LifecycleRoute {
-    Ssh(String),
     Park(String),
     Wake(String),
     SnapshotPublish(String),
@@ -80,7 +78,6 @@ fn parse_route(method: &Method, path: &str) -> Option<LifecycleRoute> {
     }
     let sid = id.to_string();
     match (method, suffix) {
-        (&Method::GET, "ssh") => Some(LifecycleRoute::Ssh(sid)),
         (&Method::POST, "park") => Some(LifecycleRoute::Park(sid)),
         (&Method::POST, "wake") => Some(LifecycleRoute::Wake(sid)),
         (&Method::POST, "snapshot/publish") => Some(LifecycleRoute::SnapshotPublish(sid)),
@@ -104,17 +101,8 @@ impl LifecycleFront {
         })
     }
 
-    fn authorized<B>(&self, request: &Request<B>) -> bool {
-        let supplied = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .map(|v| v.as_bytes())
-            .and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|s| !s.is_empty() && constant_time_eq(s, &self.token))
-    }
-
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
-        parse_route(request.method(), request.uri().path()).is_some() && self.authorized(request)
+        parse_route(request.method(), request.uri().path()).is_some() && has_bearer(request, &self.token)
     }
 
     fn check_expected_node_epoch<B>(&self, request: &Request<B>) -> Result<(), LifecycleError> {
@@ -146,7 +134,6 @@ impl LifecycleFront {
             return Outcome::Response(error_response(err));
         }
         let result = match route {
-            LifecycleRoute::Ssh(sid) => self.node.ssh(&sid).await.map(|v| (StatusCode::OK, v)),
             LifecycleRoute::Park(sid) => self.handle_park(&sid, request).await,
             LifecycleRoute::Wake(sid) => self.handle_wake(&sid, request).await,
             LifecycleRoute::SnapshotPublish(sid) => self.handle_snapshot_publish(&sid, request).await,
@@ -325,31 +312,11 @@ fn error_response(err: LifecycleError) -> Response<Body> {
     }
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
-fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
-}
-
-fn json_response(status: StatusCode, payload: Value, extra_headers: &[(&str, &str)]) -> Response<Body> {
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::new(full(body));
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    for (name, value) in extra_headers {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
-            headers.insert(name, value);
-        }
-    }
-    response
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_util::full;
+    use hyper::header;
 
     struct BootFencedFakeNode {
         epoch: String,
@@ -358,9 +325,6 @@ mod tests {
     impl LifecycleNode for BootFencedFakeNode {
         fn node_epoch(&self) -> Option<String> {
             Some(self.epoch.clone())
-        }
-        fn ssh(&self, _: &str) -> BoxFuture<Result<Value, LifecycleError>> {
-            Box::pin(async { Ok(json!({"ok": true})) })
         }
         fn park(&self, _: &str, _: &str, _: bool) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
             Box::pin(async { Ok((StatusCode::OK, json!({"ok": true}))) })

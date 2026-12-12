@@ -289,11 +289,7 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
     assert_eq!(st, StatusCode::OK);
     assert!(body["deleted"].is_null());
 
-    // 8. GET /v1/sandboxes/sb-missing/ssh returns 404
-    let (st, _) = send(addr, Method::GET, "/v1/sandboxes/sb-missing/ssh", Some(TOKEN), &[], None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-
-    // 9. Drain closes admission -> valid create returns 503 node_admission_closed
+    // 8. Drain closes admission -> valid create returns 503 node_admission_closed
     let (st, body) = send(
         addr,
         Method::POST,

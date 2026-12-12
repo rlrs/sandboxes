@@ -12,16 +12,15 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::header::{self, HeaderName, HeaderValue};
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 
 use crate::Body;
 use crate::exec_front::Outcome;
+use crate::http_util::{has_bearer, json_response};
 use crate::node_pipeline::{DeleteError, NodePipeline};
 use crate::registry::{Phase, is_operation_id};
 use crate::sandbox_record::{is_expired_at, now_utc_ns, sandbox_record_json};
@@ -62,13 +61,13 @@ struct StandaloneControl {
 }
 
 pub struct NodeControl {
-    node: Arc<OnceLock<Arc<NodePipeline>>>,
+    node: Arc<NodePipeline>,
     standalone: StandaloneControl,
 }
 
 impl NodeControl {
     pub fn standalone(
-        node: Arc<OnceLock<Arc<NodePipeline>>>,
+        node: Arc<NodePipeline>,
         heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
         lifecycle: Arc<crate::node_lifecycle::NodeLifecycle>,
     ) -> Self {
@@ -95,16 +94,13 @@ fn registration_state(node: &NodePipeline, reg: &crate::registry::Registration) 
 
 impl ControlNode for NodeControl {
     fn ready(&self) -> bool {
-        self.node.get().is_some()
+        true
     }
 
     fn list_sandboxes(&self) -> BoxFuture<ListOutcome> {
-        let cell = self.node.clone();
+        let node = self.node.clone();
         let standalone = self.standalone.clone();
         Box::pin(async move {
-            let Some(node) = cell.get().cloned() else {
-                return ListOutcome::Forward("node not ready");
-            };
             tokio::task::spawn_blocking(move || {
                 let Ok(snapshot) = node.registry().snapshot() else {
                     return ListOutcome::Forward("registry unreadable");
@@ -154,12 +150,9 @@ impl ControlNode for NodeControl {
 
     fn get_sandbox(&self, sandbox_id: &str) -> BoxFuture<ListOutcome> {
         let st = self.standalone.clone();
-        let cell = self.node.clone();
+        let node = self.node.clone();
         let id = sandbox_id.to_string();
         Box::pin(async move {
-            let Some(node) = cell.get().cloned() else {
-                return ListOutcome::Forward("node not ready");
-            };
             let node_epoch = st.heartbeat.config().node_epoch.clone();
             let activity_epoch = st.heartbeat.advance_activity_epoch();
             let sandboxes = tokio::task::spawn_blocking(move || {
@@ -204,13 +197,10 @@ impl ControlNode for NodeControl {
     }
 
     fn delete_sandbox(&self, sandbox_id: &str, generation: i64) -> BoxFuture<DeleteOutcome> {
-        let cell = self.node.clone();
+        let node = self.node.clone();
         let standalone = self.standalone.clone();
         let id = sandbox_id.to_string();
         Box::pin(async move {
-            let Some(node) = cell.get().cloned() else {
-                return DeleteOutcome::Forward("node not ready");
-            };
             match node.delete_sandbox(&id, generation).await {
                 Ok(deleted) => {
                     standalone.heartbeat.advance_activity_epoch();
@@ -331,28 +321,6 @@ fn parse_delete_headers(headers: &hyper::HeaderMap) -> Result<(i64, String), Str
     Ok((generation, op_str.to_string()))
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
-
-fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
-}
-
-fn json_response(status: StatusCode, payload: Value, extra_headers: &[(&str, &str)]) -> Response<Body> {
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    let mut response = Response::new(full(body));
-    *response.status_mut() = status;
-    let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    for (name, value) in extra_headers {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
-            headers.insert(name, value);
-        }
-    }
-    response
-}
-
 pub struct ControlFront {
     node: Arc<dyn ControlNode>,
     token: Bytes,
@@ -360,7 +328,7 @@ pub struct ControlFront {
 
 impl ControlFront {
     pub fn standalone(
-        node: Arc<OnceLock<Arc<NodePipeline>>>,
+        node: Arc<NodePipeline>,
         heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
         lifecycle: Arc<crate::node_lifecycle::NodeLifecycle>,
         token: &str,
@@ -375,20 +343,11 @@ impl ControlFront {
         })
     }
 
-    fn authorized<B>(&self, request: &Request<B>) -> bool {
-        let supplied = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .map(|v| v.as_bytes())
-            .and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|supplied| !supplied.is_empty() && constant_time_eq(supplied, &self.token))
-    }
-
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
         if parse_route(request.method(), request.uri().path()).is_none() {
             return false;
         }
-        if !self.authorized(request) {
+        if !has_bearer(request, &self.token) {
             return false;
         }
         self.node.ready()
@@ -466,6 +425,7 @@ impl ControlFront {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::header::HeaderValue;
 
     #[test]
     fn parses_control_routes_and_delete_headers() {

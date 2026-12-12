@@ -158,8 +158,6 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
         Some(escalator),
         Some(wake_hook),
     )?);
-    let node_cell = Arc::new(OnceLock::new());
-    let _ = node_cell.set(node.clone());
 
     let (images_front, pull_metrics_fn): (Option<Arc<ImagesFront>>, Arc<dyn Fn() -> PullMetrics + Send + Sync>) =
         if let Some(res) = resolver {
@@ -189,7 +187,7 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
 
     let heartbeat = HeartbeatFront::new(
         config.heartbeat.clone(),
-        node_cell.clone(),
+        Some(node.clone()),
         Some(catalog),
         pull_metrics_fn,
         token,
@@ -206,14 +204,14 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
     let commit_reg = checkpoint_reg.as_ref().map(|(c, _)| c.clone());
     let commits = CommitExports::open(&config.create.state_root, commit_reg)
         .map_err(|e| format!("commit exports: {e}"))?;
-    let lifecycle = NodeLifecycle::new(node_cell.clone(), Some(heartbeat.clone()), commits);
+    let lifecycle = NodeLifecycle::new(node.clone(), Some(heartbeat.clone()), commits);
     let _ = lifecycle_cell.set(lifecycle.clone());
 
     let admission = node
         .admission()
         .cloned()
         .ok_or("standalone node requires Rust admission service")?;
-    let job_node = Arc::new(NodeJobs { node: node_cell.clone() });
+    let job_node = Arc::new(NodeJobs { node: node.clone() });
     let jobs = JobFront::with_admission(
         job_node,
         Arc::new(LocalAdmission::new(admission)),
@@ -232,15 +230,15 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
     };
 
     let fronts = Fronts {
-        control: Some(ControlFront::standalone(node_cell.clone(), heartbeat.clone(), lifecycle.clone(), token)),
+        control: Some(ControlFront::standalone(node.clone(), heartbeat.clone(), lifecycle.clone(), token)),
         create: Some(CreateFront::standalone(node.clone(), heartbeat.clone(), token)),
-        exec: Some(ExecFront::standalone(node_cell.clone(), token, exec_limits)),
-        files: Some(FilesFront::standalone(node_cell.clone(), token)),
+        exec: Some(ExecFront::standalone(node.clone(), token, exec_limits)),
+        files: Some(FilesFront::standalone(node.clone(), token)),
         heartbeat: Some(heartbeat.clone()),
         images: images_front,
         jobs: Some(jobs),
         lifecycle: Some(LifecycleFront::new(lifecycle, token)),
-        node: Some(node_cell),
+        node: Some(node.clone()),
         standalone_token: Some(Bytes::copy_from_slice(token.as_bytes())),
     };
 

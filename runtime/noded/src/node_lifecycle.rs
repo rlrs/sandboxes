@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper::StatusCode;
@@ -74,7 +74,7 @@ fn parked_sandbox_record(reg: &Registration) -> Value {
 
 #[derive(Clone)]
 pub struct NodeLifecycle {
-    node: Arc<OnceLock<Arc<NodePipeline>>>,
+    node: Arc<NodePipeline>,
     heartbeat: Option<Arc<HeartbeatFront>>,
     commits: Arc<CommitExports>,
     published_snapshots: Arc<Mutex<HashMap<(String, i64), Value>>>,
@@ -82,7 +82,7 @@ pub struct NodeLifecycle {
 
 impl NodeLifecycle {
     pub fn new(
-        node: Arc<OnceLock<Arc<NodePipeline>>>,
+        node: Arc<NodePipeline>,
         heartbeat: Option<Arc<HeartbeatFront>>,
         commits: Arc<CommitExports>,
     ) -> Arc<Self> {
@@ -103,14 +103,7 @@ impl NodeLifecycle {
     }
 
     fn require_node(&self) -> Result<Arc<NodePipeline>, LifecycleError> {
-        self.node
-            .get()
-            .cloned()
-            .ok_or_else(|| LifecycleError::Unavailable {
-                message: "node pipeline is not ready".into(),
-                lifecycle_state: None,
-                sandbox: None,
-            })
+        Ok(self.node.clone())
     }
 
     fn advance_activity_epoch(&self) -> Option<i64> {
@@ -632,24 +625,7 @@ impl NodeLifecycle {
 
 impl LifecycleNode for NodeLifecycle {
     fn node_epoch(&self) -> Option<String> {
-        self.require_node().ok().map(|n| n.config().node_epoch.clone())
-    }
-
-    fn ssh(&self, sandbox_id: &str) -> BoxFuture<Result<Value, LifecycleError>> {
-        let this = self.clone();
-        let sid = sandbox_id.to_string();
-        Box::pin(async move {
-            let node = this.require_node()?;
-            let reg_store = node.registry().clone();
-            let exists = tokio::task::spawn_blocking(move || reg_store.get(&sid))
-                .await
-                .map_err(|e| unavailable(format!("registry worker failed: {e}")))?
-                .map_err(|e| unavailable(e.to_string()))?;
-            if exists.is_none() {
-                return Err(LifecycleError::NotFound("sandbox not found".into()));
-            }
-            Err(LifecycleError::Conflict("direct runsc sandboxes do not expose ssh access".into()))
-        })
+        Some(self.node.config().node_epoch.clone())
     }
 
     fn park(

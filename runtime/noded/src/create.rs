@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Map, Value, json};
@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::Body;
 use crate::admission::ledger::Shape;
 use crate::admission::service::{AdmissionService, Refusal};
+use crate::http_util::{full, has_bearer};
 use crate::timings::Timings;
 
 pub const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
@@ -175,10 +176,6 @@ pub struct CreateFront {
     token: Bytes,
 }
 
-fn full(bytes: Bytes) -> Body {
-    Full::new(bytes).map_err(|never| match never {}).boxed()
-}
-
 fn json_response(status: StatusCode, body: Bytes, extra: &HeaderMap) -> Response<Body> {
     let mut response = Response::new(full(body));
     *response.status_mut() = status;
@@ -211,13 +208,6 @@ pub fn parse_admission_wait(value: &str) -> Option<f64> {
         return None;
     }
     lowered.parse::<f64>().ok().filter(|wait| wait.is_finite() && *wait >= 0.0)
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 /// The strict `SandboxOperation.from_dict`; anything else is the agent's to reject.
@@ -265,8 +255,7 @@ impl CreateFront {
         if !length.is_some_and(|length| length > 0 && length <= MAX_BODY_BYTES) {
             return false;
         }
-        let supplied = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|supplied| !supplied.is_empty() && constant_time_eq(supplied, &self.token))
+        has_bearer(request, &self.token)
     }
 
     pub async fn handle(self: &Arc<Self>, request: Request<Body>) -> Outcome {

@@ -8,11 +8,11 @@
 //! ([`crate::exec_fence`]); there is no per-exec RPC.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::header::{self, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::Value;
@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::Body;
 use crate::exec::{ExecError, ExecLimits, ExecManager, ExecRequest, Reply, StartTimings, runsc_exec_argv};
 use crate::exec_fence::{ActivityLease, ExecFence, Fenced};
+use crate::http_util::{full, has_bearer};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::Phase;
 use crate::warden::Sandbox;
@@ -33,13 +34,9 @@ pub enum Outcome {
 }
 
 pub struct ExecFront {
-    node: Arc<OnceLock<Arc<NodePipeline>>>,
+    node: Arc<NodePipeline>,
     manager: Arc<ExecManager>,
     token: Bytes,
-}
-
-fn full(bytes: impl Into<Bytes>) -> Body {
-    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
 }
 
 fn respond(reply: Reply) -> Response<Body> {
@@ -53,10 +50,6 @@ fn respond(reply: Reply) -> Response<Body> {
         }
     }
     response
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 fn is_octet_stream(headers: &hyper::HeaderMap) -> bool {
@@ -114,7 +107,7 @@ fn forwarded(reason: &'static str) {
 }
 
 impl ExecFront {
-    pub fn standalone(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str, limits: ExecLimits) -> Arc<Self> {
+    pub fn standalone(node: Arc<NodePipeline>, token: &str, limits: ExecLimits) -> Arc<Self> {
         let hook: crate::exec::ActivityHook = Arc::new(|_, guard| {
             if let Some(lease) = guard.downcast_ref::<ActivityLease>() {
                 lease.touch();
@@ -127,20 +120,12 @@ impl ExecFront {
         })
     }
 
-    fn authorized<B>(&self, request: &Request<B>) -> bool {
-        let supplied = request.headers().get(header::AUTHORIZATION).map(|v| v.as_bytes()).and_then(|v| v.strip_prefix(b"Bearer "));
-        supplied.is_some_and(|supplied| !supplied.is_empty() && constant_time_eq(supplied, &self.token))
-    }
-
-    /// The node, when it serves execs: the session limits are the ones this
-    /// manager is configured with.
     fn node(&self) -> Option<&Arc<NodePipeline>> {
-        let node = self.node.get()?;
-        let exec = &node.config().exec;
+        let exec = &self.node.config().exec;
         let limits = self.manager.limits();
         let same = exec.sessions.max_sessions == limits.max_sessions
             && exec.sessions.max_events_per_session == limits.max_events_per_session;
-        same.then_some(node)
+        same.then_some(&self.node)
     }
 
     pub fn intercepts<B>(&self, request: &Request<B>) -> bool {
@@ -150,7 +135,7 @@ impl ExecFront {
         if !(start || session) {
             return false;
         }
-        if !self.authorized(request) {
+        if !has_bearer(request, &self.token) {
             return false;
         }
         if request.headers().contains_key(header::TRANSFER_ENCODING) {

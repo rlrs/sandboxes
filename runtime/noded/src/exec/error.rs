@@ -23,7 +23,7 @@ impl Reply {
 
     /// The body as Python's `_write_json` writes it.
     pub fn body_bytes(&self) -> Vec<u8> {
-        super::json::dumps(&self.body).into_bytes()
+        crate::pyjson::dumps_ordered(&self.body).into_bytes()
     }
 }
 

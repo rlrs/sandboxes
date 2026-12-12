@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -109,7 +109,7 @@ async fn healthz_heartbeat_drain_and_background_pusher_match_contract() {
 
     let hb_front = HeartbeatFront::new(
         cfg,
-        Arc::new(OnceLock::new()),
+        None,
         None,
         Arc::new(PullMetrics::default),
         TOKEN,
