@@ -124,7 +124,7 @@ async fn healthz_heartbeat_drain_and_background_pusher_match_contract() {
     };
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        serve_with(listener, Config::new(PathBuf::from("/tmp/unused.sock")), fronts, async move {
+        serve_with(listener, Config::standalone(), fronts, async move {
             let _ = stop_rx.await;
         })
         .await;

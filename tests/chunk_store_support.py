@@ -41,6 +41,9 @@ class Registry(MemoryRegistry):
     def open_blob(self, repository, digest):
         return io.BytesIO(self.blobs[digest])
 
+    def delete_manifest(self, repository, digest):
+        self.manifests.pop(digest, None)
+
 
 class ObjectServer:
     """S3 over HTTP for presigned GETs (path style), with recorded requests."""

@@ -555,9 +555,6 @@ class BuilderPoolConfig:
             raise ValueError("builder.buildx_cache_ref must be a string")
         for name in ("buildx_cache_max_bytes", "buildx_cache_max_entries", "buildx_cache_max_age_seconds"):
             _require_int(f"builder.{name}", getattr(result, name), minimum=1)
-        if result.buildx_cache_ref:
-            from .build_cache import RegistryBuildCache
-            RegistryBuildCache(result.buildx_cache_ref)
         return result
 
 

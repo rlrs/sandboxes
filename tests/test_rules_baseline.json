@@ -11,20 +11,6 @@
   "private": 8,
   "private_patch": 3
  },
- "test_build_cache.py": {
-  "private_patch": 1
- },
- "test_build_cache_affinity_runtime.py": {
-  "private": 2,
-  "test_import": 1
- },
- "test_build_cache_maintenance.py": {
-  "clock": 1,
-  "test_import": 1
- },
- "test_build_cache_runtime.py": {
-  "test_import": 1
- },
  "test_build_publication_deadline.py": {
   "private": 12,
   "sleep": 2,
@@ -99,9 +85,6 @@
   "private_patch": 1,
   "sleep": 1,
   "test_import": 1
- },
- "test_deploy.py": {
-  "private": 1
  },
  "test_environment_artifact.py": {
   "clock": 4,
@@ -391,7 +374,7 @@
  },
  "test_split_memory_wiring.py": {
   "private": 3,
-  "test_import": 2
+  "test_import": 1
  },
  "test_sqlite_permissions.py": {
   "private": 3

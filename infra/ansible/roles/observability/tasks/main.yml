@@ -81,9 +81,17 @@
     - { src: grafana-datasources.yaml.j2, dest: "{{ observability_config_root }}/grafana/provisioning/datasources/ucloud.yaml" }
   notify: Restart telemetry stack
 
+- name: Render Grafana Sandboxes dashboard JSON
+  ansible.builtin.command:
+    cmd: "python3 {{ playbook_dir }}/../../scripts/ops/grafana/generate_dashboard.py --stdout"
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  register: _grafana_dashboard_json
+
 - name: Install Grafana Sandboxes dashboard JSON
   ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../scripts/ops/grafana/dashboards/sandboxes.json"
+    content: "{{ _grafana_dashboard_json.stdout }}\n"
     dest: "{{ observability_config_root }}/grafana/dashboards/sandboxes.json"
     owner: root
     group: root

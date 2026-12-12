@@ -16,10 +16,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from sandboxes.chunk_convert import attach_converted_environment
 from sandboxes.config import DeploymentConfig
 from sandboxes.environment_artifact import (
-    ENVIRONMENT_ANNOTATION,
     OCI_IMAGE,
     EnvironmentArtifactRegistry,
-    RafsEnvironmentComponent,
     attach_environment_to_image,
     canonical_bytes,
     content_digest,

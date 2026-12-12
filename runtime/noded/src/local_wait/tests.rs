@@ -29,14 +29,6 @@ type Key = (String, u64);
 const GUEST: Ipv4Addr = Ipv4Addr::new(100, 96, 0, 3);
 const RELAY: Ipv4Addr = Ipv4Addr::new(10, 42, 0, 2);
 
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
-}
-
-fn goldens() -> Value {
-    serde_json::from_str(include_str!("testdata/python_goldens.json")).unwrap()
-}
-
 /// An IPv4/TCP header as the rule snaps it (tests/test_local_wait.py `tcp`).
 fn tcp(source: Ipv4Addr, destination: Ipv4Addr, payload: u16, flags: u8, sport: u16, dport: u16) -> Vec<u8> {
     let mut bytes = vec![0x45, 0];
@@ -58,88 +50,6 @@ fn request(payload: u16) -> RelayPacket {
 
 fn answer(payload: u16) -> RelayPacket {
     parse_packet(&tcp(RELAY, GUEST, payload, 0x10, 8092, 40000), NETWORK_CIDR).unwrap()
-}
-
-// ---------------------------------------------------------------------------
-// Python goldens
-
-#[test]
-fn relay_endpoints_match_python() {
-    let golden = goldens();
-    for case in golden["relay_endpoints"].as_array().unwrap() {
-        let relays: Vec<(String, u16)> = case["relays"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|relay| (relay[0].as_str().unwrap().to_string(), relay[1].as_u64().unwrap() as u16))
-            .collect();
-        let got: Vec<Value> = relay_endpoints(relays.iter().map(|(host, port)| (host.as_str(), *port)))
-            .into_iter()
-            .map(|(host, port)| serde_json::json!([host.to_string(), port]))
-            .collect();
-        assert_eq!(Value::Array(got), case["endpoints"], "relays {relays:?}");
-    }
-}
-
-#[test]
-fn the_ruleset_is_pythons_text() {
-    let golden = goldens();
-    assert_eq!((golden["table"].as_str(), golden["group"].as_u64(), golden["snaplen"].as_u64()),
-        (Some(TABLE), Some(u64::from(NFLOG_GROUP)), Some(SNAPLEN as u64)));
-    let scripts = golden["scripts"].as_array().unwrap();
-    assert!(scripts.len() >= 6);
-    for case in scripts {
-        let endpoints: Vec<(Ipv4Addr, u16)> = case["endpoints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| (e[0].as_str().unwrap().parse().unwrap(), e[1].as_u64().unwrap() as u16))
-            .collect();
-        let network = Ipv4Net::parse(case["network"].as_str().unwrap()).unwrap();
-        assert_eq!(nft_script(&endpoints, network, NFLOG_GROUP), case["script"].as_str().unwrap());
-        assert_eq!(NftRules::new(&endpoints, network).script(), case["script"].as_str().unwrap());
-    }
-}
-
-#[test]
-fn the_nflog_requests_are_pythons_bytes() {
-    let golden = goldens();
-    let want: Vec<Vec<u8>> = golden["configs"].as_array().unwrap().iter().map(|c| hex(c.as_str().unwrap())).collect();
-    assert_eq!(bind_messages(NFLOG_GROUP).to_vec(), want);
-}
-
-#[test]
-fn packets_parse_as_python_parses_them() {
-    let golden = goldens();
-    for case in golden["packets"].as_array().unwrap() {
-        let raw = hex(case["raw"].as_str().unwrap());
-        let got = parse_packet(&raw, NETWORK_CIDR).map(|p| {
-            serde_json::json!([p.guest.to_string(), p.outbound, p.payload, p.flags, p.wakes()])
-        });
-        assert_eq!(got.unwrap_or(Value::Null), case["parsed"], "packet {}", case["raw"]);
-    }
-    assert_eq!(parse_packet(&[0x60; 40], NETWORK_CIDR), None);
-}
-
-#[test]
-fn netlink_reads_yield_each_logged_header_as_python() {
-    let golden = goldens();
-    for case in golden["messages"].as_array().unwrap() {
-        let data = hex(case["data"].as_str().unwrap());
-        let mut got = Vec::new();
-        parse_messages(&data, |packet| got.push(Value::from(packet.iter().map(|b| format!("{b:02x}")).collect::<String>())));
-        assert_eq!(Value::Array(got), case["packets"], "read {}", case["data"]);
-    }
-}
-
-#[test]
-fn networks_are_strict_and_private_matches_python() {
-    assert_eq!(Ipv4Net::parse("100.96.0.0/16"), Some(NETWORK_CIDR));
-    assert_eq!(Ipv4Net::parse("100.96.0.1/16"), None);
-    assert_eq!(Ipv4Net::parse("100.96.0.0/33"), None);
-    assert!(NETWORK_CIDR.contains(Ipv4Addr::new(100, 96, 255, 255)) && !NETWORK_CIDR.contains(Ipv4Addr::new(100, 97, 0, 0)));
-    assert!(Ipv4Net::parse("0.0.0.0/0").unwrap().contains(Ipv4Addr::new(8, 8, 8, 8)));
-    assert!(is_private(RELAY) && !is_private(Ipv4Addr::new(100, 64, 0, 1)) && !is_private(Ipv4Addr::new(8, 8, 8, 8)));
 }
 
 // ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from importlib import resources
 import json
 import logging
 import os
@@ -47,6 +48,42 @@ REGISTRY_MAINTENANCE_WAIT_SECONDS = 1800.0
 # replaces the registry process, so no cached descriptors survive deletion.
 REGISTRY_BLOB_CACHE_ENV = "REGISTRY_STORAGE_CACHE_BLOBDESCRIPTOR"
 REGISTRY_BLOB_CACHE_DISABLED = "none"
+SYSTEMD_UNIT_NAMES = (
+    "ucloud-sandbox-gateway.service",
+    "ucloud-sandbox-gatewayd.service",
+    "ucloud-sandbox-placement.service",
+    "ucloud-sandbox-relay.service",
+    "ucloud-sandbox-registry.service",
+    "ucloud-sandbox-registry-prune.service",
+    "ucloud-sandbox-registry-prune.timer",
+    "ucloud-sandbox-registry-gc.service",
+    "ucloud-sandbox-registry-gc.timer",
+    "ucloud-sandbox-registry-pressure.service",
+    "ucloud-sandbox-registry-pressure.timer",
+    "ucloud-sandbox-snapshot-gc.service",
+    "ucloud-sandbox-snapshot-gc.timer",
+    "ucloud-sandbox-chunk-index.service",
+    "ucloud-sandbox-autoscaler.service",
+    "ucloud-sandbox-builds.service",
+    "ucloud-sandbox-upstream-mirror@.service",
+    "ucloud-sandbox-upstream-mirror-trim.service",
+    "ucloud-sandbox-upstream-mirror-trim.timer",
+)
+REGISTRY_STORAGE_SYSTEMD_UNITS = (
+    "ucloud-sandbox-registry.service",
+    "ucloud-sandbox-registry-gc.service",
+    "ucloud-sandbox-registry-pressure.service",
+    "ucloud-sandbox-upstream-mirror@.service",
+    "ucloud-sandbox-upstream-mirror-trim.service",
+)
+
+
+def packaged_systemd_units() -> dict[str, str]:
+    root = resources.files("sandboxes").joinpath("systemd")
+    return {
+        name: root.joinpath(name).read_text(encoding="utf-8")
+        for name in SYSTEMD_UNIT_NAMES
+    }
 
 
 def registry_restart_marker(writer_lock: Path) -> Path:

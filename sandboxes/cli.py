@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import socket
 import ssl
 import subprocess
@@ -22,8 +22,6 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from uuid import uuid4
 
 from opentelemetry.propagate import inject
-
-from .gvisor_distribution import distribution_files
 
 from .agent import default_node_id, detect_job_id, fetch_node_agent_heartbeat
 from .autoscaler import (
@@ -66,7 +64,7 @@ from .bootstrap import (
     mark_bootstrap_failure,
     mark_bootstrap_success,
 )
-from .config import DeploymentConfig
+from .config import DEFAULT_INSTALL_ROOT, DeploymentConfig
 from .control_state import (
     ControlStateStore,
 )
@@ -82,14 +80,6 @@ from .deployment import (
     INIT_VERSION_LABEL,
     NODE_LABEL,
     package_version,
-)
-from .deploy import (
-    AllInOneDeployPlan,
-    DEFAULT_INSTALL_ROOT,
-    read_remote_text_over_ssh,
-    render_remote_deploy_script,
-    run_remote_script_over_ssh,
-    stage_file_over_ssh,
 )
 from .gateway.registry_refs import release_registry_route_references
 from .images import DEFAULT_MAX_ACTIVE_IMAGE_BUILDS, DockerImageRuntime
@@ -135,7 +125,6 @@ from .providers.base import (
 from .providers.loader import load_external_provider
 from .providers.ucloud import (
     UCloudSettings,
-    bootstrap_access_from_payload,
     instance_from_payload,
 )
 from .providers.ucloud.composition import (
@@ -668,29 +657,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--output", choices=("text", "json"), default="text", help="Output format."
     )
     open_vm_web.set_defaults(func=cmd_open_vm_web)
-
-    deploy_all = subparsers.add_parser(
-        "deploy-all-in-one",
-        help="Install one strict deployment on a running gateway VM.",
-    )
-    add_config_args(deploy_all)
-    add_session_arg(deploy_all)
-    deploy_all.add_argument("job_id", help="Running gateway VM job id.")
-    deploy_all.add_argument("--wheel", required=True, type=Path)
-    deploy_all.add_argument("--direct-runsc", required=True, type=Path)
-    deploy_all.add_argument("--managed-init", required=True, type=Path)
-    deploy_all.add_argument("--storage-native-manifest", required=True, type=Path)
-    deploy_all.add_argument("--ssh-command")
-    deploy_all.add_argument("--ssh-private-key-file")
-    deploy_all.add_argument("--ssh-key-title")
-    deploy_all.add_argument("--no-copy-session", action="store_true")
-    deploy_all.add_argument("--no-open-public-links", action="store_true")
-    deploy_all.add_argument("--timeout-seconds", type=int, default=1800)
-    deploy_all.add_argument("--execute", action="store_true")
-    deploy_all.add_argument(
-        "--output", choices=("text", "json", "script"), default="text"
-    )
-    deploy_all.set_defaults(func=cmd_deploy_all_in_one)
 
     heartbeats = subparsers.add_parser(
         "heartbeats",
@@ -1719,291 +1685,6 @@ def cmd_open_vm_web(args: argparse.Namespace) -> int:
             session = item.get("session") if isinstance(item, dict) else None
             if isinstance(session, dict) and session.get("redirectClientTo"):
                 print(f"URL: {session['redirectClientTo']}")
-    return 0
-
-
-def cmd_deploy_all_in_one(args: argparse.Namespace) -> int:
-    config = load_config(args)
-    settings = ucloud_settings(config)
-    if not settings.project_id:
-        raise ValueError("provider.scope_id is required")
-    if not settings.private_network_id:
-        raise ValueError("provider.private_network_id is required")
-
-    client: UCloudClient | None = None
-
-    def get_client() -> UCloudClient:
-        nonlocal client
-        if client is None:
-            client = UCloudClient(SessionStore(Path(settings.session_file)))
-        return client
-
-    payload: dict[str, Any] | None = None
-
-    def get_payload() -> dict[str, Any]:
-        nonlocal payload
-        if payload is None:
-            payload = get_client().retrieve_job(
-                settings.project_id,
-                args.job_id,
-                include_updates=True,
-            )
-        return payload
-
-    ssh_command = args.ssh_command
-    if not ssh_command and args.execute:
-        init_plan = bootstrap_access_from_payload(get_payload())
-        if not init_plan.runnable or not init_plan.command:
-            raise ValueError(init_plan.reason)
-        ssh_command = init_plan.command
-
-    plan = AllInOneDeployPlan(
-        job_id=args.job_id,
-        config=config,
-        local_wheel=args.wheel.expanduser().resolve(),
-        local_direct_runsc=args.direct_runsc.expanduser().resolve(),
-        local_managed_init=args.managed_init.expanduser().resolve(),
-        local_storage_native_manifest=(
-            args.storage_native_manifest.expanduser().resolve()
-        ),
-    )
-    script = render_remote_deploy_script(plan)
-
-    result: dict[str, Any] = {
-        "plan": plan.to_dict(),
-        "sshCommand": ssh_command,
-        "copySession": not args.no_copy_session,
-        "openPublicLinks": not args.no_open_public_links,
-        "execute": args.execute,
-        "stagedFiles": [],
-        "registeredSshKey": None,
-        "openWeb": [],
-    }
-
-    if args.output == "script":
-        print(script, end="" if script.endswith("\n") else "\n")
-        return 0
-
-    if args.execute:
-        if not ssh_command:
-            raise ValueError(
-                "--ssh-command is required when UCloud job updates do not expose SSH."
-            )
-        timeout = max(1, int(args.timeout_seconds))
-        staged_wheel = stage_file_over_ssh(
-            ssh_command,
-            plan.local_wheel,
-            plan.remote_wheel_path,
-            timeout_seconds=timeout,
-            private_key_file=args.ssh_private_key_file,
-        )
-        result["stagedFiles"].append(
-            {
-                "localPath": str(plan.local_wheel),
-                "remotePath": plan.remote_wheel_path,
-                "result": staged_wheel.to_dict(),
-            }
-        )
-        if plan.local_direct_runsc is not None:
-            staged_direct_runsc = stage_file_over_ssh(
-                ssh_command,
-                plan.local_direct_runsc,
-                plan.remote_direct_runsc_path,
-                mode="0755",
-                timeout_seconds=timeout,
-                private_key_file=args.ssh_private_key_file,
-            )
-            result["stagedFiles"].append(
-                {
-                    "localPath": str(plan.local_direct_runsc),
-                    "remotePath": plan.remote_direct_runsc_path,
-                    "result": staged_direct_runsc.to_dict(),
-                }
-            )
-        if plan.local_direct_runsc is not None:
-            companions = distribution_files(
-                plan.local_direct_runsc, plan.direct_runsc_commit
-            )
-            companions.append(
-                (
-                    plan.local_direct_runsc.parent / "build-manifest.json",
-                    "build-manifest.json",
-                )
-            )
-            for local_path, relative in companions:
-                remote_path = str(
-                    PurePosixPath(plan.remote_direct_runsc_path).parent / relative
-                )
-                staged = stage_file_over_ssh(
-                    ssh_command,
-                    local_path,
-                    remote_path,
-                    mode="0644" if relative == "build-manifest.json" else "0755",
-                    timeout_seconds=timeout,
-                    private_key_file=args.ssh_private_key_file,
-                )
-                result["stagedFiles"].append(
-                    {
-                        "localPath": str(local_path),
-                        "remotePath": remote_path,
-                        "result": staged.to_dict(),
-                    }
-                )
-        if plan.local_managed_init is not None:
-            staged_managed_init = stage_file_over_ssh(
-                ssh_command,
-                plan.local_managed_init,
-                plan.remote_managed_init_path,
-                mode="0755",
-                timeout_seconds=timeout,
-                private_key_file=args.ssh_private_key_file,
-            )
-            result["stagedFiles"].append(
-                {
-                    "localPath": str(plan.local_managed_init),
-                    "remotePath": plan.remote_managed_init_path,
-                    "result": staged_managed_init.to_dict(),
-                }
-            )
-        if plan.local_storage_native_manifest is not None:
-            from .deploy import storage_native_build_artifacts
-
-            storage_artifacts = storage_native_build_artifacts(
-                plan.local_storage_native_manifest
-            )
-            for local_path, remote_path, mode in (
-                (
-                    storage_artifacts.backend,
-                    plan.remote_storage_native_backend_path,
-                    "0755",
-                ),
-                (
-                    storage_artifacts.manifest,
-                    plan.remote_storage_native_manifest_path,
-                    "0644",
-                ),
-                (
-                    storage_artifacts.license,
-                    plan.remote_storage_native_license_path,
-                    "0644",
-                ),
-            ):
-                staged_storage_file = stage_file_over_ssh(
-                    ssh_command,
-                    local_path,
-                    remote_path,
-                    mode=mode,
-                    timeout_seconds=timeout,
-                    private_key_file=args.ssh_private_key_file,
-                )
-                result["stagedFiles"].append(
-                    {
-                        "localPath": str(local_path),
-                        "remotePath": remote_path,
-                        "result": staged_storage_file.to_dict(),
-                    }
-                )
-        if not args.no_copy_session:
-            local_session = Path(settings.session_file).expanduser()
-            staged_session = stage_file_over_ssh(
-                ssh_command,
-                local_session,
-                plan.staged_session_file,
-                mode="0600",
-                timeout_seconds=timeout,
-                private_key_file=args.ssh_private_key_file,
-            )
-            result["stagedFiles"].append(
-                {
-                    "localPath": str(local_session),
-                    "remotePath": plan.staged_session_file,
-                    "result": staged_session.to_dict(),
-                }
-            )
-        remote_run = run_remote_script_over_ssh(
-            ssh_command,
-            script,
-            timeout_seconds=timeout,
-            private_key_file=args.ssh_private_key_file,
-        )
-        result["remoteRun"] = remote_run.to_dict()
-
-        public_key = read_remote_text_over_ssh(
-            ssh_command,
-            plan.init_authorized_key_file,
-            timeout_seconds=timeout,
-            private_key_file=args.ssh_private_key_file,
-        ).strip()
-        existing = find_ucloud_ssh_key(get_client().browse_ssh_keys(), public_key)
-        response: dict[str, Any] | None = None
-        create_timeout = False
-        if existing is None:
-            try:
-                response = get_client().create_ssh_key(
-                    title=args.ssh_key_title
-                    or f"ucloud-sandboxes gateway init {config.deployment_id}",
-                    key=public_key,
-                )
-            except TimeoutError:
-                create_timeout = True
-            existing = find_ucloud_ssh_key(get_client().browse_ssh_keys(), public_key)
-            if existing is None and create_timeout:
-                raise UCloudError(
-                    "Timed out while creating the UCloud SSH key, and a follow-up "
-                    "browse did not find it."
-                )
-        result["registeredSshKey"] = {
-            "present": existing is not None,
-            "created": response is not None or create_timeout,
-            "timedOutAfterCreate": create_timeout,
-            "id": existing.get("id") if isinstance(existing, dict) else None,
-            "title": (
-                existing.get("specification", {}).get("title")
-                if isinstance(existing.get("specification"), dict)
-                else None
-            )
-            if isinstance(existing, dict)
-            else None,
-        }
-
-        if not args.no_open_public_links:
-            for port in (config.gateway_port, config.relay_port):
-                response = get_client().open_interactive_session(
-                    settings.project_id,
-                    args.job_id,
-                    session_type="WEB",
-                    rank=0,
-                    port=port,
-                )
-                result["openWeb"].append({"port": port, "response": response})
-
-    if args.output == "json":
-        print_json(result)
-    else:
-        print(f"Project: {settings.project_id}")
-        print(f"Job: {args.job_id}")
-        print(f"Deployment: {config.deployment_id}")
-        print(f"Version: {plan.package_version}")
-        print(f"Wheel: {plan.local_wheel}")
-        print(f"Remote wheel: {plan.remote_wheel_path}")
-        print(f"Private gateway host: {config.gateway_private_host}")
-        print(f"Worker registry: {config.registry_worker_url}")
-        print(f"Mode: {'execute' if args.execute else 'dry-run'}")
-        if args.execute:
-            print(
-                "Services converged: gateway, relay, registry, registry prune, registry GC, autoscaler"
-            )
-            if result["registeredSshKey"]:
-                key = result["registeredSshKey"]
-                print(f"Gateway init SSH key: {key.get('id') or '(present)'}")
-            opened = [str(item["port"]) for item in result["openWeb"]]
-            if opened:
-                print(f"Opened VM web ports: {', '.join(opened)}")
-        else:
-            print(
-                "Dry-run only. Re-run with --execute to stage files and restart services."
-            )
-            print("Use --output script to inspect the exact remote install script.")
     return 0
 
 

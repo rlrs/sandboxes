@@ -7,12 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper::{Method, StatusCode};
 use serde_json::{Map, Value, json};
 
 use crate::admission::service::{AdmissionService, ServiceConfig, Sources};
-use crate::admission::sources::{AgentSocketProbe, CachedMetrics, NodeObservations};
-use crate::agent_rpc::AgentClient;
+use crate::admission::sources::{CachedMetrics, NodeObservations};
 use crate::create::{Admitted, CreateError, Pipeline};
 use crate::dedicated::{DedicatedError, DedicatedPool};
 use crate::pause_policy::PressureSampler;
@@ -146,7 +144,6 @@ pub struct NodePipeline {
     /// Dedicated whole-physical-core & hard-RAM pool (enabled via `config.dedicated.enabled`).
     dedicated: Option<Arc<DedicatedPool>>,
     config: CreateConfig,
-    agent: Option<Arc<AgentClient>>,
     resolver: Option<Arc<crate::image::EnvironmentResolver>>,
     registry: Arc<Registry>,
     memory: Option<Arc<MemoryBackingStore>>,
@@ -159,12 +156,7 @@ pub struct NodePipeline {
 }
 
 impl NodePipeline {
-    /// Open everything the node's configuration names behind a Python agent.
-    pub fn open(config: CreateConfig, agent: Arc<AgentClient>) -> Result<NodePipeline, String> {
-        Self::open_inner(config, Some(agent), None, None, None)
-    }
-
-    /// Open the full sandbox worker pipeline in standalone Rust mode (no Python agent).
+    /// Open the full sandbox worker pipeline in standalone Rust mode.
     pub fn open_standalone(
         mut config: CreateConfig,
         resolver: Option<Arc<crate::image::EnvironmentResolver>>,
@@ -172,12 +164,11 @@ impl NodePipeline {
         wake_hook: Option<crate::pause_runtime::WakeHook>,
     ) -> Result<NodePipeline, String> {
         config.admission.rust_admission_enabled = true;
-        Self::open_inner(config, None, resolver, escalator, wake_hook)
+        Self::open_inner(config, resolver, escalator, wake_hook)
     }
 
     fn open_inner(
         config: CreateConfig,
-        agent: Option<Arc<AgentClient>>,
         resolver: Option<Arc<crate::image::EnvironmentResolver>>,
         escalator: Option<Arc<dyn crate::pause_policy::Escalator>>,
         wake_hook: Option<crate::pause_runtime::WakeHook>,
@@ -315,17 +306,10 @@ impl NodePipeline {
                 Some((AdmissionService::open(service_config, drain.admission_open, sources)?, observations))
             }
         };
-        let session = agent
-            .as_ref()
-            .map(|a| a.session().to_string())
-            .unwrap_or_else(|| "standalone".to_string());
-        // Phase 3b: with --rust-admission and the agent's say-so (the
-        // `admission` block), sample managed sandboxes and publish them.
         let pause_runtime = crate::pause_runtime::PauseRuntime::start(crate::pause_runtime::PauseInputs {
             resident_sampling: config.admission.rust_admission_enabled,
             admission: admission.as_ref().map(|(service, _)| service.clone()),
-            session,
-            agent: agent.clone(),
+            session: "standalone".to_string(),
             escalator,
             wake_hook,
             tier: pause.clone(),
@@ -338,12 +322,6 @@ impl NodePipeline {
         let admission = admission.map(|(service, observations)| {
             if let Some(sampler) = pause_runtime.sampler() {
                 observations.set_sampler(sampler);
-            }
-            if let Some(agent_client) = &agent {
-                service.start_recovery(Some(Arc::new(AgentSocketProbe(agent_client.socket().to_path_buf()))));
-            } else {
-                // Standalone Rust mode: no Python agent to wait on; end recovery immediately.
-                service.hello("standalone", Vec::new());
             }
             service
         });
@@ -379,7 +357,6 @@ impl NodePipeline {
             dedicated,
             storage,
             config,
-            agent,
             resolver,
             registry,
             memory,
@@ -712,41 +689,16 @@ impl NodePipeline {
             Err(ImageError::NotMaterialized(_) | ImageError::MutableReference(_)) => {}
             Err(error) => return Err(error.into()),
         }
-        // Standalone mode: materialize directly via pure-Rust EnvironmentResolver + ImageStore.
-        if let Some(resolver) = &self.resolver {
-            let started = timings.start();
-            let resolution = self.images.materialize(resolver, image, root).await?;
-            timings.add("image_materialize", started);
-            let started = timings.start();
-            let lease = self.images.lease_resolved(image, root, &resolution).await?;
-            timings.add("image_lease", started);
-            return Ok(lease);
-        }
-        let Some(agent) = &self.agent else {
+        let Some(resolver) = &self.resolver else {
             return Err(unavailable("image materialization requires an environment resolver"));
         };
         let started = timings.start();
-        let request = json!({"image": image, "environment_root": root});
-        let reply = agent
-            // A cold materialization pulls the image: the gateway's create budget.
-            .call_within(Duration::from_secs(600), Method::POST, "/internal/v1/images/materialize", Some(&request))
-            .await
-            .map_err(|error| unavailable(error.to_string()))?;
+        let resolution = self.images.materialize(resolver, image, root).await?;
         timings.add("image_materialize", started);
-        let body = reply.json().map_err(|error| unavailable(error.to_string()))?;
-        if reply.status != StatusCode::OK {
-            let message = body.get("error").and_then(Value::as_str).unwrap_or("image materialization failed").to_string();
-            return Err(match (reply.status, body.get("error_code").and_then(Value::as_str)) {
-                (_, Some("node_active_admission_deferred")) => CreateError::Capacity(message),
-                (StatusCode::BAD_REQUEST, _) => CreateError::Invalid(message),
-                _ => CreateError::Unavailable(message),
-            });
-        }
-        let resolution = body.get("resolution").ok_or_else(|| unavailable("image materialization has no resolution"))?;
         let started = timings.start();
-        let lease = self.images.lease_resolved(image, root, resolution).await;
+        let lease = self.images.lease_resolved(image, root, &resolution).await?;
         timings.add("image_lease", started);
-        Ok(lease?)
+        Ok(lease)
     }
 
     /// Replay an incomplete registration (`Planned`, `QuotaReady`, or `RootfsReady`)

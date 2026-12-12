@@ -390,23 +390,6 @@ fn drain_demand_alone_never_swaps_out_paused_sandboxes() {
 }
 
 #[test]
-fn closed_admission_from_the_drain_row_or_the_agent_bills_nothing() {
-    let fixture = Fixture::new();
-    let directory = fixture.dir.0.join("state/noded");
-    crate::fsutil::ensure_private_dir(&directory).unwrap();
-    let registry = fixture.registry.clone();
-    let source = files::AgentDemandSource {
-        file: files::DemandFile::new(&fixture.dir.0.join("state"), Arc::new(SystemClock::new())),
-        admission_open: Box::new(move || registry.admission_open().unwrap()),
-    };
-    std::fs::write(directory.join(files::DEMAND_FILE), r#"{"seq": 1, "admission_open": true, "physical_bytes": 5, "ram_backing_bytes": 6}"#).unwrap();
-    std::fs::set_permissions(directory.join(files::DEMAND_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(source.demand(), MemoryDemand { physical_bytes: 5, ram_backing_bytes: 6 });
-    *fixture.registry.open.lock().unwrap() = false; // The drain row closed it.
-    assert_eq!(source.demand(), MemoryDemand::default());
-}
-
-#[test]
 fn reclaim_runs_only_under_pressure_and_records_metrics() {
     let fixture = Fixture::new();
     // A marker that survived a restart is adopted: managed (relay) waits

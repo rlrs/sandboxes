@@ -34,8 +34,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::Body;
-use crate::admission::port::{AdmissionPort, AgentAdmission, BindError, LaunchError};
-use crate::agent_rpc::AgentClient;
+use crate::admission::port::{AdmissionPort, BindError, LaunchError};
 pub use crate::exec_front::Outcome;
 use crate::exec_fence::{ExecFence, Fenced};
 use crate::node_pipeline::NodePipeline;
@@ -371,14 +370,6 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 impl JobFront {
-    /// Inside the tokio runtime (the terminal queue's sender task). Growth
-    /// admission is the agent's.
-    pub fn new(node: Arc<dyn JobNode>, agent: Arc<AgentClient>, token: &str, limits: JobLimits) -> Arc<JobFront> {
-        Self::with_admission(node, Arc::new(AgentAdmission::new(agent)), token, limits)
-    }
-
-    /// With growth admission through `admission` (the daemon's
-    /// [`crate::admission::port::NodeAdmission`]).
     pub fn with_admission(node: Arc<dyn JobNode>, admission: Arc<dyn AdmissionPort>, token: &str, limits: JobLimits) -> Arc<JobFront> {
         Arc::new(JobFront {
             node,

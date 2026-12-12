@@ -16,10 +16,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from sandboxes.config import DeploymentConfig
-from sandboxes.deploy import REGISTRY_STORAGE_SYSTEMD_UNITS, SYSTEMD_UNIT_NAMES, packaged_systemd_units
 from sandboxes.image_import import import_build_context
 from sandboxes.models import ResourceQuantity
 from sandboxes.systemd import (
+    REGISTRY_STORAGE_SYSTEMD_UNITS, SYSTEMD_UNIT_NAMES, packaged_systemd_units,
     read_mirror_credentials, reconcile_gateway_services, run_upstream_mirror, trim_upstream_mirrors,
     upstream_mirror_command, upstream_mirror_environment,
 )

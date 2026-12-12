@@ -63,14 +63,10 @@ struct StandaloneControl {
 
 pub struct NodeControl {
     node: Arc<OnceLock<Arc<NodePipeline>>>,
-    standalone: Option<StandaloneControl>,
+    standalone: StandaloneControl,
 }
 
 impl NodeControl {
-    pub fn new(node: Arc<OnceLock<Arc<NodePipeline>>>) -> Self {
-        NodeControl { node, standalone: None }
-    }
-
     pub fn standalone(
         node: Arc<OnceLock<Arc<NodePipeline>>>,
         heartbeat: Arc<crate::heartbeat::HeartbeatFront>,
@@ -78,7 +74,7 @@ impl NodeControl {
     ) -> Self {
         NodeControl {
             node,
-            standalone: Some(StandaloneControl { heartbeat, lifecycle }),
+            standalone: StandaloneControl { heartbeat, lifecycle },
         }
     }
 }
@@ -109,7 +105,6 @@ impl ControlNode for NodeControl {
             let Some(node) = cell.get().cloned() else {
                 return ListOutcome::Forward("node not ready");
             };
-            let is_standalone = standalone.is_some();
             tokio::task::spawn_blocking(move || {
                 let Ok(snapshot) = node.registry().snapshot() else {
                     return ListOutcome::Forward("registry unreadable");
@@ -124,17 +119,9 @@ impl ControlNode for NodeControl {
                 let mut out = Vec::with_capacity(active.len());
                 for reg in active {
                     if is_expired_at(reg, now) {
-                        if !is_standalone {
-                            // Let Python run its non-blocking expired cleanup loop until standalone.
-                            return ListOutcome::Forward("expired sandbox needs cleanup");
-                        }
                         continue;
                     }
                     let state = registration_state(&node, reg);
-                    if state == "parked" && !is_standalone {
-                        // Parked records attach Python's cached published snapshot in proxy mode.
-                        return ListOutcome::Forward("parked sandbox snapshot cache");
-                    }
                     let mut record = sandbox_record_json(reg, &state);
                     if let Some(dedicated) = node
                         .dedicated_pool()
@@ -150,11 +137,9 @@ impl ControlNode for NodeControl {
                                 obj.insert("managed_process".into(), mp);
                             }
                         }
-                        if let Some(st) = &standalone {
-                            if let Some(pub_snap) = st.lifecycle.published_snapshot(reg.sandbox_id(), reg.sandbox_generation) {
-                                if let Some(obj) = record.as_object_mut() {
-                                    obj.insert("published_snapshot".into(), pub_snap);
-                                }
+                        if let Some(pub_snap) = standalone.lifecycle.published_snapshot(reg.sandbox_id(), reg.sandbox_generation) {
+                            if let Some(obj) = record.as_object_mut() {
+                                obj.insert("published_snapshot".into(), pub_snap);
                             }
                         }
                     }
@@ -168,9 +153,7 @@ impl ControlNode for NodeControl {
     }
 
     fn get_sandbox(&self, sandbox_id: &str) -> BoxFuture<ListOutcome> {
-        let Some(st) = self.standalone.clone() else {
-            return Box::pin(async { ListOutcome::Forward("recovery confirmation uses heartbeat clock") });
-        };
+        let st = self.standalone.clone();
         let cell = self.node.clone();
         let id = sandbox_id.to_string();
         Box::pin(async move {
@@ -228,50 +211,16 @@ impl ControlNode for NodeControl {
             let Some(node) = cell.get().cloned() else {
                 return DeleteOutcome::Forward("node not ready");
             };
-            // In proxy mode only intercept DELETE live when noded owns the admission ledger.
-            if standalone.is_none() && node.admission().is_none() {
-                return DeleteOutcome::Forward("python owns admission ledger");
-            }
-            if standalone.is_none() {
-                let check_node = node.clone();
-                let check_id = id.clone();
-                let preflight = tokio::task::spawn_blocking(move || {
-                    let reg = check_node.registry().get(&check_id).ok().flatten();
-                    match reg {
-                        None => Ok(None),
-                        Some(reg) => {
-                            if reg.sandbox_generation != generation {
-                                return Err("delete generation does not own direct sandbox");
-                            }
-                            let state = registration_state(&check_node, &reg);
-                            if state == "parked" {
-                                return Ok(Some(true));
-                            }
-                            Ok(Some(false))
-                        }
-                    }
-                })
-                .await;
-                match preflight {
-                    Ok(Err(msg)) => return DeleteOutcome::Conflict(msg.into()),
-                    Ok(Ok(Some(true))) => return DeleteOutcome::Forward("parked sandbox publication"),
-                    Err(_) => return DeleteOutcome::Forward("preflight worker failed"),
-                    Ok(Ok(None)) | Ok(Ok(Some(false))) => {}
-                }
-            }
-            let res = match node.delete_sandbox(&id, generation).await {
+            match node.delete_sandbox(&id, generation).await {
                 Ok(deleted) => {
-                    if let Some(st) = &standalone {
-                        st.heartbeat.advance_activity_epoch();
-                    }
+                    standalone.heartbeat.advance_activity_epoch();
                     DeleteOutcome::Deleted(deleted)
                 }
                 Err(DeleteError::Conflict(msg)) => DeleteOutcome::Conflict(msg),
                 Err(DeleteError::Busy(msg)) => DeleteOutcome::Busy(msg),
                 Err(DeleteError::Invalid(msg)) => DeleteOutcome::Invalid(msg),
                 Err(DeleteError::Failed(msg)) => DeleteOutcome::Failed(msg),
-            };
-            res
+            }
         })
     }
 }
@@ -410,10 +359,6 @@ pub struct ControlFront {
 }
 
 impl ControlFront {
-    pub fn new(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str) -> Arc<Self> {
-        Self::with_node(Arc::new(NodeControl::new(node)), token)
-    }
-
     pub fn standalone(
         node: Arc<OnceLock<Arc<NodePipeline>>>,
         heartbeat: Arc<crate::heartbeat::HeartbeatFront>,

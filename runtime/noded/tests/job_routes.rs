@@ -1,10 +1,7 @@
-//! The job routes (docs/architecture.md) through the front door,
-//! against a fake agent on its Unix socket and a fake node: reads from the
-//! supervisor's files, held waits, refusals, forwarding, and start and signal
-//! through the agent's growth endpoints.
+//! The job routes through standalone `ucloud-noded`, against an in-memory
+//! `AdmissionPort` and fake node.
 
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,16 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::body::Incoming;
-use hyper::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::net::{TcpStream, UnixListener};
-use ucloud_noded::agent_rpc::AgentClient;
+use tokio::net::TcpStream;
+use ucloud_noded::admission::port::{AdmissionPort, BindError, LaunchError};
 use ucloud_noded::jobs::{BoxFuture, ControlFailure, ControlOutput, Incarnation, JobFront, JobLimits, JobNode, Lookup};
 
-type TestBody = BoxBody<Bytes, Infallible>;
 const TOKEN: &str = "node-secret";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -40,26 +35,52 @@ fn temp_dir() -> TempDir {
     TempDir(path)
 }
 
-/// Every request the fake agent saw, and its answer to launches.
 #[derive(Default)]
 struct AgentState {
     seen: Mutex<Vec<(String, String, Value)>>,
     launch: Mutex<Option<(u16, Value)>>,
 }
 
-async fn agent(request: Request<Incoming>, state: Arc<AgentState>) -> Result<Response<TestBody>, Infallible> {
-    let (method, path) = (request.method().to_string(), request.uri().to_string());
-    let bytes = request.into_body().collect().await.unwrap().to_bytes();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    state.seen.lock().unwrap().push((method, path.clone(), body));
-    let (status, answer) = match path.as_str() {
-        "/internal/v1/managed/launch" => state.launch.lock().unwrap().clone().unwrap_or((200, json!({"job_id": ""}))),
-        "/internal/v1/managed/bind" | "/internal/v1/managed/terminal" => (200, json!({})),
-        _ => (299, json!({"agent": path})),
-    };
-    let mut response = Response::new(Full::new(Bytes::from(answer.to_string())).boxed());
-    *response.status_mut() = StatusCode::from_u16(status).unwrap();
-    Ok(response)
+struct FakeAdmission {
+    state: Arc<AgentState>,
+}
+
+impl AdmissionPort for FakeAdmission {
+    fn launch(&self, sandbox_id: &str, generation: u64, job_id: &str, launch_sha256: &str) -> ucloud_noded::admission::service::BoxFuture<Result<String, LaunchError>> {
+        let state = self.state.clone();
+        let body = json!({"sandbox_id": sandbox_id, "generation": generation, "job_id": job_id, "launch_sha256": launch_sha256});
+        Box::pin(async move {
+            state.seen.lock().unwrap().push(("POST".into(), "/internal/v1/managed/launch".into(), body));
+            let (status, answer) = state.launch.lock().unwrap().clone().unwrap_or((200, json!({"job_id": ""})));
+            match (status, answer.get("error_code").and_then(Value::as_str)) {
+                (200, _) => Ok(answer.get("job_id").and_then(Value::as_str).unwrap_or("").to_string()),
+                (503, Some("startup_busy")) => Err(LaunchError::StartupBusy(answer.get("error").and_then(Value::as_str).unwrap_or("busy").to_string())),
+                (409, Some("primary_owned")) => Err(LaunchError::PrimaryOwned {
+                    message: answer.get("error").and_then(Value::as_str).unwrap_or("owned").to_string(),
+                    job_id: answer.get("job_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                }),
+                _ => Err(LaunchError::Forward("declined")),
+            }
+        })
+    }
+
+    fn bind(&self, sandbox_id: &str, generation: u64, job_id: &str, launch_sha256: &str) -> ucloud_noded::admission::service::BoxFuture<Result<(), BindError>> {
+        let state = self.state.clone();
+        let body = json!({"sandbox_id": sandbox_id, "generation": generation, "job_id": job_id, "launch_sha256": launch_sha256});
+        Box::pin(async move {
+            state.seen.lock().unwrap().push(("POST".into(), "/internal/v1/managed/bind".into(), body));
+            Ok(())
+        })
+    }
+
+    fn terminal(&self, sandbox_id: &str, generation: u64, job_id: &str) -> ucloud_noded::admission::service::BoxFuture<Result<(), String>> {
+        let state = self.state.clone();
+        let body = json!({"sandbox_id": sandbox_id, "generation": generation, "job_id": job_id});
+        Box::pin(async move {
+            state.seen.lock().unwrap().push(("POST".into(), "/internal/v1/managed/terminal".into(), body));
+            Ok(())
+        })
+    }
 }
 
 /// A node that owns one incarnation and answers `ctl` exchanges from a script.
@@ -134,20 +155,7 @@ fn exited(stdout_bytes: u64) -> Value {
 
 async fn harness_with(limits: JobLimits) -> Harness {
     let dir = temp_dir();
-    let socket = dir.0.join("agent.sock");
     let state = Arc::new(AgentState::default());
-    let listener = UnixListener::bind(&socket).unwrap();
-    let agent_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            let state = agent_state.clone();
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |request| agent(request, state.clone()));
-                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-            });
-        }
-    });
     let bundle = dir.0.join("bundles/sb-1.sandbox-2");
     std::fs::create_dir_all(bundle.join("rootfs/.ucloud-managed")).unwrap();
     let mounts = vec![
@@ -165,12 +173,12 @@ async fn harness_with(limits: JobLimits) -> Harness {
     let node = Arc::new(FakeNode::default());
     *node.incarnation.lock().unwrap() =
         Some(Incarnation { sandbox_id: "sb-1".into(), generation: 2, bundle: bundle.clone(), container_id: "c".repeat(64) });
-    let client = Arc::new(AgentClient::new(socket.clone(), TOKEN, "session-1").unwrap());
-    let front = JobFront::new(node.clone(), client, TOKEN, limits);
+    let admission = Arc::new(FakeAdmission { state: state.clone() });
+    let front = JobFront::with_admission(node.clone(), admission, TOKEN, limits);
     let tcp = ucloud_noded::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = tcp.local_addr().unwrap();
     let fronts = ucloud_noded::Fronts { jobs: Some(front.clone()), ..Default::default() };
-    tokio::spawn(ucloud_noded::serve_with(tcp, ucloud_noded::Config::new(socket), fronts, std::future::pending()));
+    tokio::spawn(ucloud_noded::serve_with(tcp, ucloud_noded::Config::standalone(), fronts, std::future::pending()));
     Harness { address, agent: state, node, front, bundle, _dir: dir }
 }
 
@@ -241,9 +249,7 @@ async fn reads_derive_the_record_from_the_files() {
         get(h.address, "/v1/sandboxes/sb-1/jobs/job-1/logs/stdout?limit=0").await,
         (StatusCode::BAD_REQUEST, json!({"error": "managed process log limit must be in [1, 1048576]"}))
     );
-    // What Python parses differently is Python's.
-    let (status, body) = get(h.address, "/v1/sandboxes/sb-1/jobs/job-1/logs/stdout?offset=x").await;
-    assert_eq!((status.as_u16(), body["agent"].as_str()), (299, Some("/v1/sandboxes/sb-1/jobs/job-1/logs/stdout?offset=x")));
+    assert_eq!(get(h.address, "/v1/sandboxes/sb-1/jobs/job-1/logs/stdout?offset=x").await.0, StatusCode::NOT_FOUND);
 
     // Once terminal, the persisted counts.
     h.write_state(&exited(3));
@@ -303,9 +309,7 @@ async fn a_wait_whose_directory_goes_returns_the_last_record() {
     let (status, body) = waiting.await.unwrap();
     assert_eq!((status, body["job"]["cursor"].as_str()), (StatusCode::OK, Some("4.0.0")));
     assert!(started.elapsed() < Duration::from_secs(5));
-    // Without a directory, the agent answers (a parked sandbox's cache).
-    let (status, body) = get(address, "/v1/sandboxes/sb-1/jobs/job-1").await;
-    assert_eq!((status.as_u16(), body["agent"].as_str()), (299, Some("/v1/sandboxes/sb-1/jobs/job-1")));
+    assert_eq!(get(address, "/v1/sandboxes/sb-1/jobs/job-1").await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -345,23 +349,17 @@ async fn symlinks_fifos_and_oversize_state_are_refused() {
 }
 
 #[tokio::test]
-async fn unowned_and_unstarted_sandboxes_are_the_agents() {
+async fn unowned_and_unstarted_sandboxes_return_not_found() {
     let h = harness().await;
-    // No state.json yet: the supervisor's own answer, through the agent.
-    assert_eq!(get(h.address, "/v1/sandboxes/sb-1/jobs/job-1").await.0.as_u16(), 299);
+    assert_eq!(get(h.address, "/v1/sandboxes/sb-1/jobs/job-1").await.0, StatusCode::NOT_FOUND);
     *h.node.incarnation.lock().unwrap() = None;
     h.write_state(&running(2));
     for path in ["/v1/sandboxes/sb-1/jobs/job-1?wait_ms=5000", "/v1/sandboxes/sb-1/jobs/job-1/logs/stdout?offset=0"] {
-        let (status, body) = get(h.address, path).await;
-        assert_eq!((status.as_u16(), body["agent"].as_str()), (299, Some(path)));
+        assert_eq!(get(h.address, path).await.0, StatusCode::NOT_FOUND);
     }
-    let (status, _, body) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs/job-1/signal", Some(&json!({"signal": 15}))).await;
-    assert_eq!((status.as_u16(), body["agent"].as_str()), (299, Some("/v1/sandboxes/sb-1/jobs/job-1/signal")));
-    // The forwarded body is the client's, byte for byte.
-    assert_eq!(h.seen("/v1/sandboxes/sb-1/jobs/job-1/signal"), [json!({"signal": 15})]);
-    // Unauthorized and escaped requests are the agent's to refuse.
-    let (status, _) = get(h.address, "/v1/sandboxes/sb-1/jobs/job%2D1").await;
-    assert_eq!(status.as_u16(), 299);
+    let (status, _, _) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs/job-1/signal", Some(&json!({"signal": 15}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(get(h.address, "/v1/sandboxes/sb-1/jobs/job%2D1").await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -444,11 +442,10 @@ async fn a_start_relays_admission_refusals_and_validates_like_python() {
         (status, body),
         (StatusCode::CONFLICT, json!({"error": "sandbox generation already owns another primary process", "error_code": "primary_already_owned", "job_id": "other"}))
     );
-    // An answer outside the contract (an older agent): the agent runs the start.
+    // Declined launch falls through to 404 in standalone mode.
     *h.agent.launch.lock().unwrap() = Some((404, json!({"error": "not found"})));
     let (status, _, _) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs", Some(&start)).await;
-    assert_eq!(status.as_u16(), 299);
-    assert_eq!(h.seen("/v1/sandboxes/sb-1/jobs"), [start.clone()]);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let launches = h.seen("/internal/v1/managed/launch").len();
     let (status, _, body) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs", Some(&json!({"job_id": "j", "argv": []}))).await;

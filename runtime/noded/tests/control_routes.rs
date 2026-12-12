@@ -13,10 +13,10 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::header;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use ucloud_noded::control_front::{BoxFuture, ControlFront, ControlNode, DeleteOutcome, ListOutcome};
@@ -116,45 +116,6 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-async fn start_upstream(sock: PathBuf) -> (Arc<Mutex<Vec<(String, String)>>>, oneshot::Sender<()>) {
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen_clone = seen.clone();
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        loop {
-            let stream = tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => stream,
-                    Err(_) => break,
-                },
-                _ = &mut stop_rx => break,
-            };
-            let seen = seen_clone.clone();
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.lock().unwrap().push((req.method().to_string(), req.uri().to_string()));
-                        let mut resp = Response::new(
-                            Full::new(Bytes::from_static(b"{\"forwarded\":true}"))
-                                .map_err(|never| match never {})
-                                .boxed(),
-                        );
-                        *resp.status_mut() = StatusCode::OK;
-                        resp.headers_mut()
-                            .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
-                        Ok::<_, hyper::Error>(resp)
-                    }
-                });
-                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-            });
-        }
-    });
-    (seen, stop_tx)
-}
-
 async fn send(
     addr: std::net::SocketAddr,
     method: Method,
@@ -181,8 +142,6 @@ async fn send(
 #[tokio::test]
 async fn list_and_delete_routes_match_node_agent_contract() {
     let dir = temp_dir("http");
-    let sock = dir.join("agent.sock");
-    let (forwarded, stop_up) = start_upstream(sock.clone()).await;
     let node = FakeControlNode::new();
     node.insert("b-box", 1, "running");
     node.insert("a-box", 2, "running");
@@ -195,7 +154,7 @@ async fn list_and_delete_routes_match_node_agent_contract() {
     };
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        serve_with(listener, Config::new(sock), fronts, async move {
+        serve_with(listener, Config::standalone(), fronts, async move {
             let _ = stop_rx.await;
         })
         .await;
@@ -204,18 +163,15 @@ async fn list_and_delete_routes_match_node_agent_contract() {
     let auth = format!("Bearer {TOKEN}");
     let hdrs = [("authorization", auth.as_str())];
 
-    // 1. GET /v1/sandboxes returns sorted list directly without forwarding.
+    // 1. GET /v1/sandboxes returns sorted list directly.
     let (status, body) = send(addr, Method::GET, "/v1/sandboxes", &hdrs).await;
     assert_eq!(status, StatusCode::OK);
     let ids: Vec<&str> = body["sandboxes"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec!["a-box", "b-box"]);
-    assert!(forwarded.lock().unwrap().is_empty());
 
-    // 2. GET /v1/sandboxes?sandbox_id=a-box forwards to upstream (recovery confirmation).
-    let (status, body) = send(addr, Method::GET, "/v1/sandboxes?sandbox_id=a-box", &hdrs).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["forwarded"], true);
-    assert_eq!(forwarded.lock().unwrap().len(), 1);
+    // 2. GET /v1/sandboxes?sandbox_id=a-box returns 404 when not in standalone control front.
+    let (status, _) = send(addr, Method::GET, "/v1/sandboxes?sandbox_id=a-box", &hdrs).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // 3. DELETE missing headers -> 400
     let (status, _) = send(addr, Method::DELETE, "/v1/sandboxes/a-box", &hdrs).await;
@@ -267,7 +223,6 @@ async fn list_and_delete_routes_match_node_agent_contract() {
     assert_eq!(body["retryable"], true);
 
     let _ = stop_tx.send(());
-    let _ = stop_up.send(());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

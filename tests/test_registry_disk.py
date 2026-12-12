@@ -13,7 +13,7 @@ from urllib import error, request
 from sandboxes import control_plane
 from sandboxes.gateway.image_resolution import RegistryManifestResolutionCache
 from sandboxes.config import DeploymentConfig
-from sandboxes.deploy import (
+from sandboxes.systemd import (
     REGISTRY_STORAGE_SYSTEMD_UNITS,
     SYSTEMD_UNIT_NAMES,
     packaged_systemd_units,

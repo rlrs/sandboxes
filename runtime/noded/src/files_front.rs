@@ -508,21 +508,11 @@ pub struct FilesFront {
     node: Arc<dyn FileNode>,
     token: Bytes,
     read_slots: OnceLock<Arc<Semaphore>>,
-    standalone: bool,
 }
 
 impl FilesFront {
-    pub fn new(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str) -> Arc<Self> {
-        Self::with_node(Arc::new(NodeFiles::new(node)), token)
-    }
-
     pub fn standalone(node: Arc<OnceLock<Arc<NodePipeline>>>, token: &str) -> Arc<Self> {
-        Arc::new(FilesFront {
-            node: Arc::new(NodeFiles::new(node)),
-            token: Bytes::copy_from_slice(token.as_bytes()),
-            read_slots: OnceLock::new(),
-            standalone: true,
-        })
+        Self::with_node(Arc::new(NodeFiles::new(node)), token)
     }
 
     pub fn with_node(node: Arc<dyn FileNode>, token: &str) -> Arc<Self> {
@@ -530,14 +520,13 @@ impl FilesFront {
             node,
             token: Bytes::copy_from_slice(token.as_bytes()),
             read_slots: OnceLock::new(),
-            standalone: false,
         })
     }
 
     fn require_live_target(&self, lookup: FileLookup) -> Result<FileTarget, Option<Response<Body>>> {
         match lookup {
             FileLookup::Owned(target) if target.running && target.admission_open && target.memory_floor_ok => Ok(target),
-            FileLookup::Owned(target) if self.standalone => {
+            FileLookup::Owned(target) => {
                 if !target.admission_open {
                     Err(Some(retryable_503(
                         "node is draining and not accepting new work",
@@ -556,12 +545,12 @@ impl FilesFront {
                     )))
                 }
             }
-            FileLookup::NotFound if self.standalone => Err(Some(json_response(
+            FileLookup::NotFound => Err(Some(json_response(
                 StatusCode::NOT_FOUND,
                 json!({"error": "sandbox not found"}),
                 &[],
             ))),
-            _ => Err(None),
+            FileLookup::Forward(_) => Err(None),
         }
     }
 

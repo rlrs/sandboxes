@@ -1,39 +1,11 @@
-//! The node admission service (docs/architecture.md, step 3c.2):
-//! the 3c.1 core driven as `DirectSandboxService` drives it.
+//! The node admission service.
 //!
-//! One [`Ledger`] and the managed [`Growth`] beside it sit under one lock
-//! (Python's `_capacity_guard`); every change wakes waiters through a watch
-//! channel (`_admission_changed`). The startup, restore and publication
+//! One [`Ledger`] and the managed [`Growth`] beside it sit under one lock;
+//! every change wakes waiters through a watch channel. The startup and restore
 //! [`FairCapacity`] pools have their own locks, always taken after the
-//! ledger's. Each claim a caller holds is a 128-bit token bound to its holder
-//! (noded itself, or one agent session), its owner and its kind.
-//!
-//! What is Python's, operation by operation:
-//! - [`AdmissionService::startup`]: `create_admission` without the request
-//!   lock: demand, a startup slot, then capacity, with one deadline;
-//! - [`AdmissionService::restore`]: `_restore_admission` from the slot on
-//!   (the agent quotes the cost and revalidates the checkpoint after);
-//! - [`AdmissionService::observe`]: `_observe_transition` (captures);
-//! - [`AdmissionService::publication`]: `_start_storage_publication`'s gate
-//!   and lane;
-//! - [`AdmissionService::continuation`], [`AdmissionService::launch`],
-//!   `bind`, `terminal` and [`AdmissionService::growth_events`]: the managed
-//!   growth paths (`_admit_managed_growth`, `_admit_managed_launch`,
-//!   `record_local_wait_growth`, `_observe_managed_park`, `_forget_growth`);
-//! - [`AdmissionService::close`] / `open`: the drain gate;
-//! - [`AdmissionService::snapshot`]: `activity_snapshot`,
-//!   `transition_admission_snapshot` and `resident_demand_snapshot` at once;
-//! - [`AdmissionService::reclaim_demand`]: what the pause policy bills.
-//!
-//! Durable growth writes run in detached tasks: a caller that goes away
-//! (a client disconnect drops its request future) cannot leave a committed
-//! row unpublished, nor a key's turn released while its commit runs. Waits
-//! are not detached: dropping a waiting admission gives its place, its slot
-//! and its demand back.
-//!
-//! A new service is **recovering** (§3.5, decision F): it grants nothing
-//! until the agent's hello (with the claims it reasserts), or until a grace
-//! passes with the agent unreachable.
+//! ledger's. Durable growth writes run in detached tasks so a dropped request
+//! cannot leave a committed row unpublished; waits are not detached so dropping
+//! a waiting admission gives its place, slot, and demand back.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -56,27 +28,11 @@ use crate::registry::{GrowthAction, GrowthIntent, RegistryError};
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 const MIB: u64 = 1024 * 1024;
-/// Decision F: how long a new service waits for the agent's hello before it
-/// asks whether the agent is reachable at all.
-pub const RECOVERY_GRACE: Duration = Duration::from_secs(2);
 /// `SandboxStartupBusyError` from a startup slot wait.
 pub const STARTUP_BUSY: &str = "node startup admission wait deadline exceeded";
-/// `SandboxRestoreBusyError` from a restore slot wait.
-pub const RESTORE_BUSY: &str = "node restore admission wait deadline exceeded";
-pub const RESTORE_LOST: &str = "queued restore generation lost incarnation ownership";
 pub const GROWTH_LOST: &str = "queued primary growth lost incarnation";
-pub const CONTINUATION_LOST: &str = "managed continuation lost incarnation";
 pub const UNAVAILABLE: &str = "direct sandbox is unavailable";
 pub const NOT_MANAGED: &str = "sandbox is not a managed-process sandbox";
-pub const RECOVERING: &str = "node admission is recovering after a restart";
-const PUBLICATION_PROVENANCE: &str = "bounded-storage-backend-stream";
-
-/// Who holds a claim: noded's own operations, or one agent start.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Holder {
-    Noded,
-    Agent(String),
-}
 
 /// The slot pools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,15 +42,14 @@ pub enum Pool {
     Publication,
 }
 
-/// Why nothing was granted. Routes give each its wire code.
+/// Why nothing was granted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// `SandboxAdmissionClosedError`: the drain gate.
     Closed(String),
     /// `SandboxCapacityUnavailableError`: shape, pressure or projection.
     Capacity(String),
-    /// A slot wait ended without a grant: its deadline, a cancel (delete,
-    /// drain) or a newer agent session.
+    /// A slot wait ended without a grant: its deadline or a cancel (delete, drain).
     Busy(String),
     /// The owner lost its incarnation, or a durable fence refused.
     Conflict(String),
@@ -104,12 +59,6 @@ pub enum Refusal {
     NotManaged(String),
     /// `ManagedPrimaryOwnedError(job_id)`.
     PrimaryOwned(String),
-    /// A publication waits for the foreground burst, or no lane is free.
-    Deferred,
-    /// Decision F: no grants until the agent's hello or the grace.
-    Recovering,
-    /// The agent session has not said hello (or a newer one did).
-    HelloRequired,
     Invalid(String),
     /// The registry or a worker failed: nothing was granted.
     Unavailable(String),
@@ -127,9 +76,6 @@ impl Refusal {
             | Refusal::Invalid(message)
             | Refusal::Unavailable(message) => message.clone(),
             Refusal::PrimaryOwned(_) => RegistryError::ManagedPrimaryOwned { job_id: String::new() }.message().to_string(),
-            Refusal::Deferred => "storage publication is deferred behind foreground admission".into(),
-            Refusal::Recovering => RECOVERING.into(),
-            Refusal::HelloRequired => "this agent session has not said hello to noded".into(),
         }
     }
 }
@@ -183,12 +129,7 @@ pub trait MetricsSource: Send + Sync {
     fn sample(&self) -> Option<Metrics>;
 }
 
-/// Whether the agent's socket answers at all (decision F's "unreachable").
-pub trait AgentProbe: Send + Sync {
-    fn reachable(&self) -> BoxFuture<bool>;
-}
-
-/// The service's fixed configuration, from the agent's `admission` block.
+/// The service's fixed configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceConfig {
     pub startup_slots: usize,
@@ -200,7 +141,6 @@ pub struct ServiceConfig {
     pub capacity: Option<Shape>,
     /// `application_memory_root` is configured.
     pub ram_backing_configured: bool,
-    pub recovery_grace: Duration,
 }
 
 impl ServiceConfig {
@@ -211,7 +151,7 @@ impl ServiceConfig {
             || block.prefetch_max_bytes != PREFETCH_MAX_BYTES
             || block.retry_seconds != RETRY_SECONDS
         {
-            return Err("the agent's admission constants differ from this build's".into());
+            return Err("the admission constants differ from this build's".into());
         }
         if block.max_concurrent_startups == 0 || block.max_concurrent_restores == 0 || block.publication_lanes == 0 {
             return Err("admission pools must have capacity".into());
@@ -226,7 +166,6 @@ impl ServiceConfig {
             admission_wait_seconds: block.admission_wait_seconds,
             capacity: block.active_capacity.map(|shape| Shape { vcpu: shape.vcpu, memory_mb: shape.memory_mb, disk_mb: 0 }),
             ram_backing_configured,
-            recovery_grace: RECOVERY_GRACE,
         })
     }
 }
@@ -244,7 +183,6 @@ pub struct Sources {
 /// A held claim.
 #[derive(Debug)]
 struct Held {
-    holder: Holder,
     claim: Claim,
     /// The demand a startup or restore keeps visible until it releases.
     demand: Option<u64>,
@@ -260,9 +198,6 @@ struct State {
     /// per reservation claim and release.
     revision: u64,
     held: HashMap<String, Held>,
-    /// The agent session of the last hello.
-    agent_session: Option<String>,
-    recovering: bool,
 }
 
 /// A startup grant and its phases (`phase_timings`).
@@ -271,15 +206,6 @@ pub struct StartupGrant {
     pub token: String,
     pub startup_admission_ms: f64,
     pub active_capacity_ms: f64,
-}
-
-/// One claim the agent believes it holds (§3.5).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reassert {
-    pub owner: Owner,
-    pub cost: Cost,
-    pub requested: Option<Shape>,
-    pub token: String,
 }
 
 /// `snapshot`: the transient half of the heartbeat, read at once.
@@ -380,7 +306,6 @@ impl Drop for Slot<'_> {
 
 /// One guarded admission (`_active_admission_guard`'s arguments).
 struct Admit<'a> {
-    holder: &'a Holder,
     owner: &'a Owner,
     /// The shape check's request (vcpu, memory_mb).
     requested: Shape,
@@ -447,8 +372,6 @@ impl AdmissionService {
             admission_open,
             revision: (clock.monotonic() * 1e9) as u64,
             held: HashMap::new(),
-            agent_session: None,
-            recovering: true,
         };
         Ok(Arc::new(AdmissionService {
             startup: pool(config.startup_slots)?,
@@ -503,37 +426,8 @@ impl AdmissionService {
         }
     }
 
-    /// The holder may act now: an agent only under its hello'd session, and
-    /// nothing is granted while recovering.
-    fn current(state: &State, holder: &Holder, grant: bool) -> Result<(), Refusal> {
-        if let Holder::Agent(session) = holder
-            && state.agent_session.as_deref() != Some(session.as_str())
-        {
-            return Err(Refusal::HelloRequired);
-        }
-        if grant && state.recovering {
-            return Err(Refusal::Recovering);
-        }
-        Ok(())
-    }
-
-    fn holds_session(&self, holder: &Holder) -> bool {
-        match holder {
-            Holder::Noded => true,
-            Holder::Agent(session) => self.lock().agent_session.as_deref() == Some(session.as_str()),
-        }
-    }
-
     pub fn admission_open(&self) -> bool {
         self.lock().admission_open
-    }
-
-    pub fn recovering(&self) -> bool {
-        self.lock().recovering
-    }
-
-    pub fn agent_session(&self) -> Option<String> {
-        self.lock().agent_session.clone()
     }
 
     /// Tokens held now (tests and status).
@@ -611,9 +505,9 @@ impl AdmissionService {
         Demand { service: self, token: Some(token) }
     }
 
-    /// Queue for one slot until `deadline`. `None`: the deadline passed, the
-    /// owner's (or every) waiter was cancelled, or the holder's session ended.
-    async fn slot(&self, pool: Pool, owner: &Owner, holder: &Holder, deadline: f64) -> Option<Slot<'_>> {
+    /// Queue for one slot until `deadline`. `None`: the deadline passed or the
+    /// owner's (or every) waiter was cancelled.
+    async fn slot(&self, pool: Pool, owner: &Owner, deadline: f64) -> Option<Slot<'_>> {
         let capacity = self.pool(pool);
         let mut changed = self.changed.subscribe();
         let waiter = match capacity.enter(1, Some(owner.clone()), true) {
@@ -623,7 +517,7 @@ impl AdmissionService {
         };
         loop {
             let remaining = deadline - self.now();
-            if remaining <= 0.0 || !self.holds_session(holder) {
+            if remaining <= 0.0 {
                 break;
             }
             tokio::select! {
@@ -636,13 +530,13 @@ impl AdmissionService {
     }
 
     /// Publish a claim under the ledger lock and hand out its token.
-    fn hold(state: &mut State, holder: &Holder, owner: &Owner, cost: &Cost, requested: Option<Shape>, demand: Option<u64>, slot: Option<Pool>) -> String {
+    fn hold(state: &mut State, owner: &Owner, cost: &Cost, requested: Option<Shape>, demand: Option<u64>, slot: Option<Pool>) -> String {
         let claim = state.ledger.claim(owner.clone(), cost.clone(), requested);
         if claim.requested.is_some() {
             state.revision += 1;
         }
         let token = new_token();
-        state.held.insert(token.clone(), Held { holder: holder.clone(), claim, demand, slot });
+        state.held.insert(token.clone(), Held { claim, demand, slot });
         token
     }
 
@@ -678,7 +572,6 @@ impl AdmissionService {
         loop {
             {
                 let state = self.lock();
-                Self::current(&state, admit.holder, true)?;
                 request.node = self.node(&state);
                 request.now = self.now();
                 decide::gate(&request)?;
@@ -694,7 +587,6 @@ impl AdmissionService {
             let seconds = {
                 let mut guard = self.lock();
                 let state = &mut *guard;
-                Self::current(state, admit.holder, true)?;
                 request.node = self.node(state);
                 if let (Some(cost), Some(_), Some(_)) = (&request.cost, &request.node.capacity, &metrics) {
                     // The projections charge current forecasts and this
@@ -727,11 +619,8 @@ impl AdmissionService {
 
     // Creates, restores, captures and publications.
 
-    /// `create_admission` minus the request lock: demand, a startup slot,
-    /// then capacity, sharing one deadline. `wait_seconds` shortens the
-    /// configured wait (`CREATE_ADMISSION_WAIT`).
-    pub async fn startup(&self, holder: &Holder, owner: &Owner, requested: Shape, managed: bool, wait_seconds: Option<f64>) -> Result<StartupGrant, Refusal> {
-        Self::current(&self.lock(), holder, true)?;
+    /// Demand, a startup slot, then capacity, sharing one deadline.
+    pub async fn startup(&self, owner: &Owner, requested: Shape, managed: bool, wait_seconds: Option<f64>) -> Result<StartupGrant, Refusal> {
         let cost = growth::startup_cost(self.observations.memory_mode(owner), requested.memory_mb, managed);
         let demand = self.demand(owner, cost.clone());
         if !self.lock().admission_open {
@@ -741,74 +630,29 @@ impl AdmissionService {
         let wait = wait_seconds.map_or(configured, |wait| wait.min(configured)).max(0.0);
         let deadline = self.now() + wait;
         let started = Instant::now();
-        let slot = self.slot(Pool::Startup, owner, holder, deadline).await.ok_or_else(|| Refusal::Busy(STARTUP_BUSY.into()))?;
+        let slot = self.slot(Pool::Startup, owner, deadline).await.ok_or_else(|| Refusal::Busy(STARTUP_BUSY.into()))?;
         if !self.lock().admission_open {
             return Err(Refusal::Closed(decide::CLOSED.into()));
         }
         let startup_admission_ms = milliseconds(started);
         let started = Instant::now();
         let shape = Shape { vcpu: requested.vcpu, memory_mb: requested.memory_mb, disk_mb: 0 };
-        let admit = Admit { holder, owner, requested: shape, cost, deadline, validate: None, requote: None };
+        let admit = Admit { owner, requested: shape, cost, deadline, validate: None, requote: None };
         let demand_token = demand.token();
         let token = self
-            .admit(admit, |state, cost| Self::hold(state, holder, owner, cost, Some(requested), demand_token, Some(Pool::Startup)))
+            .admit(admit, |state, cost| Self::hold(state, owner, cost, Some(requested), demand_token, Some(Pool::Startup)))
             .await?;
         demand.keep();
         slot.keep();
         Ok(StartupGrant { token, startup_admission_ms, active_capacity_ms: milliseconds(started) })
     }
 
-    /// `_restore_admission` from the slot on: the agent quoted `cost`
-    /// (kind restore) and revalidates the checkpoint after the grant.
-    /// `budget_seconds` is what remains of its deadline.
-    pub async fn restore(&self, holder: &Holder, owner: &Owner, requested: Shape, cost: Cost, budget_seconds: f64) -> Result<String, Refusal> {
-        Self::current(&self.lock(), holder, true)?;
-        let demand = self.demand(owner, cost.clone());
-        let deadline = self.now() + budget_seconds.max(0.0);
-        let slot = self.slot(Pool::Restore, owner, holder, deadline).await.ok_or_else(|| Refusal::Busy(RESTORE_BUSY.into()))?;
-        let shape = Shape { vcpu: requested.vcpu, memory_mb: requested.memory_mb, disk_mb: 0 };
-        let admit = Admit { holder, owner, requested: shape, cost, deadline, validate: Some(RESTORE_LOST), requote: None };
-        let demand_token = demand.token();
-        let token = self
-            .admit(admit, |state, cost| Self::hold(state, holder, owner, cost, Some(requested), demand_token, Some(Pool::Restore)))
-            .await?;
-        demand.keep();
-        slot.keep();
-        Ok(token)
-    }
-
-    /// `_observe_transition`: a capture is accounted, never queued or
-    /// refused (I16).
-    pub fn observe(&self, holder: &Holder, owner: &Owner, cost: Cost) -> Result<String, Refusal> {
+    /// Release a held claim, its demand and its slot.
+    pub fn release(&self, token: &str) -> bool {
         let mut state = self.lock();
-        Self::current(&state, holder, false)?;
-        Ok(Self::hold(&mut state, holder, owner, &cost, None, None, None))
-    }
-
-    /// `_start_storage_publication`'s gate and lane, atomically: one
-    /// maintenance publication keeps progressing through a foreground burst,
-    /// but no wave starts ahead of queued wakes.
-    pub fn publication(&self, holder: &Holder, owner: &Owner) -> Result<String, Refusal> {
-        let mut state = self.lock();
-        Self::current(&state, holder, true)?;
-        if state.ledger.foreground_waiting() && state.ledger.active_count(Kind::Publication) > 0 {
-            return Err(Refusal::Deferred);
-        }
-        if !self.publication.try_acquire(1, Some(owner.clone())).unwrap_or(false) {
-            return Err(Refusal::Deferred);
-        }
-        let cost = Cost { provenance: PUBLICATION_PROVENANCE.into(), ..Cost::new(Kind::Publication, None) };
-        Ok(Self::hold(&mut state, holder, owner, &cost, None, None, Some(Pool::Publication)))
-    }
-
-    /// Release a held claim, its demand and its slot. Idempotent: `false`
-    /// when this holder holds no such token (released, or never its).
-    pub fn release(&self, token: &str, holder: &Holder) -> bool {
-        let mut state = self.lock();
-        if state.held.get(token).is_none_or(|held| &held.holder != holder) {
+        let Some(held) = state.held.remove(token) else {
             return false;
-        }
-        let held = state.held.remove(token).expect("checked above");
+        };
         self.unhold(&mut state, held);
         drop(state);
         self.changed();
@@ -844,14 +688,10 @@ impl AdmissionService {
         answer
     }
 
-    /// The heartbeat's transient view; refused while recovering, so a
-    /// heartbeat never reports a restarted noded's empty ledger.
+    /// The heartbeat's transient view, read at once.
     pub fn snapshot(&self) -> Result<Snapshot, Refusal> {
         let now = self.now();
         let mut guard = self.lock();
-        if guard.recovering {
-            return Err(Refusal::Recovering);
-        }
         let state = &mut *guard;
         state.growth.current_forecasts(&mut state.ledger, &*self.observations, now);
         Ok(Snapshot {
@@ -878,98 +718,6 @@ impl AdmissionService {
             physical_bytes: state.ledger.next_memory_demands(&limits, Resource::Memory),
             ram_backing_bytes: state.ledger.next_memory_demands(&limits, Resource::RamBacking),
         }
-    }
-
-    // Sessions and recovery.
-
-    /// The agent's hello (§3.5): drop every claim held under any other agent
-    /// session (their waiters see the change and give up), accept the claims
-    /// this session reasserts, and end recovery. Returns (claims dropped,
-    /// claims reasserted).
-    pub fn hello(&self, session: &str, reassert: Vec<Reassert>) -> (usize, usize) {
-        let mut guard = self.lock();
-        let state = &mut *guard;
-        let mut dropped = 0;
-        if state.agent_session.as_deref() != Some(session) {
-            let stale: Vec<String> = state
-                .held
-                .iter()
-                .filter(|(_, held)| matches!(&held.holder, Holder::Agent(other) if other != session))
-                .map(|(token, _)| token.clone())
-                .collect();
-            for token in stale {
-                let held = state.held.remove(&token).expect("listed above");
-                self.unhold(state, held);
-                dropped += 1;
-            }
-            state.agent_session = Some(session.to_string());
-        }
-        let holder = Holder::Agent(session.to_string());
-        let mut reasserted = 0;
-        for item in reassert {
-            if state.held.contains_key(&item.token) {
-                continue;
-            }
-            // Already running: accepted unconditionally, with a slot while
-            // the pool has one.
-            let pool = match item.cost.kind {
-                Kind::Startup => Some(Pool::Startup),
-                Kind::Restore => Some(Pool::Restore),
-                Kind::Publication => Some(Pool::Publication),
-                Kind::Capture => None,
-            };
-            let slot = pool.filter(|pool| self.pool(*pool).try_acquire(1, Some(item.owner.clone())).unwrap_or(false));
-            let claim = state.ledger.claim(item.owner, item.cost, item.requested);
-            if claim.requested.is_some() {
-                state.revision += 1;
-            }
-            state.held.insert(item.token, Held { holder: holder.clone(), claim, demand: None, slot });
-            reasserted += 1;
-        }
-        let ended = std::mem::replace(&mut state.recovering, false);
-        drop(guard);
-        if ended {
-            eprintln!("ucloud-noded: admission recovered with agent session {session} ({reasserted} claims reasserted)");
-        }
-        self.changed();
-        (dropped, reasserted)
-    }
-
-    fn end_recovery(&self) -> bool {
-        let ended = std::mem::replace(&mut self.lock().recovering, false);
-        self.changed();
-        ended
-    }
-
-    /// Decision F: after the grace, recovery ends without a hello only when
-    /// the agent is unreachable (it is down too, so its claims are gone);
-    /// while it answers, its hello is awaited.
-    pub fn start_recovery(self: &Arc<Self>, probe: Option<Arc<dyn AgentProbe>>) {
-        let service = Arc::downgrade(self);
-        let grace = self.config.recovery_grace;
-        tokio::spawn(async move {
-            let mut waiting_logged = false;
-            loop {
-                tokio::time::sleep(grace).await;
-                let Some(current) = service.upgrade() else { return };
-                if !current.recovering() {
-                    return;
-                }
-                if let Some(probe) = &probe
-                    && probe.reachable().await
-                {
-                    if !waiting_logged {
-                        eprintln!("ucloud-noded: admission is recovering: waiting for the agent's hello");
-                        waiting_logged = true;
-                    }
-                    continue;
-                }
-                if current.end_recovery() {
-                    eprintln!("ucloud-noded: admission recovered without a hello: the agent is unreachable");
-                }
-                return;
-            }
-        });
     }
 
     /// After each sampler pass (blocking context): drop intents whose
@@ -1020,7 +768,6 @@ impl AdmissionService {
     #[allow(clippy::too_many_arguments)]
     async fn admit_growth(
         self: &Arc<Self>,
-        holder: &Holder,
         owner: &Owner,
         record: &OwnerRecord,
         request_id: &str,
@@ -1050,7 +797,7 @@ impl AdmissionService {
         let cost = self.quote(owner, bound, kind, request_id).await;
         let demand = self.demand(owner, cost.clone());
         let shape = Shape { vcpu: 0.0, memory_mb: record.memory_mb, disk_mb: 0 };
-        let admit = Admit { holder, owner, requested: shape, cost, deadline, validate: Some(GROWTH_LOST), requote: Some((bound, kind, request_id)) };
+        let admit = Admit { owner, requested: shape, cost, deadline, validate: Some(GROWTH_LOST), requote: Some((bound, kind, request_id)) };
         let observations = self.observations.clone();
         let now = self.now();
         self.admit(admit, |state, cost| {
@@ -1079,52 +826,16 @@ impl AdmissionService {
         .await
     }
 
-    /// `admit_managed_continuation` after the agent's lock probe: reserve a
-    /// relay continuation's growth before its wake is acknowledged.
-    /// `Ok(None)`: not a managed-process sandbox.
-    pub async fn continuation(self: &Arc<Self>, holder: &Holder, owner: &Owner, request_id: &str, budget_seconds: f64) -> Result<Option<GrowthIntent>, Refusal> {
-        Self::current(&self.lock(), holder, true)?;
-        let record = match self.owner_record(&owner.0).await? {
-            Some(record) if record.owned => record,
-            _ => return Err(Refusal::Conflict(UNAVAILABLE.into())),
-        };
-        if record.generation != owner.1 {
-            return Err(Refusal::Conflict(CONTINUATION_LOST.into()));
-        }
-        if !record.managed {
-            return Ok(None);
-        }
-        let deadline = self.now() + budget_seconds.max(0.0);
-        self.admit_growth(holder, owner, &record, request_id, false, (String::new(), String::new()), deadline).await
-    }
-
-    /// `_admit_managed_launch` for noded's own job start: commit the launch
-    /// before the ambiguous dispatch and admit a queued one. Returns the
-    /// committed intent's job ID (empty for an imported primary, which the
-    /// caller binds after the dispatch).
+    /// Commit the launch before the ambiguous dispatch and admit a queued one.
     pub async fn launch(self: &Arc<Self>, owner: &Owner, job_id: &str, launch_sha256: &str) -> Result<String, Refusal> {
         let budget = self.config.admission_wait_seconds;
-        self.launch_for(&Holder::Noded, owner, job_id, launch_sha256, budget).await
-    }
-
-    /// `launch` for any holder, with its wait budget: the agent's own
-    /// `start_managed_process` (`POST growth/launch`) as well as noded's.
-    pub async fn launch_for(
-        self: &Arc<Self>,
-        holder: &Holder,
-        owner: &Owner,
-        job_id: &str,
-        launch_sha256: &str,
-        budget_seconds: f64,
-    ) -> Result<String, Refusal> {
-        Self::current(&self.lock(), holder, true)?;
         let record = self.managed_generation(owner).await?;
         let intent = self.transition(Step::new(owner, GrowthAction::Launch).job(job_id, launch_sha256)).await?;
         let Some(intent) = intent else { return Err(Refusal::Unavailable("the launch committed no intent".into())) };
         if intent.phase == "queued" {
-            let deadline = self.now() + budget_seconds.max(0.0);
+            let deadline = self.now() + budget.max(0.0);
             let launch = (job_id.to_string(), launch_sha256.to_string());
-            let admitted = match self.admit_growth(holder, owner, &record, "", true, launch, deadline).await {
+            let admitted = match self.admit_growth(owner, &record, "", true, launch, deadline).await {
                 // Not dispatched: the bounded safe-retry contract.
                 Err(Refusal::Capacity(message)) => return Err(Refusal::Busy(message)),
                 other => other?,

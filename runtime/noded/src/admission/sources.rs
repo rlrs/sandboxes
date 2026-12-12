@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use super::Owner;
 use super::decide::Metrics;
 use super::growth::{MemoryMode, Observations};
-use super::service::{AdmissionService, AgentProbe, BoxFuture, Event, EventAction, MetricsSource, OwnerRecord, Owners};
+use super::service::{AdmissionService, Event, EventAction, MetricsSource, OwnerRecord, Owners};
 use crate::local_wait::{GrowthAction as WaitAction, GrowthEvent};
 use crate::memory_backing::{ActiveMode, MemoryBackingStore};
 use crate::pause_policy::resident::{ResidentSample, ResidentSampler};
@@ -181,21 +181,8 @@ impl Observations for NodeObservations {
     }
 }
 
-/// The agent is reachable when its socket accepts a connection.
-pub struct AgentSocketProbe(pub PathBuf);
-
-impl AgentProbe for AgentSocketProbe {
-    fn reachable(&self) -> BoxFuture<bool> {
-        let path = self.0.clone();
-        Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(1), tokio::net::UnixStream::connect(path)).await.is_ok_and(|connected| connected.is_ok())
-        })
-    }
-}
-
-/// The reclaim tick's demand from noded's own ledger (replacing
-/// `agent-demand.json`): billed only while both the drain row and the
-/// admission gate say open.
+/// The reclaim tick's demand from noded's own ledger: billed only while both
+/// the drain row and the admission gate say open.
 pub struct LedgerDemandSource {
     pub service: Arc<AdmissionService>,
     pub admission_open: Box<dyn Fn() -> bool + Send + Sync>,

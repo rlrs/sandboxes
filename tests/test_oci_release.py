@@ -9,7 +9,7 @@ import unittest
 from tests import test_environment_artifact as artifact_fixtures
 from tests.harness import LocalFleet
 from tests.harness.environments import FakeOciRegistry
-from sandboxes.chunk_migrate import drop_staged, release_oci, release_originals
+from sandboxes.chunk_migrate import release_oci, release_originals
 from sandboxes.environment_artifact import publish_environment
 from sandboxes.environment_dependencies import EnvironmentDependencyResolver
 from sandboxes.environment_manifest import EnvironmentManifest
@@ -132,26 +132,6 @@ class OciReleaseTests(unittest.TestCase):
         again = release(True)
         self.assertEqual((again["released"], again["gone"]), (0, 2))
         self.assertIn(("ucloud-managed/e", images["e"]), roots.oci_released())
-
-    def test_drop_staged_deletes_only_sources_no_other_lease_holds(self):
-        usage, client = RegistryUsageStore(self.root / "usage.sqlite"), RegistryClient(self.oci.url)
-        staged = {name: self.oci.push("ucloud-upstream", f"sha256-{name}", self.source, ((D[str(i + 1)], 10),))
-                  for i, name in enumerate("abc")}
-        for name in "abc":
-            usage.acquire_reference("ucloud-upstream", f"sha256-{name}", f"upstream-source:{name}", digest=staged[name])
-        usage.acquire_reference("ucloud-upstream", "sha256-b", "prepared-build:v1:z", digest=staged["b"])
-        other = self.oci.push("ucloud-managed/x", "v1", self.source)
-        usage.acquire_reference("ucloud-managed/x", "v1", "upstream-source:c", digest=other)  # Kept whole.
-        dry = drop_staged(client, usage, "upstream")
-        self.assertEqual((dry["dropped"], dry["held"], dry["layer_bytes"]),
-                         (1, {"prepared-build": 1, "upstream-source": 1}, 10))
-        self.assertEqual(len(self.oci.manifests), 4)
-        done = drop_staged(client, usage, "upstream", execute=True)
-        self.assertEqual((done["dropped"], done["released_leases"]), (1, 2))  # a's and b's staging leases.
-        self.assertEqual({tag for repository, tag in self.oci.tags if repository == "ucloud-upstream"},
-                         {"sha256-b", "sha256-c"})
-        owners = {lease.owner for lease in usage.snapshot().leases.values()}
-        self.assertEqual(owners, {"prepared-build:v1:z", "upstream-source:c"})
 
     def test_release_originals_deletes_untagged_same_config_manifests_only(self):
         roots, usage = ImageRootsStore(self.root / "image-roots.sqlite3"), RegistryUsageStore(self.root / "usage.sqlite")

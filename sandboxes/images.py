@@ -15,7 +15,6 @@ import tempfile
 import time
 from collections import deque
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from io import IncrementalNewlineDecoder
@@ -29,7 +28,6 @@ from .build_deadline import (
     BUILD_CANCELLED_ERROR,
     DEFAULT_BUILD_EXECUTION_TIMEOUT_SECONDS,
     BuildCancellation,
-    ImageBuildTimeoutError,
     build_cancellation,
     build_cancellation_wakeup,
     build_execution_deadline,
@@ -66,20 +64,6 @@ MAX_BUILD_CONTEXT_EXTRACTED_BYTES = 2 * 1024**3
 MAX_BUILD_CONTEXT_MEMBER_BYTES = 512 * 1024**2
 MAX_BUILD_CONTEXT_MEMBERS = 100_000
 MAX_BUILD_CONTEXT_DECOMPRESSED_ARCHIVE_BYTES = 2 * 1024**3
-_CACHE_PHASE_TIMINGS = ContextVar("image_build_cache_phase_timings", default=None)
-_BUILD_CACHE_AFFINITY = ContextVar("image_build_cache_affinity", default="")
-
-
-@contextmanager
-def _cache_phase(name):
-    """Retain trusted preparation timings even when build output is truncated."""
-    started = time.monotonic()
-    try:
-        yield
-    finally:
-        phases = _CACHE_PHASE_TIMINGS.get()
-        if phases is not None:
-            phases[name] = _elapsed_ms(started)
 
 _IMAGE_STATE_ERROR = "image state database is invalid or unavailable"
 _IMAGE_STATE_APPLICATION_ID = 0x55435349
@@ -203,20 +187,6 @@ def image_build_fingerprint(
         sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
-
-def build_cache_affinity(spec: ImageBuildSpec, context_identity: str) -> str:
-    """Cache lookup hint from verified inputs, independent of destination labels.
-
-    BuildKit still checks its graph; this never authorizes image/result reuse.
-    """
-    if _UPLOADED_CONTEXT_IDENTITY_RE.fullmatch(context_identity) is None:
-        raise ValueError("cache affinity requires a verified uploaded context")
-    payload = {"version": 1, "context_identity": context_identity,
-               "dockerfile": _normalize_dockerfile_path(spec.dockerfile),
-               "build_args": dict(spec.build_args)}
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
-        separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -400,12 +370,6 @@ class DockerImageRuntime:
         self.buildx_builder = buildx_builder.strip()
         if self.buildx_builder and not buildx_direct_push:
             raise ValueError("buildx_builder requires buildx_direct_push to be enabled.")
-        self.build_cache = None
-        if normalized_cache_ref:
-            from .build_cache import RegistryBuildCache
-            self.build_cache = RegistryBuildCache(
-                normalized_cache_ref, registry_url=buildx_cache_registry_url,
-            )
 
     def build(
         self,
@@ -414,37 +378,8 @@ class DockerImageRuntime:
         push: bool = False,
         on_output: Callable[[str, str], None] | None = None,
     ) -> CommandResult:
-        imports: tuple[str, ...] = ()
-        export_ref = ""
-        matching_ref = ""
-        if push and self.build_cache is not None and not self.dry_run:
-            try:
-                # Affinity only affects which caches are offered. BuildKit still
-                # validates all build inputs; this is not an image-result cache.
-                with _cache_phase("cache_prepare_ms"):
-                    dockerfile = Path(_dockerfile_path(spec.context_path, spec.dockerfile))
-                    recipe = hashlib.sha256(dockerfile.read_bytes()).hexdigest()
-                    affinity = _BUILD_CACHE_AFFINITY.get()
-                    plan = (self.build_cache.prepare(recipe, affinity_key=affinity)
-                            if affinity else self.build_cache.prepare(recipe))
-                imports, export_ref = plan.imports, plan.export_ref
-                matching_ref = plan.matching_ref
-                if on_output is not None:
-                    on_output("stderr", "Shared build cache selection: " + json.dumps({
-                        "affinity_match": getattr(plan, "affinity_match", False) is True,
-                        "imports": len(imports)}, sort_keys=True) + "\n")
-            except ImageBuildTimeoutError:
-                raise
-            except (OSError, ValueError, RuntimeError) as exc:
-                if on_output is not None:
-                    on_output("stderr", f"Shared build cache unavailable ({type(exc).__name__}); building without it.\n")
-            if matching_ref:
-                with _cache_phase("cache_mount_ms"):
-                    mounts = self.build_cache.pre_mount(spec.tag, matching_ref)
-                if on_output is not None:
-                    on_output("stderr", "Shared build cache mounts: " + json.dumps(mounts, sort_keys=True) + "\n")
         return self._run(
-            self.build_command(spec, push=push, cache_imports=imports, cache_export=export_ref),
+            self.build_command(spec, push=push),
             on_output=on_output,
         )
 
@@ -1239,7 +1174,6 @@ class ImageManager:
                 spec,
                 context_path=str(materialized.path),
             )
-            cache_affinity = build_cache_affinity(effective_spec, materialized.context_identity)
             effective_command = (
                 self.runtime.build_command(effective_spec, push=True)
                 if direct_push
@@ -1285,7 +1219,6 @@ class ImageManager:
                 trace_context,
                 admitted_at,
                 queued_at,
-                cache_affinity,
             ),
             daemon=True,
         )
@@ -1503,7 +1436,6 @@ class ImageManager:
         trace_context: dict[str, str],
         admitted_at: float,
         queued_at: float,
-        cache_affinity: str = "",
     ) -> None:
         with self.telemetry.span(
             "image.build.worker",
@@ -1527,7 +1459,6 @@ class ImageManager:
                     cleanup,
                     admitted_at,
                     queued_at,
-                    cache_affinity,
                 )
             # The worker's own last write, not a fresh read: waiters return once
             # the build's condition is released, and the store may be gone by now.
@@ -1546,7 +1477,6 @@ class ImageManager:
         cleanup: Callable[[], None] | None,
         admitted_at: float,
         queued_at: float,
-        cache_affinity: str = "",
     ) -> ImageBuildRecord | None:
         build_result: CommandResult | None = None
         push_result: CommandResult | None = None
@@ -1575,8 +1505,6 @@ class ImageManager:
             self._update_build(build_id, execution_started_at=utc_now().isoformat(),
                                timings=timings())
             phase = time.monotonic()
-            cache_timing_token = _CACHE_PHASE_TIMINGS.set(phases)
-            cache_affinity_token = _BUILD_CACHE_AFFINITY.set(cache_affinity)
             try:
                 build_result = self.runtime.build(
                     spec,
@@ -1585,8 +1513,6 @@ class ImageManager:
                 )
                 remaining_build_execution_seconds()
             finally:
-                _BUILD_CACHE_AFFINITY.reset(cache_affinity_token)
-                _CACHE_PHASE_TIMINGS.reset(cache_timing_token)
                 phase_name = (
                     "docker_build_and_push_ms" if direct_push else "docker_build_ms"
                 )

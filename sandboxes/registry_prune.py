@@ -605,19 +605,7 @@ def run_registry_prune(
     usage_snapshot = usage_store.snapshot()
     usage_records = usage_snapshot.records
     reference_repositories = reference_retained_repositories(config)
-    cache_policy = None
     excluded_repositories = list(reference_repositories.values())
-    if config.builder.buildx_cache_ref:
-        from .build_cache import RegistryBuildCache
-
-        cache_policy = RegistryBuildCache(
-            config.builder.buildx_cache_ref,
-            registry_url=config.registry_url,
-            max_bytes=config.builder.buildx_cache_max_bytes,
-            max_entries=config.builder.buildx_cache_max_entries,
-            max_age_seconds=config.builder.buildx_cache_max_age_seconds,
-        )
-        excluded_repositories.append(cache_policy.repository)
 
     plan = registry_prune_plan(
         client,
@@ -742,20 +730,6 @@ def run_registry_prune(
     )
     plan["reference_retention"] = reference
 
-    cache_deleted = 0
-    if cache_policy is not None and (
-        not repository_prefix
-        or cache_policy.repository.startswith(repository_prefix)
-    ):
-        try:
-            plan["build_cache"] = cache_policy.prune(execute=execute)
-            cache_deleted = plan["build_cache"].get("deleted_manifests", 0)
-        except (OSError, ValueError, RuntimeError) as exc:
-            plan["build_cache"] = {
-                "error": type(exc).__name__,
-                "deleted_manifests": 0,
-            }
-
     if execute:
         deleted_manifests = len(
             {(item.repository, item.digest) for item in (*deleted, *evicted)}
@@ -764,7 +738,6 @@ def run_registry_prune(
         deleted_manifests += sum(
             item["deleted_manifests"] for item in reference["decisions"]
         )
-        deleted_manifests += cache_deleted
         plan["deleted_manifest_count"] = deleted_manifests
         try:
             state = record_registry_prune(

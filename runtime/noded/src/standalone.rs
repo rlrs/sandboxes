@@ -241,7 +241,6 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
         jobs: Some(jobs),
         lifecycle: Some(LifecycleFront::new(lifecycle, token)),
         node: Some(node_cell),
-        internal: None,
         standalone_token: Some(Bytes::copy_from_slice(token.as_bytes())),
     };
 

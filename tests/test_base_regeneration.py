@@ -16,7 +16,7 @@ from tests import test_oci_release as oci_fixtures
 from tests.chunk_store_support import REPOSITORY, Registry, layer
 from sandboxes import chunk_convert
 from sandboxes.chunk_convert import unpack_environment, verify_regeneration
-from sandboxes.chunk_migrate import read_jsonl, regenerate_image, release_oci, verify_regenerations
+from sandboxes.chunk_migrate import regenerate_image, release_oci
 from sandboxes.environment_artifact import OCI_IMAGE, canonical_bytes, content_digest
 from sandboxes.environment_config import EnvironmentDeploymentConfig
 from sandboxes.gateway.base_regeneration import (
@@ -89,22 +89,6 @@ class RegenerationTests(unittest.TestCase):
             self.environment.source_image = D["9"]
             with self.assertRaisesRegex(ValueError, "names another image config"):
                 verify_regeneration(None, None, D["7"], self.client, REPOSITORY, self.digest, work_root=self.root)
-
-    def test_verification_resumes_and_reports_differences_and_failures(self):
-        receipts, calls = self.root / "receipts.jsonl", []
-        rows = [{"repository": f"r/{name}", "manifest_digest": D["1"], "new_root": D["2"]} for name in "abc"]
-
-        def verify(repository, digest, root):
-            calls.append(repository)
-            if repository == "r/c":
-                raise RuntimeError("store node timeout")
-            return {"repository": repository, "manifest_digest": digest, "root": root, "verified": repository == "r/a"}
-        summary = verify_regenerations(rows + rows[:1], verify=verify, receipts=receipts, parallel=2)
-        self.assertEqual((summary["pending"], summary["verified"], summary["differ"], summary["failed"]),
-                         (3, 1, [f"r/b@{D['1']}"], [f"r/c@{D['1']}"]))
-        verify_regenerations(rows, verify=verify, receipts=receipts, parallel=2)
-        self.assertEqual(sorted(calls), ["r/a", "r/b", "r/c", "r/c"])  # Only the failure reruns.
-        self.assertEqual(len(read_jsonl(receipts)), 4)
 
 
 class ReleaseAndBuildTests(unittest.TestCase):

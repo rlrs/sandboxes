@@ -77,20 +77,8 @@ Store environment-specific Terraform files, Ansible inventories, and `deployment
      --deployment-id <id> --routing-file <data_root>/routes.sqlite --routing-schema <schema>
    ```
 
-3. **Install the gateway services and build node bundles.** Review the generated script, then rerun with `--execute`:
-
-   ```bash
-   uv run sandboxes deploy-all-in-one <gateway-job-id> \
-     --config deployment.json \
-     --wheel dist/releases/<tag>/sandboxes-<version>-py3-none-any.whl \
-     --direct-runsc <path>/ucloud-direct-runsc \
-     --managed-init <path>/managed-init \
-     --storage-native-manifest <path>/storage-native-manifest.json \
-     --output script
-   ```
-
-4. **Install backups and monitoring** with `infra/ansible/site.yml` using an inventory copied from `infra/ansible/inventories/ucloud.example/`. Then create the **Store VM** (`submit-vm --role node --label ucloud-sandboxes/store=true`, followed by `sandboxes init-vm <store-job-id> --role store --execute`).
-5. **Verify** `/healthz`, `/v1/sandboxes`, and one sandbox create and `exec`.
+3. **Install the gateway services, backups, and monitoring** with `infra/ansible/site.yml` using an inventory copied from `infra/ansible/inventories/ucloud.example/`. Then create the **Store VM** (`submit-vm --role node --label ucloud-sandboxes/store=true`, followed by `sandboxes init-vm <store-job-id> --role store --execute`).
+4. **Verify** `/healthz`, `/v1/sandboxes`, and one sandbox create and `exec`.
 
 After editing `deployment.json` or unit files on any gateway host, run this command to apply changes and wait until services are healthy:
 
@@ -106,8 +94,6 @@ sudo python -m sandboxes.systemd gateway-reconcile --config /etc/ucloud-sandboxe
    ```bash
    python scripts/release/repack_node_bundle.py --source <old-bundle> --wheel <wheel> \
      --noded-build-dir <noded-dir> --output <new-sandbox-bundle>
-   python scripts/release/derive_builder_bundle.py --source <new-sandbox-bundle> \
-     --buildx-deb <deb> --nydus-image <nydus-image> --nydus-image-sha256 <sha> --output <new-builder-bundle>
    ```
 
 3. Take a backup (`backup_gateway_state.py gateway`), stop `ucloud-sandbox-registry-prune.timer`, run `sandboxes.shared_control migrate` if the schema changed, and upgrade Gateway and Store:

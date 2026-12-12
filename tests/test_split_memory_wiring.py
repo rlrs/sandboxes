@@ -6,7 +6,6 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tests import test_vm_init as vm_fixtures
-from tests.support import make_dirs
 from sandboxes import standalone_noded_config
 from sandboxes.config import DeploymentConfig
 from sandboxes.vm_init import render_vm_init_script
@@ -97,35 +96,3 @@ class SplitMemoryWiringTests(unittest.TestCase):
         self.assertTrue(cfg["create"]["split_memory_backing"])
         self.assertEqual(cfg["checkpoint_registry_url"], "http://registry:5000")
         self.assertEqual(cfg["checkpoint_registry_repository"], "snapshots/memory-checkpoints")
-
-    def test_imported_split_workspace_discards_only_inactive_overlay_scratch(self):
-        from tests.test_image_rootfs import Overlay2Runner, image_store
-        from sandboxes.image_rootfs import OverlayRootfsManager
-        from sandboxes.checkpoint_components import MemoryBackingRef
-        with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            runner = Overlay2Runner(root / "docker")
-            workspace = root / "quota" / "workspace-sandbox.sandbox-1"
-            make_dirs(workspace / "upper")
-            (workspace / "work").mkdir()
-            (workspace / "work" / "stale").write_text("source scratch")
-            (workspace / "upper" / "data").write_text("keep")
-            store = image_store(root, runner)
-            manager = OverlayRootfsManager(store, writable_root=root / "quota",
-                bundle_root=root / "bundles", runner=runner, require_precreated_writable=True)
-            memory = MemoryBackingRef("sandbox.sandbox-1", 1024 ** 3)
-            with manager.resolve("example/image:latest") as image:
-                lease = manager.prepare(sandbox_id="sandbox", sandbox_generation=1, image=image,
-                    config_template={"root": {}, "annotations": {
-                        "dev.gvisor.internal.application-memory-directory": memory.allocation_id}},
-                    imported_parked=True, workspace_directory=workspace.name, memory=memory)
-            self.assertFalse((workspace / "work" / "stale").exists())
-            live = workspace / "work" / "live"
-            live.write_text("active scratch")
-            manager.resume_sandbox(lease.sandbox)
-            self.assertTrue(live.exists(), "idempotent resume must not remove live overlay work")
-            manager.park_sandbox(lease.sandbox)
-            manager.resume_sandbox(lease.sandbox)
-            self.assertFalse(live.exists(), "a remount must discard captured stale work")
-            self.assertEqual((workspace / "upper" / "data").read_text(), "keep")
-            manager.release(lease)

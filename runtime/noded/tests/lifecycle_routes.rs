@@ -179,7 +179,7 @@ async fn lifecycle_routes_and_commit_export_work_end_to_end() {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let srv = tokio::spawn(serve_with(
         listener,
-        Config::new(root.join("unused.sock")),
+        Config::standalone(),
         fronts,
         async move { let _ = stop_rx.await; },
     ));

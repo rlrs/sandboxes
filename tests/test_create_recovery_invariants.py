@@ -33,7 +33,6 @@ from sandboxes.models import (
 from sandboxes.policy import ScalePolicy, evaluate_scale
 from sandboxes.routing import SandboxRoute
 from sandboxes.stuck_starts import (
-    PRE_OWNED_STATES,
     STUCK_START_MIN_AGE,
     stuck_start_candidates,
     stuck_starts_due,
@@ -115,7 +114,6 @@ class CreateRecoveryInvariantsTests(unittest.TestCase):
         first_seen: dict = {}
 
         for step, (sid, wid, action) in enumerate(events):
-            t = now + timedelta(minutes=step)
             if action == "delete":
                 route = routes.get(sid)
                 if route is not None:

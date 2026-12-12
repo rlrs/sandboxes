@@ -58,9 +58,6 @@ DEFAULT_STORAGE_NATIVE_BACKEND = "/usr/local/libexec/ucloud-storage-native-backe
 DEFAULT_STORAGE_NATIVE_BACKEND_SOCKET = (
     "/run/ucloud-sandboxes/storage-native/backend.sock"
 )
-DEFAULT_STORAGE_NATIVE_SERVICE_SOCKET = (
-    "/run/ucloud-sandboxes/storage-native/service.sock"
-)
 DEFAULT_STORAGE_NATIVE_ROOT = "/var/lib/ucloud-sandboxes/storage-native"
 DEFAULT_STORAGE_NATIVE_CACHE_ROOT = "/var/lib/ucloud-sandboxes/storage-native-cache"
 DEFAULT_STORAGE_NATIVE_BACKEND_CONFIG = (
@@ -460,7 +457,6 @@ class _VmInitRenderContext:
     options: VmInitOptions
     work_dir: str
     agent_bin: str
-    storage_agent_bin: str
     docker_data_root: str
     docker_quota_image: str
     docker_quota_root: str
@@ -472,7 +468,6 @@ class _VmInitRenderContext:
     direct_runsc: str
     storage_native_backend: str
     storage_native_backend_socket: str
-    storage_native_service_socket: str
     storage_native_root: str
     storage_native_cache_root: str
     storage_native_backend_config: str
@@ -516,9 +511,6 @@ class _VmInitRenderContext:
 def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContext:
     work_dir = _clean_posix_path(options.work_dir)
     agent_bin = str(PurePosixPath(work_dir) / "bin" / "sandboxes")
-    storage_agent_bin = str(
-        PurePosixPath(work_dir) / "bin" / "sandboxes-storage"
-    )
     docker_storage_dir = _clean_posix_path(DEFAULT_DOCKER_STORAGE_DIR)
     docker_data_root = str(PurePosixPath(docker_storage_dir) / "docker")
     docker_quota_image = str(PurePosixPath(docker_storage_dir) / "docker-xfs.img")
@@ -536,7 +528,6 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
     direct_runsc = DEFAULT_DIRECT_RUNSC
     storage_native_backend = DEFAULT_STORAGE_NATIVE_BACKEND
     storage_native_backend_socket = DEFAULT_STORAGE_NATIVE_BACKEND_SOCKET
-    storage_native_service_socket = DEFAULT_STORAGE_NATIVE_SERVICE_SOCKET
     storage_native_root = DEFAULT_STORAGE_NATIVE_ROOT
     storage_native_cache_root = DEFAULT_STORAGE_NATIVE_CACHE_ROOT
     storage_native_backend_config = DEFAULT_STORAGE_NATIVE_BACKEND_CONFIG
@@ -900,7 +891,6 @@ fi
         options=options,
         work_dir=work_dir,
         agent_bin=agent_bin,
-        storage_agent_bin=storage_agent_bin,
         docker_data_root=docker_data_root,
         docker_quota_image=docker_quota_image,
         docker_quota_root=docker_quota_root,
@@ -912,7 +902,6 @@ fi
         direct_runsc=direct_runsc,
         storage_native_backend=storage_native_backend,
         storage_native_backend_socket=storage_native_backend_socket,
-        storage_native_service_socket=storage_native_service_socket,
         storage_native_root=storage_native_root,
         storage_native_cache_root=storage_native_cache_root,
         storage_native_backend_config=storage_native_backend_config,
@@ -958,7 +947,6 @@ def _render_vm_init_header_and_env(ctx: _VmInitRenderContext) -> str:
     options = ctx.options
     work_dir = ctx.work_dir
     agent_bin = ctx.agent_bin
-    storage_agent_bin = ctx.storage_agent_bin
     docker_data_root = ctx.docker_data_root
     docker_quota_image = ctx.docker_quota_image
     docker_quota_root = ctx.docker_quota_root
@@ -970,7 +958,6 @@ def _render_vm_init_header_and_env(ctx: _VmInitRenderContext) -> str:
     direct_runsc = ctx.direct_runsc
     storage_native_backend = ctx.storage_native_backend
     storage_native_backend_socket = ctx.storage_native_backend_socket
-    storage_native_service_socket = ctx.storage_native_service_socket
     storage_native_root = ctx.storage_native_root
     storage_native_cache_root = ctx.storage_native_cache_root
     storage_native_backend_config = ctx.storage_native_backend_config
@@ -1001,7 +988,6 @@ UCLOUD_NODE_CONTROL_BEARER_TOKEN={shlex.quote(options.node_control_bearer_token)
 UCLOUD_SERVICE_USER={shlex.quote(options.service_user)}
 UCLOUD_WORK_DIR={shlex.quote(work_dir)}
 UCLOUD_AGENT_BIN={shlex.quote(agent_bin)}
-UCLOUD_STORAGE_AGENT_BIN={shlex.quote(storage_agent_bin)}
 UCLOUD_STATE_DIR={shlex.quote(state_dir)}
 UCLOUD_DOCKER_DATA_ROOT={shlex.quote(docker_data_root)}
 UCLOUD_PACKAGE_SPEC={shlex.quote(options.package_spec)}
@@ -1053,7 +1039,6 @@ UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS={options.direct_max_concurrent_startups}
 UCLOUD_DIRECT_IDLE_PARK_SECONDS={options.direct_idle_park_seconds}
 UCLOUD_STORAGE_NATIVE_BACKEND={shlex.quote(storage_native_backend)}
 UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET={shlex.quote(storage_native_backend_socket)}
-UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET={shlex.quote(storage_native_service_socket)}
 UCLOUD_STORAGE_NATIVE_ROOT={shlex.quote(storage_native_root)}
 UCLOUD_STORAGE_NATIVE_MOUNT_ROOT=$UCLOUD_STORAGE_NATIVE_ROOT/mounts
 UCLOUD_DIRECT_RAM_MEMORY_BACKING={int(options.direct_ram_memory_backing)}
@@ -2326,7 +2311,6 @@ UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES=$UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES
 UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS=$UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS
 UCLOUD_STORAGE_NATIVE_BACKEND=$UCLOUD_STORAGE_NATIVE_BACKEND
 UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET=$UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET
-UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET=$UCLOUD_STORAGE_NATIVE_SERVICE_SOCKET
 UCLOUD_STORAGE_NATIVE_ROOT=$UCLOUD_STORAGE_NATIVE_ROOT
 UCLOUD_STORAGE_NATIVE_MOUNT_ROOT=$UCLOUD_STORAGE_NATIVE_MOUNT_ROOT
 UCLOUD_STORAGE_NATIVE_CACHE_ROOT=$UCLOUD_STORAGE_NATIVE_CACHE_ROOT

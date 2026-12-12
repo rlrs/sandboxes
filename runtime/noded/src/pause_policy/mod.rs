@@ -50,7 +50,7 @@ pub use budget::ReclaimBudget;
 pub use decision::{Decision, MemoryBackingCapacity, MemoryDemand, Pressure, decide_resident_wait, swap_room_bytes};
 pub use engine::{Engine, IdleOutcome, Job};
 pub use fence::PauseFence;
-pub use files::{AgentDemand, DemandSource, Status};
+pub use files::{DemandSource, Status};
 pub use plan::{ESCALATION_CONCURRENCY, Key, PausedWait, RECLAIM_CONCURRENCY, relief_plan};
 pub use pressure::{PressureSampler, PressureSource};
 
@@ -298,14 +298,7 @@ impl PausePolicy {
     ) -> PausePolicyHandle {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         let pressure = Arc::new(PressureSampler::new(config.proc_root.clone(), config.memory_backing_root.clone(), clock.clone()));
-        let inventory = registry.clone();
-        let demand = demand.unwrap_or_else(|| {
-            Arc::new(files::AgentDemandSource {
-                file: files::DemandFile::new(&config.state_root, clock.clone()),
-                // An unreadable drain row bills nothing: only measured pressure acts.
-                admission_open: Box::new(move || inventory.admission_open().unwrap_or(false)),
-            }) as Arc<dyn DemandSource>
-        });
+        let demand = demand.unwrap_or_else(|| Arc::new(files::ZeroDemandSource) as Arc<dyn DemandSource>);
         let deps = engine::Deps {
             mechanism: pause_tier,
             fence,

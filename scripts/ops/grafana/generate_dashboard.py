@@ -363,6 +363,13 @@ def build():
 
 
 if __name__ == "__main__":
-    out = Path(__file__).parent / "dashboards" / "sandboxes.json"
-    out.write_text(json.dumps(build(), indent=1) + "\n")
-    print(out)
+    import sys
+
+    rendered = json.dumps(build(), indent=1) + "\n"
+    if "--stdout" in sys.argv[1:]:
+        sys.stdout.write(rendered)
+    else:
+        out = Path(__file__).parent / "dashboards" / "sandboxes.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rendered)
+        print(out)

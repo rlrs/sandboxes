@@ -11,10 +11,10 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::header;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use ucloud_noded::files_front::{
@@ -169,61 +169,14 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// Starts a fake Python upstream Unix socket that records forwarded requests.
-async fn start_upstream(sock: PathBuf) -> (Arc<Mutex<Vec<(String, String, Vec<u8>)>>>, oneshot::Sender<()>) {
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen_clone = seen.clone();
-    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        loop {
-            let stream = tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => stream,
-                    Err(_) => break,
-                },
-                _ = &mut stop_rx => break,
-            };
-            let seen = seen_clone.clone();
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let seen = seen.clone();
-                    async move {
-                        let method = req.method().to_string();
-                        let uri = req.uri().to_string();
-                        let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
-                        seen.lock().unwrap().push((method, uri, body));
-                        let mut resp = Response::new(
-                            Full::new(Bytes::from_static(b"{\"forwarded\":true}"))
-                                .map_err(|never| match never {})
-                                .boxed(),
-                        );
-                        *resp.status_mut() = StatusCode::OK;
-                        resp.headers_mut()
-                            .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
-                        Ok::<_, hyper::Error>(resp)
-                    }
-                });
-                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-            });
-        }
-    });
-    (seen, stop_tx)
-}
-
 async fn start_server(
     node: Arc<FakeFileNode>,
 ) -> (
     std::net::SocketAddr,
-    Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
-    oneshot::Sender<()>,
     oneshot::Sender<()>,
     PathBuf,
 ) {
     let dir = temp_dir("srv");
-    let sock = dir.join("agent.sock");
-    let (forwarded, stop_up) = start_upstream(sock.clone()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let fronts = Fronts {
@@ -231,14 +184,14 @@ async fn start_server(
         ..Fronts::default()
     };
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let cfg = Config::new(sock);
+    let cfg = Config::standalone();
     tokio::spawn(async move {
         serve_with(listener, cfg, fronts, async move {
             let _ = stop_rx.await;
         })
         .await;
     });
-    (addr, forwarded, stop_tx, stop_up, dir)
+    (addr, stop_tx, dir)
 }
 
 async fn send(
@@ -313,7 +266,7 @@ async fn environment_download_and_upload_routes_match_contract() {
     node.insert("shell-1", 1, false, true);
     node.insert("static-1", 3, true, true);
     node.insert("parked-1", 2, false, false);
-    let (addr, forwarded, stop_srv, stop_up, srv_dir) = start_server(node.clone()).await;
+    let (addr, stop_srv, srv_dir) = start_server(node.clone()).await;
     let (_, auth_val) = auth();
     let hdrs = [("authorization", auth_val.as_str())];
 
@@ -402,8 +355,8 @@ async fn environment_download_and_upload_routes_match_contract() {
     let call = node.calls().pop().unwrap();
     assert_eq!(call.argv, vec!["/.ucloud-job-init", "files", "read", "/work/b.txt", "4194304"]);
 
-    // 5. Parked sandbox forwards untouched to upstream agent (including upload body!)
-    let (status, _, body) = send(
+    // 5. Parked sandbox returns 503 ("direct sandbox is not running").
+    let (status, _, _) = send(
         addr,
         Method::PUT,
         "/v1/sandboxes/parked-1/files?path=/work/p.txt",
@@ -411,13 +364,7 @@ async fn environment_download_and_upload_routes_match_contract() {
         b"wake-me".to_vec(),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, b"{\"forwarded\":true}");
-    let fwd = forwarded.lock().unwrap();
-    assert_eq!(fwd.len(), 1);
-    assert_eq!(fwd[0].0, "PUT");
-    assert_eq!(fwd[0].2, b"wake-me");
-    drop(fwd);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
     // 6. PUT /archive validates, normalizes, and reports counts; rejects unsafe and unsupported tar
     let tar = make_simple_tar(&[
@@ -459,7 +406,6 @@ async fn environment_download_and_upload_routes_match_contract() {
     assert_eq!(parsed["error_code"], "archive_upload_unsupported");
 
     let _ = stop_srv.send(());
-    let _ = stop_up.send(());
     let _ = std::fs::remove_dir_all(&spool_dir);
     let _ = std::fs::remove_dir_all(&srv_dir);
 }

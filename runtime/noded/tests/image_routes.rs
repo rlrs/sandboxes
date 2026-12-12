@@ -108,9 +108,8 @@ async fn images_list_pull_persistence_and_drain_rejection() {
         ..Fronts::default()
     };
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let unused_sock = dir.join("unused.sock");
     tokio::spawn(async move {
-        serve_with(listener, Config::new(unused_sock), fronts, async move {
+        serve_with(listener, Config::standalone(), fronts, async move {
             let _ = stop_rx.await;
         })
         .await;
