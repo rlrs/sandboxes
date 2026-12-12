@@ -613,22 +613,13 @@ class SandboxProxy:
         sandbox_http_route: SandboxHttpRoute | None,
         lifecycle_action: str,
         lifecycle_payload: dict[str, Any],
-        *,
-        prepare_wake_placement: Callable[[SandboxRoute], tuple[SandboxRoute, bool] | None] | None = None,
-        record_program_transition: Callable[..., tuple[ProgramRequestState | None, bool]] | None = None,
-        prepare_delete: Callable[[SandboxRoute], SandboxRoute | None] | None = None,
-        perform_implicit_wake: Callable[[SandboxRoute], SandboxRoute | None] | None = None,
     ) -> tuple[SandboxRoute, bool] | None:
-        place_wake = prepare_wake_placement or (
+        place_wake = getattr(ex, "_prepare_wake_placement", None) or (
             lambda r: self.prepare_wake_placement(ex, r)
         )
-        record_transition = record_program_transition or (
-            lambda r, p, **kw: self.record_program_request_transition(ex, r, p, **kw)
-        )
-        prep_delete = prepare_delete or (lambda r: self.prepare_delete_route(ex, r))
-        implicit_wake_fn = perform_implicit_wake or (
-            lambda r: self.perform_implicit_wake(ex, r)
-        )
+        record_transition = lambda r, p, **kw: self.record_program_request_transition(ex, r, p, **kw)  # noqa: E731
+        prep_delete = lambda r: self.prepare_delete_route(ex, r)  # noqa: E731
+        implicit_wake_fn = lambda r: self.perform_implicit_wake(ex, r)  # noqa: E731
         request_wakes = bool(
             sandbox_http_route is not None and sandbox_http_route.wakes
         )
@@ -722,12 +713,7 @@ class SandboxProxy:
         lifecycle_payload: dict[str, Any],
         transport_reset: bool,
         response: ProxiedResponse,
-        *,
-        handle_lifecycle_response: Callable[..., SandboxRoute | None] | None = None,
     ) -> None:
-        handle_lifecycle = handle_lifecycle_response or (
-            lambda r, a, p, resp: self.handle_lifecycle_proxy_response(ex, r, a, p, resp)
-        )
         if self.serve_cached_transition_job_read(ex, route, sandbox_http_route, response):
             return
         if not self.record_successful_sandbox_proxy_state(
@@ -739,8 +725,8 @@ class SandboxProxy:
             ex._send_proxied_response(response)
             return
         if lifecycle_action:
-            lifecycle_route = handle_lifecycle(
-                route, lifecycle_action, lifecycle_payload, response
+            lifecycle_route = self.handle_lifecycle_proxy_response(
+                ex, route, lifecycle_action, lifecycle_payload, response
             )
             if lifecycle_route is None:
                 return
@@ -770,32 +756,7 @@ class SandboxProxy:
         ex: Any,
         sandbox_id: str,
         path: str,
-        *,
-        parse_lifecycle: Callable[[SandboxRoute, str, bytes | None], dict[str, Any] | None] | None = None,
-        prepare_program: Callable[[SandboxRoute, str, dict[str, Any]], None] | None = None,
-        prepare_forwarding: Callable[..., tuple[SandboxRoute, bool] | None] | None = None,
-        lifecycle_body: Callable[[SandboxRoute, str, dict[str, Any]], bytes | None] | None = None,
-        finalize_response: Callable[..., None] | None = None,
     ) -> None:
-        parse_lc = parse_lifecycle or (
-            lambda r, a, b: self.parse_lifecycle_request(ex, r, a, b)
-        )
-        prep_prog = prepare_program or (
-            lambda r, a, p: self.prepare_program_lifecycle(ex, r, a, p)
-        )
-        prep_fwd = prepare_forwarding or (
-            lambda sid, r, hr, la, lp: self.prepare_route_for_forwarding(
-                ex, sid, r, hr, la, lp
-            )
-        )
-        lc_body = lifecycle_body or (
-            lambda r, a, p: self.lifecycle_proxy_body(ex, r, a, p)
-        )
-        finalize = finalize_response or (
-            lambda r, hr, la, lp, tr, resp: self.finalize_sandbox_proxy_response(
-                ex, r, hr, la, lp, tr, resp
-            )
-        )
         route = self.resolve_admitted_route(ex, sandbox_id)
         if route is None:
             return
@@ -811,16 +772,16 @@ class SandboxProxy:
             else ""
         )
         if lifecycle_action:
-            parsed_lifecycle = parse_lc(route, lifecycle_action, body)
+            parsed_lifecycle = self.parse_lifecycle_request(ex, route, lifecycle_action, body)
             if parsed_lifecycle is None:
                 return
             lifecycle_payload = parsed_lifecycle
         job_read_wait = job_read_wait_ms(sandbox_http_route, ex.path)
         if self.try_serve_parked_job_read(ex, route, sandbox_http_route):
             return
-        prep_prog(route, lifecycle_action, lifecycle_payload)
-        prepared = prep_fwd(
-            sandbox_id, route, sandbox_http_route, lifecycle_action, lifecycle_payload
+        self.prepare_program_lifecycle(ex, route, lifecycle_action, lifecycle_payload)
+        prepared = self.prepare_route_for_forwarding(
+            ex, sandbox_id, route, sandbox_http_route, lifecycle_action, lifecycle_payload
         )
         if prepared is None:
             return
@@ -844,7 +805,7 @@ class SandboxProxy:
             return
         proxy_body = body
         if lifecycle_action:
-            proxy_body = lc_body(route, lifecycle_action, lifecycle_payload)
+            proxy_body = self.lifecycle_proxy_body(ex, route, lifecycle_action, lifecycle_payload)
             if proxy_body is None:
                 return
         if (
@@ -874,7 +835,8 @@ class SandboxProxy:
             extra_headers=extra_headers,
             timeout_seconds=job_read_timeout_seconds(job_read_wait),
         )
-        finalize(
+        self.finalize_sandbox_proxy_response(
+            ex,
             route,
             sandbox_http_route,
             lifecycle_action,
@@ -921,12 +883,7 @@ class SandboxProxy:
         route: SandboxRoute,
         action: str,
         payload: dict[str, Any],
-        *,
-        record_program_transition: Callable[..., tuple[ProgramRequestState | None, bool]] | None = None,
     ) -> None:
-        record_transition = record_program_transition or (
-            lambda r, p, **kw: self.record_program_request_transition(ex, r, p, **kw)
-        )
         ex._program_wake_started = False
         ex._warm_program_wake_observation = None
         request_id = str(payload.get("request_id") or "").strip()
@@ -947,7 +904,8 @@ class SandboxProxy:
             return
         warm_wake = action == "wake" and route.state.lower() in {"running", "waking"}
         transition = {"response_ready": True} if warm_wake else {}
-        program, _changed = record_transition(
+        program, _changed = self.record_program_request_transition(
+            ex,
             route,
             payload,
             state=(
@@ -1256,22 +1214,7 @@ class SandboxProxy:
         action: str,
         payload: dict[str, Any],
         response: ProxiedResponse,
-        *,
-        record_program_transition: Callable[..., tuple[ProgramRequestState | None, bool]] | None = None,
-        commit_lifecycle: Callable[..., SandboxRoute | None] | None = None,
-        record_completed: Callable[..., None] | None = None,
     ) -> SandboxRoute | None:
-        record_transition = record_program_transition or (
-            lambda r, p, **kw: self.record_program_request_transition(ex, r, p, **kw)
-        )
-        commit_fn = commit_lifecycle or (
-            lambda r, a, resp, *, lifecycle_payload=None: self.commit_lifecycle_response(
-                ex, r, a, resp, lifecycle_payload=lifecycle_payload
-            )
-        )
-        record_done = record_completed or (
-            lambda r, a, p: self.record_completed_program_lifecycle(ex, r, a, p)
-        )
         if response.status >= 300:
             if action == "park" and response.status == HTTPStatus.CONFLICT:
                 try:
@@ -1300,7 +1243,8 @@ class SandboxProxy:
                     if rolled_back is not None:
                         route = rolled_back
                         self.cache_parked_job(ex, route, response.json().get("sandbox"))
-            record_transition(
+            self.record_program_request_transition(
+                ex,
                 route,
                 payload,
                 state=("waking" if action == "wake" else "model_wait"),
@@ -1309,7 +1253,8 @@ class SandboxProxy:
             return route
         if not 200 <= response.status < 300:
             return route
-        updated = commit_fn(
+        updated = self.commit_lifecycle_response(
+            ex,
             route,
             action,
             response,
@@ -1318,7 +1263,7 @@ class SandboxProxy:
         if updated is None:
             return None
         if action != "wake":
-            record_done(updated, action, payload)
+            self.record_completed_program_lifecycle(ex, updated, action, payload)
         return updated
 
     def commit_lifecycle_response(
@@ -1329,13 +1274,7 @@ class SandboxProxy:
         response: ProxiedResponse,
         *,
         lifecycle_payload: dict[str, Any] | None = None,
-        record_completed: Callable[..., None] | None = None,
     ) -> SandboxRoute | None:
-        record_done = record_completed or (
-            lambda r, a, p, *, committed=None: self.record_completed_program_lifecycle(
-                ex, r, a, p, committed=committed
-            )
-        )
         commit = LifecycleCommitter(
             self._routing(ex),
             heartbeat=lambda job_id: ex._heartbeat_for_route(
@@ -1396,7 +1335,8 @@ class SandboxProxy:
         if action != "wake":
             self.cache_parked_job(ex, outcome.route, receipt.get("sandbox"))
         if action == "wake" and lifecycle_payload is not None:
-            record_done(
+            self.record_completed_program_lifecycle(
+                ex,
                 outcome.route,
                 action,
                 lifecycle_payload,
@@ -1420,16 +1360,13 @@ class SandboxProxy:
         payload: dict[str, Any],
         *,
         committed=None,
-        record_program_transition: Callable[..., tuple[ProgramRequestState | None, bool]] | None = None,
     ) -> None:
-        record_transition = record_program_transition or (
-            lambda r, p, **kw: self.record_program_request_transition(ex, r, p, **kw)
-        )
         metrics = self._metrics(ex)
         if not payload.get("request_id"):
             return
         if action == "park":
-            record_transition(
+            self.record_program_request_transition(
+                ex,
                 route,
                 payload,
                 state="model_wait",
@@ -1438,8 +1375,8 @@ class SandboxProxy:
             )
             return
         if committed is None:
-            _program, changed = record_transition(
-                route, payload, state="acting", clear_error=True
+            _program, changed = self.record_program_request_transition(
+                ex, route, payload, state="acting", clear_error=True
             )
         else:
             _program, changed = committed

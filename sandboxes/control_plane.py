@@ -83,7 +83,7 @@ from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.services import GatewayServices, build_services
 from .gateway.state import GatewayRuntimeState
 from .http_server import DEFAULT_MAX_JSON_BODY_BYTES
-from .http_contract import SandboxHttpRoute, match_sandbox_http_route
+from .http_contract import match_sandbox_http_route
 from .images import (
     DockerImageRuntime,
     ImageManager,
@@ -127,7 +127,6 @@ from .routing import (
     ExecRoute,
     MAX_PREPARED_CAPACITY_COUNT,
     PendingSandboxDemand,
-    ProgramRequestState,
     RoutingStore,
     SandboxGroup,
     SandboxRoute,
@@ -577,7 +576,7 @@ class ControlPlaneHandler(GatewayExchange):
             self._write_json(self.services.images.inventory(self))
             return True
         if path == "/v1/images/builds" and self.command == "GET":
-            self._list_image_builds_across_nodes()
+            self._write_json({"builds": self.services.builds.records_across_nodes(self)})
             return True
         if path == "/v1/image-recipes" and self.command == "POST":
             self._register_image_recipes()
@@ -590,17 +589,19 @@ class ControlPlaneHandler(GatewayExchange):
             return True
         cancel_build_key = image_build_cancel_key_from_path(path)
         if cancel_build_key is not None and self.command == "POST":
-            self._cancel_image_build(cancel_build_key)
+            self.services.builds.cancel_build(self, cancel_build_key)
             return True
         build_key = image_build_key_from_path(path)
         if build_key is not None and self.command == "GET":
-            self._get_image_build(build_key)
+            self.services.builds.get_build(self, build_key)
             return True
         if path == "/v1/images/build" and self.command == "POST":
             self._route_image_build()
             return True
         if path == "/v1/images/pull" and self.command == "POST":
-            self._route_image_pull()
+            self.services.builds.route_image_pull(
+                self, warm_image=self._warm_image_on_ready_nodes,
+            )
             return True
         return False
 
@@ -610,7 +611,7 @@ class ControlPlaneHandler(GatewayExchange):
             self._migrate_sandbox_on_node(migration_sandbox_id)
             return True
         if migration_sandbox_id is not None and self.command == "DELETE":
-            self._cancel_sandbox_migration(migration_sandbox_id)
+            self.services.migrations.cancel_migration(self, migration_sandbox_id)
             return True
         detach_sandbox_id = sandbox_detach_id_from_path(path)
         if detach_sandbox_id is not None and self.command == "POST":
@@ -618,7 +619,9 @@ class ControlPlaneHandler(GatewayExchange):
             return True
         sandbox_id = sandbox_id_from_path(path)
         if sandbox_id is not None:
-            self._route_sandbox_request(sandbox_id, path)
+            self.services.sandbox_proxy.route_sandbox_request(
+                self, sandbox_id, path, warm_wake_route=self._warm_wake_route,
+            )
             return True
         session_id = exec_session_id_from_path(path)
         if session_id is not None:
@@ -659,28 +662,8 @@ class ControlPlaneHandler(GatewayExchange):
             self,
             sandbox_id,
             publish_for_detach=self._publish_route_for_detach,
-            select_destination=self._select_migration_destination,
             relocate=self._relocate_sandbox,
         )
-
-    def _select_migration_destination(
-        self,
-        source: SandboxRoute,
-        *,
-        requested_node_id: str,
-        require_active_resources: bool = False,
-    ) -> NodeHeartbeat | None:
-        return self.services.migrations.select_destination(
-            self,
-            source,
-            requested_node_id=requested_node_id,
-            require_active_resources=require_active_resources,
-        )
-
-    def _prepare_migration_destination_image(
-        self, source: SandboxRoute, destination: NodeHeartbeat
-    ) -> None:
-        self.services.migrations.prepare_destination_image(self, source, destination)
 
     def _relocate_sandbox(
         self,
@@ -700,11 +683,7 @@ class ControlPlaneHandler(GatewayExchange):
             wake_on_complete=wake_on_complete,
             publish_for_detach=self._publish_route_for_detach,
             finish_detach=self._finish_sandbox_detach,
-            prepare_destination_image=self._prepare_migration_destination_image,
         )
-
-    def _cancel_sandbox_migration(self, sandbox_id: str) -> None:
-        self.services.migrations.cancel_migration(self, sandbox_id)
 
     def _write_routing_store_unavailable(self, _exc: sqlite3.DatabaseError) -> None:
         self._write_json(
@@ -1156,44 +1135,6 @@ class ControlPlaneHandler(GatewayExchange):
                 )
             )
         self._write_json({"sandboxes": sandboxes, "cached": False})
-
-    def _list_image_builds_across_nodes(self) -> None:
-        self._write_json({"builds": self._image_build_records_across_nodes()})
-
-    def _get_image_build(self, build_key: str) -> None:
-        self.services.builds.get_build(
-            self,
-            build_key,
-            records_for_key=self._image_build_records_for_key,
-            record_successful_image=self._record_successful_build_image,
-        )
-
-    def _cancel_image_build(self, build_key: str) -> None:
-        self.services.builds.cancel_build(
-            self,
-            build_key,
-            records_for_key=self._image_build_records_for_key,
-            record_successful_image=self._record_successful_build_image,
-        )
-
-    def _image_build_records_for_key(self, build_key: str) -> list[dict[str, Any]]:
-        return self.services.builds.records_for_key(self, build_key)
-
-    def _image_build_records_across_nodes(self) -> list[dict[str, Any]]:
-        return self.services.builds.records_across_nodes(
-            self,
-            record_successful_image=self._record_successful_build_image,
-        )
-
-    def _record_terminal_build_metrics(self, build: dict[str, Any]) -> None:
-        self.services.builds.record_terminal_metrics(self, build)
-
-    def _record_successful_build_image(self, build: dict[str, Any]) -> None:
-        self.services.builds.record_successful_image(
-            self,
-            build,
-            record_terminal_metrics=self._record_terminal_build_metrics,
-        )
 
     @contextmanager
     def _startup_request_admission(self, *, creating: bool = False, weight: int = 1):
@@ -1980,7 +1921,7 @@ class ControlPlaneHandler(GatewayExchange):
             if self.sandbox_builds is not None and build_id.startswith("sandbox:"):
                 return self.sandbox_builds.status(build_id)
             try:
-                records = self._image_build_records_for_key(build_id)
+                records = self.services.builds.records_for_key(self, build_id)
             except Exception:  # noqa: BLE001 - builders unreachable: unknown for now, not lost.
                 return "unknown", None
             if not records:
@@ -2088,9 +2029,7 @@ class ControlPlaneHandler(GatewayExchange):
         except (json.JSONDecodeError, ValueError) as exc:
             self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
-        self._write_build_dispatch(self._dispatch_image_build(raw))
-
-    def _write_build_dispatch(self, result: BuildDispatch) -> None:
+        result = self._dispatch_image_build(raw)
         if result.response is not None:
             self._send_proxied_response(result.response)
         else:
@@ -2098,33 +2037,7 @@ class ControlPlaneHandler(GatewayExchange):
 
     def _dispatch_image_build(self, raw: dict[str, Any]) -> BuildDispatch:
         return self.services.builds.dispatch_build(
-            self,
-            raw,
-            select_builder=self._select_builder_node,
-            ensure_context=self._ensure_node_build_context,
-            record_terminal_metrics=self._record_terminal_build_metrics,
-        )
-
-    def _ensure_node_build_context(
-        self,
-        node_url: str,
-        reference: tuple[str, int],
-    ) -> ProxiedResponse:
-        return self.services.builds.ensure_node_build_context(self, node_url, reference)
-
-    def _route_image_pull(self) -> None:
-        self.services.builds.route_image_pull(
-            self,
-            warm_image=self._warm_image_on_ready_nodes,
-        )
-
-    def _route_sandbox_request(self, sandbox_id: str, path: str) -> None:
-        self.services.sandbox_proxy.route_sandbox_request(
-            self,
-            sandbox_id,
-            path,
-            warm_wake_route=self._warm_wake_route,
-            route_admitted=self._route_sandbox_request_admitted,
+            self, raw, select_builder=self._select_builder_node,
         )
 
     def _warm_wake_route(self, sandbox_id: str, generation: int) -> bool:
@@ -2133,76 +2046,7 @@ class ControlPlaneHandler(GatewayExchange):
     def _write_missing_sandbox_route(self, sandbox_id: str) -> None:
         self.services.sandbox_proxy.write_missing_sandbox_route(self, sandbox_id)
 
-    def _route_sandbox_request_admitted(self, sandbox_id: str, path: str) -> None:
-        self.services.sandbox_proxy.route_sandbox_request_admitted(
-            self,
-            sandbox_id,
-            path,
-            parse_lifecycle=self._parse_lifecycle_request,
-            prepare_program=self._prepare_program_lifecycle,
-            prepare_forwarding=self._prepare_route_for_forwarding,
-            lifecycle_body=self._lifecycle_proxy_body,
-            finalize_response=self._finalize_sandbox_proxy_response,
-        )
-
-    def _prepare_route_for_forwarding(
-        self,
-        sandbox_id: str,
-        route: SandboxRoute,
-        sandbox_http_route: SandboxHttpRoute | None,
-        lifecycle_action: str,
-        lifecycle_payload: dict[str, Any],
-    ) -> tuple[SandboxRoute, bool] | None:
-        return self.services.sandbox_proxy.prepare_route_for_forwarding(
-            self,
-            sandbox_id,
-            route,
-            sandbox_http_route,
-            lifecycle_action,
-            lifecycle_payload,
-            prepare_wake_placement=self._prepare_wake_placement,
-            record_program_transition=self._record_program_request_transition,
-            prepare_delete=self._prepare_delete_route,
-            perform_implicit_wake=self._perform_implicit_wake,
-        )
-
-    def _finalize_sandbox_proxy_response(
-        self,
-        route: SandboxRoute,
-        sandbox_http_route: SandboxHttpRoute | None,
-        lifecycle_action: str,
-        lifecycle_payload: dict[str, Any],
-        transport_reset: bool,
-        response: ProxiedResponse,
-    ) -> None:
-        self.services.sandbox_proxy.finalize_sandbox_proxy_response(
-            self,
-            route,
-            sandbox_http_route,
-            lifecycle_action,
-            lifecycle_payload,
-            transport_reset,
-            response,
-            handle_lifecycle_response=self._handle_lifecycle_proxy_response,
-        )
-
-    def _prepare_program_lifecycle(
-        self,
-        route: SandboxRoute,
-        action: str,
-        payload: dict[str, Any],
-    ) -> None:
-        self.services.sandbox_proxy.prepare_program_lifecycle(
-            self,
-            route,
-            action,
-            payload,
-            record_program_transition=self._record_program_request_transition,
-        )
-
-    def _prepare_wake_placement(
-        self, route: SandboxRoute
-    ) -> tuple[SandboxRoute, bool] | None:
+    def _prepare_wake_placement(self, route: SandboxRoute) -> tuple[SandboxRoute, bool] | None:
         return self.services.sandbox_proxy.prepare_wake_placement(
             self,
             route,
@@ -2210,127 +2054,11 @@ class ControlPlaneHandler(GatewayExchange):
             write_wake_unavailable=self._write_wake_unavailable,
         )
 
-    def _lifecycle_proxy_body(
-        self,
-        route: SandboxRoute,
-        action: str,
-        payload: dict[str, Any],
-    ) -> bytes | None:
-        return self.services.sandbox_proxy.lifecycle_proxy_body(
-            self, route, action, payload
-        )
-
-    def _parse_lifecycle_request(
-        self,
-        route: SandboxRoute,
-        action: str,
-        body: bytes | None,
-    ) -> dict[str, Any] | None:
-        return self.services.sandbox_proxy.parse_lifecycle_request(
-            self, route, action, body
-        )
-
-    def _prepare_delete_route(self, route: SandboxRoute) -> SandboxRoute | None:
-        return self.services.sandbox_proxy.prepare_delete_route(
-            self,
-            route,
-            finish_detach=self._finish_sandbox_detach,
-        )
-
-    def _perform_implicit_wake(self, route: SandboxRoute) -> SandboxRoute | None:
-        return self.services.sandbox_proxy.perform_implicit_wake(
-            self,
-            route,
-            commit_lifecycle=self._commit_lifecycle_response,
-        )
-
-    def _handle_lifecycle_proxy_response(
-        self,
-        route: SandboxRoute,
-        action: str,
-        payload: dict[str, Any],
-        response: ProxiedResponse,
-    ) -> SandboxRoute | None:
-        return self.services.sandbox_proxy.handle_lifecycle_proxy_response(
-            self,
-            route,
-            action,
-            payload,
-            response,
-            record_program_transition=self._record_program_request_transition,
-            commit_lifecycle=self._commit_lifecycle_response,
-            record_completed=self._record_completed_program_lifecycle,
-        )
-
-    def _commit_lifecycle_response(
-        self,
-        route: SandboxRoute,
-        action: str,
-        response: ProxiedResponse,
-        *,
-        lifecycle_payload: dict[str, Any] | None = None,
-    ) -> SandboxRoute | None:
-        return self.services.sandbox_proxy.commit_lifecycle_response(
-            self,
-            route,
-            action,
-            response,
-            lifecycle_payload=lifecycle_payload,
-            record_completed=self._record_completed_program_lifecycle,
-        )
-
-    def _record_completed_program_lifecycle(
-        self,
-        route: SandboxRoute,
-        action: str,
-        payload: dict[str, Any],
-        *,
-        committed=None,
-    ) -> None:
-        self.services.sandbox_proxy.record_completed_program_lifecycle(
-            self,
-            route,
-            action,
-            payload,
-            committed=committed,
-            record_program_transition=self._record_program_request_transition,
-        )
-
-    def _record_program_request_transition(
-        self,
-        route: SandboxRoute,
-        lifecycle_payload: dict[str, Any],
-        *,
-        state: str,
-        parked_at: str | None = None,
-        response_ready: bool = False,
-        last_error: str = "",
-        clear_error: bool = False,
-    ) -> tuple[ProgramRequestState | None, bool]:
-        return self.services.sandbox_proxy.record_program_request_transition(
-            self,
-            route,
-            lifecycle_payload,
-            state=state,
-            parked_at=parked_at,
-            response_ready=response_ready,
-            last_error=last_error,
-            clear_error=clear_error,
-        )
-
-    def _refresh_worker(self, heartbeat: NodeHeartbeat) -> NodeHeartbeat | None:
-        return self.services.sandbox_proxy.refresh_worker(self, heartbeat)
-
     def _wake_placement(self) -> WakePlacement:
         return self.services.sandbox_proxy.wake_placement(
             self,
-            select_destination=lambda route: self._select_migration_destination(
-                route, requested_node_id="", require_active_resources=True
-            ),
             finish_detach=self._finish_sandbox_detach,
             relocate=self._relocate_sandbox,
-            refresh_capacity=lambda route: self.services.sandbox_proxy.refresh_wake_capacity(self, route),
-            reserve_local=lambda route: self.services.sandbox_proxy.reserve_local_wake(self, route),
         )
 
     def _write_wake_unavailable(self, outcome: WakeUnavailable) -> None:
@@ -2341,7 +2069,10 @@ class ControlPlaneHandler(GatewayExchange):
 
     def _route_exec_request(self, session_id: str) -> None:
         try:
-            route, heartbeat = self.exec_routing.resolve(session_id, refresh=self._refresh_worker)
+            route, heartbeat = self.exec_routing.resolve(
+                session_id,
+                refresh=lambda hb: self.services.sandbox_proxy.refresh_worker(self, hb),
+            )
         except ExecRouteUnavailable as exc:
             self._write_json(exc.payload, status=exc.status, headers=exc.headers)
             return
@@ -2427,7 +2158,7 @@ class ControlPlaneHandler(GatewayExchange):
         if pull and heartbeat is not None and not heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds):
             # Silence is never loss: every sandbox_worker_unreachable answer
             # follows one shared pull of the worker (HeartbeatIngest.refresh).
-            heartbeat = self._refresh_worker(heartbeat)
+            heartbeat = self.services.sandbox_proxy.refresh_worker(self, heartbeat)
             self._pooled_node_body_origin = fleet.body_keepalive_origin(heartbeat)
         return bool(
             heartbeat is not None
@@ -2504,7 +2235,7 @@ class ControlPlaneHandler(GatewayExchange):
 
     def _image_import_failure(self, import_id: str) -> str:
         try:
-            records = self._image_build_records_for_key(import_id)
+            records = self.services.builds.records_for_key(self, import_id)
         except Exception:
             return ""
         if not records:
