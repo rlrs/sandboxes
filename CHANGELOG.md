@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.9 - 2026-12-12 (gateway, workers, builders)
+
+- **Dedicated GPU sandboxes and serverless GPU jobs:**
+  - Finish GPU pool reconciliation, placement, and `ucloud-podworker` / `ucloud-gatewayd` worker tunnel and SOCKS5 forward-proxy wiring.
+- **Codebase simplification (~45k net lines removed):**
+  - Remove retired Python worker code, proxy-layer remnants, dead scripts, offline base regeneration, pre-0.11 remote-park model relay, and duplicated white-box seam tests while preserving full contract and scenario test coverage.
+- **Replace hand-rolled crypto, networking, HTTP, parsers, and config validation with vetted dependencies:**
+  - `runtime/noded`: remove `ring` completely (TLS via `aws-lc-rs`, Ed25519 via `ed25519-dalek`, HMAC via `hmac`, constant-time equality via `subtle`), migrate all 8 HTTP fronts and server routing to `axum 0.8`, replace 3 raw `hyper`/`tokio-rustls` HTTP clients and XML parsing with pooled `reqwest` + `quick-xml`, replace DIY tar/gzip, packet/CIDR, Base64, and RFC3339 code with `tar`, `flate2` (`zlib-rs`), `etherparse`, `ipnet`, `base64`, and `jiff`.
+  - `runtime/gatewayd`: replace hand-rolled RFC 1928 SOCKS5 dialer with `golang.org/x/net/proxy`.
+  - `sandboxes/`: replace hand-rolled SigV4 presigner in `chunk_index.py` with `botocore.auth.S3SigV4QueryAuth`, and migrate core config and schema dataclasses (`config.py`, `environment_config.py`, `models.py`, `pools.py`, `telemetry.py`, `package_cache.py`, `hibernation.py`, `gateway/request_parsing.py`) onto Pydantic v2.
+
 ## 0.11.8 - 2026-12-12 (gateway, workers)
 
 - **Allow durable managed jobs (`managed_process=True`) on non-parkable sandboxes (including `resource_class="dedicated"`):**
