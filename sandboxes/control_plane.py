@@ -83,7 +83,11 @@ from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.services import GatewayServices, build_services
 from .gateway.state import GatewayRuntimeState
 from .http_server import DEFAULT_MAX_JSON_BODY_BYTES
-from .http_contract import match_sandbox_http_route
+from .http_contract import (
+    SANDBOX_GENERATION_HEADER,
+    SANDBOX_OPERATION_ID_HEADER,
+    match_sandbox_http_route,
+)
 from .images import (
     DockerImageRuntime,
     ImageManager,
@@ -162,8 +166,6 @@ NODE_RECONCILE_PROXY_TIMEOUT_SECONDS = 5
 # (images.BUILD_CANCEL_WAIT_SECONDS), which then answers 202.
 IMAGE_BUILD_CANCEL_PROXY_TIMEOUT_SECONDS = 15
 NODE_RECOVERY_PROXY_TIMEOUT_SECONDS = 5
-SANDBOX_GENERATION_HEADER = "X-UCloud-Sandbox-Generation"
-SANDBOX_OPERATION_ID_HEADER = "X-UCloud-Sandbox-Operation-Id"
 SANDBOX_TRANSPORT_RESET_HEADER = "X-UCloud-Sandbox-Transport-Reset"
 SANDBOX_TRANSPORT_EPOCH_HEADER = "X-UCloud-Sandbox-Transport-Epoch"
 DEFAULT_METRICS_EVENT_LIMIT = 500

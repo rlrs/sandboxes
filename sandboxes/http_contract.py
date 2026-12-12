@@ -5,6 +5,8 @@ from urllib.parse import unquote, urlparse
 
 # PUT bodies the gateway streams to the worker, which acknowledges with JSON.
 UPLOAD_ACTIONS = frozenset({"files", "archive"})
+SANDBOX_GENERATION_HEADER = "X-UCloud-Sandbox-Generation"
+SANDBOX_OPERATION_ID_HEADER = "X-UCloud-Sandbox-Operation-Id"
 
 
 @dataclass(frozen=True)

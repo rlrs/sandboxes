@@ -24,7 +24,13 @@ from uuid import uuid4
 
 from ..exec_routing import ExecRouteUnavailable
 from ..exec_session_routes import EXEC_SESSION_PREFIX_HEADER
-from ..http_contract import UPLOAD_ACTIONS, SandboxHttpRoute, match_sandbox_http_route
+from ..http_contract import (
+    SANDBOX_GENERATION_HEADER,
+    SANDBOX_OPERATION_ID_HEADER,
+    UPLOAD_ACTIONS,
+    SandboxHttpRoute,
+    match_sandbox_http_route,
+)
 from ..http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
     RequestBodyStream,
@@ -79,8 +85,6 @@ from .registry_refs import RegistryImageReferenceUnavailable, RegistryReferences
 
 
 DEFAULT_MAX_PROXY_BODY_BYTES = 256 * 1024 * 1024
-SANDBOX_GENERATION_HEADER = "X-UCloud-Sandbox-Generation"
-SANDBOX_OPERATION_ID_HEADER = "X-UCloud-Sandbox-Operation-Id"
 SANDBOX_TRANSPORT_RESET_HEADER = "X-UCloud-Sandbox-Transport-Reset"
 SANDBOX_TRANSPORT_EPOCH_HEADER = "X-UCloud-Sandbox-Transport-Epoch"
 GATEWAY_FRONT_DOOR_HEADER = "X-UCloud-Gateway-Front-Door"

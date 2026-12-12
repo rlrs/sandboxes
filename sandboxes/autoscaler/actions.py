@@ -19,7 +19,7 @@ from ..autoscaler_state import (
     stable_provider_operation_id,
 )
 from ..capabilities import STORAGE_NATIVE_CAPABILITY, STORAGE_NATIVE_DETACH_CAPABILITY
-from ..control_plane import SANDBOX_GENERATION_HEADER, SANDBOX_OPERATION_ID_HEADER
+from ..http_contract import SANDBOX_GENERATION_HEADER, SANDBOX_OPERATION_ID_HEADER
 from ..control_state import ControlStateStore
 from ..models import (
     ProviderInstance,
