@@ -44,6 +44,7 @@ def is_sdk_api_request(method: str, path: str) -> bool:
         ("GET", "/v1/image-index/name"),
         ("GET", "/v1/image-index/task-ids"),
         ("POST", "/v1/sandboxes:batch"),
+        ("POST", "/v1/gpu-jobs"),
     }
     if (method, path) in exact_routes:
         return True
@@ -56,6 +57,17 @@ def is_sdk_api_request(method: str, path: str) -> bool:
     ):
         if method in methods and _single_encoded_path_segment(path, prefix):
             return True
+
+    gpu_job_parts = _encoded_path_parts(path, "/v1/gpu-jobs/")
+    if gpu_job_parts is not None:
+        if len(gpu_job_parts) == 1 and gpu_job_parts[0] != "queue":
+            return method == "GET"
+        if len(gpu_job_parts) == 2:
+            if gpu_job_parts[1] == "events":
+                return method == "GET"
+            if gpu_job_parts[1] == "cancel":
+                return method == "POST"
+        return False
 
     sandbox_route = match_sandbox_http_route(method, path)
     if sandbox_route is not None:

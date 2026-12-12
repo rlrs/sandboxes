@@ -11,6 +11,8 @@ ucloud_chunk_tokens_dir: /var/lib/ucloud-chunk-index
 
 gateway_port: 8090
 gateway_upstream_port: 18090
+gateway_tunnel_proxy_port: 18091
+gateway_forward_proxies: []
 gateway_enable_gatewayd: true
 gateway_gatewayd_binary: /usr/local/libexec/ucloud-gatewayd
 gateway_gatewayd_heartbeat_ttl: 45s

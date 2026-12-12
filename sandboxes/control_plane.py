@@ -279,6 +279,7 @@ class ControlPlaneHandler(BuildContextHttpHandler):
     sandbox_builds = None
     image_recipes = None
     image_recipe_contexts = None
+    gpu_jobs_service = None
 
     @traced_http_request
     def do_GET(self) -> None:
@@ -357,6 +358,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         if parsed.path == "/v1/registry":
             self._write_json({"registry": self.services.images.registry_status()})
             return
+        if self._handle_gpu_jobs(parsed):
+            return
         if self._route_to_nodes(parsed.path):
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
@@ -370,6 +373,8 @@ class ControlPlaneHandler(BuildContextHttpHandler):
         else:
             if not self._check_authorized():
                 return
+            if self._handle_gpu_jobs(parsed):
+                return
             if self._route_to_nodes(parsed.path):
                 return
             self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
@@ -382,6 +387,30 @@ class ControlPlaneHandler(BuildContextHttpHandler):
             return
         outcome = self.services.heartbeats.receive(raw)
         self._write_json(outcome.payload, status=outcome.status, headers=outcome.headers)
+
+    def _handle_gpu_jobs(self, parsed: Any) -> bool:
+        service = self.gpu_jobs_service
+        if service is None:
+            return False
+        from .gateway.gpu_jobs_routes import dispatch_gpu_jobs_request
+
+        result = dispatch_gpu_jobs_request(
+            service,
+            self.command,
+            parsed.path,
+            parsed.query,
+            self._read_json_body,
+        )
+        if result is None:
+            return False
+        status, payload = result
+        if payload is None:
+            self.send_response(int(status))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        self._write_json(payload, status=status)
+        return True
 
     @traced_http_request
     def do_PUT(self) -> None:
@@ -2912,6 +2941,8 @@ def build_server(
     process_count: int = 1,
     reuse_port: bool = False,
     create_claim_budget: int | None = None,
+    pull_targets_manifest: Path | None = None,
+    pull_heartbeat_interval_seconds: float = 10.0,
 ) -> HighBacklogThreadingHTTPServer:
     """One gateway process; ``process_count`` replicas share budgets and port.
 
@@ -3071,6 +3102,15 @@ def build_server(
         delete_on_worker=_worker_delete(node_control_bearer_token, resolved_telemetry),
         api_processes=max(1, int(process_count)),
     )
+    BoundHandler.gpu_jobs_service, gpu_jobs_pg_store = _build_gpu_jobs_service(
+        routing_store, deployment_id
+    )
+    pull_stop_event, pull_thread = _start_pull_heartbeat_thread(
+        pull_targets_manifest,
+        ingest_heartbeat=BoundHandler.services.heartbeats.receive,
+        node_control_token=node_control_bearer_token,
+        interval_seconds=pull_heartbeat_interval_seconds,
+    )
     BoundHandler.max_concurrent_sandbox_creates = max(
         0,
         int(max_concurrent_sandbox_creates),
@@ -3133,6 +3173,12 @@ def build_server(
             try:
                 super().server_close()
             finally:
+                if pull_stop_event is not None:
+                    pull_stop_event.set()
+                if pull_thread is not None:
+                    pull_thread.join(timeout=2.0)
+                if gpu_jobs_pg_store is not None:
+                    gpu_jobs_pg_store.close()
                 if BoundHandler.services.heartbeats.reaper is not None:
                     BoundHandler.services.heartbeats.reaper.close()
                 if fleet_reader is not None:
@@ -3164,6 +3210,56 @@ def build_server(
     except BaseException:
         metrics_store.close()
         raise
+
+
+def _build_gpu_jobs_service(routing_store: Any, deployment_id: str) -> tuple[Any, Any]:
+    from .gpu_jobs import GpuJobService, InMemoryGpuJobStore, PostgresGpuJobStore
+
+    if hasattr(routing_store, "pool") and getattr(routing_store.pool, "conninfo", None):
+        pg_store = PostgresGpuJobStore(
+            routing_store.pool.conninfo,
+            deployment_id=deployment_id,
+            schema=getattr(routing_store, "schema", "public"),
+        )
+        return GpuJobService(pg_store), pg_store
+    return GpuJobService(InMemoryGpuJobStore(deployment_id)), None
+
+
+def _start_pull_heartbeat_thread(
+    manifest: Path | None,
+    *,
+    ingest_heartbeat: Any,
+    node_control_token: str,
+    interval_seconds: float,
+) -> tuple[Any, Any]:
+    import os
+    from threading import Event, Thread
+    from .pull_heartbeats import PullHeartbeatPoller
+
+    resolved = manifest
+    if resolved is None and os.environ.get("UCLOUD_PULL_TARGETS_MANIFEST"):
+        resolved = Path(os.environ["UCLOUD_PULL_TARGETS_MANIFEST"])
+    if resolved is None:
+        return None, None
+    stop_event = Event()
+    poller = PullHeartbeatPoller(
+        ingest_heartbeat=ingest_heartbeat,
+        node_control_token=node_control_token,
+    )
+
+    def _pull_loop() -> None:
+        interval = max(1.0, float(interval_seconds))
+        while not stop_event.is_set():
+            try:
+                poller.sync_from_manifest(resolved)
+                poller.poll_once()
+            except Exception:
+                pass
+            stop_event.wait(interval)
+
+    thread = Thread(target=_pull_loop, name="pull-heartbeats", daemon=True)
+    thread.start()
+    return stop_event, thread
 
 
 def _command_dispatch(handler_class, server):

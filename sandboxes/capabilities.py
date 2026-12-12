@@ -27,6 +27,20 @@ ARCHIVE_UPLOAD_CAPABILITY = "sandbox-archive-upload-v1"
 DEDICATED_RESOURCES_CAPABILITY = "dedicated-resources-v1"
 # Worker is reserved exclusively for resource_class="dedicated" sandboxes.
 DEDICATED_ONLY_CAPABILITY = "dedicated-only-v1"
+# Worker can run GPU-accelerated sandboxes.
+GPU_CAPABILITY = "gpu-v1"
+# Worker is reserved exclusively for GPU sandboxes (shared/CPU sandboxes never land here).
+GPU_ONLY_CAPABILITY = "gpu-only-v1"
+# Specific GPU model advertised by a worker (e.g. gpu-model:b200-mig-1g).
+GPU_MODEL_CAPABILITY_PREFIX = "gpu-model:"
+# Worker should be retired after its single sandbox completes (strict 1-pod-per-sandbox).
+SINGLE_USE_NODE_CAPABILITY = "single-use-node-v1"
+# Container-native single-tenant pod worker (no ublk/gVisor host storage daemon).
+CONTAINER_POD_CAPABILITY = "container-pod-v1"
+
+
+def gpu_model_capability(model: str) -> str:
+    return f"{GPU_MODEL_CAPABILITY_PREFIX}{model.strip().lower()}"
 
 
 def has_capability(capabilities: tuple[str, ...], capability: str) -> bool:

@@ -30,6 +30,7 @@ const (
 	RouteBatchEvict
 	RouteHeartbeat
 	RouteStats
+	RouteWorkerTunnel
 )
 
 type ParsedRoute struct {
@@ -43,6 +44,9 @@ func classifyRequest(method, rawPath string) ParsedRoute {
 	method = strings.ToUpper(method)
 	if method == http.MethodGet && rawPath == "/_gatewayd/stats" {
 		return ParsedRoute{Kind: RouteStats}
+	}
+	if (method == http.MethodGet || method == http.MethodPost) && rawPath == workerTunnelPath {
+		return ParsedRoute{Kind: RouteWorkerTunnel}
 	}
 	if method == http.MethodPost && rawPath == "/v1/nodes/heartbeat" {
 		return ParsedRoute{Kind: RouteHeartbeat}

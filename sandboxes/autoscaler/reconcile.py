@@ -95,29 +95,33 @@ class _ScaleEvaluation:
 
 
 def partition_sandbox_demand(demand: SandboxDemand) -> tuple[SandboxDemand, SandboxDemand]:
-    """Split aggregate sandbox demand into shared and dedicated pools."""
+    """Split CPU sandbox demand into shared and dedicated pools (excluding GPU requests)."""
 
-    has_dedicated = any(
-        req.resource_class == "dedicated"
+    has_special = any(
+        req.resource_class == "dedicated" or req.gpu is not None
         for req in (*demand.placement_requests, *demand.prepared_placement_requests)
     )
-    if not has_dedicated:
+    if not has_special:
         return demand, SandboxDemand()
     shared_reqs = tuple(
-        req for req in demand.placement_requests if req.resource_class != "dedicated"
+        req
+        for req in demand.placement_requests
+        if req.gpu is None and req.resource_class != "dedicated"
     )
     dedicated_reqs = tuple(
-        req for req in demand.placement_requests if req.resource_class == "dedicated"
+        req
+        for req in demand.placement_requests
+        if req.gpu is None and req.resource_class == "dedicated"
     )
     shared_prepared = tuple(
         req
         for req in demand.prepared_placement_requests
-        if req.resource_class != "dedicated"
+        if req.gpu is None and req.resource_class != "dedicated"
     )
     dedicated_prepared = tuple(
         req
         for req in demand.prepared_placement_requests
-        if req.resource_class == "dedicated"
+        if req.gpu is None and req.resource_class == "dedicated"
     )
 
     def _sum_resources(reqs: tuple[Any, ...]) -> ResourceQuantity:

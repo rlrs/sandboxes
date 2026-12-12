@@ -6,8 +6,10 @@ from typing import Any
 
 from ..capabilities import (
     DEDICATED_RESOURCES_CAPABILITY, DISK_QUOTA_CAPABILITY, ENVIRONMENT_CONTRACT_CAPABILITY,
-    ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY, HIBERNATE_LOCAL_CAPABILITY,
-    MANAGED_PRIMARY_CAPABILITY, MANAGED_PRIMARY_UNPARKABLE_CAPABILITY, STATIC_FILE_MANAGEMENT_CAPABILITY,
+    ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY, GPU_CAPABILITY,
+    HIBERNATE_LOCAL_CAPABILITY, MANAGED_PRIMARY_CAPABILITY,
+    MANAGED_PRIMARY_UNPARKABLE_CAPABILITY, STATIC_FILE_MANAGEMENT_CAPABILITY,
+    gpu_model_capability,
 )
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..network_policy import SandboxNetworkPolicy
@@ -84,6 +86,12 @@ def sandbox_required_capabilities(spec: dict[str, Any]) -> tuple[str, ...]:
         capabilities.extend((ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY))
     if spec.get("resource_class") == "dedicated":
         capabilities.append(DEDICATED_RESOURCES_CAPABILITY)
+    gpu_raw = spec.get("gpu")
+    if isinstance(gpu_raw, dict):
+        capabilities.append(GPU_CAPABILITY)
+        model = str(gpu_raw.get("model") or "").strip().lower()
+        if model:
+            capabilities.append(gpu_model_capability(model))
     return tuple(capabilities)
 
 

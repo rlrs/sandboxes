@@ -26,15 +26,17 @@ from uuid import uuid4
 import time
 from typing import Any, Callable, Iterable, Mapping, NamedTuple
 
-from .capabilities import DEDICATED_ONLY_CAPABILITY, has_capability
-from .models import NodeHeartbeat, ResourceQuantity, is_soft_drained
+from .capabilities import DEDICATED_ONLY_CAPABILITY, GPU_ONLY_CAPABILITY, has_capability
+from .deployment import MAX_SANDBOXES_LABEL
+from .models import GpuSpec, NodeHeartbeat, ResourceQuantity, is_soft_drained
 from .placement_accounting import (
     PlacementRecord, PlacementReservation, PlacementRouteIndex,
     node_available_resources, node_has_storage_device_capacity, placement_route_index,
     route_initial_claim_mb, route_targets_node,
 )
 from .resource_admission import (
-    node_accepts_dedicated_request, node_accepts_dynamic_request, node_pressure_score,
+    node_accepts_dedicated_request, node_accepts_dynamic_request,
+    node_accepts_gpu_request, node_pressure_score,
 )
 
 DEFAULT_K = 3
@@ -100,10 +102,13 @@ class GroupSlice:
 DEDICATED_MAX_SANDBOXES_LABEL = "ucloud-sandboxes/dedicated-max-sandboxes"
 
 
-def _dedicated_sandbox_slot_available(
+def _sandbox_slot_available(
     heartbeat: NodeHeartbeat, records: list[PlacementRecord],
 ) -> bool:
-    raw_limit = heartbeat.labels.get(DEDICATED_MAX_SANDBOXES_LABEL, "").strip()
+    raw_limit = (
+        heartbeat.labels.get(MAX_SANDBOXES_LABEL, "").strip()
+        or heartbeat.labels.get(DEDICATED_MAX_SANDBOXES_LABEL, "").strip()
+    )
     if not raw_limit:
         return True
     try:
@@ -124,25 +129,64 @@ def _dedicated_sandbox_slot_available(
     return (len(observed_ids) + extra) < limit
 
 
+def _spec_gpu(spec: Mapping[str, Any]) -> GpuSpec | None:
+    raw = spec.get("gpu")
+    if isinstance(raw, GpuSpec):
+        return raw
+    if isinstance(raw, dict):
+        return GpuSpec.from_dict(raw)
+    return None
+
+
+def _occupied_gpus(
+    heartbeat: NodeHeartbeat, records: list[PlacementRecord],
+) -> int:
+    observed_ids = {item.sandbox_id for item in heartbeat.inventory}
+    accounted_observed: set[str] = set()
+    used = 0
+    for record in records:
+        if not route_targets_node(record, heartbeat):
+            continue
+        if isinstance(record, PlacementReservation):
+            used += max(0, record.gpu_count)
+            continue
+        if record.worker_state == "detached":
+            continue
+        gpu_spec = _spec_gpu(record.spec)
+        if gpu_spec is not None:
+            used += gpu_spec.count
+        if record.sandbox_id in observed_ids:
+            accounted_observed.add(record.sandbox_id)
+    if has_capability(heartbeat.capabilities, GPU_ONLY_CAPABILITY):
+        used += len(observed_ids - accounted_observed)
+    return used
+
+
 def node_fits(
     heartbeat: NodeHeartbeat,
     requested: ResourceQuantity,
     records: list[PlacementRecord],
     *,
     dedicated: bool = False,
+    gpu: GpuSpec | None = None,
 ) -> bool:
     """The reservation-time fit: each record charges hard disk and a storage
-    device until the heartbeat shows it. Dedicated requests also charge hard
-    CPU and memory with zero overcommit."""
+    device until the heartbeat shows it. Dedicated and GPU requests also charge
+    hard CPU, memory, and accelerator slots with zero overcommit."""
 
     if not node_has_storage_device_capacity(heartbeat, records):
         return False
     available = node_available_resources(heartbeat, records)
+    if gpu is not None:
+        return _sandbox_slot_available(heartbeat, records) and node_accepts_gpu_request(
+            heartbeat, requested, available, gpu,
+            occupied_gpus=_occupied_gpus(heartbeat, records),
+        )
     if dedicated:
-        return _dedicated_sandbox_slot_available(heartbeat, records) and (
+        return _sandbox_slot_available(heartbeat, records) and (
             node_accepts_dedicated_request(heartbeat, requested, available)
         )
-    return node_accepts_dynamic_request(
+    return _sandbox_slot_available(heartbeat, records) and node_accepts_dynamic_request(
         heartbeat, requested, available, check_cpu=False,
     )
 
@@ -167,13 +211,15 @@ def fit_count(
     """How many more of these creates fit, at most ``limit``."""
 
     dedicated = request.spec.get("resource_class") == "dedicated"
+    gpu = _spec_gpu(request.spec)
     charged, charge = list(records), initial_charge(heartbeat, request)
     for count in range(limit):
-        if not node_fits(heartbeat, request.resources, charged, dedicated=dedicated):
+        if not node_fits(heartbeat, request.resources, charged, dedicated=dedicated, gpu=gpu):
             return count
         charged.append(PlacementReservation(
             f"fit:{count}", heartbeat.node_id, heartbeat.job_id,
             heartbeat.node_url or "", charge, "",
+            gpu_count=gpu.count if gpu is not None else 0,
         ))
     return limit
 
@@ -216,10 +262,12 @@ class InflightOverlay:
         self, heartbeat: NodeHeartbeat, incarnation: SandboxIncarnation,
         request: PlacementRequest,
     ) -> None:
+        gpu = _spec_gpu(request.spec)
         record = PlacementReservation(
             "inflight:" + ":".join(map(str, incarnation)), heartbeat.node_id,
             heartbeat.job_id, heartbeat.node_url or "",
             initial_charge(heartbeat, request), request.image,
+            gpu_count=gpu.count if gpu is not None else 0,
         )
         with self._lock:
             now = self._clock()
@@ -393,11 +441,14 @@ class PowerOfKChooser:
         ):
             return None
         dedicated = request.spec.get("resource_class") == "dedicated"
+        gpu = _spec_gpu(request.spec)
         if not dedicated and has_capability(heartbeat.capabilities, DEDICATED_ONLY_CAPABILITY):
+            return None
+        if gpu is None and has_capability(heartbeat.capabilities, GPU_ONLY_CAPABILITY):
             return None
         own = self.overlay.records(heartbeat)
         durable = fleet.routes.routes_for(heartbeat)
-        if not node_fits(heartbeat, request.resources, [*durable, *own], dedicated=dedicated):
+        if not node_fits(heartbeat, request.resources, [*durable, *own], dedicated=dedicated, gpu=gpu):
             return None
         residency = request.residency.get(heartbeat.node_id, 0.0)
         if request.image and any(record.image == request.image for record in own):

@@ -74,6 +74,7 @@ class InstanceCreateIntent:
     labels: dict[str, str] = field(default_factory=dict)
     product_id: str = ""
     disk_gb: int = 0
+    pool: str = ""
 
     def with_labels(self, labels: dict[str, str]) -> "InstanceCreateIntent":
         return replace(self, labels=dict(labels))
@@ -91,6 +92,8 @@ class InstanceCreateIntent:
             payload["productId"] = self.product_id
         if self.disk_gb > 0:
             payload["diskGb"] = self.disk_gb
+        if self.pool:
+            payload["pool"] = self.pool
         return payload
 
 

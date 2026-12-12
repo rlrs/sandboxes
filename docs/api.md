@@ -55,6 +55,12 @@ Request and response bodies use JSON unless noted.
 | `POST`, `DELETE /v1/nodes/<job>/drain` | Op | Drain a worker (stop placing new sandboxes and move parked ones; pass `{"evict": true}` to delete sandboxes) or cancel a drain |
 | `GET /v1/creates`; `POST /v1/creates:cancel` | Op | List or cancel queued sandbox creates |
 | `POST /v1/nodes/heartbeat` | Heartbeat | Receive a status heartbeat from a worker |
+| `GET /v1/worker-tunnel` | Op | Upgrade an outbound worker TCP/TLS connection into a reverse tunnel (`Upgrade: ucloud-worker-tunnel-v1`) |
+| **Serverless GPU jobs** | | |
+| `POST /v1/gpu-jobs` | SDK | Queue a bounded serverless GPU command (returns presigned `input_upload_url` when `has_input_archive` is true) |
+| `GET /v1/gpu-jobs/<id>[/events]` | SDK | Poll GPU job status/output URL or read streaming stdout/stderr events (`?after=<seq>`) |
+| `POST /v1/gpu-jobs/<id>/cancel` | SDK | Cancel a queued or running GPU job |
+| `POST /v1/gpu-jobs:claim`; `POST /v1/gpu-jobs/<id>/{heartbeat,events,commit}` | Op | Lease-fenced worker claim, lease extension, event append, and completion commit |
 | `GET /healthz` | None | Return service name and version |
 
 ## Errors and retries
@@ -67,4 +73,4 @@ Error responses have the format `{"error": "...", "error_code": "...", "retryabl
 
 ## Sandbox create fields
 
-`POST /v1/sandboxes` accepts `id`, `image`, `profile` (`container`, `linux_session`, or `linux_host`), `cpus`, `memory_mb`, and `disk_mb`. Optional fields include `command`, `env`, `network`, `ttl_seconds`, `labels`, `toolkits`, `parkable`, `managed_process`, and `resource_class` (`"shared"` by default, or `"dedicated"`). When `resource_class` is `"dedicated"`, `cpus` must be a positive whole number, `memory_mb` is required, and `parkable` must be `false`; the response includes `sandbox.dedicated` with the assigned CPU list (`cpus`, `cpuset`) and reserved `memory_mb`. The gateway rejects unknown fields. Send `X-UCloud-Image-Reference-Kind: registry` or `name` to specify whether `image` is a registry address or an image-index name.
+`POST /v1/sandboxes` accepts `id`, `image`, `profile` (`container`, `linux_session`, or `linux_host`), `cpus`, `memory_mb`, and `disk_mb`. Optional fields include `command`, `env`, `network`, `ttl_seconds`, `labels`, `toolkits`, `parkable`, `managed_process`, `resource_class` (`"shared"` by default, or `"dedicated"`), and `gpu` (`{"count": 1, "model": "...", "min_vram_mb": 0}`). When `resource_class` is `"dedicated"`, `cpus` must be a positive whole number, `memory_mb` is required, and `parkable` must be `false`; the response includes `sandbox.dedicated` with the assigned CPU list (`cpus`, `cpuset`) and reserved `memory_mb`. When `gpu` is set, `parkable` must be `false` and the sandbox is scheduled only onto workers advertising `gpu-v1` with matching model, free GPU count, and VRAM. The gateway rejects unknown fields. Send `X-UCloud-Image-Reference-Kind: registry` or `name` to specify whether `image` is a registry address or an image-index name.

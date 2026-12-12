@@ -3,10 +3,17 @@ from __future__ import annotations
 from .capabilities import (
     DEDICATED_RESOURCES_CAPABILITY,
     DISK_QUOTA_CAPABILITY,
+    GPU_CAPABILITY,
     STORAGE_NATIVE_CAPABILITY,
     has_capability,
 )
-from .models import NodeHeartbeat, NodeRuntimeMetrics, ResourceQuantity
+from .models import (
+    GpuSpec,
+    NodeHeartbeat,
+    NodeRuntimeMetrics,
+    ResourceQuantity,
+    node_gpu_capacity,
+)
 
 # Resident headroom kept for the node agent, sentries and a new operation.
 PHYSICAL_MEMORY_FLOOR_MB = 2048
@@ -112,6 +119,40 @@ def node_accepts_dedicated_request(
         requested.vcpu > available.vcpu
         or requested.memory_mb > available.memory_mb
         or requested.disk_mb > available.disk_mb
+    ):
+        return False
+    return node_storage_pressure_allows(heartbeat, requested)
+
+
+def node_accepts_gpu_request(
+    heartbeat: NodeHeartbeat,
+    requested: ResourceQuantity,
+    available: ResourceQuantity,
+    gpu: GpuSpec,
+    *,
+    occupied_gpus: int = 0,
+) -> bool:
+    """Hard GPU and host-resource fit for GPU sandboxes (pod or VM workers)."""
+
+    if not has_capability(heartbeat.capabilities, GPU_CAPABILITY):
+        return False
+    capacity = node_gpu_capacity(heartbeat)
+    if capacity is None or not gpu.matches_capacity(capacity):
+        return False
+    if max(0, capacity.count - max(0, occupied_gpus)) < gpu.count:
+        return False
+    if not requested.is_valid:
+        return False
+    if (
+        (requested.vcpu > 0 and requested.vcpu > available.vcpu)
+        or (requested.memory_mb > 0 and requested.memory_mb > available.memory_mb)
+        or (requested.disk_mb > 0 and requested.disk_mb > available.disk_mb)
+    ):
+        return False
+    if (
+        requested.disk_mb > 0
+        and has_capability(heartbeat.capabilities, STORAGE_NATIVE_CAPABILITY)
+        and not has_capability(heartbeat.capabilities, DISK_QUOTA_CAPABILITY)
     ):
         return False
     return node_storage_pressure_allows(heartbeat, requested)

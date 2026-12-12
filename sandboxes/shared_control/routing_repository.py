@@ -577,6 +577,10 @@ class PostgresRoutingStore(RoutingStore):
                     "ALTER TABLE pending ADD COLUMN IF NOT EXISTS "
                     "resource_class TEXT NOT NULL DEFAULT 'shared'"
                 )
+                conn.execute(
+                    "ALTER TABLE pending ADD COLUMN IF NOT EXISTS "
+                    "gpu_json TEXT NOT NULL DEFAULT ''"
+                )
         self.check_schema()
 
     def check_schema(self):

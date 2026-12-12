@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from .models import ResourceQuantity, ScalePolicy
+from .pools import WorkerPoolConfig
 from .providers import (
     ProviderConfiguration,
     default_provider_configuration,
@@ -705,6 +706,7 @@ class DeploymentConfig:
     sandbox: SandboxPoolConfig
     builder: BuilderPoolConfig
     dedicated_sandbox: DedicatedSandboxConfig | None = None
+    pools: dict[str, WorkerPoolConfig] = field(default_factory=dict)
     node_package_root: str = DEFAULT_INSTALL_ROOT + "/release"
     relay_postgres: RelayPostgresConfig | None = None
     immutable_environments: EnvironmentDeploymentConfig | None = None
@@ -786,7 +788,7 @@ class DeploymentConfig:
     def from_dict(cls, raw: object) -> "DeploymentConfig":
         if not isinstance(raw, dict):
             raise ValueError("deployment config must be a JSON object")
-        raw = {"node_package_root": DEFAULT_INSTALL_ROOT + "/release", "dedicated_sandbox": None, "relay_postgres": None, "immutable_environments": None, "upstream_mirror": None, "gateway_processes": 1, "autoscaler_max_stuck_start_deletes_per_cycle": 0, "autoscaler_max_unrouted_sandbox_deletes_per_cycle": 0, **_REGISTRY_GUARD_DEFAULTS, **raw}
+        raw = {"node_package_root": DEFAULT_INSTALL_ROOT + "/release", "dedicated_sandbox": None, "pools": {}, "relay_postgres": None, "immutable_environments": None, "upstream_mirror": None, "gateway_processes": 1, "autoscaler_max_stuck_start_deletes_per_cycle": 0, "autoscaler_max_unrouted_sandbox_deletes_per_cycle": 0, **_REGISTRY_GUARD_DEFAULTS, **raw}
         # Configs written for 0.9.75 and earlier may still name the placement.
         placement = raw.pop("gateway_create_placement", "power_of_k")
         if placement != "power_of_k":
@@ -804,6 +806,7 @@ class DeploymentConfig:
         sandbox = SandboxPoolConfig.from_dict(raw["sandbox"])
         builder = BuilderPoolConfig.from_dict(raw["builder"])
         dedicated_sandbox = DedicatedSandboxConfig.from_dict(raw["dedicated_sandbox"])
+        pools = _decode_pools(raw["pools"])
         registry_store = RegistryStoreConfig.from_dict(raw["registry_store"])
         snapshot_store = SnapshotStoreConfig.from_dict(raw["snapshot_store"])
         telemetry = TelemetrySettings(
@@ -938,6 +941,7 @@ class DeploymentConfig:
             sandbox=sandbox,
             builder=builder,
             dedicated_sandbox=dedicated_sandbox,
+            pools=pools,
             registry_disk_guard_enabled=_require_bool(
                 "registry_disk_guard_enabled",
                 raw["registry_disk_guard_enabled"],
@@ -1203,10 +1207,35 @@ class DeploymentConfig:
                 if self.dedicated_sandbox is not None
                 else {}
             ),
+            **(
+                {"pools": {name: pool.to_dict() for name, pool in self.pools.items()}}
+                if self.pools
+                else {}
+            ),
         }
 
     def _state_file(self, relative: str) -> Path:
         return Path(self.data_root) / relative
+
+
+def _decode_pools(raw: object) -> dict[str, WorkerPoolConfig]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("pools must be a JSON object")
+    result: dict[str, WorkerPoolConfig] = {}
+    for name, item in raw.items():
+        if not isinstance(name, str):
+            raise ValueError("pool names must be strings")
+        pool = WorkerPoolConfig.from_dict(name, item)
+        if pool.provider is not None:
+            if pool.provider.kind == "ucloud" and "session_file" in pool.provider.settings:
+                raise ValueError(
+                    f"pools.{name}.provider ucloud contains unknown fields: session_file"
+                )
+            validate_provider_configuration(pool.provider)
+        result[name] = pool
+    return result
 
 
 def _decode_policy(

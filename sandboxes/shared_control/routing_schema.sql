@@ -145,7 +145,8 @@ CREATE TABLE IF NOT EXISTS pending (
                     operation_id TEXT NOT NULL DEFAULT '',
                     spec_hash TEXT NOT NULL DEFAULT '',
                     failure_reason TEXT NOT NULL DEFAULT '',
-                    resource_class TEXT NOT NULL DEFAULT 'shared'
+                    resource_class TEXT NOT NULL DEFAULT 'shared',
+                    gpu_json TEXT NOT NULL DEFAULT ''
                 );
 
 CREATE TABLE IF NOT EXISTS image_builds (

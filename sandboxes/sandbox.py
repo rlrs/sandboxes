@@ -19,7 +19,7 @@ from .guest_paths import (
     validate_setup_path,
     validate_workspace_path,
 )
-from .models import ResourceQuantity, utc_now
+from .models import GpuSpec, ResourceQuantity, utc_now
 
 
 SANDBOX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -370,6 +370,7 @@ class SandboxSpec:
     image: str
     profile: str = "container"
     resource_class: str = "shared"
+    gpu: GpuSpec | None = None
     required_features: tuple[str, ...] = ()
     command: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
@@ -434,6 +435,7 @@ class SandboxSpec:
             "disk_mb",
             "env",
             "filesystem",
+            "gpu",
             "id",
             "image",
             "labels",
@@ -488,6 +490,11 @@ class SandboxSpec:
             image=_json_string(raw.get("image", ""), "image"),
             profile=profile,
             resource_class=resource_class,
+            gpu=(
+                GpuSpec.from_dict(raw["gpu"])
+                if raw.get("gpu") is not None
+                else None
+            ),
             required_features=_json_string_list(
                 raw.get("required_features", []), "required_features"
             ),
@@ -636,6 +643,13 @@ class SandboxSpec:
                 raise ValueError(
                     "dedicated sandboxes do not support parkable lifecycle yet."
                 )
+        if self.gpu is not None:
+            if not isinstance(self.gpu, GpuSpec):
+                raise ValueError("gpu must be a GpuSpec")
+            if self.parkable:
+                raise ValueError(
+                    "GPU sandboxes do not support parkable lifecycle yet."
+                )
         if self.managed_process and self.security.supplementary_groups:
             raise ValueError(
                 "managed_process does not yet support supplementary groups"
@@ -708,6 +722,10 @@ class SandboxSpec:
             raw.pop("toolkits")  # As environment_root: fingerprints stay unchanged.
         if self.resource_class == "shared":
             raw.pop("resource_class")  # Specs without it keep their fingerprints.
+        if self.gpu is None:
+            raw.pop("gpu")  # Specs without it keep their fingerprints.
+        else:
+            raw["gpu"] = self.gpu.to_dict()
         return raw
 
     def requested_resources(self) -> ResourceQuantity:

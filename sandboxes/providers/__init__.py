@@ -34,6 +34,10 @@ def validate_provider_configuration(
         from .hetzner.config import HetznerSettings
 
         HetznerSettings.from_provider(configuration)
+    elif configuration.kind == "ucloud_gpu_container":
+        from .ucloud.gpu_containers import UCloudGpuContainerSettings
+
+        UCloudGpuContainerSettings.from_provider(configuration)
 
 
 __all__ = [

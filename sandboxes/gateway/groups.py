@@ -398,7 +398,13 @@ class GroupCreate:
         """No worker took it: drop its intent, if any, and queue fenced demand."""
 
         if member.route is None:
-            self.store.upsert_pending(member.id, member.spec.requested_resources(), failure_reason=reason)
+            self.store.upsert_pending(
+                member.id,
+                member.spec.requested_resources(),
+                failure_reason=reason,
+                resource_class=member.spec.resource_class,
+                gpu=member.spec.gpu,
+            )
         elif self.creates._abandon(member.spec, member.route, reason) is None:
             return _result(member.id, "creating", member.route)  # Its route changed meanwhile.
         return _result(member.id, "pending", error_code=reason)

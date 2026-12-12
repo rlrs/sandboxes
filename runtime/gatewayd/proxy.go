@@ -50,6 +50,8 @@ type GatewayFrontDoor struct {
 	creds         Credentials
 	execSigner    *ExecSessionRoutes
 	state         *RouteState
+	tunnels       *TunnelHub
+	forwards      *ForwardHub
 	stats         Stats
 	now           func() time.Time
 }
@@ -107,6 +109,8 @@ func NewGatewayFrontDoor(
 		creds:      creds,
 		execSigner: signer,
 		state:      state,
+		tunnels:    NewTunnelHub(),
+		forwards:   NewForwardHub(),
 		now:        time.Now,
 	}
 	proxy := &httputil.ReverseProxy{
@@ -180,6 +184,9 @@ func (g *GatewayFrontDoor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case RouteStats:
 		g.handleStats(w, r)
 		return
+	case RouteWorkerTunnel:
+		g.tunnels.HandleRegister(w, r, g.creds)
+		return
 	case RouteHeartbeat:
 		g.handleHeartbeat(w, r)
 		return
@@ -225,10 +232,14 @@ func (g *GatewayFrontDoor) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	freshWorkers, cachedRoutes := g.state.Counts(g.now())
+	tunnelNodes, tunnelIdleConns := g.tunnels.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
 		"fresh_workers":      freshWorkers,
 		"cached_routes":      cachedRoutes,
+		"tunnel_nodes":       tunnelNodes,
+		"tunnel_idle_conns":  tunnelIdleConns,
+		"forward_sites":      g.forwards.SiteCount(),
 		"active_requests":    g.stats.ActiveRequests.Load(),
 		"fast_exec_session":  g.stats.FastExecSession.Load(),
 		"fast_exec_start":    g.stats.FastExecStart.Load(),

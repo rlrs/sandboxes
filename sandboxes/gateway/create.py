@@ -135,7 +135,8 @@ class CreatePlacement:
                         with self.chooser.planning:
                             if not node_fits(shared, request.resources,
                                              [*view.routes.routes_for(shared), *self.overlay.records(shared)],
-                                             dedicated=spec.resource_class == "dedicated"):
+                                             dedicated=spec.resource_class == "dedicated",
+                                             gpu=spec.gpu):
                                 continue
                             holds.append((shared.job_id, self.overlay.hold(shared, request)))
                     heartbeat = detached_heartbeat(shared)
@@ -206,7 +207,7 @@ class CreatePlacement:
                             "spec_hash": route.spec_hash}
         _pending, demand = self.routing_store.upsert_pending_with_demand(
             spec.id, request.resources, failure_reason=reason,
-            resource_class=spec.resource_class, **demand_fence,
+            resource_class=spec.resource_class, gpu=spec.gpu, **demand_fence,
         )
         root.status = "deferred"
         root.set_attribute("outcome", "queued_no_ready_node" if route is None else "rejected_by_all")
@@ -327,7 +328,7 @@ class CreatePlacement:
             self.routing_store.upsert_pending(
                 spec.id, spec.requested_resources(), generation=route.generation,
                 operation_id=route.create_operation_id, spec_hash=route.spec_hash,
-                failure_reason=reason,
+                failure_reason=reason, resource_class=spec.resource_class, gpu=spec.gpu,
             )
         return removed
 

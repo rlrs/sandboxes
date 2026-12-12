@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping, Protocol
 from uuid import uuid4
 
 from .models import (
+    GpuSpec,
     ResourceQuantity,
     SandboxDemand,
     SandboxInventoryEntry,
@@ -460,6 +461,7 @@ class PendingSandboxDemand(_ExpiringDemand):
     spec_hash: str = ""
     failure_reason: str = ""
     resource_class: str = "shared"
+    gpu: GpuSpec | None = None
 
     @property
     def is_capacity_demand(self) -> bool:
@@ -499,6 +501,8 @@ class PendingSandboxDemand(_ExpiringDemand):
             payload["expires_at"] = expires_at
         if self.resource_class != "shared":
             payload["resource_class"] = self.resource_class
+        if self.gpu is not None:
+            payload["gpu"] = self.gpu.to_dict()
         return payload
 
 
@@ -523,6 +527,8 @@ class PendingImageBuildDemand(_ExpiringDemand):
             payload["expires_at"] = expires_at
         if self.resource_class != "shared":
             payload["resource_class"] = self.resource_class
+        if self.gpu is not None:
+            payload["gpu"] = self.gpu.to_dict()
         return payload
 
 
@@ -2296,6 +2302,7 @@ class RoutingStore:
         spec_hash: str = "",
         failure_reason: str = "",
         resource_class: str = "shared",
+        gpu: GpuSpec | None = None,
     ) -> None:
         now = utc_now()
         with self._transaction() as conn:
@@ -2309,6 +2316,7 @@ class RoutingStore:
                 spec_hash=spec_hash,
                 failure_reason=failure_reason,
                 resource_class=resource_class,
+                gpu=gpu,
             )
 
     def upsert_pending_with_demand(
@@ -2321,6 +2329,7 @@ class RoutingStore:
         spec_hash: str = "",
         failure_reason: str = "",
         resource_class: str = "shared",
+        gpu: GpuSpec | None = None,
     ) -> tuple[PendingSandboxDemand, SandboxDemand]:
         """Persist pending demand and return aggregate demand in one transaction."""
 
@@ -2336,6 +2345,7 @@ class RoutingStore:
                 spec_hash=spec_hash,
                 failure_reason=failure_reason,
                 resource_class=resource_class,
+                gpu=gpu,
             )
             self._prune_expired_unlocked(conn, now_datetime)
             return stored, self._sandbox_demand_unlocked(conn, now_datetime)
@@ -2585,7 +2595,7 @@ class RoutingStore:
                         """
                         SELECT sandbox_id, resources_json, created_at, updated_at,
                                attempts, generation, operation_id, spec_hash,
-                               failure_reason, resource_class
+                               failure_reason, resource_class, gpu_json
                         FROM pending
                         ORDER BY sandbox_id
                         """
@@ -2729,7 +2739,7 @@ class RoutingStore:
                     """
                     SELECT sandbox_id, resources_json, created_at, updated_at,
                            attempts, generation, operation_id, spec_hash,
-                           failure_reason, resource_class
+                           failure_reason, resource_class, gpu_json
                     FROM pending
                     """
                 )
@@ -2781,6 +2791,7 @@ class RoutingStore:
                     resources=item.resources,
                     excluded_job_ids=excluded_job_ids,
                     resource_class=item.resource_class,
+                    gpu=item.gpu,
                 )
             )
             created_at = parse_iso_datetime(item.created_at)
@@ -2846,7 +2857,7 @@ class RoutingStore:
                         """
                         SELECT sandbox_id, resources_json, created_at, updated_at,
                                attempts, generation, operation_id, spec_hash,
-                               failure_reason, resource_class
+                               failure_reason, resource_class, gpu_json
                         FROM pending
                         ORDER BY sandbox_id
                         """
@@ -2952,7 +2963,7 @@ class RoutingStore:
             """
             SELECT sandbox_id, resources_json, created_at, updated_at, attempts,
                    generation, operation_id, spec_hash, failure_reason,
-                   resource_class
+                   resource_class, gpu_json
             FROM pending
             WHERE sandbox_id = ?
             """,
@@ -2972,6 +2983,7 @@ class RoutingStore:
         spec_hash: str,
         failure_reason: str,
         resource_class: str = "shared",
+        gpu: GpuSpec | None = None,
     ) -> PendingSandboxDemand:
         timestamp = now.isoformat()
         existing = self._get_pending_unlocked(conn, sandbox_id)
@@ -2997,6 +3009,7 @@ class RoutingStore:
             spec_hash=spec_hash.strip(),
             failure_reason=failure_reason.strip(),
             resource_class=normalized_class,
+            gpu=gpu,
         )
         self._write_pending(conn, stored)
         return stored
@@ -3165,9 +3178,10 @@ class RoutingStore:
             """
             INSERT INTO pending (
                 sandbox_id, resources_json, created_at, updated_at, attempts,
-                generation, operation_id, spec_hash, failure_reason, resource_class
+                generation, operation_id, spec_hash, failure_reason, resource_class,
+                gpu_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(sandbox_id) DO UPDATE SET
                 resources_json = excluded.resources_json,
                 created_at = excluded.created_at,
@@ -3177,7 +3191,8 @@ class RoutingStore:
                 operation_id = excluded.operation_id,
                 spec_hash = excluded.spec_hash,
                 failure_reason = excluded.failure_reason,
-                resource_class = excluded.resource_class
+                resource_class = excluded.resource_class,
+                gpu_json = excluded.gpu_json
             """,
             (
                 item.sandbox_id,
@@ -3190,6 +3205,7 @@ class RoutingStore:
                 item.spec_hash,
                 item.failure_reason,
                 item.resource_class,
+                json.dumps(item.gpu.to_dict(), sort_keys=True) if item.gpu is not None else "",
             ),
         )
 
@@ -3391,6 +3407,7 @@ def sandbox_demand_from_routing_state(
                 excluded_job_ids=excluded_job_ids,
                 image=_route_image(owner),
                 resource_class=item.resource_class,
+                gpu=item.gpu,
             )
         )
         created_at = parse_iso_datetime(item.created_at)
@@ -3504,7 +3521,20 @@ def _pending_from_row(row: Mapping[str, Any]) -> PendingSandboxDemand:
         resource_class=str(row["resource_class"] or "shared")
         if "resource_class" in row
         else "shared",
+        gpu=_pending_gpu_from_row(row),
     )
+
+
+def _pending_gpu_from_row(row: Mapping[str, Any]) -> GpuSpec | None:
+    if "gpu_json" not in row:
+        return None
+    raw = str(row["gpu_json"] or "").strip()
+    if not raw:
+        return None
+    try:
+        return GpuSpec.from_dict(json.loads(raw))
+    except (json.JSONDecodeError, ValueError):
+        return None
 
 
 def _image_build_from_row(row: Mapping[str, Any]) -> PendingImageBuildDemand:

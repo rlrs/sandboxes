@@ -85,6 +85,7 @@ def build_release(
         for name, rel_dir in (
             ("ucloud-gatewayd", "runtime/gatewayd"),
             ("ucloud-stored", "runtime/stored"),
+            ("ucloud-podworker", "runtime/podworker"),
         ):
             target = out / name
             _run(

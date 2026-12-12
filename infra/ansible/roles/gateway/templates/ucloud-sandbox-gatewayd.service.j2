@@ -9,6 +9,10 @@ User={{ ucloud_user }}
 Group={{ ucloud_group }}
 ExecStart={{ gateway_gatewayd_binary }} \
   --listen 0.0.0.0:{{ gateway_port }} \
+  --tunnel-proxy-listen 127.0.0.1:{{ gateway_tunnel_proxy_port }} \
+{% for spec in gateway_forward_proxies | default([]) %}
+  --forward-proxy {{ spec }} \
+{% endfor %}
   --upstream http://127.0.0.1:{{ gateway_upstream_port }} \
   --gateway-token-file {{ ucloud_data_root }}/gateway-token \
   --sandbox-api-token-file {{ ucloud_data_root }}/sandbox-api-token \

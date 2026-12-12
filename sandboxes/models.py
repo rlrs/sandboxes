@@ -142,6 +142,122 @@ class ResourceQuantity:
         )
 
 
+GPU_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+@dataclass(frozen=True)
+class GpuCapacity:
+    """Typed GPU inventory offered by a worker node or worker pool."""
+
+    model: str
+    count: int = 1
+    vram_mb: int = 0
+
+    def __post_init__(self) -> None:
+        normalized = self.model.strip().lower() if isinstance(self.model, str) else ""
+        if not normalized or not GPU_MODEL_RE.fullmatch(normalized):
+            raise ValueError("gpu capacity model must be a valid lowercase slug")
+        object.__setattr__(self, "model", normalized)
+        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
+            raise ValueError("gpu capacity count must be a positive integer")
+        if isinstance(self.vram_mb, bool) or not isinstance(self.vram_mb, int) or self.vram_mb < 0:
+            raise ValueError("gpu capacity vram_mb must be a non-negative integer")
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "GpuCapacity":
+        if not isinstance(raw, dict):
+            raise ValueError("gpu capacity must be an object")
+        unsupported = sorted(set(raw) - {"model", "count", "vram_mb"})
+        if unsupported:
+            raise ValueError("unsupported gpu capacity fields: " + ", ".join(unsupported))
+        return cls(
+            model=raw.get("model", ""),
+            count=raw.get("count", 1),
+            vram_mb=raw.get("vram_mb", 0),
+        )
+
+    def to_dict(self) -> dict[str, str | int]:
+        raw: dict[str, str | int] = {"model": self.model, "count": self.count}
+        if self.vram_mb > 0:
+            raw["vram_mb"] = self.vram_mb
+        return raw
+
+
+@dataclass(frozen=True)
+class GpuSpec:
+    """Requested GPU allocation for a sandbox or serverless GPU job."""
+
+    model: str = ""
+    count: int = 1
+    min_vram_mb: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model, str):
+            raise ValueError("gpu model must be a string")
+        normalized = self.model.strip().lower()
+        if normalized and not GPU_MODEL_RE.fullmatch(normalized):
+            raise ValueError("gpu model must be a valid lowercase slug")
+        object.__setattr__(self, "model", normalized)
+        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
+            raise ValueError("gpu count must be a positive integer")
+        if (
+            isinstance(self.min_vram_mb, bool)
+            or not isinstance(self.min_vram_mb, int)
+            or self.min_vram_mb < 0
+        ):
+            raise ValueError("gpu min_vram_mb must be a non-negative integer")
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "GpuSpec":
+        if not isinstance(raw, dict):
+            raise ValueError("gpu must be an object")
+        unsupported = sorted(set(raw) - {"model", "count", "min_vram_mb"})
+        if unsupported:
+            raise ValueError("unsupported gpu fields: " + ", ".join(unsupported))
+        return cls(
+            model=raw.get("model", ""),
+            count=raw.get("count", 1),
+            min_vram_mb=raw.get("min_vram_mb", 0),
+        )
+
+    def to_dict(self) -> dict[str, str | int]:
+        raw: dict[str, str | int] = {"count": self.count}
+        if self.model:
+            raw["model"] = self.model
+        if self.min_vram_mb > 0:
+            raw["min_vram_mb"] = self.min_vram_mb
+        return raw
+
+    def matches_capacity(self, capacity: GpuCapacity) -> bool:
+        if self.model and capacity.model != self.model:
+            return False
+        if self.count > capacity.count:
+            return False
+        if self.min_vram_mb > 0 and capacity.vram_mb < self.min_vram_mb:
+            return False
+        return True
+
+
+def node_gpu_capacity(heartbeat: "NodeHeartbeat") -> GpuCapacity | None:
+    """Read advertised GPU capacity from extensible worker heartbeat labels."""
+
+    from .deployment import GPU_COUNT_LABEL, GPU_MODEL_LABEL, GPU_VRAM_MB_LABEL
+
+    model = heartbeat.labels.get(GPU_MODEL_LABEL, "").strip().lower()
+    if not model:
+        return None
+    raw_count = heartbeat.labels.get(GPU_COUNT_LABEL, "1").strip()
+    raw_vram = heartbeat.labels.get(GPU_VRAM_MB_LABEL, "0").strip()
+    try:
+        return GpuCapacity(
+            model=model,
+            count=int(raw_count) if raw_count else 1,
+            vram_mb=int(raw_vram) if raw_vram else 0,
+        )
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class SandboxMemoryObservation:
     """Historical cgroup charge, not a memory limit or a capacity reservation."""
@@ -918,6 +1034,7 @@ class SandboxPlacementRequest:
     # The image, when known, lets the autoscaler forecast usage from history.
     image: str = ""
     resource_class: str = "shared"
+    gpu: GpuSpec | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.count, bool) or not isinstance(self.count, int):

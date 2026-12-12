@@ -23,6 +23,7 @@ class PlacementReservation:
     resources: ResourceQuantity
     image: str
     state: str = "creating"
+    gpu_count: int = 0
 
 
 PlacementRecord = SandboxRoute | PlacementReservation

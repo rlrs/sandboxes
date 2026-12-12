@@ -20,8 +20,19 @@ func readTokenFile(path string) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
+type stringListFlag []string
+
+func (f *stringListFlag) String() string { return strings.Join(*f, ",") }
+func (f *stringListFlag) Set(val string) error {
+	*f = append(*f, val)
+	return nil
+}
+
 func main() {
 	listen := flag.String("listen", "0.0.0.0:8090", "TCP listen address")
+	tunnelProxyListen := flag.String("tunnel-proxy-listen", "", "Optional loopback TCP listen address for worker reverse/forward tunnel proxy (e.g. 127.0.0.1:18091)")
+	var forwardProxies stringListFlag
+	flag.Var(&forwardProxies, "forward-proxy", "Repeatable HPC forward proxy mapping: <site>=socks5://<host>:<port>[|<allowlist>]")
 	upstream := flag.String("upstream", "http://127.0.0.1:18090", "Upstream Python control-plane base URL")
 	gatewayTokenFile := flag.String("gateway-token-file", "", "Path to gateway control bearer token")
 	sandboxTokenFile := flag.String("sandbox-api-token-file", "", "Path to public sandbox API bearer token")
@@ -86,10 +97,42 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	for _, rawSpec := range forwardProxies {
+		cfg, err := ParseForwardProxySpec(rawSpec)
+		if err != nil {
+			log.Fatalf("ucloud-gatewayd: %v", err)
+		}
+		if err := fd.forwards.AddSite(cfg); err != nil {
+			log.Fatalf("ucloud-gatewayd: add forward proxy %s: %v", cfg.Name, err)
+		}
+	}
+
+	var tunnelSrv *http.Server
+	if addr := strings.TrimSpace(*tunnelProxyListen); addr != "" {
+		tunnelSrv = &http.Server{
+			Addr:              addr,
+			Handler:           NewInternalProxyHandler(fd.tunnels, fd.forwards),
+			ReadHeaderTimeout: 30 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		go func() {
+			log.Printf("ucloud-gatewayd: worker tunnel/forward proxy listening on %s (forward_sites=%d)", addr, fd.forwards.SiteCount())
+			if err := tunnelSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("ucloud-gatewayd: tunnel proxy failed: %v", err)
+				cancel()
+			}
+		}()
+	}
+
 	go func() {
 		<-ctx.Done()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer shutCancel()
+		if tunnelSrv != nil {
+			_ = tunnelSrv.Shutdown(shutCtx)
+		}
+		fd.tunnels.Close()
+		fd.forwards.Close()
 		_ = srv.Shutdown(shutCtx)
 	}()
 
