@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
-import math
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 import time
 from typing import Any, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import StrictStr, field_validator, model_validator
+from pydantic.dataclasses import dataclass
+
+from .validation import PosInt, STRICT_CONFIG, WeightFloat, validate_dict
 
 from opentelemetry import metrics, trace
 from opentelemetry.context import Context
@@ -58,63 +61,53 @@ OPERATION_DURATION_BUCKET_BOUNDARIES_SECONDS = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class TelemetrySettings:
     """Provider-neutral OTLP settings shared by every platform service."""
 
-    endpoint: str = ""
-    trace_sample_ratio: float = 0.1
-    export_interval_ms: int = DEFAULT_EXPORT_INTERVAL_MS
-    export_timeout_ms: int = DEFAULT_EXPORT_TIMEOUT_MS
-    max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE
-    max_export_batch_size: int = DEFAULT_MAX_EXPORT_BATCH_SIZE
+    endpoint: StrictStr = ""
+    trace_sample_ratio: WeightFloat = 0.1
+    export_interval_ms: PosInt = DEFAULT_EXPORT_INTERVAL_MS
+    export_timeout_ms: PosInt = DEFAULT_EXPORT_TIMEOUT_MS
+    max_queue_size: PosInt = DEFAULT_MAX_QUEUE_SIZE
+    max_export_batch_size: PosInt = DEFAULT_MAX_EXPORT_BATCH_SIZE
 
-    def validated(self) -> "TelemetrySettings":
-        endpoint = self.endpoint.strip().rstrip("/")
-        if endpoint:
-            parsed = urlsplit(endpoint)
-            if (
-                parsed.scheme not in {"http", "https"}
-                or not parsed.hostname
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.path not in {"", "/"}
-                or parsed.query
-                or parsed.fragment
-            ):
-                raise ValueError("telemetry endpoint must be an HTTP(S) origin")
-            netloc = parsed.hostname
-            if parsed.port is not None:
-                netloc += f":{parsed.port}"
-            endpoint = urlunsplit((parsed.scheme, netloc, "", "", ""))
+    @field_validator("endpoint")
+    @classmethod
+    def _validate_endpoint(cls, value: str) -> str:
+        endpoint = value.strip().rstrip("/")
+        if not endpoint:
+            return ""
+        parsed = urlsplit(endpoint)
         if (
-            isinstance(self.trace_sample_ratio, bool)
-            or not isinstance(self.trace_sample_ratio, (int, float))
-            or not math.isfinite(float(self.trace_sample_ratio))
-            or not 0.0 <= float(self.trace_sample_ratio) <= 1.0
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
         ):
-            raise ValueError("telemetry trace_sample_ratio must be between 0 and 1")
-        for name in (
-            "export_interval_ms",
-            "export_timeout_ms",
-            "max_queue_size",
-            "max_export_batch_size",
-        ):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"telemetry {name} must be a positive integer")
+            raise ValueError("telemetry endpoint must be an HTTP(S) origin")
+        netloc = parsed.hostname
+        if parsed.port is not None:
+            netloc += f":{parsed.port}"
+        return urlunsplit((parsed.scheme, netloc, "", "", ""))
+
+    @model_validator(mode="after")
+    def _validate_batch_size(self) -> "TelemetrySettings":
         if self.max_export_batch_size > self.max_queue_size:
             raise ValueError(
                 "telemetry max_export_batch_size cannot exceed max_queue_size"
             )
-        return TelemetrySettings(
-            endpoint=endpoint,
-            trace_sample_ratio=float(self.trace_sample_ratio),
-            export_interval_ms=self.export_interval_ms,
-            export_timeout_ms=self.export_timeout_ms,
-            max_queue_size=self.max_queue_size,
-            max_export_batch_size=self.max_export_batch_size,
-        )
+        return self
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "TelemetrySettings":
+        return validate_dict(cls, raw, label="telemetry", require_all=True)
+
+    def validated(self) -> "TelemetrySettings":
+        return self
 
 
 class TelemetryHealth:

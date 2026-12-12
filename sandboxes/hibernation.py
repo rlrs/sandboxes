@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import fields
 from enum import Enum
 import hashlib
 import json
 import re
-from typing import Any, Sequence
+from typing import Annotated, Any, Sequence
+
+from pydantic import Field, StrictStr, field_validator
+from pydantic.dataclasses import dataclass
+
+from .validation import NonNegInt, PosInt, STRICT_CONFIG, Sha256HexStr, validate_dict
 
 
 MIB = 1024 * 1024
@@ -97,32 +102,23 @@ def _validate_positive_int(label: str, value: object) -> int:
     return value
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class HibernationRuntimeFingerprint:
-    runsc_sha256: str
-    runsc_commit: str
-    platform: str
-    architecture: str
-    page_size: int
-    cpu_features_sha256: str
-    boot_config_sha256: str
-    rootfs_sha256: str
+    runsc_sha256: Sha256HexStr
+    runsc_commit: Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{40,64}$")]
+    platform: Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")]
+    architecture: Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")]
+    page_size: PosInt
+    cpu_features_sha256: Sha256HexStr
+    boot_config_sha256: Sha256HexStr
+    rootfs_sha256: Sha256HexStr
 
-    def __post_init__(self) -> None:
-        _validate_digest("runsc_sha256", self.runsc_sha256)
-        if not _COMMIT.fullmatch(self.runsc_commit):
-            raise ValueError("runsc_commit must be 40-64 lowercase hex characters")
-        for label, value in (
-            ("platform", self.platform),
-            ("architecture", self.architecture),
-        ):
-            _validate_runtime_value(label, value)
-        _validate_positive_int("page_size", self.page_size)
-        if self.page_size & (self.page_size - 1):
+    @field_validator("page_size")
+    @classmethod
+    def _validate_page_size(cls, value: int) -> int:
+        if value & (value - 1):
             raise ValueError("page_size must be a power of two")
-        _validate_digest("cpu_features_sha256", self.cpu_features_sha256)
-        _validate_digest("boot_config_sha256", self.boot_config_sha256)
-        _validate_digest("rootfs_sha256", self.rootfs_sha256)
+        return value
 
     @property
     def digest(self) -> str:
@@ -143,46 +139,22 @@ class HibernationRuntimeFingerprint:
 
     @classmethod
     def from_dict(cls, raw: object) -> "HibernationRuntimeFingerprint":
-        if not isinstance(raw, dict):
-            raise ValueError("runtime fingerprint must be a JSON object")
-        _require_exact_keys(
-            "runtime fingerprint", raw, {item.name for item in fields(cls)},
-        )
-        return cls(
-            runsc_sha256=_validate_digest("runsc_sha256", raw["runsc_sha256"]),
-            runsc_commit=str(raw["runsc_commit"]),
-            platform=_validate_runtime_value("platform", raw["platform"]),
-            architecture=_validate_runtime_value("architecture", raw["architecture"]),
-            page_size=_validate_positive_int("page_size", raw["page_size"]),
-            cpu_features_sha256=_validate_digest(
-                "cpu_features_sha256", raw["cpu_features_sha256"]
-            ),
-            boot_config_sha256=_validate_digest(
-                "boot_config_sha256", raw["boot_config_sha256"]
-            ),
-            rootfs_sha256=_validate_digest("rootfs_sha256", raw["rootfs_sha256"]),
-        )
+        return validate_dict(cls, raw, label="runtime fingerprint", require_all=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class HibernationArtifactFile:
-    name: str
+    name: Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
     role: HibernationFileRole
-    logical_bytes: int
-    allocated_bytes: int
+    logical_bytes: NonNegInt
+    allocated_bytes: NonNegInt
 
-    def __post_init__(self) -> None:
-        if (
-            not isinstance(self.name, str)
-            or not _SAFE_FILE_NAME.fullmatch(self.name)
-            or self.name in {".", ".."}
-            or "/" in self.name
-        ):
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if value in {".", ".."} or "/" in value:
             raise ValueError("artifact file name must be a safe basename")
-        if not isinstance(self.role, HibernationFileRole):
-            raise ValueError("artifact file role is invalid")
-        _validate_nonnegative_int("artifact logical_bytes", self.logical_bytes)
-        _validate_nonnegative_int("artifact allocated_bytes", self.allocated_bytes)
+        return value
 
     def to_dict(self) -> dict[str, Any]:
         raw = {item.name: getattr(self, item.name) for item in fields(self)}
@@ -190,18 +162,7 @@ class HibernationArtifactFile:
 
     @classmethod
     def from_dict(cls, raw: object) -> "HibernationArtifactFile":
-        if not isinstance(raw, dict):
-            raise ValueError("artifact file must be a JSON object")
-        _require_exact_keys("artifact file", raw, {item.name for item in fields(cls)})
-        try:
-            return cls(
-                name=raw["name"],
-                role=HibernationFileRole(raw["role"]),
-                logical_bytes=raw["logical_bytes"],
-                allocated_bytes=raw["allocated_bytes"],
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError("artifact file is invalid") from exc
+        return validate_dict(cls, raw, label="artifact file", require_all=True)
 
 
 def _validate_artifact_inventory(
@@ -247,7 +208,7 @@ def hibernation_disk_reservation_mb(
     ).total_mb
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class HibernationDiskReservation:
     """The hard, peak-overlap disk guarantee for one parkable incarnation.
 
@@ -260,16 +221,10 @@ class HibernationDiskReservation:
     Any future disk-to-disk copying layout must reserve its additional overlap.
     """
 
-    workspace_mb: int
-    memory_backing_mb: int
-    private_checkpoint_mb: int
-    overhead_mb: int
-
-    def __post_init__(self):
-        _validate_positive_int('workspace_mb', self.workspace_mb)
-        _validate_positive_int('memory_backing_mb', self.memory_backing_mb)
-        _validate_nonnegative_int('private_checkpoint_mb', self.private_checkpoint_mb)
-        _validate_nonnegative_int('overhead_mb', self.overhead_mb)
+    workspace_mb: PosInt
+    memory_backing_mb: PosInt
+    private_checkpoint_mb: NonNegInt
+    overhead_mb: NonNegInt
 
     @property
     def total_mb(self) -> int:

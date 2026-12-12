@@ -5,9 +5,22 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 import math
 import re
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from .resource_evidence import MemoryBackingCapacity, ResourceEvidence
+from .validation import (
+    NonNegFloat,
+    NonNegInt,
+    PosInt,
+    STRICT_ARBITRARY_CONFIG,
+    STRICT_CONFIG,
+    UnitFloat,
+    WeightFloat,
+    validate_dict,
+)
 
 
 def utc_now() -> datetime:
@@ -66,6 +79,14 @@ def sandbox_route_state_from_observation(value: object) -> str | None:
     return observation.route_state if observation is not None else None
 
 
+class _ResourceQuantityPayload(BaseModel):
+    model_config = STRICT_CONFIG
+
+    vcpu: NonNegFloat
+    memory_mb: NonNegInt
+    disk_mb: NonNegInt
+
+
 @dataclass(frozen=True)
 class ResourceQuantity:
     vcpu: float = 0.0
@@ -74,34 +95,11 @@ class ResourceQuantity:
 
     @classmethod
     def from_dict(cls, raw: object) -> "ResourceQuantity":
-        if not isinstance(raw, dict) or set(raw) != {
-            "vcpu",
-            "memory_mb",
-            "disk_mb",
-        }:
-            raise ValueError("resource quantity has an invalid schema")
-        vcpu = raw["vcpu"]
-        memory_mb = raw["memory_mb"]
-        disk_mb = raw["disk_mb"]
-        if (
-            isinstance(vcpu, bool)
-            or not isinstance(vcpu, (int, float))
-            or not math.isfinite(float(vcpu))
-            or float(vcpu) < 0
-        ):
-            raise ValueError("resource vcpu must be non-negative and finite")
-        if (
-            isinstance(memory_mb, bool)
-            or not isinstance(memory_mb, int)
-            or memory_mb < 0
-        ):
-            raise ValueError("resource memory_mb must be a non-negative integer")
-        if isinstance(disk_mb, bool) or not isinstance(disk_mb, int) or disk_mb < 0:
-            raise ValueError("resource disk_mb must be a non-negative integer")
+        parsed = validate_dict(_ResourceQuantityPayload, raw, label="resource quantity")
         return cls(
-            vcpu=float(vcpu),
-            memory_mb=memory_mb,
-            disk_mb=disk_mb,
+            vcpu=parsed.vcpu,
+            memory_mb=parsed.memory_mb,
+            disk_mb=parsed.disk_mb,
         )
 
     @property
@@ -145,36 +143,25 @@ class ResourceQuantity:
 GPU_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_CONFIG)
 class GpuCapacity:
     """Typed GPU inventory offered by a worker node or worker pool."""
 
-    model: str
-    count: int = 1
-    vram_mb: int = 0
+    model: StrictStr
+    count: PosInt = 1
+    vram_mb: NonNegInt = 0
 
-    def __post_init__(self) -> None:
-        normalized = self.model.strip().lower() if isinstance(self.model, str) else ""
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        normalized = value.strip().lower()
         if not normalized or not GPU_MODEL_RE.fullmatch(normalized):
             raise ValueError("gpu capacity model must be a valid lowercase slug")
-        object.__setattr__(self, "model", normalized)
-        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
-            raise ValueError("gpu capacity count must be a positive integer")
-        if isinstance(self.vram_mb, bool) or not isinstance(self.vram_mb, int) or self.vram_mb < 0:
-            raise ValueError("gpu capacity vram_mb must be a non-negative integer")
+        return normalized
 
     @classmethod
     def from_dict(cls, raw: object) -> "GpuCapacity":
-        if not isinstance(raw, dict):
-            raise ValueError("gpu capacity must be an object")
-        unsupported = sorted(set(raw) - {"model", "count", "vram_mb"})
-        if unsupported:
-            raise ValueError("unsupported gpu capacity fields: " + ", ".join(unsupported))
-        return cls(
-            model=raw.get("model", ""),
-            count=raw.get("count", 1),
-            vram_mb=raw.get("vram_mb", 0),
-        )
+        return validate_dict(cls, raw, label="gpu capacity")
 
     def to_dict(self) -> dict[str, str | int]:
         raw: dict[str, str | int] = {"model": self.model, "count": self.count}
@@ -183,42 +170,25 @@ class GpuCapacity:
         return raw
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_CONFIG)
 class GpuSpec:
     """Requested GPU allocation for a sandbox or serverless GPU job."""
 
-    model: str = ""
-    count: int = 1
-    min_vram_mb: int = 0
+    model: StrictStr = ""
+    count: PosInt = 1
+    min_vram_mb: NonNegInt = 0
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.model, str):
-            raise ValueError("gpu model must be a string")
-        normalized = self.model.strip().lower()
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        normalized = value.strip().lower()
         if normalized and not GPU_MODEL_RE.fullmatch(normalized):
             raise ValueError("gpu model must be a valid lowercase slug")
-        object.__setattr__(self, "model", normalized)
-        if isinstance(self.count, bool) or not isinstance(self.count, int) or self.count < 1:
-            raise ValueError("gpu count must be a positive integer")
-        if (
-            isinstance(self.min_vram_mb, bool)
-            or not isinstance(self.min_vram_mb, int)
-            or self.min_vram_mb < 0
-        ):
-            raise ValueError("gpu min_vram_mb must be a non-negative integer")
+        return normalized
 
     @classmethod
     def from_dict(cls, raw: object) -> "GpuSpec":
-        if not isinstance(raw, dict):
-            raise ValueError("gpu must be an object")
-        unsupported = sorted(set(raw) - {"model", "count", "min_vram_mb"})
-        if unsupported:
-            raise ValueError("unsupported gpu fields: " + ", ".join(unsupported))
-        return cls(
-            model=raw.get("model", ""),
-            count=raw.get("count", 1),
-            min_vram_mb=raw.get("min_vram_mb", 0),
-        )
+        return validate_dict(cls, raw, label="gpu")
 
     def to_dict(self) -> dict[str, str | int]:
         raw: dict[str, str | int] = {"count": self.count}
@@ -1131,47 +1101,47 @@ class LiveScaleSignals:
         }
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_ARBITRARY_CONFIG)
 class ScalePolicy:
-    min_nodes: int = 0
-    max_nodes: int = 10
+    min_nodes: NonNegInt = 0
+    max_nodes: NonNegInt = 10
     warm_resources: ResourceQuantity = ResourceQuantity()
-    max_create_per_cycle: int = 4
-    max_stop_per_cycle: int = 1
-    max_provisioning_nodes: int = 8
-    provisioning_capacity_weight: float = 1.0
-    stale_provisioning_after_seconds: int = 300
+    max_create_per_cycle: NonNegInt = 4
+    max_stop_per_cycle: NonNegInt = 1
+    max_provisioning_nodes: NonNegInt = 8
+    provisioning_capacity_weight: WeightFloat = 1.0
+    stale_provisioning_after_seconds: NonNegInt = 300
     # Retire a worker whose boot CPU check (runtime_metrics.cpu_check_ms) is
     # slower than this; 0 is off.
-    max_cpu_check_ms: int = 0
-    stale_provisioning_capacity_weight: float = 0.0
-    unreachable_stop_after_seconds: int = 1800
-    scale_down_idle_seconds: int = 600
-    builder_scale_down_idle_seconds: int = 900
-    heartbeat_ttl_seconds: int = 120
-    live_pressure_enabled: bool = True
-    live_pressure_window_seconds: int = 60
-    live_pressure_min_samples: int = 3
-    live_pressure_fresh_seconds: int = 30
-    target_cpu_utilization: float = 0.70
-    target_memory_utilization: float = 0.80
-    max_memory_psi_full_avg10: float = 5.0
-    max_io_psi_full_avg10: float = 10.0
-    target_storage_queue_utilization: float = 0.75
-    create_pressure_enabled: bool = True
-    create_pressure_window_seconds: int = 30
-    create_pressure_min_samples: int = 2
-    create_pressure_fresh_seconds: int = 15
-    create_target_concurrency_per_node: int = 8
-    create_pressure_max_headroom_nodes: int = 1
-    pressure_scale_down_cooldown_seconds: int = 300
-    provisioning_latency_lookback_seconds: int = 7 * 24 * 60 * 60
-    provisioning_scale_down_multiplier: float = 2.0
-    drain_on_park_enabled: bool = True
-    drain_on_park_moves_per_cycle: int = 4
+    max_cpu_check_ms: NonNegInt = 0
+    stale_provisioning_capacity_weight: WeightFloat = 0.0
+    unreachable_stop_after_seconds: NonNegInt = 1800
+    scale_down_idle_seconds: NonNegInt = 600
+    builder_scale_down_idle_seconds: NonNegInt = 900
+    heartbeat_ttl_seconds: NonNegInt = 120
+    live_pressure_enabled: StrictBool = True
+    live_pressure_window_seconds: PosInt = 60
+    live_pressure_min_samples: PosInt = 3
+    live_pressure_fresh_seconds: PosInt = 30
+    target_cpu_utilization: UnitFloat = 0.70
+    target_memory_utilization: UnitFloat = 0.80
+    max_memory_psi_full_avg10: NonNegFloat = 5.0
+    max_io_psi_full_avg10: Annotated[NonNegFloat, Field(le=100.0)] = 10.0
+    target_storage_queue_utilization: UnitFloat = 0.75
+    create_pressure_enabled: StrictBool = True
+    create_pressure_window_seconds: PosInt = 30
+    create_pressure_min_samples: PosInt = 2
+    create_pressure_fresh_seconds: PosInt = 15
+    create_target_concurrency_per_node: PosInt = 8
+    create_pressure_max_headroom_nodes: NonNegInt = 1
+    pressure_scale_down_cooldown_seconds: NonNegInt = 300
+    provisioning_latency_lookback_seconds: Annotated[StrictInt, Field(ge=60)] = 7 * 24 * 60 * 60
+    provisioning_scale_down_multiplier: NonNegFloat = 2.0
+    drain_on_park_enabled: StrictBool = True
+    drain_on_park_moves_per_cycle: NonNegInt = 4
     # Pending demand blocks a drain only when it does not fit without the
     # worker; off, any pending create the worker fits pins it.
-    drain_on_park_with_pending_enabled: bool = False
+    drain_on_park_with_pending_enabled: StrictBool = False
     default_node_resources: ResourceQuantity = ResourceQuantity(
         vcpu=32.0,
         memory_mb=98304,
@@ -1179,6 +1149,19 @@ class ScalePolicy:
         # 32-GiB disposable block cache, and 16-GiB safety headroom.
         disk_mb=1_449_984,
     )
+
+    @field_validator("warm_resources", "default_node_resources", mode="before")
+    @classmethod
+    def _coerce_resources(cls, value: object) -> ResourceQuantity:
+        if isinstance(value, ResourceQuantity):
+            return value
+        return ResourceQuantity.from_dict(value)
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> "ScalePolicy":
+        if self.min_nodes > self.max_nodes:
+            raise ValueError("policy.min_nodes cannot exceed policy.max_nodes")
+        return self
 
 
 @dataclass(frozen=True)

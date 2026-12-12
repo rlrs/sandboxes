@@ -1,13 +1,25 @@
 """Bootstrap trust for the optional immutable image adapter."""
 import base64
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict
 import json
 import os
-import re
 from pathlib import Path
 import stat
+from typing import Annotated, Literal
+
+from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+from pydantic.dataclasses import dataclass
 
 from .managed_registry import RegistryClient
+from .validation import (
+    EnvVarStr,
+    RepoStr,
+    STRICT_ARBITRARY_CONFIG,
+    STRICT_CONFIG,
+    Sha256HexStr,
+    StrictFiniteFloat,
+    validate_dict,
+)
 
 # Idle image compositions stay mounted until attached components exceed this
 # share of the node's block devices (768 of the 1,024 VM init loads).
@@ -96,9 +108,6 @@ def environment_publisher_from_args(args):
                                 args.image_file.absolute().parent / "environment-build" / "rafs")
 
 
-_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-
-
 def _origin(value, name):
     from urllib.parse import urlsplit
     parsed = urlsplit(value) if isinstance(value, str) else None
@@ -108,76 +117,101 @@ def _origin(value, name):
     return parsed
 
 
-@dataclass(frozen=True)
+def _no_bad_chars(value: str, forbidden: str, label: str) -> str:
+    if not value or any(ch in value for ch in forbidden):
+        raise ValueError(f"{label} is invalid")
+    return value
+
+
+def _validate_host_port(value: str, label: str) -> str:
+    host, _, port = value.rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536 or any(c in host for c in "\0\r\n /"):
+        raise ValueError(f"{label} must be host:port")
+    return value
+
+
+@dataclass(frozen=True, config=STRICT_ARBITRARY_CONFIG)
 class StoreNodeConfig:
     """``chunk_store.store_node`` (C2.6): a read-through NVMe cache over S3 on
     the private network. Workers read through it with the index's read token
     and never reach S3; ``serve_index`` moves ``ucloud-chunk-index`` there too.
     """
-    url: str  # How workers and the index name it, e.g. http://10.42.0.10:5091.
-    listen: str  # host:port it binds.
-    cache_dir: str
-    cache_bytes: int
-    extent_bytes: int  # Fill unit: a power of two, 1-64 MiB (64 MiB = whole packs).
-    s3_concurrency: int
-    serve_index: bool
+    url: StrictStr  # How workers and the index name it, e.g. http://10.42.0.10:5091.
+    listen: StrictStr  # host:port it binds.
+    cache_dir: StrictStr
+    cache_bytes: Annotated[StrictInt, Field(ge=1024 ** 3, le=1 << 50)]
+    extent_bytes: Annotated[StrictInt, Field(ge=1 << 20, le=64 << 20)]  # Power of two, 1-64 MiB.
+    s3_concurrency: Annotated[StrictInt, Field(ge=1, le=512)]
+    serve_index: StrictBool
     # A full replica of the S3 prefix, not a cache: it mirrors every object,
     # never evicts, and refuses fills past cache_bytes (S3 stays the permanent
     # store; the deduplicated corpus fits). Off: a read-through LRU cache.
-    replica: bool = False
-    mirror_seconds: int = 600
+    replica: StrictBool = False
+    mirror_seconds: Annotated[StrictInt, Field(ge=60, le=86400)] = 600
     # A block device holding cache_dir and the index (a Hetzner Volume,
     # /dev/disk/by-id/...), so the server can be replaced or resized without
     # refilling from S3. Store init mounts it; it must already be ext4.
-    data_device: str | None = None
+    data_device: Annotated[StrictStr, Field(pattern=r"^/dev/disk/by-id/[A-Za-z0-9._:-]+$")] | None = None
     # ucloud-chunk-serve (runtime/chunk_serve, Go) pinned by sha256: it holds
     # ``listen`` (a specific address or 0.0.0.0) and answers reads from
     # resident extents on every core; this node then answers behind it on
     # chunk_store_node.NATIVE_UPSTREAM, a loopback port of its own.
-    native_server_sha256: str | None = None
+    native_server_sha256: Sha256HexStr | None = None
     # The build package cache on this node (sandboxes.package_cache): an
     # allowlisted, caching HTTP proxy for package mirrors; builds use it as http_proxy.
     package_cache: object = None
 
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        _origin(value, "store_node.url")
+        return value.rstrip("/")
+
+    @field_validator("listen")
+    @classmethod
+    def _validate_listen(cls, value: str) -> str:
+        return _validate_host_port(value, "immutable_environments.chunk_store.store_node.listen")
+
+    @field_validator("cache_dir")
+    @classmethod
+    def _validate_cache_dir(cls, value: str) -> str:
+        if not Path(value).is_absolute() or "\n" in value:
+            raise ValueError("immutable_environments.chunk_store.store_node.cache_dir must be absolute")
+        return value
+
+    @field_validator("extent_bytes")
+    @classmethod
+    def _validate_power_of_two(cls, value: int) -> int:
+        if value & (value - 1):
+            raise ValueError("immutable_environments.chunk_store.store_node.extent_bytes must be a power of two")
+        return value
+
+    @field_validator("package_cache", mode="before")
+    @classmethod
+    def _coerce_package_cache(cls, value: object) -> object:
+        if value is None:
+            return None
+        from .package_cache import PackageCacheConfig
+        if isinstance(value, PackageCacheConfig):
+            return value
+        return PackageCacheConfig.from_dict(value)
+
+    @model_validator(mode="after")
+    def _validate_native_server(self) -> "StoreNodeConfig":
+        host = self.listen.rpartition(":")[0]
+        if self.native_server_sha256 is not None and host in ("127.0.0.1", "localhost"):
+            raise ValueError("immutable_environments.chunk_store.store_node.native_server_sha256 requires a non-loopback listen address")
+        return self
+
     @classmethod
     def from_dict(cls, raw):
-        from dataclasses import fields
-        names = {field.name for field in fields(cls)}
-        if not isinstance(raw, dict) or not names - {"replica", "mirror_seconds", "data_device", "native_server_sha256",
-                                                     "package_cache"} <= set(raw) <= names:
-            raise ValueError("immutable_environments.chunk_store.store_node fields do not match schema")
-        result = cls(**raw)
-        if result.package_cache is not None:
-            from .package_cache import PackageCacheConfig
-            result = replace(result, package_cache=PackageCacheConfig.from_dict(result.package_cache))
-        _origin(result.url, "store_node.url")
-        host, _, port = result.listen.rpartition(":") if isinstance(result.listen, str) else ("", "", "")
-        if not host or not port.isdigit() or not 0 < int(port) < 65536 or any(c in host for c in "\0\r\n /"):
-            raise ValueError("immutable_environments.chunk_store.store_node.listen must be host:port")
-        if not isinstance(result.cache_dir, str) or not Path(result.cache_dir).is_absolute() or "\n" in result.cache_dir:
-            raise ValueError("immutable_environments.chunk_store.store_node.cache_dir must be absolute")
-        extent = result.extent_bytes
-        for name, value, low, high in (("cache_bytes", result.cache_bytes, 1024 ** 3, 1 << 50),
-                                       ("extent_bytes", extent, 1 << 20, 64 << 20),
-                                       ("s3_concurrency", result.s3_concurrency, 1, 512)):
-            if type(value) is not int or not low <= value <= high:
-                raise ValueError(f"immutable_environments.chunk_store.store_node.{name} must be in [{low}, {high}]")
-        if extent & (extent - 1) or not isinstance(result.serve_index, bool) or not isinstance(result.replica, bool):
-            raise ValueError("immutable_environments.chunk_store.store_node extent_bytes, serve_index or replica "
-                             "is invalid")
-        if type(result.mirror_seconds) is not int or not 60 <= result.mirror_seconds <= 86400:
-            raise ValueError("immutable_environments.chunk_store.store_node.mirror_seconds must be in [60, 86400]")
-        if result.data_device is not None and not (isinstance(result.data_device, str)
-                                                   and re.fullmatch(r"/dev/disk/by-id/[A-Za-z0-9._:-]+",
-                                                                    result.data_device)):
-            raise ValueError("immutable_environments.chunk_store.store_node.data_device must be a /dev/disk/by-id/ path")
-        if result.native_server_sha256 is not None and (
-                not isinstance(result.native_server_sha256, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", result.native_server_sha256)
-                or host in ("127.0.0.1", "localhost")):
-            raise ValueError("immutable_environments.chunk_store.store_node.native_server_sha256 must be a sha256, "
-                             "with listen on a non-loopback address")
-        return replace(result, url=result.url.rstrip("/"))
+        return validate_dict(
+            cls,
+            raw,
+            label="immutable_environments.chunk_store.store_node",
+            require_all=True,
+            optional={"replica", "mirror_seconds", "data_device", "native_server_sha256", "package_cache"},
+        )
 
 
 # nydusd as the node bundle ships it (runtime/nydusd/build_pinned.sh): v2.4.5,
@@ -187,62 +221,51 @@ NYDUSD_FEATURES = ("block-nbd",)
 NYDUSD_INSTALL_PATH = "/usr/local/libexec/ucloud-sandboxes/nydusd"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class NydusdConfig:
     """``chunk_store.nydusd`` (C2.1, the 2026-10-03 nydusd-spike run):
     workers serve RAFS images with stock nydusd v2.4.5 (built with
     ``block-nbd``) from the store node's virtual blobs. The backend refuses a
     binary whose sha256 differs."""
-    path: str
-    sha256: str
+    path: StrictStr
+    sha256: Sha256HexStr
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        if not Path(value).is_absolute() or any(c in value for c in "\0\r\n '\""):
+            raise ValueError("immutable_environments.chunk_store.nydusd needs an absolute path")
+        return value
 
     @classmethod
     def from_dict(cls, raw):
-        if not isinstance(raw, dict) or set(raw) != {"path", "sha256"}:
-            raise ValueError("immutable_environments.chunk_store.nydusd fields do not match schema")
-        result = cls(**raw)
-        if (not isinstance(result.path, str) or not Path(result.path).is_absolute()
-                or any(c in result.path for c in "\0\r\n '\"")
-                or not isinstance(result.sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", result.sha256)):
-            raise ValueError("immutable_environments.chunk_store.nydusd needs an absolute path and a sha256")
-        return result
+        return validate_dict(cls, raw, label="immutable_environments.chunk_store.nydusd", require_all=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class SandboxBuildsConfig:
     """``immutable_environments.sandbox_builds`` (docs/images.md):
     recipes on a chunk-store base build in sandboxes on the workers, run by
     ``serve-sandbox-builds`` on the gateway host; ``slots`` builds at once,
     each sandbox with these resources and ``timeout_seconds`` for its steps;
     ``stack_slots`` of them filter and stack on the gateway host at once."""
-    enabled: bool = False
-    slots: int = 8
-    stack_slots: int = 3
-    cpus: float = 4.0
-    memory_mb: int = 8192
-    disk_mb: int = 32768
-    timeout_seconds: int = 1800
+    enabled: StrictBool = False
+    slots: Annotated[StrictInt, Field(ge=1, le=64)] = 8
+    stack_slots: Annotated[StrictInt, Field(ge=1, le=16)] = 3
+    cpus: Annotated[StrictFiniteFloat, Field(ge=0.5, le=64.0)] = 4.0
+    memory_mb: Annotated[StrictInt, Field(ge=1024)] = 8192
+    disk_mb: Annotated[StrictInt, Field(ge=4096)] = 32768
+    timeout_seconds: Annotated[StrictInt, Field(ge=60, le=4 * 3600)] = 1800
 
     @classmethod
     def from_dict(cls, raw):
-        from dataclasses import fields
-        if not isinstance(raw, dict) or set(raw) - {item.name for item in fields(cls)}:
-            raise ValueError("immutable_environments.sandbox_builds fields do not match schema")
-        result = cls(**raw)
-        if (type(result.enabled) is not bool or type(result.slots) is not int or not 1 <= result.slots <= 64
-                or type(result.stack_slots) is not int or not 1 <= result.stack_slots <= 16
-                or isinstance(result.cpus, bool) or not isinstance(result.cpus, (int, float))
-                or not 0.5 <= result.cpus <= 64 or type(result.memory_mb) is not int or result.memory_mb < 1024
-                or type(result.disk_mb) is not int or result.disk_mb < 4096
-                or type(result.timeout_seconds) is not int or not 60 <= result.timeout_seconds <= 4 * 3600):
-            raise ValueError("immutable_environments.sandbox_builds has an invalid value")
-        return result
+        return validate_dict(cls, raw, label="immutable_environments.sandbox_builds")
 
     def to_dict(self):
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class ChunkStoreConfig:
     """``immutable_environments.chunk_store`` (docs/images.md).
 
@@ -251,74 +274,81 @@ class ChunkStoreConfig:
     URLs, or with ``store_node`` the node's URLs. Every field but
     ``store_node`` is required, as for ``snapshot_store``.
     """
-    endpoint: str
-    bucket: str
-    region: str
-    prefix: str
-    access_key_id_env: str
-    secret_access_key_env: str
-    force_path_style: bool
-    index_url: str  # How builders and workers reach the service.
-    index_listen: str  # host:port the gateway service binds.
-    index_database: str
-    read_token_file: str
-    write_token_file: str
-    url_ttl_seconds: int
-    mount_granularity: str  # image (merged bootstrap) or layer (stacked); S12 decides.
-    nydus_image: str
-    concurrent_misses: int
+    endpoint: StrictStr
+    bucket: StrictStr
+    region: StrictStr
+    prefix: StrictStr
+    access_key_id_env: EnvVarStr
+    secret_access_key_env: EnvVarStr
+    force_path_style: StrictBool
+    index_url: StrictStr  # How builders and workers reach the service.
+    index_listen: StrictStr  # host:port the gateway service binds.
+    index_database: StrictStr
+    read_token_file: StrictStr
+    write_token_file: StrictStr
+    url_ttl_seconds: Annotated[StrictInt, Field(ge=3600, le=7 * 86400)]
+    mount_granularity: Literal["image", "layer"]  # image (merged bootstrap) or layer (stacked); S12 decides.
+    nydus_image: StrictStr
+    concurrent_misses: Annotated[StrictInt, Field(ge=1, le=256)]
     store_node: StoreNodeConfig | None = None  # Phase B (C2.6); off when absent.
     nydusd: NydusdConfig | None = None  # C2.1: needs the store node's virtual blobs; off when absent.
     # The nydus-image at ``nydus_image``, pinned: builders install it from
     # their bundle and refuse any other.
-    nydus_image_sha256: str | None = None
+    nydus_image_sha256: Sha256HexStr | None = None
+
+    @field_validator("store_node", mode="before")
+    @classmethod
+    def _coerce_store_node(cls, value: object) -> StoreNodeConfig | None:
+        if value is None or isinstance(value, StoreNodeConfig):
+            return value
+        return StoreNodeConfig.from_dict(value)
+
+    @field_validator("nydusd", mode="before")
+    @classmethod
+    def _coerce_nydusd(cls, value: object) -> NydusdConfig | None:
+        if value is None or isinstance(value, NydusdConfig):
+            return value
+        return NydusdConfig.from_dict(value)
+
+    @model_validator(mode="after")
+    def _validate_chunk_store(self) -> "ChunkStoreConfig":
+        if self.nydusd is not None and self.store_node is None:
+            raise ValueError("immutable_environments.chunk_store.nydusd needs store_node")
+        for name in ("endpoint", "bucket", "region", "prefix", "index_url", "index_listen",
+                     "index_database", "read_token_file", "write_token_file", "nydus_image"):
+            _no_bad_chars(getattr(self, name), "\0\r\n ", f"immutable_environments.chunk_store.{name}")
+        from .config import normalize_s3_endpoint
+        endpoint = normalize_s3_endpoint(
+            self.endpoint,
+            bucket=self.bucket,
+            region=self.region,
+            field_name="immutable_environments.chunk_store.endpoint",
+        )
+        normalized_prefix = self.prefix.strip("/")
+        if "/" in self.bucket or any(part in ("", ".", "..") for part in normalized_prefix.split("/")):
+            raise ValueError("immutable_environments.chunk_store has an invalid bucket or prefix")
+        for name in ("index_database", "read_token_file", "write_token_file"):
+            if not Path(getattr(self, name)).is_absolute():
+                raise ValueError(f"immutable_environments.chunk_store.{name} must be absolute")
+        if not self.index_url.startswith(("http://", "https://")):
+            raise ValueError("immutable_environments.chunk_store index_url is invalid")
+        _validate_host_port(self.index_listen, "immutable_environments.chunk_store.index_listen")
+        if (self.store_node is not None and self.store_node.serve_index
+                and _origin(self.index_url, "index_url").hostname != _origin(self.store_node.url, "store_node.url").hostname):
+            raise ValueError("immutable_environments.chunk_store.index_url must name the store node with serve_index")
+        object.__setattr__(self, "endpoint", endpoint)
+        object.__setattr__(self, "prefix", normalized_prefix)
+        return self
 
     @classmethod
     def from_dict(cls, raw):
-        from dataclasses import fields
-        optional = {"store_node", "nydusd", "nydus_image_sha256"}
-        names = {field.name for field in fields(cls)} - optional
-        if not isinstance(raw, dict) or set(raw) - optional != names:
-            raise ValueError("immutable_environments.chunk_store fields do not match schema")
-        node, nydusd = raw.get("store_node"), raw.get("nydusd")
-        result = cls(**{**raw, "store_node": None if node is None else StoreNodeConfig.from_dict(node),
-                        "nydusd": None if nydusd is None else NydusdConfig.from_dict(nydusd)})
-        if result.nydusd is not None and result.store_node is None:
-            raise ValueError("immutable_environments.chunk_store.nydusd needs store_node")
-        if result.nydus_image_sha256 is not None and not (isinstance(result.nydus_image_sha256, str)
-                                                          and re.fullmatch("[0-9a-f]{64}", result.nydus_image_sha256)):
-            raise ValueError("immutable_environments.chunk_store.nydus_image_sha256 must be a sha256 hex digest")
-        for name in names - {"force_path_style", "url_ttl_seconds", "concurrent_misses"}:
-            value = getattr(result, name)
-            if not isinstance(value, str) or not value or any(c in value for c in "\0\r\n "):
-                raise ValueError(f"immutable_environments.chunk_store.{name} must be a nonempty string")
-        from .config import normalize_s3_endpoint
-        endpoint = normalize_s3_endpoint(result.endpoint, bucket=result.bucket, region=result.region,
-                                         field_name="immutable_environments.chunk_store.endpoint")
-        if (not isinstance(result.force_path_style, bool) or "/" in result.bucket
-                or any(part in ("", ".", "..") for part in result.prefix.strip("/").split("/"))):
-            raise ValueError("immutable_environments.chunk_store has an invalid bucket, prefix or addressing")
-        for name in ("access_key_id_env", "secret_access_key_env"):
-            if not _ENV_NAME.fullmatch(getattr(result, name)):
-                raise ValueError(f"immutable_environments.chunk_store.{name} must name an environment variable")
-        for name in ("index_database", "read_token_file", "write_token_file"):
-            if not Path(getattr(result, name)).is_absolute():
-                raise ValueError(f"immutable_environments.chunk_store.{name} must be absolute")
-        host, _, port = result.index_listen.rpartition(":")
-        if (not result.index_url.startswith(("http://", "https://")) or not host or not port.isdigit()
-                or not 0 < int(port) < 65536):
-            raise ValueError("immutable_environments.chunk_store index_url/index_listen are invalid")
-        for name, low, high in (("url_ttl_seconds", 3600, 7 * 86400), ("concurrent_misses", 1, 256)):
-            value = getattr(result, name)
-            if type(value) is not int or not low <= value <= high:
-                raise ValueError(f"immutable_environments.chunk_store.{name} must be an integer in [{low}, {high}]")
-        if result.mount_granularity not in ("image", "layer"):
-            raise ValueError("immutable_environments.chunk_store.mount_granularity must be image or layer")
-        if (result.store_node is not None and result.store_node.serve_index
-                and _origin(result.index_url, "index_url").hostname != _origin(result.store_node.url,
-                                                                                "store_node.url").hostname):
-            raise ValueError("immutable_environments.chunk_store.index_url must name the store node with serve_index")
-        return replace(result, endpoint=endpoint, prefix=result.prefix.strip("/"))
+        return validate_dict(
+            cls,
+            raw,
+            label="immutable_environments.chunk_store",
+            require_all=True,
+            optional={"store_node", "nydusd", "nydus_image_sha256"},
+        )
 
     @classmethod
     def from_file(cls, path):
@@ -381,35 +411,70 @@ def read_token(path, *, create=False):
     return token
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class EnvironmentDeploymentConfig:
     """The fleet's images: sandbox workers run only immutable environments.
     Paths refer to owned controller-side key files."""
-    trusted_keys_file: str
-    signing_key_file: str = ""
-    repository: str = "environments"
+    trusted_keys_file: StrictStr
+    signing_key_file: StrictStr = ""
+    repository: RepoStr = "environments"
     # Builders convert each build into the chunk store (docs/images.md).
-    builder_enabled: bool = False
-    cache_bytes: int = 1024 ** 3
+    builder_enabled: StrictBool = False
+    cache_bytes: Annotated[StrictInt, Field(ge=256 * 1024)] = 1024 ** 3
     # Concurrent component attaches per worker backend. 1 keeps attach serial,
     # as before 0.8.3: a 48-way burst ran first commands 7x slower in parallel.
-    attach_concurrency: int = 1
+    attach_concurrency: Annotated[StrictInt, Field(ge=1, le=256)] = 1
     # A deleted sandbox's image stays mounted for the next sandbox of that
     # image; the worker collects idle images, least recently used first, only
     # while attached components exceed this percentage of its block devices.
-    device_budget_percent: int = DEFAULT_DEVICE_BUDGET_PERCENT
+    device_budget_percent: Annotated[StrictInt, Field(ge=1, le=100)] = DEFAULT_DEVICE_BUDGET_PERCENT
     # Chunk store M2: the gateway sets each create's environment root (from
     # image-roots.sqlite3, else the annotation). Only once every worker runs
     # 0.9.0 with a chunk store: a dispatched root needs both capabilities.
-    dispatch_roots: bool = False
+    dispatch_roots: StrictBool = False
     # Volume-free builds (M2 plan §5.4): the gateway regenerates an
     # OCI-released image a build names from its chunk-store root (nydus-image
     # on the gateway); release-oci may then release build inputs.
-    regenerate_bases: bool = False
+    regenerate_bases: StrictBool = False
     # Chunk-store (RAFS) images, off by default (C2.13, design §9 M1).
     chunk_store: ChunkStoreConfig | None = None
     # Sandbox builds (docs/images.md); None: every recipe builds on builders.
     sandbox_builds: SandboxBuildsConfig | None = None
+
+    @field_validator("chunk_store", mode="before")
+    @classmethod
+    def _coerce_chunk_store(cls, value: object) -> ChunkStoreConfig | None:
+        if value is None or isinstance(value, ChunkStoreConfig):
+            return value
+        return ChunkStoreConfig.from_dict(value)
+
+    @field_validator("sandbox_builds", mode="before")
+    @classmethod
+    def _coerce_sandbox_builds(cls, value: object) -> SandboxBuildsConfig | None:
+        if value is None or isinstance(value, SandboxBuildsConfig):
+            return value
+        return SandboxBuildsConfig.from_dict(value)
+
+    @model_validator(mode="after")
+    def _validate_environment_deployment(self) -> "EnvironmentDeploymentConfig":
+        for name in ("trusted_keys_file", "signing_key_file"):
+            value = getattr(self, name)
+            if any(c in value for c in "\0\r\n") or (value and not Path(value).is_absolute()):
+                raise ValueError(f"immutable environment {name} must be an absolute path")
+        if not self.trusted_keys_file:
+            raise ValueError("immutable environment producer trust is required")
+        if self.builder_enabled and not self.signing_key_file:
+            raise ValueError("immutable environment builder requires signing_key_file")
+        if self.regenerate_bases and (self.chunk_store is None or self.chunk_store.store_node is None):
+            raise ValueError("immutable environment regenerate_bases reads roots through chunk_store.store_node")
+        if self.builder_enabled and (self.chunk_store is None or self.chunk_store.nydus_image_sha256 is None):
+            raise ValueError("immutable environment builder needs a chunk_store with nydus_image_sha256")
+        if self.sandbox_builds is not None and self.sandbox_builds.enabled and (
+                not self.signing_key_file or not self.dispatch_roots or self.chunk_store is None
+                or self.chunk_store.nydus_image_sha256 is None or self.chunk_store.store_node is None):
+            raise ValueError("sandbox_builds needs signing_key_file, dispatch_roots and a chunk_store with "
+                             "nydus_image_sha256 and a store_node")
+        return self
 
     @classmethod
     def from_dict(cls, raw):
@@ -417,7 +482,6 @@ class EnvironmentDeploymentConfig:
             return None
         if not isinstance(raw, dict):
             raise ValueError("immutable_environments must be an object")
-        from dataclasses import fields
         values = dict(raw)
         # Configs written for 0.10.0 and earlier may still name these. Builds
         # always end in the chunk store, so the EROFS builder's switches go.
@@ -440,43 +504,7 @@ class EnvironmentDeploymentConfig:
         if values.pop("worker_enabled", True) is not True:
             raise ValueError("immutable_environments.worker_enabled must be true: sandbox workers only run "
                              "immutable environments; delete the key")
-        if set(values) - {field.name for field in fields(cls)} or "trusted_keys_file" not in values:
-            raise ValueError("invalid immutable_environments fields")
-        if values.get("chunk_store") is not None:
-            values["chunk_store"] = ChunkStoreConfig.from_dict(values["chunk_store"])
-        if values.get("sandbox_builds") is not None:
-            values["sandbox_builds"] = SandboxBuildsConfig.from_dict(values["sandbox_builds"])
-        result = cls(**values)
-        import re
-        if not isinstance(result.repository, str) or not re.fullmatch(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*", result.repository):
-            raise ValueError("invalid immutable environment repository")
-        for name in ("builder_enabled", "dispatch_roots", "regenerate_bases"):
-            if not isinstance(getattr(result, name), bool):
-                raise ValueError(f"immutable environment {name} must be boolean")
-        if type(result.attach_concurrency) is not int or not 1 <= result.attach_concurrency <= 256:
-            raise ValueError("immutable environment attach_concurrency must be an integer from 1 to 256")
-        if type(result.device_budget_percent) is not int or not 1 <= result.device_budget_percent <= 100:
-            raise ValueError("immutable environment device_budget_percent must be an integer from 1 to 100")
-        for name in ("trusted_keys_file", "signing_key_file"):
-            value = getattr(result, name)
-            if not isinstance(value, str) or any(c in value for c in "\0\r\n") or (value and not Path(value).is_absolute()):
-                raise ValueError(f"immutable environment {name} must be an absolute path")
-        if not result.trusted_keys_file:
-            raise ValueError("immutable environment producer trust is required")
-        if isinstance(result.cache_bytes, bool) or not isinstance(result.cache_bytes, int) or result.cache_bytes < 256 * 1024:
-            raise ValueError("immutable environment cache_bytes must fit at least one chunk")
-        if result.builder_enabled and not result.signing_key_file:
-            raise ValueError("immutable environment builder requires signing_key_file")
-        if result.regenerate_bases and (result.chunk_store is None or result.chunk_store.store_node is None):
-            raise ValueError("immutable environment regenerate_bases reads roots through chunk_store.store_node")
-        if result.builder_enabled and (result.chunk_store is None or result.chunk_store.nydus_image_sha256 is None):
-            raise ValueError("immutable environment builder needs a chunk_store with nydus_image_sha256")
-        if result.sandbox_builds is not None and result.sandbox_builds.enabled and (
-                not result.signing_key_file or not result.dispatch_roots or result.chunk_store is None
-                or result.chunk_store.nydus_image_sha256 is None or result.chunk_store.store_node is None):
-            raise ValueError("sandbox_builds needs signing_key_file, dispatch_roots and a chunk_store with "
-                             "nydus_image_sha256 and a store_node")
-        return result
+        return validate_dict(cls, values, label="immutable_environments")
 
     def to_dict(self):
         # Older releases reject unknown fields: write the switch only once set,

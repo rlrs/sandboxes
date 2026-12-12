@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import math
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
+from pydantic import BaseModel, ConfigDict, StrictBool
+
 from ..hibernation import hibernation_disk_reservation_mb
 from ..models import ResourceQuantity
+from ..validation import NonNegFloat, NonNegInt
 
 
 def _collection_id_from_path(path: str, prefix: str) -> str | None:
@@ -79,29 +81,23 @@ def truthy_query_param(parsed: Any, name: str) -> bool:
     )
 
 
+class _PreparedResourcesPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    cpus: NonNegFloat = 0.0
+    memory_mb: NonNegInt = 0
+    disk_mb: NonNegInt = 0
+    parkable: StrictBool = False
+
+
 def prepared_resources_from_payload(raw: dict[str, Any]) -> ResourceQuantity:
-    resources = {
-        "vcpu": raw.get("cpus", 0),
-        "memory_mb": raw.get("memory_mb", 0),
-        "disk_mb": raw.get("disk_mb", 0),
-    }
-    vcpu = resources["vcpu"]
-    if (
-        isinstance(vcpu, bool)
-        or not isinstance(vcpu, (int, float))
-        or not math.isfinite(float(vcpu))
-        or vcpu < 0
-    ):
-        raise ValueError("cpus must be non-negative and finite.")
-    for label in ("memory_mb", "disk_mb"):
-        value = resources[label]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{label} must be a non-negative integer.")
-    prepared = ResourceQuantity.from_dict(resources)
-    parkable = raw.get("parkable", False)
-    if not isinstance(parkable, bool):
-        raise ValueError("parkable must be a boolean.")
-    if not parkable:
+    parsed = _PreparedResourcesPayload.model_validate(raw)
+    prepared = ResourceQuantity(
+        vcpu=parsed.cpus,
+        memory_mb=parsed.memory_mb,
+        disk_mb=parsed.disk_mb,
+    )
+    if not parsed.parkable:
         return prepared
     if prepared.memory_mb <= 0:
         raise ValueError("parkable prepared capacity requires memory_mb.")

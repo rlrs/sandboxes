@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, field, fields, replace
+import ipaddress
 import json
-import math
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
+
+from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+from pydantic.dataclasses import dataclass
 
 from .models import ResourceQuantity, ScalePolicy
 from .pools import WorkerPoolConfig
@@ -17,6 +20,23 @@ from .providers import (
 from .storage_native_registry import DEFAULT_MAX_CONCURRENT_PUBLICATIONS
 from .telemetry import TelemetrySettings
 from .environment_config import EnvironmentDeploymentConfig
+from .validation import (
+    AbsPathStr,
+    CleanStr,
+    EnvVarStr,
+    NonEmptyStr,
+    NonNegFloat,
+    NonNegInt,
+    PercentFloat,
+    PortInt,
+    PosFloat,
+    PosInt,
+    STRICT_ARBITRARY_CONFIG,
+    STRICT_CONFIG,
+    Sha1HexStr,
+    StrictFiniteFloat,
+    validate_dict,
+)
 
 
 DEPLOYMENT_CONFIG_SCHEMA = 5
@@ -42,7 +62,7 @@ _RUNTIME_POLICY_FIELDS = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class SnapshotStoreConfig:
     """Durable authority for detached storage-native snapshots.
 
@@ -51,80 +71,49 @@ class SnapshotStoreConfig:
     worker's root-only credential file.
     """
 
-    kind: str = "registry"
-    endpoint: str = ""
-    bucket: str = ""
-    region: str = ""
-    prefix: str = "ucloud-sandboxes"
-    access_key_id_env: str = "UCLOUD_SNAPSHOT_S3_ACCESS_KEY_ID"
-    secret_access_key_env: str = "UCLOUD_SNAPSHOT_S3_SECRET_ACCESS_KEY"
-    security_token_env: str = "UCLOUD_SNAPSHOT_S3_SECURITY_TOKEN"
+    kind: Literal["registry", "s3"] = "registry"
+    endpoint: CleanStr = ""
+    bucket: CleanStr = ""
+    region: CleanStr = ""
+    prefix: CleanStr = "ucloud-sandboxes"
+    access_key_id_env: EnvVarStr = "UCLOUD_SNAPSHOT_S3_ACCESS_KEY_ID"
+    secret_access_key_env: EnvVarStr = "UCLOUD_SNAPSHOT_S3_SECRET_ACCESS_KEY"
+    security_token_env: EnvVarStr = "UCLOUD_SNAPSHOT_S3_SECURITY_TOKEN"
 
-    @classmethod
-    def from_dict(cls, raw: object) -> "SnapshotStoreConfig":
-        result = cls(**_exact_dataclass_values("snapshot_store", raw, cls()))
-        if result.kind not in {"registry", "s3"}:
-            raise ValueError("snapshot_store.kind must be registry or s3")
-        for name in (
-            "endpoint",
-            "bucket",
-            "region",
-            "prefix",
-            "access_key_id_env",
-            "secret_access_key_env",
-            "security_token_env",
-        ):
-            value = getattr(result, name)
-            if not isinstance(value, str) or any(
-                character in value for character in ("\x00", "\r", "\n")
-            ):
-                raise ValueError(f"snapshot_store.{name} must be a string")
-        for name in (
-            "access_key_id_env",
-            "secret_access_key_env",
-            "security_token_env",
-        ):
-            value = getattr(result, name)
-            if (
-                not value
-                or not value.replace("_", "A").isalnum()
-                or not (value[0].isalpha() or value[0] == "_")
-            ):
-                raise ValueError(
-                    f"snapshot_store.{name} must be an environment variable name"
-                )
-        if result.kind == "registry":
-            if result.endpoint or result.bucket or result.region:
+    @model_validator(mode="after")
+    def _validate_store(self) -> "SnapshotStoreConfig":
+        if self.kind == "registry":
+            if self.endpoint or self.bucket or self.region:
                 raise ValueError(
                     "registry snapshot store cannot configure S3 endpoint, bucket, or region"
                 )
-            return result
-        if not result.endpoint.startswith(("http://", "https://")):
+            return self
+        if not self.endpoint.startswith(("http://", "https://")):
             raise ValueError("snapshot_store.endpoint must be HTTP(S) for S3")
-        if "/" in result.bucket or not result.bucket.strip():
+        if "/" in self.bucket or not self.bucket:
             raise ValueError("snapshot_store.bucket is invalid")
-        if not result.region.strip():
+        if not self.region:
             raise ValueError("snapshot_store.region is required for S3")
-        normalized_prefix = result.prefix.strip("/")
+        normalized_prefix = self.prefix.strip("/")
         if not normalized_prefix or any(
             part in {"", ".", ".."} for part in normalized_prefix.split("/")
         ):
             raise ValueError("snapshot_store.prefix is invalid")
         endpoint = normalize_s3_endpoint(
-            result.endpoint,
-            bucket=result.bucket.strip(),
-            region=result.region.strip(),
+            self.endpoint,
+            bucket=self.bucket,
+            region=self.region,
         )
-        return replace(
-            result,
-            endpoint=endpoint,
-            bucket=result.bucket.strip(),
-            region=result.region.strip(),
-            prefix=normalized_prefix,
-        )
+        object.__setattr__(self, "endpoint", endpoint)
+        object.__setattr__(self, "prefix", normalized_prefix)
+        return self
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "SnapshotStoreConfig":
+        return validate_dict(cls, raw, label="snapshot_store", require_all=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class RegistryStoreConfig:
     """Storage driver used by the deployment's private OCI registry.
 
@@ -133,102 +122,68 @@ class RegistryStoreConfig:
     Distribution store OCI blobs below an isolated bucket prefix.
     """
 
-    kind: str = "filesystem"
-    mount_point: str = DEFAULT_REGISTRY_MOUNT_POINT
-    data_root: str = DEFAULT_REGISTRY_DATA_ROOT
-    endpoint: str = ""
-    bucket: str = ""
-    region: str = ""
-    prefix: str = ""
-    access_key_id_env: str = "UCLOUD_REGISTRY_S3_ACCESS_KEY_ID"
-    secret_access_key_env: str = "UCLOUD_REGISTRY_S3_SECRET_ACCESS_KEY"
-    force_path_style: bool = False
+    kind: Literal["filesystem", "s3"] = "filesystem"
+    mount_point: CleanStr = DEFAULT_REGISTRY_MOUNT_POINT
+    data_root: CleanStr = DEFAULT_REGISTRY_DATA_ROOT
+    endpoint: CleanStr = ""
+    bucket: CleanStr = ""
+    region: CleanStr = ""
+    prefix: CleanStr = ""
+    access_key_id_env: EnvVarStr = "UCLOUD_REGISTRY_S3_ACCESS_KEY_ID"
+    secret_access_key_env: EnvVarStr = "UCLOUD_REGISTRY_S3_SECRET_ACCESS_KEY"
+    force_path_style: StrictBool = False
 
-    @classmethod
-    def from_dict(cls, raw: object) -> "RegistryStoreConfig":
-        result = cls(**_exact_dataclass_values("registry_store", raw, cls()))
-        if result.kind not in {"filesystem", "s3"}:
-            raise ValueError("registry_store.kind must be filesystem or s3")
-        for name in (
-            "mount_point",
-            "data_root",
-            "endpoint",
-            "bucket",
-            "region",
-            "prefix",
-            "access_key_id_env",
-            "secret_access_key_env",
-        ):
-            value = getattr(result, name)
-            if not isinstance(value, str) or any(
-                character in value for character in ("\x00", "\r", "\n")
+    @model_validator(mode="after")
+    def _validate_store(self) -> "RegistryStoreConfig":
+        if self.kind == "filesystem":
+            for label, value in (
+                ("registry_store.mount_point", self.mount_point),
+                ("registry_store.data_root", self.data_root),
             ):
-                raise ValueError(f"registry_store.{name} must be a string")
-        if not isinstance(result.force_path_style, bool):
-            raise ValueError("registry_store.force_path_style must be a boolean")
-        for name in ("access_key_id_env", "secret_access_key_env"):
-            value = getattr(result, name)
-            if (
-                not value
-                or not value.replace("_", "A").isalnum()
-                or not (value[0].isalpha() or value[0] == "_")
-            ):
-                raise ValueError(
-                    f"registry_store.{name} must be an environment variable name"
-                )
-        if result.kind == "filesystem":
-            mount_point = _require_absolute_path(
-                "registry_store.mount_point", result.mount_point
-            )
-            data_root = _require_absolute_path(
-                "registry_store.data_root", result.data_root
-            )
-            if not Path(data_root).is_relative_to(Path(mount_point)):
+                if not value or not Path(value).is_absolute() or value == "/":
+                    raise ValueError(f"{label} must be an absolute non-root path")
+            if not Path(self.data_root).is_relative_to(Path(self.mount_point)):
                 raise ValueError(
                     "registry_store.data_root must be inside registry_store.mount_point"
                 )
-            if result.endpoint or result.bucket or result.region or result.prefix:
+            if self.endpoint or self.bucket or self.region or self.prefix:
                 raise ValueError(
                     "filesystem registry store cannot configure S3 endpoint, "
                     "bucket, region, or prefix"
                 )
-            if result.force_path_style:
+            if self.force_path_style:
                 raise ValueError(
                     "registry_store.force_path_style requires an S3 registry store"
                 )
-            return replace(
-                result,
-                mount_point=mount_point,
-                data_root=data_root,
-            )
-        if result.mount_point or result.data_root:
+            return self
+        if self.mount_point or self.data_root:
             raise ValueError(
                 "S3 registry store cannot configure filesystem mount_point or data_root"
             )
-        if not result.endpoint.startswith(("http://", "https://")):
+        if not self.endpoint.startswith(("http://", "https://")):
             raise ValueError("registry_store.endpoint must be HTTP(S) for S3")
-        if "/" in result.bucket or not result.bucket.strip():
+        if "/" in self.bucket or not self.bucket:
             raise ValueError("registry_store.bucket is invalid")
-        if not result.region.strip():
+        if not self.region:
             raise ValueError("registry_store.region is required for S3")
-        normalized_prefix = result.prefix.strip("/")
+        normalized_prefix = self.prefix.strip("/")
         if not normalized_prefix or any(
             part in {"", ".", ".."} for part in normalized_prefix.split("/")
         ):
             raise ValueError("registry_store.prefix is invalid")
         endpoint = normalize_s3_endpoint(
-            result.endpoint,
-            bucket=result.bucket.strip(),
-            region=result.region.strip(),
+            self.endpoint,
+            bucket=self.bucket,
+            region=self.region,
             field_name="registry_store.endpoint",
         )
-        return replace(
-            result,
-            endpoint=endpoint,
-            bucket=result.bucket.strip(),
-            region=result.region.strip(),
-            prefix=normalized_prefix,
-        )
+        object.__setattr__(self, "endpoint", endpoint)
+        object.__setattr__(self, "prefix", normalized_prefix)
+        return self
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "RegistryStoreConfig":
+        return validate_dict(cls, raw, label="registry_store", require_all=True)
 
 
 def normalize_s3_endpoint(
@@ -272,44 +227,86 @@ RETIRED_NODED_FLAGS = (
 RETIRED_FALSE_FLAGS = ("direct_reflink_memory_restore",)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class SandboxPoolConfig:
-    product_id: str = "cpu-amd-zen5-32-vcpu"
-    disk_gb: int = 2000
-    default_vcpu: float = 32.0
-    default_memory_mb: int = 98_304
-    docker_quota_image_gb: int = 440
-    swap_gb: int = 96
-    direct_runsc_commit: str = DEFAULT_DIRECT_RUNSC_COMMIT
-    direct_network_allow_tcp: tuple[str, ...] = ()
+    product_id: NonEmptyStr = "cpu-amd-zen5-32-vcpu"
+    disk_gb: PosInt = 2000
+    default_vcpu: PosFloat = 32.0
+    default_memory_mb: PosInt = 98_304
+    docker_quota_image_gb: PosInt = 440
+    swap_gb: NonNegInt = 96
+    direct_runsc_commit: Sha1HexStr = DEFAULT_DIRECT_RUNSC_COMMIT
+    direct_network_allow_tcp: tuple[NonEmptyStr, ...] = ()
     network_relays: dict[str, str] = field(default_factory=dict)
-    storage_native_repository: str = "ucloud-sandbox-snapshots"
-    storage_native_cache_gb: int = 32
+    storage_native_repository: Annotated[NonEmptyStr, Field(pattern=r"^[a-z0-9._/-]+$")] = "ucloud-sandbox-snapshots"
+    storage_native_cache_gb: PosInt = 32
     # The backend prewarms the low watermark at boot and refills toward it, so
     # a create burst up to the per-node create target takes pooled devices
     # instead of creating ublk devices in the request path (phase 4, O3).
-    storage_native_pool_low_watermark: int = 64
-    storage_native_pool_high_watermark: int = 64
+    storage_native_pool_low_watermark: NonNegInt = 64
+    storage_native_pool_high_watermark: PosInt = 64
     # Optional operator override. Disk quota and live memory admission provide
     # the default capacity bounds; a fixed device count ignores machine size.
-    storage_native_max_ublk_devices: int = 0
-    storage_native_max_concurrent_publications: int = (
+    storage_native_max_ublk_devices: NonNegInt = 0
+    storage_native_max_concurrent_publications: PosInt = (
         DEFAULT_MAX_CONCURRENT_PUBLICATIONS
     )
     # The storage daemon's bound on concurrent new-workspace prepares, its own
     # admission class beside the lifecycle slots. 0 follows
     # policy.create_target_concurrency_per_node.
-    storage_native_max_concurrent_prepares: int = 0
-    direct_disk_headroom_mb: int = 16 * 1024
-    direct_max_concurrent_restores: int = 8
-    direct_idle_park_seconds: float = 0.0
-    direct_ram_memory_backing: bool = True
+    storage_native_max_concurrent_prepares: NonNegInt = 0
+    direct_disk_headroom_mb: PosInt = 16 * 1024
+    direct_max_concurrent_restores: PosInt = 8
+    direct_idle_park_seconds: NonNegFloat = 0.0
+    direct_ram_memory_backing: StrictBool = True
     # zswap ahead of the pause tier's swap: only for measured compressible heaps.
-    direct_pause_tier_zswap: bool = False
+    direct_pause_tier_zswap: StrictBool = False
     # Split workspaces start with an XFS filesystem this large and grow online
     # toward disk_mb (docs/architecture.md). 0 formats full-size workspaces.
-    direct_workspace_initial_grant_mb: int = 512
-    max_concurrent_image_pulls: int = 8
+    direct_workspace_initial_grant_mb: NonNegInt = 512
+    max_concurrent_image_pulls: PosInt = 8
+
+    @field_validator("direct_network_allow_tcp", mode="before")
+    @classmethod
+    def _coerce_allow_tcp(cls, value: object) -> object:
+        if isinstance(value, (list, tuple)):
+            return tuple(value)
+        raise ValueError("sandbox.direct_network_allow_tcp must be an array of non-empty strings")
+
+    @field_validator("network_relays", mode="before")
+    @classmethod
+    def _coerce_relays(cls, value: object) -> dict[str, str]:
+        from .relay_network import parse_network_relays
+        return {
+            name: relay.endpoint
+            for name, relay in parse_network_relays(value).items()
+        }
+
+    @model_validator(mode="after")
+    def _validate_pool(self) -> "SandboxPoolConfig":
+        if self.storage_native_pool_low_watermark > self.storage_native_pool_high_watermark:
+            raise ValueError(
+                "sandbox.storage_native_pool_low_watermark cannot exceed "
+                "sandbox.storage_native_pool_high_watermark"
+            )
+        if (
+            self.storage_native_max_ublk_devices > 0
+            and self.storage_native_pool_high_watermark > self.storage_native_max_ublk_devices
+        ):
+            raise ValueError(
+                "sandbox.storage_native_pool_high_watermark cannot exceed "
+                "sandbox.storage_native_max_ublk_devices"
+            )
+        if self.swap_gb < 1:
+            raise ValueError("the pause tier requires sandbox.swap_gb")
+        if self.direct_workspace_initial_grant_mb and self.direct_workspace_initial_grant_mb < 512:
+            raise ValueError("sandbox.direct_workspace_initial_grant_mb must be 0 or at least 512")
+        if self.resources.disk_mb < 1:
+            raise ValueError(
+                "sandbox disk must exceed Docker, swap, storage cache, and "
+                "direct-runtime headroom"
+            )
+        return self
 
     @property
     def resources(self) -> ResourceQuantity:
@@ -329,94 +326,28 @@ class SandboxPoolConfig:
     def from_dict(cls, raw: object) -> "SandboxPoolConfig":
         # Optional extension of schema 5; existing deployment files remain valid.
         if isinstance(raw, dict):
-            raw = {"network_relays": {}, "direct_ram_memory_backing": True,
-                   "direct_pause_tier_zswap": False,
-                   "direct_workspace_initial_grant_mb": cls.direct_workspace_initial_grant_mb,
-                   "storage_native_max_concurrent_prepares": 0,
-                   **raw}
+            raw = {
+                "network_relays": {},
+                "direct_ram_memory_backing": True,
+                "direct_pause_tier_zswap": False,
+                "direct_workspace_initial_grant_mb": cls.direct_workspace_initial_grant_mb,
+                "storage_native_max_concurrent_prepares": 0,
+                **raw,
+            }
             raw.pop("direct_node_rust_admission", None)
             for name in RETIRED_NODED_FLAGS:
                 if raw.pop(name, True) is not True:
-                    raise ValueError(f"sandbox.{name} is retired and must be true or absent: "
-                                     "the agent and noded always run it")
+                    raise ValueError(
+                        f"sandbox.{name} is retired and must be true or absent: "
+                        "the agent and noded always run it"
+                    )
             for name in RETIRED_FALSE_FLAGS:
                 if raw.pop(name, False) is not False:
                     raise ValueError(f"sandbox.{name} is retired and must be false or absent")
-        values = _exact_dataclass_values("sandbox", raw, cls())
-        values["direct_network_allow_tcp"] = _string_tuple(
-            "sandbox.direct_network_allow_tcp",
-            values["direct_network_allow_tcp"],
-        )
-        from .relay_network import parse_network_relays
-
-        values["network_relays"] = {
-            name: relay.endpoint
-            for name, relay in parse_network_relays(values["network_relays"]).items()
-        }
-        result = cls(**values)
-        _require_string("sandbox.product_id", result.product_id)
-        _require_int("sandbox.disk_gb", result.disk_gb, minimum=1)
-        _require_float("sandbox.default_vcpu", result.default_vcpu, minimum=0.01)
-        _require_int("sandbox.default_memory_mb", result.default_memory_mb, minimum=1)
-        for name in (
-            "docker_quota_image_gb",
-            "storage_native_cache_gb",
-            "storage_native_pool_high_watermark",
-            "storage_native_max_concurrent_publications",
-            "direct_disk_headroom_mb",
-            "direct_max_concurrent_restores",
-            "max_concurrent_image_pulls",
-        ):
-            _require_int(f"sandbox.{name}", getattr(result, name), minimum=1)
-        for name in (
-            "swap_gb", "storage_native_pool_low_watermark",
-            "storage_native_max_ublk_devices",
-            "storage_native_max_concurrent_prepares",
-        ):
-            _require_int(f"sandbox.{name}", getattr(result, name), minimum=0)
-        _require_float(
-            "sandbox.direct_idle_park_seconds",
-            result.direct_idle_park_seconds,
-            minimum=0.0,
-        )
-        if (
-            result.storage_native_pool_low_watermark
-            > result.storage_native_pool_high_watermark
-        ):
-            raise ValueError(
-                "sandbox.storage_native_pool_low_watermark cannot exceed "
-                "sandbox.storage_native_pool_high_watermark"
-            )
-        if (
-            result.storage_native_max_ublk_devices > 0
-            and result.storage_native_pool_high_watermark
-            > result.storage_native_max_ublk_devices
-        ):
-            raise ValueError(
-                "sandbox.storage_native_pool_high_watermark cannot exceed "
-                "sandbox.storage_native_max_ublk_devices"
-            )
-        if result.swap_gb < 1:
-            raise ValueError("the pause tier requires sandbox.swap_gb")
-        for name in ("direct_ram_memory_backing", "direct_pause_tier_zswap"):
-            if not isinstance(getattr(result, name), bool):
-                raise ValueError(f"sandbox.{name} must be a boolean")
-        grant = result.direct_workspace_initial_grant_mb
-        if isinstance(grant, bool) or not isinstance(grant, int) or (grant and grant < 512):
-            raise ValueError("sandbox.direct_workspace_initial_grant_mb must be 0 or at least 512")
-        _require_sha1("sandbox.direct_runsc_commit", result.direct_runsc_commit)
-        _require_repository(
-            "sandbox.storage_native_repository", result.storage_native_repository
-        )
-        if result.resources.disk_mb < 1:
-            raise ValueError(
-                "sandbox disk must exceed Docker, swap, storage cache, and "
-                "direct-runtime headroom"
-            )
-        return result
+        return validate_dict(cls, raw, label="sandbox", require_all=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class DedicatedSandboxConfig:
     """Optional dedicated-resource worker pool (whole physical cores, hard RAM).
 
@@ -427,20 +358,33 @@ class DedicatedSandboxConfig:
     throttling or swap. Set ``max_sandboxes_per_node=1`` for whole-VM exclusivity.
     """
 
-    enabled: bool = False
-    product_id: str = "ccx43"
-    disk_gb: int = 320
-    default_vcpu: float = 14.0
-    default_memory_mb: int = 60_000
-    min_nodes: int = 0
-    max_nodes: int = 4
-    host_reserved_cores: int = 1
-    host_reserved_memory_mb: int = 2048
-    max_sandboxes_per_node: int = 0
-    scale_down_idle_seconds: int = 300
-    docker_quota_image_gb: int = 64
-    storage_native_cache_gb: int = 32
-    direct_disk_headroom_mb: int = 16 * 1024
+    enabled: StrictBool = False
+    product_id: NonEmptyStr = "ccx43"
+    disk_gb: PosInt = 320
+    default_vcpu: Annotated[StrictFiniteFloat, Field(ge=1.0)] = 14.0
+    default_memory_mb: Annotated[StrictInt, Field(ge=256)] = 60_000
+    min_nodes: NonNegInt = 0
+    max_nodes: NonNegInt = 4
+    host_reserved_cores: NonNegInt = 1
+    host_reserved_memory_mb: NonNegInt = 2048
+    max_sandboxes_per_node: NonNegInt = 0
+    scale_down_idle_seconds: PosInt = 300
+    docker_quota_image_gb: PosInt = 64
+    storage_native_cache_gb: PosInt = 32
+    direct_disk_headroom_mb: PosInt = 16 * 1024
+
+    @model_validator(mode="after")
+    def _validate_pool(self) -> "DedicatedSandboxConfig":
+        if self.min_nodes > self.max_nodes:
+            raise ValueError(
+                "dedicated_sandbox.min_nodes cannot exceed dedicated_sandbox.max_nodes"
+            )
+        if self.resources.disk_mb < 1:
+            raise ValueError(
+                "dedicated_sandbox disk must exceed Docker, storage cache, and "
+                "direct-runtime headroom"
+            )
+        return self
 
     @property
     def resources(self) -> ResourceQuantity:
@@ -459,190 +403,136 @@ class DedicatedSandboxConfig:
     def from_dict(cls, raw: object) -> "DedicatedSandboxConfig | None":
         if raw is None:
             return None
-        defaults = cls()
-        if isinstance(raw, dict):
-            raw = {**asdict(defaults), **raw}
-        result = cls(**_exact_dataclass_values("dedicated_sandbox", raw, defaults))
-        _require_bool("dedicated_sandbox.enabled", result.enabled)
-        _require_string("dedicated_sandbox.product_id", result.product_id)
-        _require_int("dedicated_sandbox.disk_gb", result.disk_gb, minimum=1)
-        _require_float("dedicated_sandbox.default_vcpu", result.default_vcpu, minimum=1.0)
-        _require_int("dedicated_sandbox.default_memory_mb", result.default_memory_mb, minimum=256)
-        _require_int("dedicated_sandbox.min_nodes", result.min_nodes, minimum=0)
-        _require_int("dedicated_sandbox.max_nodes", result.max_nodes, minimum=0)
-        if result.min_nodes > result.max_nodes:
-            raise ValueError(
-                "dedicated_sandbox.min_nodes cannot exceed dedicated_sandbox.max_nodes"
-            )
-        _require_int(
-            "dedicated_sandbox.host_reserved_cores",
-            result.host_reserved_cores,
-            minimum=0,
-        )
-        _require_int(
-            "dedicated_sandbox.host_reserved_memory_mb",
-            result.host_reserved_memory_mb,
-            minimum=0,
-        )
-        _require_int(
-            "dedicated_sandbox.max_sandboxes_per_node",
-            result.max_sandboxes_per_node,
-            minimum=0,
-        )
-        _require_int(
-            "dedicated_sandbox.scale_down_idle_seconds",
-            result.scale_down_idle_seconds,
-            minimum=1,
-        )
-        for name in (
-            "docker_quota_image_gb",
-            "storage_native_cache_gb",
-            "direct_disk_headroom_mb",
-        ):
-            _require_int(f"dedicated_sandbox.{name}", getattr(result, name), minimum=1)
-        if result.resources.disk_mb < 1:
-            raise ValueError(
-                "dedicated_sandbox disk must exceed Docker, storage cache, and "
-                "direct-runtime headroom"
-            )
-        return result
+        return validate_dict(cls, raw, label="dedicated_sandbox")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class BuilderPoolConfig:
-    product_id: str = "cpu-amd-zen5-16-vcpu"
-    disk_gb: int = 250
-    docker_quota_image_gb: int = 200
-    max_nodes: int = 1
-    scale_down_idle_seconds: int = 900
-    max_concurrent_image_pulls: int = 8
-    buildx_cache_ref: str = ""
-    buildx_cache_max_bytes: int = 32 * 1024**3
-    buildx_cache_max_entries: int = 64
-    buildx_cache_max_age_seconds: int = 7 * 86400
-    build_execution_timeout_seconds: float = 1800.0
-    max_finishing_builds: int = 0
+    product_id: NonEmptyStr = "cpu-amd-zen5-16-vcpu"
+    disk_gb: PosInt = 250
+    docker_quota_image_gb: NonNegInt = 200
+    max_nodes: NonNegInt = 1
+    scale_down_idle_seconds: NonNegInt = 900
+    max_concurrent_image_pulls: PosInt = 8
+    buildx_cache_ref: StrictStr = ""
+    buildx_cache_max_bytes: PosInt = 32 * 1024**3
+    buildx_cache_max_entries: PosInt = 64
+    buildx_cache_max_age_seconds: PosInt = 7 * 86400
+    build_execution_timeout_seconds: PosFloat = 1800.0
+    max_finishing_builds: Annotated[StrictInt, Field(ge=0, le=2)] = 0
 
-    @classmethod
-    def from_dict(cls, raw: object) -> "BuilderPoolConfig":
-        if isinstance(raw, dict):
-            raw = {"build_execution_timeout_seconds": cls.build_execution_timeout_seconds,
-                   "max_finishing_builds": cls.max_finishing_builds, **raw}
-        result = cls(**_exact_dataclass_values("builder", raw, cls()))
-        _require_float("builder.build_execution_timeout_seconds", result.build_execution_timeout_seconds, minimum=0.01)
-        _require_int("builder.max_finishing_builds", result.max_finishing_builds, minimum=0)
-        if result.max_finishing_builds > 2:
-            raise ValueError("builder.max_finishing_builds must not exceed 2")
-        _require_string("builder.product_id", result.product_id)
-        for name in ("disk_gb", "max_concurrent_image_pulls"):
-            _require_int(f"builder.{name}", getattr(result, name), minimum=1)
-        for name in (
-            "docker_quota_image_gb",
-            "max_nodes",
-            "scale_down_idle_seconds",
-        ):
-            _require_int(f"builder.{name}", getattr(result, name), minimum=0)
-        if result.disk_gb < result.docker_quota_image_gb + 32:
+    @model_validator(mode="after")
+    def _validate_pool(self) -> "BuilderPoolConfig":
+        if self.disk_gb < self.docker_quota_image_gb + 32:
             raise ValueError(
                 "builder.disk_gb must leave at least 32 GB outside the Docker quota"
             )
-        if not isinstance(result.buildx_cache_ref, str):
-            raise ValueError("builder.buildx_cache_ref must be a string")
-        for name in ("buildx_cache_max_bytes", "buildx_cache_max_entries", "buildx_cache_max_age_seconds"):
-            _require_int(f"builder.{name}", getattr(result, name), minimum=1)
-        return result
+        return self
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "BuilderPoolConfig":
+        return validate_dict(
+            cls,
+            raw,
+            label="builder",
+            require_all=True,
+            optional={"build_execution_timeout_seconds", "max_finishing_builds"},
+        )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class RelayPostgresConfig:
-    dsn_file: str
-    schema: str = "ucloud_shared"
-    max_connections: int = 16
-    storage_budget_bytes: int = 64 * 1024**3
+    dsn_file: AbsPathStr
+    schema: Annotated[NonEmptyStr, Field(max_length=63, pattern=r"^ucloud_shared(?:_[a-z0-9_]+)?$")] = "ucloud_shared"
+    max_connections: PosInt = 16
+    storage_budget_bytes: Annotated[StrictInt, Field(ge=32 * 1024**2 + 65536)] = 64 * 1024**3
 
     @classmethod
     def from_dict(cls, raw):
         if raw is None:
             return None
-        if not isinstance(raw, dict):
-            raise ValueError("relay_postgres must be an object or null")
-        values = {"schema": "ucloud_shared", "max_connections": 16,
-                  "storage_budget_bytes": 64 * 1024**3, **raw}
-        _require_exact_keys("relay_postgres", values, {item.name for item in fields(cls)})
-        import re
-        schema = _require_string("relay_postgres.schema", values["schema"])
-        if not re.fullmatch(r"ucloud_shared(?:_[a-z0-9_]+)?", schema) or len(schema) > 63:
-            raise ValueError("invalid relay PostgreSQL schema")
-        return cls(
-            _require_absolute_path("relay_postgres.dsn_file", values["dsn_file"]), schema,
-            _require_int("relay_postgres.max_connections", values["max_connections"], minimum=1),
-            _require_int("relay_postgres.storage_budget_bytes", values["storage_budget_bytes"], minimum=32 * 1024**2 + 65536),
-        )
+        return validate_dict(cls, raw, label="relay_postgres")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class UpstreamMirror:
-    registry: str
-    port: int
+    registry: NonEmptyStr
+    port: PortInt
     # Root-only env file with REGISTRY_PROXY_USERNAME/REGISTRY_PROXY_PASSWORD.
-    credentials_file: str = ""
+    credentials_file: StrictStr = ""
+
+    @field_validator("registry")
+    @classmethod
+    def _validate_registry(cls, value: str) -> str:
+        if (
+            value != value.lower()
+            or "." not in value
+            or value.endswith(".docker.io")
+            or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in value)
+        ):
+            raise ValueError(
+                f"upstream_mirror registry {value!r} must be a lowercase host such as docker.io"
+            )
+        return value
+
+    @field_validator("credentials_file")
+    @classmethod
+    def _validate_credentials_file(cls, value: str) -> str:
+        if not value:
+            return ""
+        cleaned = value.strip()
+        if any(ch in value for ch in ("\x00", "\r", "\n")) or not Path(cleaned).is_absolute() or cleaned == "/":
+            raise ValueError("upstream_mirror.upstreams[].credentials_file must be an absolute non-root path")
+        return cleaned
 
     @property
     def remote_url(self) -> str:
         return "https://" + ("registry-1.docker.io" if self.registry == "docker.io" else self.registry)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class UpstreamMirrorConfig:
     """C2.15: one Distribution proxy-mode instance per upstream registry."""
 
-    listen_address: str
-    storage_root: str
+    listen_address: NonEmptyStr
+    storage_root: AbsPathStr
     upstreams: tuple[UpstreamMirror, ...]
-    ttl_hours: int = 168
-    max_bytes: int = 256 * 1024**3
+    # Distribution treats a zero TTL as "never expire"; the cache is always bounded.
+    ttl_hours: PosInt = 168
+    max_bytes: Annotated[StrictInt, Field(ge=1024**3)] = 256 * 1024**3
+
+    @field_validator("listen_address")
+    @classmethod
+    def _validate_listen_address(cls, value: str) -> str:
+        try:
+            address = ipaddress.IPv4Address(value)
+        except ValueError as exc:
+            raise ValueError("upstream_mirror.listen_address must be an IPv4 address") from exc
+        if not address.is_unspecified and (address.is_loopback or not address.is_private):
+            raise ValueError("upstream_mirror.listen_address must be a private address or 0.0.0.0")
+        return str(address)
+
+    @field_validator("upstreams", mode="before")
+    @classmethod
+    def _coerce_upstreams(cls, value: object) -> object:
+        if not isinstance(value, (list, tuple)) or not value:
+            raise ValueError("upstream_mirror.upstreams must be a non-empty array")
+        return tuple(value)
+
+    @model_validator(mode="after")
+    def _validate_distinct(self) -> "UpstreamMirrorConfig":
+        if (
+            len({u.registry for u in self.upstreams}) != len(self.upstreams)
+            or len({u.port for u in self.upstreams}) != len(self.upstreams)
+        ):
+            raise ValueError("upstream_mirror upstream registries and ports must be distinct")
+        return self
 
     @classmethod
     def from_dict(cls, raw: object) -> "UpstreamMirrorConfig | None":
         if raw is None:
             return None
-        if not isinstance(raw, dict):
-            raise ValueError("upstream_mirror must be an object or null")
-        values = {"ttl_hours": cls.ttl_hours, "max_bytes": cls.max_bytes, **raw}
-        _require_exact_keys("upstream_mirror", values, {item.name for item in fields(cls)})
-        import ipaddress
-        try:
-            address = ipaddress.IPv4Address(_require_string("upstream_mirror.listen_address", values["listen_address"]))
-        except ValueError as exc:
-            raise ValueError("upstream_mirror.listen_address must be an IPv4 address") from exc
-        if not address.is_unspecified and (address.is_loopback or not address.is_private):
-            raise ValueError("upstream_mirror.listen_address must be a private address or 0.0.0.0")
-        if not isinstance(values["upstreams"], list) or not values["upstreams"]:
-            raise ValueError("upstream_mirror.upstreams must be a non-empty array")
-        upstreams = []
-        for item in values["upstreams"]:
-            item = {"credentials_file": "", **item} if isinstance(item, dict) else item
-            upstream = UpstreamMirror(**_exact_dataclass_values("upstream_mirror.upstreams[]", item, UpstreamMirror("", 0)))
-            registry = _require_string("upstream_mirror.upstreams[].registry", upstream.registry)
-            if (registry != registry.lower() or "." not in registry or registry.endswith(".docker.io")
-                    or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in registry)):
-                raise ValueError(f"upstream_mirror registry {registry!r} must be a lowercase host such as docker.io")
-            if upstream.credentials_file:
-                _require_absolute_path("upstream_mirror.upstreams[].credentials_file", upstream.credentials_file)
-            elif not isinstance(upstream.credentials_file, str):
-                raise ValueError("upstream_mirror.upstreams[].credentials_file must be a string")
-            upstreams.append(replace(upstream, registry=registry,
-                                     port=_require_port("upstream_mirror.upstreams[].port", upstream.port)))
-        if len({u.registry for u in upstreams}) != len(upstreams) or len({u.port for u in upstreams}) != len(upstreams):
-            raise ValueError("upstream_mirror upstream registries and ports must be distinct")
-        return cls(
-            listen_address=str(address),
-            storage_root=_require_absolute_path("upstream_mirror.storage_root", values["storage_root"]),
-            upstreams=tuple(upstreams),
-            # Distribution treats a zero TTL as "never expire"; the cache is always bounded.
-            ttl_hours=_require_int("upstream_mirror.ttl_hours", values["ttl_hours"], minimum=1),
-            max_bytes=_require_int("upstream_mirror.max_bytes", values["max_bytes"], minimum=1024**3),
-        )
+        return validate_dict(cls, raw, label="upstream_mirror")
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "upstreams": [asdict(item) for item in self.upstreams]}
@@ -657,41 +547,41 @@ class UpstreamMirrorConfig:
         return f"http://{host}:{upstream.port}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_ARBITRARY_CONFIG)
 class DeploymentConfig:
-    schema: int
-    deployment_id: str
+    schema: PosInt
+    deployment_id: NonEmptyStr
     provider: ProviderConfiguration
-    data_root: str
+    data_root: AbsPathStr
     registry_store: RegistryStoreConfig
-    gateway_private_host: str
-    registry_private_ip: str
-    gateway_port: int
-    gateway_heartbeat_ttl_seconds: int
-    gateway_max_concurrent_sandbox_creates: int
-    gateway_max_http_request_threads: int
+    gateway_private_host: NonEmptyStr
+    registry_private_ip: CleanStr
+    gateway_port: PortInt
+    gateway_heartbeat_ttl_seconds: PosInt
+    gateway_max_concurrent_sandbox_creates: NonNegInt
+    gateway_max_http_request_threads: PosInt
     # Public gateway processes sharing the port (SO_REUSEPORT) on this host.
-    gateway_processes: int
-    relay_port: int
-    relay_request_timeout_seconds: int
-    relay_worker_lease_seconds: int
-    relay_completed_request_retention_seconds: int
-    registry_port: int
-    registry_retention_days: float
-    registry_keep_per_repository: int
-    autoscaler_interval_seconds: float
-    autoscaler_max_init_per_cycle: int
-    autoscaler_init_retry_seconds: int
-    autoscaler_init_timeout_seconds: int
-    autoscaler_max_pending_delete_retries_per_cycle: int
+    gateway_processes: Annotated[StrictInt, Field(ge=1, le=16)]
+    relay_port: PortInt
+    relay_request_timeout_seconds: PosInt
+    relay_worker_lease_seconds: PosInt
+    relay_completed_request_retention_seconds: PosInt
+    registry_port: PortInt
+    registry_retention_days: PosFloat
+    registry_keep_per_repository: NonNegInt
+    autoscaler_interval_seconds: Annotated[StrictFiniteFloat, Field(ge=1.0)]
+    autoscaler_max_init_per_cycle: NonNegInt
+    autoscaler_init_retry_seconds: NonNegInt
+    autoscaler_init_timeout_seconds: PosInt
+    autoscaler_max_pending_delete_retries_per_cycle: NonNegInt
     # Worker registrations a failed create left in ``planned`` (stuck_starts.py);
     # 0 leaves them for an operator.
-    autoscaler_max_stuck_start_deletes_per_cycle: int
+    autoscaler_max_stuck_start_deletes_per_cycle: NonNegInt
     # Worker sandboxes in later states whose id has no route; 0 leaves them.
-    autoscaler_max_unrouted_sandbox_deletes_per_cycle: int
-    autoscaler_max_orphaned_migration_reconciles_per_cycle: int
-    autoscaler_max_storage_native_detaches_per_cycle: int
-    heartbeat_interval_seconds: int
+    autoscaler_max_unrouted_sandbox_deletes_per_cycle: NonNegInt
+    autoscaler_max_orphaned_migration_reconciles_per_cycle: NonNegInt
+    autoscaler_max_storage_native_detaches_per_cycle: NonNegInt
+    heartbeat_interval_seconds: PosInt
     telemetry: TelemetrySettings
     snapshot_store: SnapshotStoreConfig
     policy: ScalePolicy
@@ -699,7 +589,7 @@ class DeploymentConfig:
     builder: BuilderPoolConfig
     dedicated_sandbox: DedicatedSandboxConfig | None = None
     pools: dict[str, WorkerPoolConfig] = field(default_factory=dict)
-    node_package_root: str = DEFAULT_INSTALL_ROOT + "/release"
+    node_package_root: AbsPathStr = DEFAULT_INSTALL_ROOT + "/release"
     relay_postgres: RelayPostgresConfig | None = None
     immutable_environments: EnvironmentDeploymentConfig | None = None
     upstream_mirror: UpstreamMirrorConfig | None = None
@@ -709,18 +599,78 @@ class DeploymentConfig:
     # threshold the gateway stops accepting image builds and imports.
     # Set false on shared filesystems where whole-volume statvfs percentages do
     # not reflect registry usage.
-    registry_disk_guard_enabled: bool = True
-    registry_disk_cleanup_percent: float = 70.0
-    registry_disk_target_percent: float = 60.0
-    registry_disk_refuse_percent: float = 90.0
+    registry_disk_guard_enabled: StrictBool = True
+    registry_disk_cleanup_percent: PercentFloat = 70.0
+    registry_disk_target_percent: PercentFloat = 60.0
+    registry_disk_refuse_percent: PercentFloat = 90.0
     # Minimum spacing between pressure-triggered blob sweeps without eviction.
-    registry_disk_gc_interval_seconds: int = 1800
+    registry_disk_gc_interval_seconds: Annotated[StrictInt, Field(ge=60)] = 1800
     # Unreferenced snapshots, environments, and evictable images younger than
     # this stay.
-    registry_reference_grace_seconds: int = 3600
+    registry_reference_grace_seconds: Annotated[StrictInt, Field(ge=300)] = 3600
     # The quiescent blob collector keeps unreferenced blobs and links younger than
     # this to preserve uploads between requests; writers are always fenced.
-    registry_blob_grace_seconds: int = 7200
+    registry_blob_grace_seconds: Annotated[StrictInt, Field(ge=1800)] = 7200
+
+    @field_validator("schema")
+    @classmethod
+    def _validate_schema(cls, value: int) -> int:
+        if value != DEPLOYMENT_CONFIG_SCHEMA:
+            raise ValueError(f"unsupported deployment config schema: {value}")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_deployment(self) -> "DeploymentConfig":
+        if not (
+            self.registry_disk_target_percent
+            <= self.registry_disk_cleanup_percent
+            <= self.registry_disk_refuse_percent
+        ):
+            raise ValueError(
+                "registry disk thresholds must satisfy target <= cleanup <= refuse"
+            )
+        if self.snapshot_store.kind != "registry":
+            raise ValueError(
+                "split memory backing requires registry checkpoint publication; S3 split checkpoints are unsupported"
+            )
+        if self.gateway_port in {self.relay_port, self.registry_port} or (
+            self.relay_port == self.registry_port
+        ):
+            raise ValueError("gateway, relay, and registry ports must be distinct")
+        if self.builder.buildx_cache_ref:
+            authority = self.builder.buildx_cache_ref.partition("/")[0]
+            if authority != f"{self.registry_endpoint_host}:{self.registry_port}":
+                raise ValueError(
+                    "builder.buildx_cache_ref must use this deployment's private registry"
+                )
+        if (mirror := self.upstream_mirror) is not None:
+            # 5001 is the private registry's loopback debug listener.
+            if {u.port for u in mirror.upstreams} & {
+                self.gateway_port,
+                self.relay_port,
+                self.registry_port,
+                5001,
+            }:
+                raise ValueError(
+                    "upstream_mirror ports must differ from the gateway, relay and registry ports"
+                )
+            root = Path(mirror.storage_root)
+            if self.registry_store.kind == "filesystem" and (
+                not root.is_relative_to(self.registry_store.mount_point)
+                or root.is_relative_to(self.registry_data_dir())
+                or self.registry_data_dir().is_relative_to(root)
+            ):
+                raise ValueError(
+                    "upstream_mirror.storage_root must be on the registry Volume, "
+                    "outside registry_store.data_root"
+                )
+            # Docker's own builder mirrors only Docker Hub; other upstreams need
+            # the shared docker-container BuildKit builder (buildkitd.toml).
+            if any(u.registry != "docker.io" for u in mirror.upstreams) and not self.builder.buildx_cache_ref:
+                raise ValueError(
+                    "upstream_mirror upstreams other than docker.io require builder.buildx_cache_ref"
+                )
+        return self
 
     @classmethod
     def default(cls, scope_id: str = "project-id") -> "DeploymentConfig":
@@ -780,232 +730,71 @@ class DeploymentConfig:
     def from_dict(cls, raw: object) -> "DeploymentConfig":
         if not isinstance(raw, dict):
             raise ValueError("deployment config must be a JSON object")
-        raw = {"node_package_root": DEFAULT_INSTALL_ROOT + "/release", "dedicated_sandbox": None, "pools": {}, "relay_postgres": None, "immutable_environments": None, "upstream_mirror": None, "gateway_processes": 1, "autoscaler_max_stuck_start_deletes_per_cycle": 0, "autoscaler_max_unrouted_sandbox_deletes_per_cycle": 0, **_REGISTRY_GUARD_DEFAULTS, **raw}
+        values = {
+            "node_package_root": DEFAULT_INSTALL_ROOT + "/release",
+            "dedicated_sandbox": None,
+            "pools": {},
+            "relay_postgres": None,
+            "immutable_environments": None,
+            "upstream_mirror": None,
+            "gateway_processes": 1,
+            "autoscaler_max_stuck_start_deletes_per_cycle": 0,
+            "autoscaler_max_unrouted_sandbox_deletes_per_cycle": 0,
+            **_REGISTRY_GUARD_DEFAULTS,
+            **raw,
+        }
         # Configs written for 0.9.75 and earlier may still name the placement.
-        placement = raw.pop("gateway_create_placement", "power_of_k")
+        placement = values.pop("gateway_create_placement", "power_of_k")
         if placement != "power_of_k":
-            raise ValueError(f"gateway_create_placement {placement!r} is not supported: ranked placement "
-                             "was removed and power_of_k is the only create placement; delete the key")
-        expected = {item.name for item in fields(cls)}
-        schema = _require_int("schema", raw.get("schema"), minimum=1)
+            raise ValueError(
+                f"gateway_create_placement {placement!r} is not supported: ranked placement "
+                "was removed and power_of_k is the only create placement; delete the key"
+            )
+        schema = values.get("schema")
+        if isinstance(schema, bool) or not isinstance(schema, int) or schema < 1:
+            raise ValueError("schema must be a positive integer")
         if schema != DEPLOYMENT_CONFIG_SCHEMA:
             raise ValueError(f"unsupported deployment config schema: {schema}")
-        _require_exact_keys("deployment config", raw, expected)
-        provider = ProviderConfiguration.from_dict(raw["provider"])
+        expected = {item.name for item in fields(cls)}
+        missing = sorted(expected - set(values))
+        extra = sorted(set(values) - expected)
+        if missing or extra:
+            details = []
+            if missing:
+                details.append("missing: " + ", ".join(missing))
+            if extra:
+                details.append("unknown: " + ", ".join(extra))
+            raise ValueError(f"deployment config fields do not match schema ({'; '.join(details)})")
+        provider = ProviderConfiguration.from_dict(values["provider"])
         if provider.kind == "ucloud" and "session_file" in provider.settings:
             raise ValueError("provider ucloud contains unknown fields: session_file")
         validate_provider_configuration(provider)
-        sandbox = SandboxPoolConfig.from_dict(raw["sandbox"])
-        builder = BuilderPoolConfig.from_dict(raw["builder"])
-        dedicated_sandbox = DedicatedSandboxConfig.from_dict(raw["dedicated_sandbox"])
-        pools = _decode_pools(raw["pools"])
-        registry_store = RegistryStoreConfig.from_dict(raw["registry_store"])
-        snapshot_store = SnapshotStoreConfig.from_dict(raw["snapshot_store"])
-        telemetry = TelemetrySettings(
-            **_exact_dataclass_values(
-                "telemetry",
-                raw["telemetry"],
-                TelemetrySettings(),
-            )
-        ).validated()
-        heartbeat_ttl = _require_int(
-            "gateway_heartbeat_ttl_seconds",
-            raw["gateway_heartbeat_ttl_seconds"],
-            minimum=1,
-        )
-        policy = _decode_policy(
-            raw["policy"],
-            heartbeat_ttl_seconds=heartbeat_ttl,
-            builder_scale_down_idle_seconds=builder.scale_down_idle_seconds,
-            default_node_resources=sandbox.resources,
-        )
-        result = cls(
-            schema=schema,
-            deployment_id=_require_string("deployment_id", raw["deployment_id"]),
-            relay_postgres=RelayPostgresConfig.from_dict(raw["relay_postgres"]),
-            immutable_environments=EnvironmentDeploymentConfig.from_dict(raw["immutable_environments"]),
-            upstream_mirror=UpstreamMirrorConfig.from_dict(raw["upstream_mirror"]),
-            provider=provider,
-            data_root=_require_absolute_path("data_root", raw["data_root"]),
-            node_package_root=_require_absolute_path(
-                "node_package_root", raw["node_package_root"]
+        sandbox = SandboxPoolConfig.from_dict(values["sandbox"])
+        builder = BuilderPoolConfig.from_dict(values["builder"])
+        heartbeat_ttl = values["gateway_heartbeat_ttl_seconds"]
+        if isinstance(heartbeat_ttl, bool) or not isinstance(heartbeat_ttl, int) or heartbeat_ttl < 1:
+            raise ValueError("gateway_heartbeat_ttl_seconds must be at least 1")
+        decoded = {
+            **values,
+            "provider": provider,
+            "sandbox": sandbox,
+            "builder": builder,
+            "dedicated_sandbox": DedicatedSandboxConfig.from_dict(values["dedicated_sandbox"]),
+            "pools": _decode_pools(values["pools"]),
+            "registry_store": RegistryStoreConfig.from_dict(values["registry_store"]),
+            "snapshot_store": SnapshotStoreConfig.from_dict(values["snapshot_store"]),
+            "telemetry": TelemetrySettings.from_dict(values["telemetry"]),
+            "relay_postgres": RelayPostgresConfig.from_dict(values["relay_postgres"]),
+            "immutable_environments": EnvironmentDeploymentConfig.from_dict(values["immutable_environments"]),
+            "upstream_mirror": UpstreamMirrorConfig.from_dict(values["upstream_mirror"]),
+            "policy": _decode_policy(
+                values["policy"],
+                heartbeat_ttl_seconds=heartbeat_ttl,
+                builder_scale_down_idle_seconds=builder.scale_down_idle_seconds,
+                default_node_resources=sandbox.resources,
             ),
-            registry_store=registry_store,
-            gateway_private_host=_require_string(
-                "gateway_private_host", raw["gateway_private_host"]
-            ),
-            registry_private_ip=_require_optional_string(
-                "registry_private_ip", raw["registry_private_ip"]
-            ),
-            gateway_port=_require_port("gateway_port", raw["gateway_port"]),
-            gateway_heartbeat_ttl_seconds=heartbeat_ttl,
-            gateway_max_concurrent_sandbox_creates=_require_int(
-                "gateway_max_concurrent_sandbox_creates",
-                raw["gateway_max_concurrent_sandbox_creates"],
-                minimum=0,
-            ),
-            gateway_max_http_request_threads=_require_int(
-                "gateway_max_http_request_threads",
-                raw["gateway_max_http_request_threads"],
-                minimum=1,
-            ),
-            gateway_processes=_require_int(
-                "gateway_processes", raw["gateway_processes"], minimum=1, maximum=16,
-            ),
-            relay_port=_require_port("relay_port", raw["relay_port"]),
-            relay_request_timeout_seconds=_require_int(
-                "relay_request_timeout_seconds",
-                raw["relay_request_timeout_seconds"],
-                minimum=1,
-            ),
-            relay_worker_lease_seconds=_require_int(
-                "relay_worker_lease_seconds",
-                raw["relay_worker_lease_seconds"],
-                minimum=1,
-            ),
-            relay_completed_request_retention_seconds=_require_int(
-                "relay_completed_request_retention_seconds",
-                raw["relay_completed_request_retention_seconds"],
-                minimum=1,
-            ),
-            registry_port=_require_port("registry_port", raw["registry_port"]),
-            registry_retention_days=_require_float(
-                "registry_retention_days", raw["registry_retention_days"], minimum=0.01
-            ),
-            registry_keep_per_repository=_require_int(
-                "registry_keep_per_repository",
-                raw["registry_keep_per_repository"],
-                minimum=0,
-            ),
-            autoscaler_interval_seconds=_require_float(
-                "autoscaler_interval_seconds",
-                raw["autoscaler_interval_seconds"],
-                minimum=1.0,
-            ),
-            autoscaler_max_init_per_cycle=_require_int(
-                "autoscaler_max_init_per_cycle",
-                raw["autoscaler_max_init_per_cycle"],
-                minimum=0,
-            ),
-            autoscaler_init_retry_seconds=_require_int(
-                "autoscaler_init_retry_seconds",
-                raw["autoscaler_init_retry_seconds"],
-                minimum=0,
-            ),
-            autoscaler_init_timeout_seconds=_require_int(
-                "autoscaler_init_timeout_seconds",
-                raw["autoscaler_init_timeout_seconds"],
-                minimum=1,
-            ),
-            autoscaler_max_pending_delete_retries_per_cycle=_require_int(
-                "autoscaler_max_pending_delete_retries_per_cycle",
-                raw["autoscaler_max_pending_delete_retries_per_cycle"],
-                minimum=0,
-            ),
-            autoscaler_max_stuck_start_deletes_per_cycle=_require_int(
-                "autoscaler_max_stuck_start_deletes_per_cycle",
-                raw["autoscaler_max_stuck_start_deletes_per_cycle"],
-                minimum=0,
-            ),
-            autoscaler_max_unrouted_sandbox_deletes_per_cycle=_require_int(
-                "autoscaler_max_unrouted_sandbox_deletes_per_cycle",
-                raw["autoscaler_max_unrouted_sandbox_deletes_per_cycle"],
-                minimum=0,
-            ),
-            autoscaler_max_orphaned_migration_reconciles_per_cycle=_require_int(
-                "autoscaler_max_orphaned_migration_reconciles_per_cycle",
-                raw["autoscaler_max_orphaned_migration_reconciles_per_cycle"],
-                minimum=0,
-            ),
-            autoscaler_max_storage_native_detaches_per_cycle=_require_int(
-                "autoscaler_max_storage_native_detaches_per_cycle",
-                raw["autoscaler_max_storage_native_detaches_per_cycle"],
-                minimum=0,
-            ),
-            heartbeat_interval_seconds=_require_int(
-                "heartbeat_interval_seconds",
-                raw["heartbeat_interval_seconds"],
-                minimum=1,
-            ),
-            telemetry=telemetry,
-            snapshot_store=snapshot_store,
-            policy=policy,
-            sandbox=sandbox,
-            builder=builder,
-            dedicated_sandbox=dedicated_sandbox,
-            pools=pools,
-            registry_disk_guard_enabled=_require_bool(
-                "registry_disk_guard_enabled",
-                raw["registry_disk_guard_enabled"],
-            ),
-            registry_disk_cleanup_percent=_require_float(
-                "registry_disk_cleanup_percent",
-                raw["registry_disk_cleanup_percent"],
-                minimum=1.0,
-                maximum=100.0,
-            ),
-            registry_disk_target_percent=_require_float(
-                "registry_disk_target_percent",
-                raw["registry_disk_target_percent"],
-                minimum=1.0,
-                maximum=100.0,
-            ),
-            registry_disk_refuse_percent=_require_float(
-                "registry_disk_refuse_percent",
-                raw["registry_disk_refuse_percent"],
-                minimum=1.0,
-                maximum=100.0,
-            ),
-            registry_disk_gc_interval_seconds=_require_int(
-                "registry_disk_gc_interval_seconds",
-                raw["registry_disk_gc_interval_seconds"],
-                minimum=60,
-            ),
-            registry_reference_grace_seconds=_require_int(
-                "registry_reference_grace_seconds",
-                raw["registry_reference_grace_seconds"],
-                minimum=300,
-            ),
-            registry_blob_grace_seconds=_require_int(
-                "registry_blob_grace_seconds",
-                raw["registry_blob_grace_seconds"],
-                minimum=1800,
-            ),
-        )
-        if not (
-            result.registry_disk_target_percent
-            <= result.registry_disk_cleanup_percent
-            <= result.registry_disk_refuse_percent
-        ):
-            raise ValueError(
-                "registry disk thresholds must satisfy target <= cleanup <= refuse"
-            )
-        if result.snapshot_store.kind != "registry":
-            raise ValueError("split memory backing requires registry checkpoint publication; S3 split checkpoints are unsupported")
-        if result.gateway_port in {result.relay_port, result.registry_port} or (
-            result.relay_port == result.registry_port
-        ):
-            raise ValueError("gateway, relay, and registry ports must be distinct")
-        if result.builder.buildx_cache_ref:
-            authority = result.builder.buildx_cache_ref.partition("/")[0]
-            if authority != f"{result.registry_endpoint_host}:{result.registry_port}":
-                raise ValueError("builder.buildx_cache_ref must use this deployment's private registry")
-        if (mirror := result.upstream_mirror) is not None:
-            # 5001 is the private registry's loopback debug listener.
-            if {u.port for u in mirror.upstreams} & {result.gateway_port, result.relay_port, result.registry_port, 5001}:
-                raise ValueError("upstream_mirror ports must differ from the gateway, relay and registry ports")
-            root = Path(mirror.storage_root)
-            if result.registry_store.kind == "filesystem" and (
-                    not root.is_relative_to(result.registry_store.mount_point)
-                    or root.is_relative_to(result.registry_data_dir())
-                    or result.registry_data_dir().is_relative_to(root)):
-                raise ValueError("upstream_mirror.storage_root must be on the registry Volume, "
-                                 "outside registry_store.data_root")
-            # Docker's own builder mirrors only Docker Hub; other upstreams need
-            # the shared docker-container BuildKit builder (buildkitd.toml).
-            if any(u.registry != "docker.io" for u in mirror.upstreams) and not result.builder.buildx_cache_ref:
-                raise ValueError("upstream_mirror upstreams other than docker.io require builder.buildx_cache_ref")
-        return result
+        }
+        return validate_dict(cls, decoded, label="deployment config")
 
     def control_state_file(self) -> Path:
         return self._state_file("control-state.sqlite")
@@ -1240,203 +1029,34 @@ def _decode_policy(
     if not isinstance(raw, dict):
         raise ValueError("policy must be a JSON object")
     defaults = ScalePolicy()
-    raw = {"max_io_psi_full_avg10": defaults.max_io_psi_full_avg10,
-           "drain_on_park_enabled": defaults.drain_on_park_enabled,
-           "drain_on_park_moves_per_cycle": defaults.drain_on_park_moves_per_cycle,
-           "drain_on_park_with_pending_enabled": defaults.drain_on_park_with_pending_enabled,
-           "max_cpu_check_ms": defaults.max_cpu_check_ms,
-           **raw}
+    values = {
+        "max_io_psi_full_avg10": defaults.max_io_psi_full_avg10,
+        "drain_on_park_enabled": defaults.drain_on_park_enabled,
+        "drain_on_park_moves_per_cycle": defaults.drain_on_park_moves_per_cycle,
+        "drain_on_park_with_pending_enabled": defaults.drain_on_park_with_pending_enabled,
+        "max_cpu_check_ms": defaults.max_cpu_check_ms,
+        **raw,
+    }
     # Configs written for 0.10.0 and earlier may still name the flag.
-    if raw.pop("parked_wake_consolidation_enabled", False) is not False:
-        raise ValueError("policy.parked_wake_consolidation_enabled is not supported: parked-wake "
-                         "consolidation was removed; delete the key")
-    expected = {item.name for item in fields(defaults)} - _RUNTIME_POLICY_FIELDS
-    _require_exact_keys("policy", raw, expected)
-    values: dict[str, object] = {}
-    integer_minimums = {
-        "live_pressure_window_seconds": 1,
-        "live_pressure_min_samples": 1,
-        "live_pressure_fresh_seconds": 1,
-        "create_pressure_window_seconds": 1,
-        "create_pressure_min_samples": 1,
-        "create_pressure_fresh_seconds": 1,
-        "create_target_concurrency_per_node": 1,
-        "provisioning_latency_lookback_seconds": 60,
-    }
-    unit_interval_fields = {
-        "provisioning_capacity_weight",
-        "stale_provisioning_capacity_weight",
-        "target_cpu_utilization",
-        "target_memory_utilization",
-        "target_storage_queue_utilization",
-    }
-    bool_fields = {
-        item.name
-        for item in fields(defaults)
-        if isinstance(getattr(defaults, item.name), bool)
-    }
-    for name in expected:
-        value = raw[name]
-        default = getattr(defaults, name)
-        if name == "warm_resources":
-            values[name] = _resource_quantity("policy.warm_resources", value)
-        elif name in bool_fields:
-            if not isinstance(value, bool):
-                raise ValueError(f"policy.{name} must be a boolean")
-            values[name] = value
-        elif isinstance(default, int):
-            values[name] = _require_int(
-                f"policy.{name}", value, minimum=integer_minimums.get(name, 0)
-            )
-        elif isinstance(default, float):
-            minimum = 0.01 if name in unit_interval_fields else 0.0
-            maximum = 1.0 if name in unit_interval_fields else None
-            if name == "max_io_psi_full_avg10":
-                maximum = 100.0
-            if name in {
-                "provisioning_capacity_weight",
-                "stale_provisioning_capacity_weight",
-            }:
-                minimum = 0.0
-            values[name] = _require_float(
-                f"policy.{name}", value, minimum=minimum, maximum=maximum
-            )
-        else:
-            raise AssertionError(f"unsupported ScalePolicy field: {name}")
-    result = replace(
-        defaults,
-        **values,
-        heartbeat_ttl_seconds=heartbeat_ttl_seconds,
-        builder_scale_down_idle_seconds=builder_scale_down_idle_seconds,
-        default_node_resources=default_node_resources,
-    )
-    if result.min_nodes > result.max_nodes:
-        raise ValueError("policy.min_nodes cannot exceed policy.max_nodes")
-    return result
-
-
-def _exact_dataclass_values(
-    label: str,
-    raw: object,
-    default: object,
-) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise ValueError(f"{label} must be a JSON object")
-    expected = {item.name for item in fields(default)}
-    _require_exact_keys(label, raw, expected)
-    return dict(raw)
-
-
-def _require_exact_keys(label: str, raw: dict[str, Any], expected: set[str]) -> None:
-    missing = sorted(expected - set(raw))
-    extra = sorted(set(raw) - expected)
-    if missing or extra:
-        details = []
-        if missing:
-            details.append("missing: " + ", ".join(missing))
-        if extra:
-            details.append("unknown: " + ", ".join(extra))
-        raise ValueError(f"{label} fields do not match schema ({'; '.join(details)})")
-
-
-def _require_string(label: str, value: object) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{label} must be a non-empty string")
-    if any(character in value for character in ("\x00", "\r", "\n")):
-        raise ValueError(f"{label} contains invalid characters")
-    return value.strip()
-
-
-def _require_optional_string(label: str, value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{label} must be a string")
-    if any(character in value for character in ("\x00", "\r", "\n")):
-        raise ValueError(f"{label} contains invalid characters")
-    return value.strip()
-
-
-def _require_absolute_path(label: str, value: object) -> str:
-    path = _require_string(label, value)
-    if not Path(path).is_absolute() or path == "/":
-        raise ValueError(f"{label} must be an absolute non-root path")
-    return path
-
-
-def _require_bool(label: str, value: object) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError(f"{label} must be a boolean")
-    return value
-
-
-def _require_int(
-    label: str,
-    value: object,
-    *,
-    minimum: int | None = None,
-    maximum: int | None = None,
-) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{label} must be an integer")
-    if minimum is not None and value < minimum:
-        raise ValueError(f"{label} must be at least {minimum}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{label} must be at most {maximum}")
-    return value
-
-
-def _require_float(
-    label: str,
-    value: object,
-    *,
-    minimum: float | None = None,
-    maximum: float | None = None,
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a finite number")
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        raise ValueError(f"{label} must be a finite number")
-    if minimum is not None and parsed < minimum:
-        raise ValueError(f"{label} must be at least {minimum:g}")
-    if maximum is not None and parsed > maximum:
-        raise ValueError(f"{label} must be at most {maximum:g}")
-    return parsed
-
-
-def _require_port(label: str, value: object) -> int:
-    return _require_int(label, value, minimum=1, maximum=65535)
-
-
-def _string_tuple(label: str, value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not all(
-        isinstance(item, str) and item.strip() for item in value
-    ):
-        raise ValueError(f"{label} must be an array of non-empty strings")
-    return tuple(item.strip() for item in value)
-
-
-def _require_sha1(label: str, value: object) -> None:
-    if (
-        not isinstance(value, str)
-        or len(value) != 40
-        or any(character not in "0123456789abcdef" for character in value)
-    ):
-        raise ValueError(f"{label} must be a lowercase 40-character commit")
-
-
-def _require_repository(label: str, value: object) -> None:
-    repository = _require_string(label, value)
-    allowed = set("abcdefghijklmnopqrstuvwxyz0123456789._/-")
-    if any(character not in allowed for character in repository):
-        raise ValueError(f"{label} is invalid")
-
-
-def _resource_quantity(label: str, raw: object) -> ResourceQuantity:
-    if not isinstance(raw, dict):
-        raise ValueError(f"{label} must be a JSON object")
-    _require_exact_keys(label, raw, {"vcpu", "memory_mb", "disk_mb"})
-    return ResourceQuantity(
-        vcpu=_require_float(f"{label}.vcpu", raw["vcpu"], minimum=0.0),
-        memory_mb=_require_int(f"{label}.memory_mb", raw["memory_mb"], minimum=0),
-        disk_mb=_require_int(f"{label}.disk_mb", raw["disk_mb"], minimum=0),
+    if values.pop("parked_wake_consolidation_enabled", False) is not False:
+        raise ValueError(
+            "policy.parked_wake_consolidation_enabled is not supported: parked-wake "
+            "consolidation was removed; delete the key"
+        )
+    if set(values) & _RUNTIME_POLICY_FIELDS:
+        raise ValueError(
+            "policy fields do not match schema (unknown: "
+            + ", ".join(sorted(set(values) & _RUNTIME_POLICY_FIELDS))
+            + ")"
+        )
+    return validate_dict(
+        ScalePolicy,
+        {
+            **values,
+            "heartbeat_ttl_seconds": heartbeat_ttl_seconds,
+            "builder_scale_down_idle_seconds": builder_scale_down_idle_seconds,
+            "default_node_resources": default_node_resources,
+        },
+        label="policy",
+        require_all=True,
     )

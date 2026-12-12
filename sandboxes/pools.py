@@ -5,7 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 import re
-from typing import Any, Literal, Mapping, Sequence
+from typing import Annotated, Any, Literal, Mapping, Sequence
+
+from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+
+from .validation import (
+    NonEmptyStr,
+    NonNegInt,
+    PosInt,
+    STRICT_ARBITRARY_CONFIG,
+    StrictFiniteFloat,
+    validate_dict,
+)
 
 from .capabilities import (
     DEDICATED_RESOURCES_CAPABILITY,
@@ -33,79 +45,46 @@ PoolMode = Literal["sandbox_node", "gpu_job_worker"]
 VALID_POOL_MODES = frozenset({"sandbox_node", "gpu_job_worker"})
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_ARBITRARY_CONFIG)
 class WorkerPoolConfig:
     """Named worker pool with its own provider, scaling policy, and accelerator shape."""
 
-    name: str
-    enabled: bool = True
+    name: Annotated[StrictStr, Field(pattern=POOL_NAME_RE.pattern)]
+    enabled: StrictBool = True
     mode: PoolMode = "sandbox_node"
     provider: ProviderConfiguration | None = None
-    product_id: str = ""
-    disk_gb: int = 128
-    default_vcpu: float = 6.0
-    default_memory_mb: int = 36_000
+    product_id: StrictStr = ""
+    disk_gb: PosInt = 128
+    default_vcpu: Annotated[StrictFiniteFloat, Field(ge=1.0)] = 6.0
+    default_memory_mb: Annotated[StrictInt, Field(ge=256)] = 36_000
     gpu: GpuCapacity | None = None
-    min_nodes: int = 0
-    max_nodes: int = 4
-    max_sandboxes_per_node: int = 1
-    terminate_after_sandbox: bool = True
-    scale_down_idle_seconds: int = 120
-    pre_expiry_drain_seconds: int = 300
-    capabilities: tuple[str, ...] = ()
+    min_nodes: NonNegInt = 0
+    max_nodes: NonNegInt = 4
+    max_sandboxes_per_node: NonNegInt = 1
+    terminate_after_sandbox: StrictBool = True
+    scale_down_idle_seconds: PosInt = 120
+    pre_expiry_drain_seconds: NonNegInt = 300
+    capabilities: tuple[NonEmptyStr, ...] = ()
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not POOL_NAME_RE.fullmatch(self.name):
-            raise ValueError(f"pool name {self.name!r} is invalid")
-        if not isinstance(self.enabled, bool):
-            raise ValueError(f"pools.{self.name}.enabled must be a boolean")
-        if self.mode not in VALID_POOL_MODES:
-            raise ValueError(
-                f"pools.{self.name}.mode must be one of: "
-                + ", ".join(sorted(VALID_POOL_MODES))
-            )
-        if not isinstance(self.product_id, str):
-            raise ValueError(f"pools.{self.name}.product_id must be a string")
-        if isinstance(self.disk_gb, bool) or not isinstance(self.disk_gb, int) or self.disk_gb < 1:
-            raise ValueError(f"pools.{self.name}.disk_gb must be a positive integer")
-        if (
-            isinstance(self.default_vcpu, bool)
-            or not isinstance(self.default_vcpu, (int, float))
-            or self.default_vcpu < 1.0
-        ):
-            raise ValueError(f"pools.{self.name}.default_vcpu must be >= 1.0")
-        if (
-            isinstance(self.default_memory_mb, bool)
-            or not isinstance(self.default_memory_mb, int)
-            or self.default_memory_mb < 256
-        ):
-            raise ValueError(f"pools.{self.name}.default_memory_mb must be >= 256")
-        if isinstance(self.min_nodes, bool) or not isinstance(self.min_nodes, int) or self.min_nodes < 0:
-            raise ValueError(f"pools.{self.name}.min_nodes must be >= 0")
-        if isinstance(self.max_nodes, bool) or not isinstance(self.max_nodes, int) or self.max_nodes < 0:
-            raise ValueError(f"pools.{self.name}.max_nodes must be >= 0")
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _coerce_provider(cls, value: object) -> ProviderConfiguration | None:
+        if value is None or isinstance(value, ProviderConfiguration):
+            return value
+        return ProviderConfiguration.from_dict(value)
+
+    @field_validator("capabilities", mode="before")
+    @classmethod
+    def _coerce_capabilities(cls, value: object) -> object:
+        if isinstance(value, (list, tuple)):
+            return tuple(value)
+        raise ValueError("capabilities must be a list of strings")
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> "WorkerPoolConfig":
         if self.min_nodes > self.max_nodes:
             raise ValueError(f"pools.{self.name}.min_nodes cannot exceed max_nodes")
-        if (
-            isinstance(self.max_sandboxes_per_node, bool)
-            or not isinstance(self.max_sandboxes_per_node, int)
-            or self.max_sandboxes_per_node < 0
-        ):
-            raise ValueError(f"pools.{self.name}.max_sandboxes_per_node must be >= 0")
-        if not isinstance(self.terminate_after_sandbox, bool):
-            raise ValueError(f"pools.{self.name}.terminate_after_sandbox must be a boolean")
-        if (
-            isinstance(self.scale_down_idle_seconds, bool)
-            or not isinstance(self.scale_down_idle_seconds, int)
-            or self.scale_down_idle_seconds < 1
-        ):
-            raise ValueError(f"pools.{self.name}.scale_down_idle_seconds must be >= 1")
-        if (
-            isinstance(self.pre_expiry_drain_seconds, bool)
-            or not isinstance(self.pre_expiry_drain_seconds, int)
-            or self.pre_expiry_drain_seconds < 0
-        ):
-            raise ValueError(f"pools.{self.name}.pre_expiry_drain_seconds must be >= 0")
+        return self
 
     @property
     def resources(self) -> ResourceQuantity:
@@ -181,61 +160,9 @@ class WorkerPoolConfig:
     def from_dict(cls, name: str, raw: object) -> "WorkerPoolConfig":
         if not isinstance(raw, dict):
             raise ValueError(f"pools.{name} must be an object")
-        allowed = {
-            "enabled",
-            "mode",
-            "provider",
-            "product_id",
-            "disk_gb",
-            "default_vcpu",
-            "default_memory_mb",
-            "gpu",
-            "min_nodes",
-            "max_nodes",
-            "max_sandboxes_per_node",
-            "terminate_after_sandbox",
-            "scale_down_idle_seconds",
-            "pre_expiry_drain_seconds",
-            "capabilities",
-        }
-        unsupported = sorted(set(raw) - allowed)
-        if unsupported:
-            raise ValueError(
-                f"pools.{name} contains unknown fields: " + ", ".join(unsupported)
-            )
-        provider_raw = raw.get("provider")
-        provider = (
-            ProviderConfiguration.from_dict(provider_raw)
-            if provider_raw is not None
-            else None
-        )
-        gpu_raw = raw.get("gpu")
-        gpu = GpuCapacity.from_dict(gpu_raw) if gpu_raw is not None else None
-        caps_raw = raw.get("capabilities", ())
-        if not isinstance(caps_raw, (list, tuple)) or any(
-            not isinstance(item, str) or not item.strip() for item in caps_raw
-        ):
-            raise ValueError(f"pools.{name}.capabilities must be a list of strings")
-        return cls(
-            name=name,
-            enabled=raw.get("enabled", True),
-            mode=raw.get("mode", "sandbox_node"),
-            provider=provider,
-            product_id=raw.get("product_id", ""),
-            disk_gb=raw.get("disk_gb", 128),
-            default_vcpu=float(raw.get("default_vcpu", 6.0))
-            if not isinstance(raw.get("default_vcpu", 6.0), bool)
-            else raw.get("default_vcpu"),
-            default_memory_mb=raw.get("default_memory_mb", 36_000),
-            gpu=gpu,
-            min_nodes=raw.get("min_nodes", 0),
-            max_nodes=raw.get("max_nodes", 4),
-            max_sandboxes_per_node=raw.get("max_sandboxes_per_node", 1),
-            terminate_after_sandbox=raw.get("terminate_after_sandbox", True),
-            scale_down_idle_seconds=raw.get("scale_down_idle_seconds", 120),
-            pre_expiry_drain_seconds=raw.get("pre_expiry_drain_seconds", 300),
-            capabilities=tuple(item.strip() for item in caps_raw),
-        )
+        if "name" in raw:
+            raise ValueError(f"pools.{name} contains unknown fields: name")
+        return validate_dict(cls, {"name": name, **raw}, label=f"pools.{name}")
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
