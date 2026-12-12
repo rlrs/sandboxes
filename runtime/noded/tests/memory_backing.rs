@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 use ucloud_noded::memory_backing::{
-    ActiveMode, MemoryBackingConfig, MemoryBackingError, MemoryBackingRef, MemoryBackingStore, MemoryQuota, QuotaBackend,
+    ActiveMode, MemoryBackingConfig, MemoryBackingError, MemoryBackingRef, MemoryBackingStore, MemoryQuota,
     Result, XfsMemoryQuota, fsxattr, FS_XFLAG_PROJINHERIT, MARKER,
 };
 
@@ -177,7 +177,6 @@ fn prepare_claims_marks_and_provisions_once() {
     );
     assert_eq!((mode(&lease.path), mode(&marker)), (0o700, 0o600));
     assert_eq!(quota.projects.lock().unwrap()[&lease.path], (600000, 4096));
-    assert!(mode(&store.lease_root().join("sb-1.sandbox-1.mutation")) & 0o077 == 0);
     assert_eq!(store.active_mode("sb-1", 1), Some(ActiveMode::File));
 
     // A ready allocation is validated, not re-provisioned; the claim is reused.
@@ -201,7 +200,6 @@ fn prepare_refuses_foreign_identities_limits_and_capacity() {
     store.prepare(&r, "sb-1", 1, None).unwrap();
     let error = store.prepare(&reference("sb-1", 4096), "sb-1", 1, None).unwrap_err();
     assert!(matches!(&error, MemoryBackingError::Backing(m) if m == "memory allocation identity/claim conflicts"));
-    assert_eq!(error.python_class(), "MemoryBackingError");
 
     // The capacity check counts limits, not ceilings, and inserts nothing on failure.
     store.prepare(&reference("sb-2", 8192), "sb-2", 1, Some(4096)).unwrap();
@@ -220,32 +218,20 @@ fn an_interrupted_prepare_resumes_with_its_claim() {
     let r = reference("sb-1", 8192);
     quota.fail.store(true, Ordering::SeqCst);
     let error = store.prepare(&r, "sb-1", 1, Some(1024)).unwrap_err();
-    assert_eq!(error.python_class(), "CalledProcessError");
+    assert!(matches!(error, MemoryBackingError::Command { .. }));
     assert_eq!(row(&node, "sb-1.sandbox-1")[5], SqlValue::Text("preparing".into()));
     assert!(node.root().join("sb-1.sandbox-1").join(MARKER).exists());
     assert_eq!(store.active_mode("sb-1", 1), None);
-    // Python's provisioner reaches `require` only after a ready prepare.
     assert_eq!(message(store.require(&r, "sb-1", 1)), "memory allocation is not retained by this incarnation");
 
     quota.fail.store(false, Ordering::SeqCst);
     let reopened = node.open(&quota).unwrap();
     let lease = reopened.prepare(&r, "sb-1", 1, None).unwrap();
     assert_eq!((lease.project_id, lease.active_mode), (600000, ActiveMode::Ram));
-    // The resumed claim keeps its journalled limit, not the new argument.
     assert_eq!(quota.projects.lock().unwrap()[&lease.path], (600000, 1024));
     assert_eq!(counter(&node), 600001);
     assert_eq!(mode(&node.ram_root().join("sb-1.sandbox-1")), 0o700);
     assert_eq!(reopened.active_mode("sb-1", 1), Some(ActiveMode::Ram));
-
-    // Another process moves the allocation to file; admission re-reads it
-    // before quoting (Python's `observe_allocation`).
-    node.sql().execute("UPDATE allocations SET active_mode='file'", []).unwrap();
-    assert_eq!(reopened.active_mode("sb-1", 1), Some(ActiveMode::Ram), "the cache is not I/O");
-    reopened.observe_allocation("sb-1", 1).unwrap();
-    assert_eq!(reopened.active_mode("sb-1", 1), Some(ActiveMode::File));
-    // Unknown incarnations stay unknown.
-    reopened.observe_allocation("sb-1", 2).unwrap();
-    assert_eq!(reopened.active_mode("sb-1", 2), None);
 }
 
 #[test]
@@ -317,7 +303,7 @@ fn require_revalidates_marker_project_and_ram_directory() {
     quota.projects.lock().unwrap().insert(lease.path.clone(), (600000, 0));
 
     fs::write(lease.path.join(MARKER), b"not json").unwrap();
-    assert_eq!(store.require(&r, "sb-1", 1).unwrap_err().python_class(), "ValueError");
+    assert!(matches!(store.require(&r, "sb-1", 1), Err(MemoryBackingError::Invalid(_))));
     fs::remove_file(lease.path.join(MARKER)).unwrap();
     assert!(matches!(store.require(&r, "sb-1", 1), Err(MemoryBackingError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
 }
@@ -349,11 +335,6 @@ fn open_validates_configuration_and_journal() {
 
     let store = node.open(&quota).unwrap();
     assert_eq!(store.active_mode("sb-1", 1), Some(ActiveMode::File));
-    let copy = node.dir.0.join("copy.sqlite");
-    fs::copy(node.journal(), &copy).unwrap();
-    fs::rename(&copy, node.journal()).unwrap();
-    assert_eq!(message(store.prepare(&reference("sb-2", 8192), "sb-2", 1, None)), "memory journal file was replaced");
-    assert_eq!(message(store.require(&reference("sb-1", 8192), "sb-1", 1)), "memory journal file was replaced");
 }
 
 #[test]
@@ -531,7 +512,7 @@ impl LoopXfs {
         self.dir.0.join("mnt")
     }
 
-    fn store(&self, name: &str, backend: QuotaBackend) -> MemoryBackingStore {
+    fn store(&self, name: &str) -> MemoryBackingStore {
         let config = MemoryBackingConfig {
             root: self.mountpoint().join(name),
             journal: self.dir.0.join(format!("{name}.sqlite")),
@@ -539,7 +520,7 @@ impl LoopXfs {
             active_root: None,
             ram_swappable: false,
         };
-        MemoryBackingStore::open(config, Box::new(XfsMemoryQuota::with_backend(backend))).unwrap()
+        MemoryBackingStore::open(config, Box::new(XfsMemoryQuota::new())).unwrap()
     }
 
     /// `(soft, hard)` KiB block limits from `xfs_quota report`.
@@ -574,41 +555,22 @@ fn project_of(path: &Path) -> (i64, bool) {
 }
 
 #[test]
-fn syscalls_provision_exactly_what_xfs_quota_does() {
+fn syscalls_provision_and_enforce_xfs_project_quotas() {
     let Some(xfs) = LoopXfs::new() else { return };
     let mut probe = XfsMemoryQuota::new();
     fs::DirBuilder::new().mode(0o700).create(xfs.mountpoint().join("probe")).unwrap();
     probe.validate_root(&xfs.mountpoint().join("probe")).unwrap();
     assert_eq!(probe.block_device().unwrap().to_str().unwrap(), xfs.device, "quotactl must address the loop device");
 
-    let syscalls = xfs.store("syscalls", QuotaBackend::Syscalls);
-    let processes = xfs.store("processes", QuotaBackend::XfsQuota);
-    // Projects are the filesystem's: keep the two journals' ids apart.
-    Connection::open(xfs.dir.0.join("processes.sqlite")).unwrap().execute_batch("UPDATE counter SET value=700000").unwrap();
-    let mut leases = Vec::new();
-    for (store, id) in [(&syscalls, "sys"), (&processes, "proc")] {
-        let r = MemoryBackingRef::new(format!("{id}.sandbox-1"), 64 << 20).unwrap();
-        // A limit that is not a whole number of basic blocks rounds down.
-        let lease = store.prepare(&r, id, 1, Some((16 << 20) + 1000)).unwrap();
-        assert_eq!(store.require(&r, id, 1).unwrap(), lease);
-        leases.push(lease);
-    }
-    let (ours, theirs) = (&leases[0], &leases[1]);
-    assert_eq!((ours.project_id, theirs.project_id), (600000, 700000));
-    // Same kernel state: directory and marker in the project, PROJINHERIT
-    // on the directory, whatever XFS keeps on the marker.
-    for lease in [ours, theirs] {
-        assert_eq!(project_of(&lease.path), (lease.project_id, true));
-        assert_eq!(project_of(&lease.path.join(MARKER)).0, lease.project_id);
-    }
-    assert_eq!(project_of(&ours.path.join(MARKER)).1, project_of(&theirs.path.join(MARKER)).1);
-    // Same limits: bsoft = bhard = the limit in basic blocks, which XFS
-    // rounds up to its 4 KiB blocks (16 MiB + 1000 B → 16388 KiB).
-    assert_eq!(xfs.limits(ours.project_id), (16388, 16388));
-    assert_eq!(xfs.limits(theirs.project_id), xfs.limits(ours.project_id));
+    let syscalls = xfs.store("syscalls");
+    let r = MemoryBackingRef::new("sys.sandbox-1", 64 << 20).unwrap();
+    let lease = syscalls.prepare(&r, "sys", 1, Some((16 << 20) + 1000)).unwrap();
+    assert_eq!(syscalls.require(&r, "sys", 1).unwrap(), lease);
+    assert_eq!(lease.project_id, 600000);
+    assert_eq!(project_of(&lease.path), (lease.project_id, true));
+    assert_eq!(project_of(&lease.path.join(MARKER)).0, lease.project_id);
+    assert_eq!(xfs.limits(lease.project_id), (16388, 16388));
 
-    // A second project, then enforcement: XFS fails a write past a project
-    // limit with ENOSPC (EDQUOT is for user and group quotas).
     let r = MemoryBackingRef::new("big.sandbox-1", 64 << 20).unwrap();
     let lease = syscalls.prepare(&r, "big", 1, Some(4 << 20)).unwrap();
     assert_eq!(xfs.limits(lease.project_id), (4096, 4096));
@@ -616,63 +578,4 @@ fn syscalls_provision_exactly_what_xfs_quota_does() {
     let chunk = vec![7u8; 1 << 20];
     let error = (0..8).try_for_each(|_| std::io::Write::write_all(&mut file, &chunk).and_then(|()| file.sync_all())).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
-}
-
-/// Per-prepare cost on a real XFS prjquota filesystem: as root, set
-/// `UCLOUD_NODED_XFS_ROOT` to a directory on one and run with
-/// `--ignored --nocapture`. `UCLOUD_NODED_BENCH_COUNT` prepares per
-/// concurrency; `UCLOUD_NODED_QUOTA_BACKEND=xfs_quota` for the processes.
-#[test]
-#[ignore]
-fn xfs_prepare_cost() {
-    let base = PathBuf::from(std::env::var("UCLOUD_NODED_XFS_ROOT").expect("UCLOUD_NODED_XFS_ROOT"));
-    let count: usize = std::env::var("UCLOUD_NODED_BENCH_COUNT").map(|v| v.parse().unwrap()).unwrap_or(256);
-    let backend = match std::env::var("UCLOUD_NODED_QUOTA_BACKEND").as_deref() {
-        Ok("xfs_quota") => QuotaBackend::XfsQuota,
-        _ => QuotaBackend::Syscalls,
-    };
-    for concurrency in [1usize, 8, 32, 64] {
-        let state = temp_dir();
-        let config = MemoryBackingConfig {
-            root: base.join(format!("bench-{}-{concurrency}", std::process::id())),
-            journal: state.0.join("memory-backing.sqlite"),
-            hard_capacity_bytes: 1 << 50,
-            active_root: None,
-            ram_swappable: false,
-        };
-        let store = Arc::new(MemoryBackingStore::open(config, Box::new(XfsMemoryQuota::with_backend(backend))).unwrap());
-        let next = Arc::new(AtomicUsize::new(0));
-        let started = std::time::Instant::now();
-        let threads: Vec<_> = (0..concurrency)
-            .map(|_| {
-                let (store, next) = (store.clone(), next.clone());
-                std::thread::spawn(move || {
-                    let mut latencies = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, Ordering::SeqCst);
-                        if i >= count {
-                            return latencies;
-                        }
-                        let id = format!("bench-{i}");
-                        let begun = std::time::Instant::now();
-                        store.prepare(&reference(&id, 64 << 20), &id, 1, None).unwrap();
-                        latencies.push(begun.elapsed().as_secs_f64() * 1000.0);
-                    }
-                })
-            })
-            .collect();
-        let mut latencies: Vec<f64> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
-        let wall = started.elapsed().as_secs_f64();
-        latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let at = |q: f64| latencies[((latencies.len() as f64 * q) as usize).min(latencies.len() - 1)];
-        println!(
-            "{backend:?} concurrency {concurrency:>2}: {count} prepares in {wall:.2} s ({:.0}/s); mean {:.1} ms, p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms; {} commits",
-            count as f64 / wall,
-            latencies.iter().sum::<f64>() / latencies.len() as f64,
-            at(0.5),
-            at(0.95),
-            at(1.0),
-            store.journal_commits(),
-        );
-    }
 }

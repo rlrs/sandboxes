@@ -239,12 +239,6 @@ pub type ResidentPass = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct PolicyConfig {
-    /// `status.json` and `agent-demand.json` live in `<state_root>/noded/`.
-    pub state_root: PathBuf,
-    /// This daemon's session (`X-UCloud-Noded-Session`): `status.json`'s
-    /// counters and `seq` start at 0 per session, and the agent folds one
-    /// session's last values into its base when the session changes.
-    pub session: String,
     /// `direct_idle_park_seconds`; 0 or less: no idle pause.
     pub idle_park_seconds: f64,
     pub proc_root: PathBuf,
@@ -253,18 +247,15 @@ pub struct PolicyConfig {
     pub memory_backing_root: Option<PathBuf>,
     /// The reclaim tick's period (250 ms).
     pub tick: Duration,
-    /// Phase 3b (`--rust-admission` and the agent's say-so): the 1 Hz sampler
-    /// pass also measures owned, parkable, managed sandboxes, running or
-    /// paused, and publishes every sample to `resident.json` for the agent.
+    /// Sample owned, parkable, managed sandboxes (running or paused) every 1s
+    /// for in-process admission growth credit.
     pub resident_sampling: bool,
 }
 
 impl PolicyConfig {
     /// The roots of the node's pause tier.
-    pub fn new(state_root: PathBuf, session: String, idle_park_seconds: f64, pause: &PauseConfig) -> PolicyConfig {
+    pub fn new(idle_park_seconds: f64, pause: &PauseConfig) -> PolicyConfig {
         PolicyConfig {
-            state_root,
-            session,
             idle_park_seconds,
             proc_root: pause.warden.proc_root.clone(),
             cgroup_root: pause.cgroup_root.clone(),
@@ -342,9 +333,7 @@ async fn reclaim_loop(engine: Arc<Engine>, mut stopped: watch::Receiver<bool>, j
         let step = engine.clone();
         let Ok(started) = tokio::task::spawn_blocking(move || {
             step.sample_if_due();
-            let started = step.tick();
-            step.write_status();
-            started
+            step.tick()
         })
         .await
         else {

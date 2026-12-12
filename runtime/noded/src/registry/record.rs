@@ -394,15 +394,6 @@ pub struct GrowthIntent {
     pub request_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReflinkOverlapClaim {
-    pub sandbox_id: String,
-    pub sandbox_generation: i64,
-    pub hibernation_generation: i64,
-    pub allocated_bytes: i64,
-    pub manifest_sha256: String,
-}
-
 /// `NodeDrainState`; stored canonical, so `admission_open == !draining`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DrainState {

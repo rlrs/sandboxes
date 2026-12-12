@@ -656,6 +656,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

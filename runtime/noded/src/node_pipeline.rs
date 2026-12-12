@@ -309,7 +309,6 @@ impl NodePipeline {
         let pause_runtime = crate::pause_runtime::PauseRuntime::start(crate::pause_runtime::PauseInputs {
             resident_sampling: config.admission.rust_admission_enabled,
             admission: admission.as_ref().map(|(service, _)| service.clone()),
-            session: "standalone".to_string(),
             escalator,
             wake_hook,
             tier: pause.clone(),

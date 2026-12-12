@@ -127,9 +127,6 @@ pub trait Observations {
     fn memory_mode(&self, key: &Owner) -> MemoryMode;
     /// Park and restore forget an incarnation's samples.
     fn forget(&self, _key: &Owner) {}
-    /// Re-read this key's placement before quoting it (another process may
-    /// have moved it from RAM to file). Blocking.
-    fn reload_mode(&self, _key: &Owner) {}
 }
 
 pub fn intent_key(intent: &GrowthIntent) -> Owner {

@@ -62,7 +62,6 @@ pub type WakeHook =
     Arc<dyn Fn(String, u64, String) -> crate::local_wait::BoxFuture<Result<(), String>> + Send + Sync>;
 
 pub struct PauseInputs {
-    pub session: String,
     pub escalator: Option<Arc<dyn Escalator>>,
     pub wake_hook: Option<WakeHook>,
     pub tier: Arc<PauseTier>,
@@ -86,7 +85,6 @@ impl Escalator for NoopEscalator {
 impl PauseRuntime {
     pub fn start(inputs: PauseInputs) -> PauseRuntime {
         let PauseInputs {
-            session,
             escalator,
             wake_hook,
             tier,
@@ -99,7 +97,7 @@ impl PauseRuntime {
             admission,
         } = inputs;
         let idle = settings.get("idle_park_seconds").and_then(Value::as_f64).unwrap_or(0.0);
-        let mut config = PolicyConfig::new(state_root.clone(), session, idle, tier.config());
+        let mut config = PolicyConfig::new(idle, tier.config());
         config.resident_sampling = resident_sampling;
         let demand = admission.as_ref().map(|service| {
             let inventory = registry.clone();

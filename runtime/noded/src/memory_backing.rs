@@ -24,7 +24,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt}
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
-use crate::fsutil::{FileLock, euid, fsync_dir};
+use crate::fsutil::{euid, fsync_dir};
 
 /// The ownership marker inside each allocation directory.
 pub const MARKER: &str = ".memory-owner.json";
@@ -63,20 +63,6 @@ pub enum MemoryBackingError {
     Sqlite(rusqlite::Error),
     /// Python `subprocess.CalledProcessError`, likewise unmapped.
     Command { argv: Vec<String>, status: Option<i32>, stderr: String },
-}
-
-impl MemoryBackingError {
-    /// The Python exception class the agent would have raised.
-    pub fn python_class(&self) -> &'static str {
-        match self {
-            MemoryBackingError::Backing(_) => "MemoryBackingError",
-            MemoryBackingError::Busy(_) => "MemoryBackingBusyError",
-            MemoryBackingError::Invalid(_) => "ValueError",
-            MemoryBackingError::Io(_) => "OSError",
-            MemoryBackingError::Sqlite(_) => "sqlite3.Error",
-            MemoryBackingError::Command { .. } => "CalledProcessError",
-        }
-    }
 }
 
 impl std::fmt::Display for MemoryBackingError {
@@ -192,27 +178,11 @@ pub trait MemoryQuota: Send + Sync {
     }
 }
 
-/// How [`XfsMemoryQuota::provision`] reaches the kernel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum QuotaBackend {
-    /// `FS_IOC_FSSETXATTR` and `quotactl(Q_XSETQLIM)`, the calls `xfs_quota`
-    /// itself makes; `xfs_quota` when the kernel refuses them (ENOSYS,
-    /// EINVAL) or the filesystem's block device cannot be proven.
-    #[default]
-    Syscalls,
-    /// Python's two `xfs_quota` processes, always.
-    XfsQuota,
-}
-
-/// Python `XfsMemoryQuota` (create-path half).
+/// Real Linux XFS project-quota implementation using `FS_IOC_FSSETXATTR` and `quotactl(Q_XSETQLIM)`.
 #[derive(Debug, Default)]
 pub struct XfsMemoryQuota {
-    backend: QuotaBackend,
     filesystem_root: Option<PathBuf>,
-    /// The filesystem's `st_dev` (the project walk stays on it, as
-    /// `nftw(FTW_MOUNT)` does) and a block device node proven to be it.
     filesystem: Option<(u64, Option<CString>)>,
-    fallback_logged: AtomicBool,
 }
 
 impl XfsMemoryQuota {
@@ -220,16 +190,10 @@ impl XfsMemoryQuota {
         Self::default()
     }
 
-    pub fn with_backend(backend: QuotaBackend) -> Self {
-        XfsMemoryQuota { backend, ..Self::default() }
-    }
-
-    /// The mountpoint `xfs_quota` runs against, once validated.
     pub fn filesystem_root(&self) -> Option<&Path> {
         self.filesystem_root.as_deref()
     }
 
-    /// The block device `quotactl` addresses, once validated and proven.
     pub fn block_device(&self) -> Option<&CStr> {
         self.filesystem.as_ref().and_then(|(_, device)| device.as_deref())
     }
@@ -238,29 +202,17 @@ impl XfsMemoryQuota {
         self.filesystem_root.as_deref().ok_or_else(|| MemoryBackingError::Backing("memory backing root was not validated".into()))
     }
 
-    fn log_fallback(&self, reason: &dyn std::fmt::Display) {
-        if !self.fallback_logged.swap(true, Ordering::SeqCst) {
-            eprintln!("ucloud-noded: memory backing quotas fall back to xfs_quota: {reason}");
-        }
-    }
-
     fn provision_xfs_quota(&self, path: &Path, project_id: i64, limit_bytes: i64) -> Result<()> {
-        for argv in provision_commands(self.mountpoint()?, path, project_id, limit_bytes) {
-            run_checked(&argv)?;
+        let fs_root = self.mountpoint()?;
+        let mut project = OsString::from("project -s -p ");
+        project.push(path.as_os_str());
+        project.push(format!(" {project_id}"));
+        let limit = OsString::from(format!("limit -p bsoft={limit_bytes} bhard={limit_bytes} {project_id}"));
+        for command in [project, limit] {
+            run_checked(&["xfs_quota".into(), "-x".into(), "-c".into(), command, fs_root.as_os_str().to_owned()])?;
         }
         Ok(())
     }
-}
-
-/// The two `xfs_quota` invocations `provision` runs, exactly as Python builds them.
-pub fn provision_commands(filesystem_root: &Path, path: &Path, project_id: i64, limit_bytes: i64) -> [Vec<OsString>; 2] {
-    let mut project = OsString::from("project -s -p ");
-    project.push(path.as_os_str());
-    project.push(format!(" {project_id}"));
-    let limit = OsString::from(format!("limit -p bsoft={limit_bytes} bhard={limit_bytes} {project_id}"));
-    [project, limit].map(|command| {
-        vec!["xfs_quota".into(), "-x".into(), "-c".into(), command, filesystem_root.as_os_str().to_owned()]
-    })
 }
 
 /// `subprocess.run(argv, check=True, capture_output=True, text=True).stdout`.
@@ -496,14 +448,9 @@ impl MemoryQuota for XfsMemoryQuota {
             return fail("memory backing mountpoint is invalid");
         }
         self.filesystem_root = Some(target);
-        if self.backend == QuotaBackend::Syscalls {
-            let filesystem = fs::metadata(root)?.dev();
-            let device = block_device(root, filesystem);
-            if device.is_none() {
-                self.log_fallback(&format_args!("no block device node for {}", root.display()));
-            }
-            self.filesystem = Some((filesystem, device));
-        }
+        let filesystem = fs::metadata(root)?.dev();
+        let device = block_device(root, filesystem);
+        self.filesystem = Some((filesystem, device));
         Ok(())
     }
 
@@ -516,12 +463,10 @@ impl MemoryQuota for XfsMemoryQuota {
         Ok(())
     }
 
-    /// `xfs_quota -c "project -s -p PATH ID"` then `-c "limit -p bsoft=L
-    /// bhard=L ID"`, as the syscalls those make, then the same validation.
     fn provision(&self, path: &Path, project_id: i64, limit_bytes: i64) -> Result<()> {
         let xfs_quota = || self.provision_xfs_quota(path, project_id, limit_bytes);
         match &self.filesystem {
-            Some((filesystem, Some(device))) if self.backend == QuotaBackend::Syscalls => {
+            Some((filesystem, Some(device))) => {
                 let syscalls = || {
                     let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, format!("memory allocation {what} is out of range"));
                     let project = u32::try_from(project_id).map_err(|_| invalid("project id"))?;
@@ -529,7 +474,7 @@ impl MemoryQuota for XfsMemoryQuota {
                     assign_project_tree(path, *filesystem, project)?;
                     set_project_limit(device, project, limit)
                 };
-                provision_with_fallback(syscalls, xfs_quota, |error| self.log_fallback(error))?;
+                provision_with_fallback(syscalls, xfs_quota, |_| {})?;
             }
             _ => xfs_quota()?,
         }
@@ -708,36 +653,6 @@ pub fn marker_bytes(lease: &MemoryBackingLease) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A JSON number, or a bool as Python's `True == 1` sees it.
-fn python_number(value: &Value) -> Option<Value> {
-    match value {
-        Value::Number(_) => Some(value.clone()),
-        Value::Bool(b) => Some(Value::from(u8::from(*b))),
-        _ => None,
-    }
-}
-
-/// Python equality of `json.loads` results: `1 == 1.0 == True`.
-fn python_eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| python_eq(v, w)))
-        }
-        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(v, w)| python_eq(v, w)),
-        (Value::String(x), Value::String(y)) => x == y,
-        (Value::Null, Value::Null) => true,
-        _ => match (python_number(a), python_number(b)) {
-            (Some(Value::Number(x)), Some(Value::Number(y))) => match (x.as_i128(), y.as_i128()) {
-                (Some(x), Some(y)) => x == y,
-                _ => x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| x == y),
-            },
-            _ => false,
-        },
-    }
-}
-
-/// `marker.is_symlink() or json.loads(marker.read_text()) != expected`, inverted.
-/// A missing marker is Python's FileNotFoundError.
 fn marker_matches(marker: &Path, lease: &MemoryBackingLease) -> Result<bool> {
     if fs::symlink_metadata(marker).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Ok(false);
@@ -750,7 +665,7 @@ fn marker_matches(marker: &Path, lease: &MemoryBackingLease) -> Result<bool> {
     }
     let found: Value = serde_json::from_slice(&bytes).map_err(|e| MemoryBackingError::Invalid(e.to_string()))?;
     let expected: Value = serde_json::from_slice(&marker_bytes(lease)).expect("the marker is JSON");
-    Ok(python_eq(&found, &expected))
+    Ok(found == expected)
 }
 
 pub struct MemoryBackingStore {
@@ -760,10 +675,10 @@ pub struct MemoryBackingStore {
     hard_capacity_bytes: i64,
     active_root: Option<PathBuf>,
     quota: Box<dyn MemoryQuota>,
-    journal_identity: (u64, u64),
     writer: JournalWriter,
     reader: Mutex<Connection>,
     active_modes: Mutex<HashMap<(String, u64), ActiveMode>>,
+    mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -852,22 +767,16 @@ impl JournalWriter {
         }
     }
 
-    /// Run `body` as one durable journal write. `check` runs first, holding
-    /// the turn; its failure fails only this writer.
-    fn write<T>(&self, check: impl FnOnce() -> Result<()>, body: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    /// Run `body` as one durable journal write.
+    fn write<T>(&self, body: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.waiters.fetch_add(1, Ordering::SeqCst);
         let mut turn = lock(&self.turn);
         self.waiters.fetch_sub(1, Ordering::SeqCst);
-        let mut group = None;
-        let result = check().and_then(|()| {
-            let joined = self.join(&mut turn)?;
-            group = Some(joined);
-            self.member(&mut turn, body)
-        });
+        let group = self.join(&mut turn)?;
+        let result = self.member(&mut turn, body);
         if result.is_ok() {
             turn.members += 1;
         }
-        // Whoever holds the turn last commits the open group, failed or not.
         let committed = if turn.group.is_some()
             && (self.waiters.load(Ordering::SeqCst) == 0 || turn.members >= GROUP_COMMIT_MAX)
         {
@@ -878,7 +787,7 @@ impl JournalWriter {
         drop(turn);
         let value = result?;
         committed?;
-        group.expect("a member joined a group").wait()?;
+        group.wait()?;
         Ok(value)
     }
 
@@ -1018,14 +927,6 @@ impl MemoryBackingStore {
             )?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS counter (value INTEGER NOT NULL)")?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS features (name TEXT PRIMARY KEY)")?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS retained_checkpoints (\
-                 allocation_id TEXT NOT NULL, hibernation_generation INTEGER NOT NULL, \
-                 manifest_sha256 TEXT NOT NULL, allocated_bytes INTEGER NOT NULL, \
-                 device INTEGER NOT NULL, inode INTEGER NOT NULL, \
-                 project_id INTEGER UNIQUE NOT NULL, state TEXT NOT NULL, \
-                 PRIMARY KEY(allocation_id,hibernation_generation))",
-            )?;
             let counters: i64 = tx.query_row("SELECT COUNT(*) FROM counter", [], |row| row.get(0))?;
             if counters == 0 {
                 tx.execute_batch("INSERT INTO counter VALUES (600000)")?;
@@ -1048,7 +949,6 @@ impl MemoryBackingStore {
             }
         }
 
-        let meta = fs::metadata(&journal)?;
         let writer = connect(&journal, true)?;
         let reader = connect(&journal, false)?;
         Ok(MemoryBackingStore {
@@ -1057,11 +957,11 @@ impl MemoryBackingStore {
             hard_capacity_bytes: hard_capacity_bytes as i64,
             active_root,
             quota,
-            journal_identity: (meta.dev(), meta.ino()),
             writer: JournalWriter::new(journal.clone(), writer),
             journal,
             reader: Mutex::new(reader),
             active_modes: Mutex::new(modes),
+            mutation_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1114,45 +1014,16 @@ impl MemoryBackingStore {
         Ok(mode)
     }
 
-    /// Cached placement, never I/O: admission reads it under its capacity
-    /// guard. `None` when this process has not seen the incarnation; the
-    /// caller then falls back to RAM if a RAM root is configured, else file.
     pub fn active_mode(&self, sandbox_id: &str, generation: u64) -> Option<ActiveMode> {
         lock(&self.active_modes).get(&(sandbox_id.to_string(), generation)).copied()
     }
 
-    /// Python `observe_allocation`: remember the placement another process
-    /// gave this allocation (the agent's RAM-to-file switch), from the
-    /// journal. Admission calls it before quoting a cost, outside its lock.
-    pub fn observe_allocation(&self, sandbox_id: &str, generation: u64) -> Result<()> {
-        let Ok(stored) = i64::try_from(generation) else { return Ok(()) };
-        let mode = {
-            let conn = lock(&self.reader);
-            conn.query_row(
-                "SELECT active_mode FROM allocations WHERE sandbox_id=? AND generation=? AND state!='deleted'",
-                params![sandbox_id, stored],
-                |row| row.get::<_, SqlValue>(0),
-            )
-            .optional()?
-        };
-        if let Some(mode) = mode {
-            self.remember_mode(sandbox_id, generation, text(mode).as_deref())?;
-        }
-        Ok(())
-    }
-
-    fn check_journal_identity(&self) -> Result<()> {
-        let meta = fs::metadata(&self.journal)?;
-        if (meta.dev(), meta.ino()) != self.journal_identity {
-            return fail("memory journal file was replaced");
-        }
-        Ok(())
-    }
-
-    /// Serializes an allocation's durable state and filesystem side effects
-    /// across processes (and a service restart overlap).
-    fn mutation_lock(&self, reference: &MemoryBackingRef) -> Result<FileLock> {
-        Ok(FileLock::acquire(&self.lease_root.join(format!("{}.mutation", reference.allocation_id)), false)?)
+    /// Serializes an allocation's durable state and filesystem side effects in-process.
+    fn mutation_lock(&self, reference: &MemoryBackingRef) -> Arc<Mutex<()>> {
+        lock(&self.mutation_locks)
+            .entry(reference.allocation_id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Python `prepare`: claim capacity and a project id, then write the
@@ -1175,7 +1046,8 @@ impl MemoryBackingStore {
         if limit == 0 || limit > reference.quota_bytes {
             return fail("memory allocation limit exceeds its ceiling");
         }
-        let _mutation = self.mutation_lock(reference)?;
+        let mutation = self.mutation_lock(reference);
+        let _guard = lock(&mutation);
         let (row, created) = self.claim_allocation(reference, sandbox_id, sandbox_generation, limit as i64)?;
         if !created && (!row.owned_by(sandbox_id, sandbox_generation, reference.quota_bytes) || row.state_is("deleted")) {
             return fail("memory allocation identity/claim conflicts");
@@ -1221,16 +1093,13 @@ impl MemoryBackingStore {
             fsync_dir(&self.root)?;
         }
         self.quota.provision(&path, row.project_id, row.limit_bytes)?;
-        self.writer.write(
-            || self.check_journal_identity(),
-            |conn| {
-                conn.execute(
-                    "UPDATE allocations SET state='ready' WHERE allocation_id=? AND state='preparing'",
-                    [&reference.allocation_id],
-                )?;
-                Ok(())
-            },
-        )?;
+        self.writer.write(|conn| {
+            conn.execute(
+                "UPDATE allocations SET state='ready' WHERE allocation_id=? AND state='preparing'",
+                [&reference.allocation_id],
+            )?;
+            Ok(())
+        })?;
         self.prepare_active(reference, mode)?;
         let active_mode = self.remember_mode(sandbox_id, sandbox_generation, mode)?;
         Ok(MemoryBackingLease { active_mode, ..probe })
@@ -1244,10 +1113,7 @@ impl MemoryBackingStore {
         sandbox_generation: u64,
         limit_bytes: i64,
     ) -> Result<(AllocationRow, bool)> {
-        self.writer.write(
-            || self.check_journal_identity(),
-            |tx| self.claim_body(tx, reference, sandbox_id, sandbox_generation, limit_bytes),
-        )
+        self.writer.write(|tx| self.claim_body(tx, reference, sandbox_id, sandbox_generation, limit_bytes))
     }
 
     /// `claim_allocation`'s group member: a failure undoes only its savepoint.
@@ -1318,10 +1184,10 @@ impl MemoryBackingStore {
     /// must be `ready` for this incarnation; then the marker, the project and
     /// the RAM directory are revalidated.
     pub fn require(&self, reference: &MemoryBackingRef, sandbox_id: &str, sandbox_generation: u64) -> Result<MemoryBackingLease> {
-        let _mutation = self.mutation_lock(reference)?;
+        let mutation = self.mutation_lock(reference);
+        let _guard = lock(&mutation);
         let row = {
             let conn = lock(&self.reader);
-            self.check_journal_identity()?;
             select_allocation(&conn, &reference.allocation_id)?
         };
         let Some(row) = row.filter(|r| r.owned_by(sandbox_id, sandbox_generation, reference.quota_bytes) && r.state_is("ready"))
@@ -1401,10 +1267,10 @@ impl MemoryBackingStore {
     /// Port of `MemoryBackingStore.delete`: called only after the lifecycle
     /// owner has fenced every runtime for this incarnation.
     pub fn delete(&self, reference: &MemoryBackingRef, sandbox_id: &str, sandbox_generation: u64) -> Result<()> {
-        let _mutation = self.mutation_lock(reference)?;
+        let mutation = self.mutation_lock(reference);
+        let _guard = lock(&mutation);
         let row = {
             let conn = lock(&self.reader);
-            self.check_journal_identity()?;
             select_allocation(&conn, &reference.allocation_id)?
         };
         let path = self.root.join(&reference.allocation_id);
@@ -1445,16 +1311,13 @@ impl MemoryBackingStore {
             } else {
                 self.validate(reference, sandbox_id, sandbox_generation, row.project_id, row.active_mode.as_deref())?;
             }
-            self.writer.write(
-                || self.check_journal_identity(),
-                |conn| {
-                    conn.execute(
-                        "UPDATE allocations SET state='deleting' WHERE allocation_id=?",
-                        [&reference.allocation_id],
-                    )?;
-                    Ok(())
-                },
-            )?;
+            self.writer.write(|conn| {
+                conn.execute(
+                    "UPDATE allocations SET state='deleting' WHERE allocation_id=?",
+                    [&reference.allocation_id],
+                )?;
+                Ok(())
+            })?;
         }
         let _alloc_lock = self.try_exclusive_allocation_lock(reference)?;
         if path.exists() {
@@ -1470,17 +1333,15 @@ impl MemoryBackingStore {
             }
         }
         self.quota.release(&self.root, row.project_id)?;
-        self.writer.write(
-            || self.check_journal_identity(),
-            |conn| {
-                conn.execute(
-                    "UPDATE allocations SET state='deleted' WHERE allocation_id=? AND state='deleting'",
-                    [&reference.allocation_id],
-                )?;
-                Ok(())
-            },
-        )?;
+        self.writer.write(|conn| {
+            conn.execute(
+                "UPDATE allocations SET state='deleted' WHERE allocation_id=? AND state='deleting'",
+                [&reference.allocation_id],
+            )?;
+            Ok(())
+        })?;
         self.forget_mode(sandbox_id, sandbox_generation);
+        lock(&self.mutation_locks).remove(&reference.allocation_id);
         Ok(())
     }
 }
@@ -1501,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn marker_bytes_match_python_json_dump() {
+    fn marker_bytes_match_expected_json() {
         assert_eq!(
             String::from_utf8(marker_bytes(&lease(600000))).unwrap(),
             r#"{"allocation_id": "sb-1.sandbox-1", "project_id": 600000, "quota_bytes": 4294967296, "sandbox_generation": 1, "sandbox_id": "sb-1", "version": 1}"#
@@ -1509,29 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn marker_comparison_is_python_equality() {
-        let expected: Value = serde_json::from_slice(&marker_bytes(&lease(7))).unwrap();
-        let mut found = expected.clone();
-        found["version"] = serde_json::json!(1.0);
-        assert!(python_eq(&found, &expected));
-        found["version"] = serde_json::json!(true);
-        assert!(python_eq(&found, &expected));
-        found["version"] = serde_json::json!(2);
-        assert!(!python_eq(&found, &expected));
-        found["version"] = serde_json::json!(1);
-        found["extra"] = serde_json::json!(null);
-        assert!(!python_eq(&found, &expected));
-    }
-
-    #[test]
-    fn xfs_quota_argv_matches_python() {
-        let [project, limit] = provision_commands(Path::new("/var/lib/s/mounts"), Path::new("/var/lib/s/mounts/a.sandbox-1"), 600001, 67108864);
-        assert_eq!(project, ["xfs_quota", "-x", "-c", "project -s -p /var/lib/s/mounts/a.sandbox-1 600001", "/var/lib/s/mounts"].map(OsString::from));
-        assert_eq!(limit, ["xfs_quota", "-x", "-c", "limit -p bsoft=67108864 bhard=67108864 600001", "/var/lib/s/mounts"].map(OsString::from));
-    }
-
-    #[test]
-    fn identities_follow_python_ref_validation() {
+    fn identities_follow_ref_validation() {
         assert!(MemoryBackingRef::new("a".repeat(240), 1).is_ok());
         assert!(matches!(MemoryBackingRef::new("a".repeat(241), 1), Err(MemoryBackingError::Invalid(_))));
         assert!(MemoryBackingRef::new("-a", 1).is_err());
@@ -1635,32 +1474,19 @@ mod tests {
                 },
                 |error| logged.set(error.raw_os_error()),
             );
-            (result.map_err(|e| e.python_class()), fell_back.get(), logged.get())
+            (result.is_ok(), fell_back.get(), logged.get())
         };
-        assert_eq!(run(None), (Ok(false), false, None));
-        assert_eq!(run(Some(libc::ENOSYS)), (Ok(true), true, Some(libc::ENOSYS)));
-        assert_eq!(run(Some(libc::EINVAL)), (Ok(true), true, Some(libc::EINVAL)));
-        // Anything else is the node's failure, as a failed xfs_quota was.
-        assert_eq!(run(Some(libc::EPERM)), (Err("OSError"), false, None));
-        assert_eq!(run(Some(libc::ENOTTY)), (Err("OSError"), false, None));
-        // The fallback's own failure is its CalledProcessError.
+        assert_eq!(run(None), (true, false, None));
+        assert_eq!(run(Some(libc::ENOSYS)), (true, true, Some(libc::ENOSYS)));
+        assert_eq!(run(Some(libc::EINVAL)), (true, true, Some(libc::EINVAL)));
+        assert_eq!(run(Some(libc::EPERM)), (false, false, None));
+        assert_eq!(run(Some(libc::ENOTTY)), (false, false, None));
         let failed = provision_with_fallback(
             || Err(io::Error::from_raw_os_error(libc::ENOSYS)),
             || Err(MemoryBackingError::Command { argv: vec!["xfs_quota".into()], status: Some(1), stderr: String::new() }),
             |_| {},
         );
-        assert_eq!(failed.unwrap_err().python_class(), "CalledProcessError");
-        let quota = XfsMemoryQuota::new();
-        quota.log_fallback(&"first");
-        quota.log_fallback(&"second");
-        assert!(quota.fallback_logged.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn xfs_quota_backend_never_resolves_a_device() {
-        let quota = XfsMemoryQuota::with_backend(QuotaBackend::XfsQuota);
-        assert_eq!((quota.block_device(), quota.filesystem_root()), (None, None));
-        assert_eq!(XfsMemoryQuota::new().backend, QuotaBackend::Syscalls);
+        assert!(matches!(failed.unwrap_err(), MemoryBackingError::Command { .. }));
     }
 
     // ---- The journal's group commit. ----
@@ -1688,7 +1514,7 @@ mod tests {
         }
 
         fn insert(&self, key: &str) -> Result<()> {
-            self.writer.write(|| Ok(()), |c| Ok(c.execute("INSERT INTO t VALUES (?)", [key]).map(|_| ())?))
+            self.writer.write(|c| Ok(c.execute("INSERT INTO t VALUES (?)", [key]).map(|_| ())?))
         }
 
         /// What a fresh connection sees: only committed rows.
@@ -1715,70 +1541,30 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         std::thread::scope(|scope| {
             let first = scope.spawn(|| {
-                journal.writer.write(
-                    || Ok(()),
-                    |c| {
-                        c.execute("INSERT INTO t VALUES ('a')", [])?;
-                        inside_tx.send(()).unwrap();
-                        release_rx.lock().unwrap().recv().unwrap();
-                        Ok(())
-                    },
-                )
+                journal.writer.write(|c| {
+                    c.execute("INSERT INTO t VALUES ('a')", [])?;
+                    inside_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                    Ok(())
+                })
             });
             inside_rx.recv().unwrap();
             let second = scope.spawn(|| journal.insert("b"));
             let failing = scope.spawn(|| {
-                journal.writer.write(
-                    || Ok(()),
-                    |c| {
-                        c.execute("INSERT INTO t VALUES ('c')", [])?;
-                        Err::<(), _>(MemoryBackingError::Backing("changed my mind".into()))
-                    },
-                )
+                journal.writer.write(|c| {
+                    c.execute("INSERT INTO t VALUES ('c')", [])?;
+                    Err::<(), _>(MemoryBackingError::Backing("changed my mind".into()))
+                })
             });
-            let refused = scope.spawn(|| journal.writer.write(|| fail("memory journal file was replaced"), |_| Ok(())));
-            journal.wait_for_waiters(3);
-            // Written but not committed: no other connection sees it.
+            journal.wait_for_waiters(2);
             assert!(journal.committed().is_empty());
             release_tx.send(()).unwrap();
             first.join().unwrap().unwrap();
             second.join().unwrap().unwrap();
             assert_eq!(failing.join().unwrap().unwrap_err().to_string(), "changed my mind");
-            assert_eq!(refused.join().unwrap().unwrap_err().to_string(), "memory journal file was replaced");
         });
-        // One COMMIT (one fsync) for both durable writers; the failure undid only its own row.
         assert_eq!(journal.writer.commits.load(Ordering::SeqCst), 1);
         assert_eq!(journal.committed(), ["a", "b"]);
-    }
-
-    #[test]
-    fn a_refused_last_writer_still_commits_the_open_group() {
-        let journal = Journal::new("refused");
-        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Mutex::new(release_rx);
-        std::thread::scope(|scope| {
-            let first = scope.spawn(|| {
-                journal.writer.write(
-                    || Ok(()),
-                    |c| {
-                        c.execute("INSERT INTO t VALUES ('a')", [])?;
-                        inside_tx.send(()).unwrap();
-                        release_rx.lock().unwrap().recv().unwrap();
-                        Ok(())
-                    },
-                )
-            });
-            inside_rx.recv().unwrap();
-            // The only queued writer fails its check: it must commit for the first.
-            let refused = scope.spawn(|| journal.writer.write(|| fail("refused"), |_| Ok(())));
-            journal.wait_for_waiters(1);
-            release_tx.send(()).unwrap();
-            first.join().unwrap().unwrap();
-            assert!(refused.join().unwrap().is_err());
-        });
-        assert_eq!(journal.committed(), ["a"]);
-        assert_eq!(journal.writer.commits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1789,34 +1575,26 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         std::thread::scope(|scope| {
             let first = scope.spawn(|| {
-                journal.writer.write(
-                    || Ok(()),
-                    |c| {
-                        c.execute("INSERT INTO t VALUES ('a')", [])?;
-                        inside_tx.send(()).unwrap();
-                        release_rx.lock().unwrap().recv().unwrap();
-                        Ok(())
-                    },
-                )
+                journal.writer.write(|c| {
+                    c.execute("INSERT INTO t VALUES ('a')", [])?;
+                    inside_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                    Ok(())
+                })
             });
             inside_rx.recv().unwrap();
             let panicking = scope.spawn(|| {
-                journal.writer.write(
-                    || Ok(()),
-                    |c| -> Result<()> {
-                        c.execute("INSERT INTO t VALUES ('p')", [])?;
-                        panic!("writer bug");
-                    },
-                )
+                journal.writer.write(|c| -> Result<()> {
+                    c.execute("INSERT INTO t VALUES ('p')", [])?;
+                    panic!("writer bug");
+                })
             });
             journal.wait_for_waiters(1);
             release_tx.send(()).unwrap();
-            // The group the first writer joined is lost, not half-committed.
             assert_eq!(first.join().unwrap().unwrap_err().to_string(), "memory journal writer panicked");
             assert!(panicking.join().is_err());
         });
         assert!(journal.committed().is_empty());
-        // The writer reconnects for the next group.
         journal.insert("b").unwrap();
         assert_eq!(journal.committed(), ["b"]);
     }

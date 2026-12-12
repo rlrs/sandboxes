@@ -490,10 +490,8 @@ impl AdmissionService {
         blocking(move || metrics.sample()).await.ok().flatten()
     }
 
-    /// `_growth_cost` with a fresh placement and the latest sample.
+    /// `_growth_cost` with the current placement and the latest sample.
     async fn quote(&self, owner: &Owner, bound: u64, kind: Kind, request_id: &str) -> Cost {
-        let (observations, key) = (self.observations.clone(), owner.clone());
-        let _ = blocking(move || observations.reload_mode(&key)).await;
         let sample = self.observations.historical(owner);
         growth::growth_cost(self.observations.memory_mode(owner), bound, kind, request_id, sample.as_ref(), self.now())
     }

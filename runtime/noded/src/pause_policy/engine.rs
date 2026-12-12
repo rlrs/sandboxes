@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use super::budget::ReclaimBudget;
 use super::decision::{Decision, MemoryDemand, decide_resident_wait, swap_room_bytes};
 use super::fence::PauseFence;
-use super::files::{DemandSource, ResidentFile, Status, StatusFile};
+use super::files::{DemandSource, Status};
 use super::plan::{ESCALATION_CONCURRENCY, Key, PausedWait, RECLAIM_WINDOW_BYTES, note_reclaim, reclaim_stalled, relief_plan};
 use super::pressure::PressureSource;
 use super::resident::{ReclaimRequest, ReclaimResult, Reclaimer, ResidentSampler, bundle_cgroup_path, kernel_write};
@@ -130,8 +130,6 @@ pub struct Engine {
     cgroup_paths: Mutex<HashMap<Key, Option<String>>>,
     table: Mutex<Table>,
     idle: Mutex<IdleState>,
-    status_file: Mutex<StatusFile>,
-    resident_file: Mutex<ResidentFile>,
     pub(crate) answered: RwLock<Option<Answered>>,
     /// Runs after each pass that sampled managed sandboxes (step 3c.2: node
     /// admission refreshes its forecasts, as `refresh_resident_memory` does).
@@ -167,8 +165,6 @@ pub fn running_and_alive(record: &Map<String, Value>, proc_root: &std::path::Pat
 impl Engine {
     pub(crate) fn new(config: PolicyConfig, deps: Deps) -> Engine {
         let sampler = Arc::new(ResidentSampler::new(config.cgroup_root.clone(), config.proc_root.clone(), deps.clock.clone()));
-        let status_file = StatusFile::open(&config.state_root, &config.session);
-        let resident_file = ResidentFile::open(&config.state_root, &config.session);
         Engine {
             mechanism: deps.mechanism,
             fence: deps.fence,
@@ -183,8 +179,6 @@ impl Engine {
             cgroup_paths: Mutex::new(HashMap::new()),
             table: Mutex::new(Table::default()),
             idle: Mutex::new(IdleState::default()),
-            status_file: Mutex::new(status_file),
-            resident_file: Mutex::new(resident_file),
             answered: RwLock::new(None),
             resident_pass: RwLock::new(None),
             stopped: AtomicBool::new(false),
@@ -343,12 +337,9 @@ impl Engine {
         self.sampler.sample(key, u32::try_from(pid).ok()?, ticks, path.as_deref()?)
     }
 
-    /// The sampling half of `refresh_resident_memory`: sample every owned,
-    /// parkable incarnation with a marker and, with `resident_sampling`
-    /// (phase 3b), every owned, parkable, managed one, running or paused;
-    /// forget every other. With `resident_sampling` the pass then publishes
-    /// its samples to `resident.json`; a pass that cannot list its candidates
-    /// publishes nothing, so the agent's samples age out (whole bounds).
+    /// Sample every owned, parkable incarnation with a marker and, with
+    /// `resident_sampling`, every owned, parkable, managed one, running or
+    /// paused; forget every other.
     pub fn sample_residents(&self) {
         let markers: HashSet<Key> = match self.mechanism.paused_keys() {
             Ok(keys) => keys.into_iter().collect(),
@@ -370,7 +361,6 @@ impl Engine {
             self.sample_one(&key_of(&candidate.sandbox), &candidate.sandbox);
         }
         if managed {
-            self.write_resident();
             let hook = self.resident_pass.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
             if let Some(hook) = hook {
                 hook();
@@ -381,18 +371,6 @@ impl Engine {
     /// The samples this engine keeps (paused, and managed with `resident_sampling`).
     pub fn sampler(&self) -> &Arc<ResidentSampler> {
         &self.sampler
-    }
-
-    /// Publish every cached sample to `resident.json`.
-    pub fn write_resident(&self) -> Option<Value> {
-        let samples = self.sampler.samples();
-        match lock(&self.resident_file).write(&samples) {
-            Ok(document) => Some(document),
-            Err(error) => {
-                self.log("resident", error);
-                None
-            }
-        }
     }
 
     /// Sample if a second has passed since the last pass.
@@ -491,7 +469,7 @@ impl Engine {
 
     // Status.
 
-    /// What the next status write reports.
+    /// Current in-memory pause policy status.
     pub fn status(&self) -> Status {
         let table = lock(&self.table);
         let decision = table.decision;
@@ -500,17 +478,6 @@ impl Engine {
             paused_sandboxes: table.paused_sandboxes,
             reason: decision.map_or("resident_headroom", |decision| decision.reason),
             reclaim_target_bytes: decision.map_or(0, |decision| decision.target_bytes),
-        }
-    }
-
-    pub fn write_status(&self) -> Option<Value> {
-        let status = self.status();
-        match lock(&self.status_file).write(&status) {
-            Ok(document) => Some(document),
-            Err(error) => {
-                self.log("status", error);
-                None
-            }
         }
     }
 

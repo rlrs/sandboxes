@@ -44,20 +44,6 @@ impl RegistryError {
         RegistryError::Unreadable { cause: cause.to_string() }
     }
 
-    /// The Python class this error is raised as.
-    pub fn python_class(&self) -> &'static str {
-        match self {
-            RegistryError::Registry(_) | RegistryError::Unreadable { .. } => "DirectRegistryError",
-            RegistryError::Conflict(_) => "DirectRegistryConflictError",
-            RegistryError::RegistrationOwned(_) => "DirectRegistrationOwnedError",
-            RegistryError::CapacityUnavailable(_) => "DirectRegistryCapacityUnavailable",
-            RegistryError::ManagedPrimaryOwned { .. } => "ManagedPrimaryOwnedError",
-            RegistryError::Invalid(_) => "ValueError",
-        }
-    }
-
-    /// Python's subclassing: every class but `ValueError` is a `DirectRegistryError`,
-    /// and the last three are `DirectRegistryConflictError`s.
     pub fn is_conflict(&self) -> bool {
         matches!(
             self,

@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 libc = "0.2"
+ring = "0.17"
 sha2 = "0.10"
 shlex = "1"
 http-body-util = "0.1.5"

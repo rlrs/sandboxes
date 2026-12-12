@@ -342,8 +342,6 @@ fn test_config(root: &Path) -> PolicyConfig {
     // Containment checks compare canonical paths.
     let root = std::fs::canonicalize(root).unwrap();
     PolicyConfig {
-        session: "session-test".into(),
-        state_root: root.join("state"),
         idle_park_seconds: 1.0,
         proc_root: root.join("proc"),
         cgroup_root: root.join("cgroup"),
@@ -406,14 +404,11 @@ fn reclaim_runs_only_under_pressure_and_records_metrics() {
     assert_eq!(fixture.tick(&fixture.engine), (1, 0));
     assert_eq!(*fixture.reclaims.lock().unwrap(), [(key("agent"), GIB)]);
     assert_eq!(fixture.engine.paused_wait(&key("agent")).unwrap().reclaiming, 0);
-    let status = fixture.engine.write_status().unwrap();
-    let stats = &status["pause_stats"];
+    let status = fixture.engine.status();
+    let stats = &status.pause_stats;
     assert_eq!((&stats["pause_reclaims"], &stats["pause_reclaimed_bytes"], &stats["pause_reclaim_cancellations"]), (&json!(1), &json!(GIB / 2), &json!(1)));
-    assert_eq!((&stats["pause_reclaim_ms_total"], &stats["pause_reclaim_stalls"], &status["paused_sandboxes"]), (&json!(250), &json!(0), &json!(1)));
-    assert_eq!(status["resident_wait_extra"], json!({"reason": "memory_headroom", "reclaim_target_bytes": 1879048192u64}));
-    // The file says the same, under <state_root>/noded.
-    let written: Value = serde_json::from_slice(&std::fs::read(fixture.dir.0.join("state/noded/status.json")).unwrap()).unwrap();
-    assert_eq!(written, status);
+    assert_eq!((&stats["pause_reclaim_ms_total"], &stats["pause_reclaim_stalls"], status.paused_sandboxes), (&json!(250), &json!(0), 1));
+    assert_eq!((status.reason, status.reclaim_target_bytes), ("memory_headroom", 1879048192u64));
 }
 
 #[test]
@@ -743,21 +738,17 @@ impl Fixture {
 }
 
 #[test]
-fn resident_sampling_measures_managed_incarnations_too_and_publishes_every_sample() {
+fn resident_sampling_measures_managed_incarnations_too() {
     let fixture = Fixture::new();
     fixture.registry.records.lock().unwrap().push(candidate("managed", true));
     fixture.measured("agent", 4242, 3000);
     fixture.measured("managed", 4343, 5000);
-    let published = fixture.dir.0.join("state/noded/resident.json");
-    // Phase 3a: managed sandboxes are the agent's, and nothing is published.
     fixture.engine.sample_residents();
     assert!(fixture.engine.sampler.get(&key("managed")).is_none());
-    assert!(!published.exists());
 
     let mut config = test_config(&fixture.dir.0);
     config.resident_sampling = true;
     let engine = fixture.restart_with(config);
-    let read = || serde_json::from_slice::<Value>(&std::fs::read(&published).unwrap()).unwrap();
     // Node admission refreshes its forecasts after each managed pass.
     let passes = Arc::new(AtomicUsize::new(0));
     let counted = passes.clone();
@@ -769,29 +760,24 @@ fn resident_sampling_measures_managed_incarnations_too_and_publishes_every_sampl
     // Running and managed: sampled. Running and not managed: not.
     assert!(engine.sampler.get(&key("agent")).is_none());
     let sample = engine.sampler.get(&key("managed")).unwrap();
-    let document = read();
-    assert_eq!((&document["seq"], &document["session"]), (&json!(1), &json!("session-test")));
     let cgroup = std::fs::metadata(fixture.dir.0.join("cgroup/ucloud-sandboxes/c-managed")).unwrap();
-    assert_eq!(document["samples"], json!([{
-        "sandbox_id": "managed", "generation": 1, "current_bytes": 5000, "anonymous_bytes": 100,
-        "file_bytes": 800, "dirty_bytes": 1, "writeback_bytes": 2, "refault_file_pages": 3,
-        "cgroup_path": "/ucloud-sandboxes/c-managed",
-        "cgroup_device": std::os::unix::fs::MetadataExt::dev(&cgroup),
-        "cgroup_inode": std::os::unix::fs::MetadataExt::ino(&cgroup),
-        "sentry_pid": 4343, "sentry_start_time_ticks": 777, "sampled_at": 100.0,
-        "shared_memory_bytes": 64, "peak_bytes": 5001, "swap_bytes": 0,
-    }]));
-    assert_eq!(sample.sampled_at, 100.0);
-    assert_eq!(std::fs::metadata(&published).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        (sample.current_bytes, sample.anonymous_bytes, sample.file_bytes, sample.dirty_bytes, sample.writeback_bytes, sample.refault_file_pages),
+        (5000, 100, 800, 1, 2, 3)
+    );
+    assert_eq!(
+        (sample.cgroup_path.as_str(), sample.cgroup_device, sample.cgroup_inode, sample.sentry_pid, sample.sentry_start_time_ticks),
+        ("/ucloud-sandboxes/c-managed", std::os::unix::fs::MetadataExt::dev(&cgroup), std::os::unix::fs::MetadataExt::ino(&cgroup), 4343, 777)
+    );
+    assert_eq!((sample.sampled_at, sample.shared_memory_bytes, sample.peak_bytes, sample.swap_bytes), (100.0, 64, 5001, 0));
 
-    // A paused one joins (ordered by key); a later pass is a new seq.
+    // A paused one joins (ordered by key); a later pass updates sampled_at.
     fixture.tier.mark(key("agent"));
     fixture.clock.advance(1.0);
     engine.sample_if_due();
-    let document = read();
-    let ids: Vec<&str> = document["samples"].as_array().unwrap().iter().map(|sample| sample["sandbox_id"].as_str().unwrap()).collect();
-    assert_eq!((&document["seq"], ids), (&json!(2), vec!["agent", "managed"]));
-    assert_eq!(document["samples"][1]["sampled_at"], json!(101.0));
+    let ids: Vec<String> = engine.sampler().samples().into_iter().map(|((id, _), _)| id).collect();
+    assert_eq!(ids, vec!["agent", "managed"]);
+    assert_eq!(engine.sampler.get(&key("managed")).unwrap().sampled_at, 101.0);
     assert_eq!(passes.load(Ordering::SeqCst), 2);
     // Growth credit reads the last sample whatever its age; `get` is live only.
     fixture.clock.advance(10.0);
@@ -804,36 +790,25 @@ fn resident_sampling_measures_managed_incarnations_too_and_publishes_every_sampl
     fixture.registry.records.lock().unwrap()[0].parkable = false;
     fixture.clock.advance(1.0);
     engine.sample_if_due();
-    assert_eq!(read()["samples"], json!([]));
+    assert!(engine.sampler().samples().is_empty());
     assert!(engine.sampler.get(&key("managed")).is_none());
-    let leftovers = std::fs::read_dir(fixture.dir.0.join("state/noded")).unwrap().filter_map(|entry| entry.ok()).filter(|entry| entry.file_name().to_string_lossy().starts_with('.')).count();
-    assert_eq!(leftovers, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_policy_runs_until_stopped_and_publishes_its_status() {
+async fn the_policy_runs_until_stopped_and_updates_status() {
     let fixture = Fixture::new();
     fixture.tier.mark(key("agent"));
     let handle = PausePolicy::start_engine(fixture.restart());
-    let status = fixture.dir.0.join("state/noded/status.json");
-    let mut written = None;
     for _ in 0..500 {
-        if let Ok(bytes) = std::fs::read(&status)
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-        {
-            written = Some(value);
+        if handle.status().paused_sandboxes == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let written = written.expect("status.json was written");
-    assert_eq!(written["paused_sandboxes"], 1);
+    assert_eq!(handle.status().paused_sandboxes, 1);
     assert_eq!(handle.engine().paused_waits().len(), 1);
     assert_eq!(handle.status().reason, "resident_headroom");
     handle.stop().await;
-    let seq = serde_json::from_slice::<Value>(&std::fs::read(&status).unwrap()).unwrap()["seq"].clone();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&status).unwrap()).unwrap()["seq"], seq); // Stopped.
 }
 
 /// The real pause tier under the policy, with a fake runsc: an idle pause
@@ -891,7 +866,7 @@ fn the_real_pause_tier_pauses_an_idle_sandbox() {
     });
     let clock = FakeClock::at(10.0);
     write_pressure(&root.join("proc"), 0.9, 90 * GIB, None);
-    let mut config = PolicyConfig::new(root.join("state"), "session-test".into(), 1.0, &pause);
+    let mut config = PolicyConfig::new(1.0, &pause);
     config.tick = Duration::from_millis(10);
     let engine = Engine::new(config, Deps {
         mechanism: Arc::new(tier.clone()),

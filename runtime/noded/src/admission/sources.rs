@@ -38,15 +38,13 @@ fn owner_record(record: &Registration) -> OwnerRecord {
 }
 
 impl Owners for Registry {
-    /// A fresh read: the agent commits creates and deletes in its own
-    /// process, and asks for their admission right after.
     fn owner(&self, sandbox_id: &str) -> Result<Option<OwnerRecord>, String> {
-        let record = self.get_fresh(sandbox_id).map_err(|error| error.to_string())?;
+        let record = self.get(sandbox_id).map_err(|error| error.to_string())?;
         Ok(record.as_deref().map(owner_record))
     }
 
     fn owners(&self, sandbox_ids: &[String]) -> Result<HashMap<String, Option<OwnerRecord>>, String> {
-        let snapshot = self.snapshot_fresh().map_err(|error| error.to_string())?;
+        let snapshot = self.snapshot().map_err(|error| error.to_string())?;
         Ok(sandbox_ids.iter().map(|id| (id.clone(), snapshot.get(id).map(|record| owner_record(record)))).collect())
     }
 
@@ -171,12 +169,6 @@ impl Observations for NodeObservations {
     fn forget(&self, key: &Owner) {
         if let Some(sampler) = self.sampler.get() {
             sampler.forget(key);
-        }
-    }
-
-    fn reload_mode(&self, key: &Owner) {
-        if let Some(modes) = &self.modes {
-            let _ = modes.observe_allocation(&key.0, key.1);
         }
     }
 }
