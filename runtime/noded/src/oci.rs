@@ -562,9 +562,6 @@ impl SandboxSpec {
                 "parkable sandboxes cannot expose SSH because direct host-port sessions bypass the hibernation lifecycle barrier.",
             ));
         }
-        if self.managed_process && !self.parkable {
-            return Err(config("managed_process requires a parkable sandbox."));
-        }
         if self.managed_process && self.profile != "container" {
             return Err(config("managed_process currently requires the container profile."));
         }

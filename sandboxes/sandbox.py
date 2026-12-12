@@ -602,8 +602,6 @@ class SandboxSpec:
                 "parkable sandboxes cannot expose SSH because direct host-port "
                 "sessions bypass the hibernation lifecycle barrier."
             )
-        if self.managed_process and not self.parkable:
-            raise ValueError("managed_process requires a parkable sandbox.")
         if self.managed_process and self.profile != "container":
             raise ValueError(
                 "managed_process currently requires the container profile."

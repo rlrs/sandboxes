@@ -889,9 +889,6 @@ impl SandboxSpec {
         if self.parkable && self.ssh.enabled {
             return Err("parkable sandboxes cannot expose SSH because direct host-port sessions bypass the hibernation lifecycle barrier.".into());
         }
-        if self.managed_process && !self.parkable {
-            return Err("managed_process requires a parkable sandbox.".into());
-        }
         if self.managed_process && self.profile != "container" {
             return Err("managed_process currently requires the container profile.".into());
         }
@@ -1251,5 +1248,11 @@ mod tests {
         );
         // Python's `$` accepts one trailing newline in the ID.
         spec(json!({"id":"x\n","image":"i","memory_mb":1})).validate().unwrap();
+        // Dedicated non-parkable managed_process sandbox is valid; parkable dedicated is still rejected.
+        spec(json!({"id":"ded-m","image":"i","cpus":2,"memory_mb":4096,"disk_mb":8192,"resource_class":"dedicated","parkable":false,"managed_process":true})).validate().unwrap();
+        assert_eq!(
+            invalid(json!({"id":"ded-p","image":"i","cpus":2,"memory_mb":4096,"disk_mb":8192,"resource_class":"dedicated","parkable":true,"managed_process":true})),
+            "dedicated sandboxes do not support parkable lifecycle yet."
+        );
     }
 }

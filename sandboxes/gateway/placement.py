@@ -7,7 +7,7 @@ from typing import Any
 from ..capabilities import (
     DEDICATED_RESOURCES_CAPABILITY, DISK_QUOTA_CAPABILITY, ENVIRONMENT_CONTRACT_CAPABILITY,
     ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY, HIBERNATE_LOCAL_CAPABILITY,
-    MANAGED_PRIMARY_CAPABILITY, STATIC_FILE_MANAGEMENT_CAPABILITY,
+    MANAGED_PRIMARY_CAPABILITY, MANAGED_PRIMARY_UNPARKABLE_CAPABILITY, STATIC_FILE_MANAGEMENT_CAPABILITY,
 )
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..network_policy import SandboxNetworkPolicy
@@ -60,8 +60,10 @@ def sandbox_required_capabilities(spec: dict[str, Any]) -> tuple[str, ...]:
         capabilities.append(policy.capability)
     if bool(spec.get("parkable")):
         capabilities.extend((HIBERNATE_LOCAL_CAPABILITY, DISK_QUOTA_CAPABILITY))
-        if bool(spec.get("managed_process")):
-            capabilities.append(MANAGED_PRIMARY_CAPABILITY)
+    if bool(spec.get("managed_process")):
+        capabilities.append(MANAGED_PRIMARY_CAPABILITY)
+        if not bool(spec.get("parkable")):
+            capabilities.append(MANAGED_PRIMARY_UNPARKABLE_CAPABILITY)
     filesystem = spec.get("filesystem") or {}
     security = spec.get("security") or {}
     if (

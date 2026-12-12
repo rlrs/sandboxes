@@ -25,17 +25,29 @@ TEST_TIER = "contract"
 
 
 class ManagedProcessProtocolTests(unittest.TestCase):
-    def test_managed_sandbox_contract_requires_parkable_empty_primary_slot(
+    def test_managed_sandbox_contract_allows_unparkable_and_requires_empty_primary_slot(
         self,
     ) -> None:
-        with self.assertRaisesRegex(ValueError, "parkable"):
-            SandboxSpec(
-                id="managed",
-                image="busybox",
-                memory_mb=128,
-                disk_mb=128,
-                managed_process=True,
-            ).validate()
+        # Non-parkable managed sandboxes (including dedicated) are valid.
+        SandboxSpec(
+            id="managed-unparkable",
+            image="busybox",
+            cpus=2,
+            memory_mb=128,
+            disk_mb=128,
+            parkable=False,
+            managed_process=True,
+        ).validate()
+        SandboxSpec(
+            id="managed-dedicated",
+            image="busybox",
+            cpus=2,
+            memory_mb=4096,
+            disk_mb=8192,
+            resource_class="dedicated",
+            parkable=False,
+            managed_process=True,
+        ).validate()
         with self.assertRaisesRegex(ValueError, "command"):
             SandboxSpec(
                 id="managed",

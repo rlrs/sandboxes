@@ -161,6 +161,31 @@ class DedicatedSpecTests(unittest.TestCase):
                 }
             ).validate()
 
+        # Dedicated managed_process (non-parkable) is accepted and requires
+        # dedicated + managed-primary + managed-primary-unparkable capabilities.
+        ded_managed = SandboxSpec.from_dict(
+            {
+                "id": "ded-managed",
+                "image": IMAGE,
+                "cpus": 2,
+                "memory_mb": 4096,
+                "disk_mb": 8192,
+                "parkable": False,
+                "managed_process": True,
+                "resource_class": "dedicated",
+            }
+        )
+        ded_managed.validate()
+        from sandboxes.capabilities import (
+            MANAGED_PRIMARY_CAPABILITY,
+            MANAGED_PRIMARY_UNPARKABLE_CAPABILITY,
+        )
+
+        caps = sandbox_required_capabilities(ded_managed.to_dict())
+        self.assertIn(DEDICATED_RESOURCES_CAPABILITY, caps)
+        self.assertIn(MANAGED_PRIMARY_CAPABILITY, caps)
+        self.assertIn(MANAGED_PRIMARY_UNPARKABLE_CAPABILITY, caps)
+
         # Parkable dedicated rejected
         with self.assertRaises(ValueError):
             SandboxSpec.from_dict(

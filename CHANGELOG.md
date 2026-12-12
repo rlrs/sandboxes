@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.8 - 2026-12-12 (gateway, workers)
+
+- **Allow durable managed jobs (`managed_process=True`) on non-parkable sandboxes (including `resource_class="dedicated"`):**
+  - `sandboxes/sandbox.py`, `runtime/noded/src/oci.rs`, and `runtime/noded/src/registry/spec.rs`: decouple `managed_process=True` from `parkable=True` so dedicated sandboxes can run durable managed primary jobs (`POST /v1/sandboxes/{id}/jobs`, `GET .../jobs/{job}`, `GET .../jobs/{job}/logs/{stream}`, `POST .../jobs/{job}/signal`) without requiring hibernation.
+  - `sandboxes/capabilities.py`, `sandboxes/standalone_noded_config.py`, and `sandboxes/gateway/placement.py`: advertise `managed-primary-unparkable-v1` on workers and require `managed-primary-v1` + `managed-primary-unparkable-v1` when placing `managed_process=True, parkable=False` sandboxes so older workers are never chosen during rolling upgrades.
+
 ## 0.11.7 - 2026-12-08 (workers)
 
 - **Binary-safe exec stdin (`application/octet-stream`) and lossless binary stdout/stderr in `ucloud-noded`:**
