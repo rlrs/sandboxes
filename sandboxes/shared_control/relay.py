@@ -31,7 +31,6 @@ from .model import cancel_until_done
 from .relay_transitions import (
     RetryLifecycle,
     canonicalize_relay_request,
-    classify_wait_mode,
     plan_lifecycle_dispatch_outcome,
 )
 
@@ -93,11 +92,9 @@ class PostgresRelayState:
         storage_budget_bytes=DEFAULT_STORAGE_BUDGET,
         lifecycle_concurrency=256,
         lifecycle_lease_seconds=30,
-        accepted_notifier=None,
         result_notifier=None,
         telemetry=None,
         lifecycle_connections=4,
-        local_model_waits=False,
     ):
         if (
             storage_budget_bytes < RESPONSE_RESERVATION
@@ -119,10 +116,8 @@ class PostgresRelayState:
         self.worker_retention = worker_retention_seconds
         self.storage_budget = storage_budget_bytes
         self.concurrency = lifecycle_concurrency
-        self._active_parks = {}
         self.claim_seconds = lifecycle_lease_seconds
-        self.notifiers = {"park": accepted_notifier, "wake": result_notifier}
-        self.local_model_waits = local_model_waits
+        self.result_notifier = result_notifier
         self.channel = (
             "relay_"
             + hashlib.sha256(
@@ -133,10 +128,9 @@ class PostgresRelayState:
         self._tasks: list[asyncio.Task] = []
         self._closing = False
         self._active: set[asyncio.Task] = set()
-        self._active_by_action = {action: set() for action in self.notifiers}
-        self._lifecycle_dirty: set[str] = set()
-        self._lifecycle_blocked: set[str] = set()
-        self._active_claims: dict[tuple[str, str], object] = {}
+        self._lifecycle_dirty = False
+        self._lifecycle_blocked = False
+        self._active_claims: dict[str, object] = {}
         self._response_waiters: dict[str, set[asyncio.Future]] = {}
         self._delivery_event = asyncio.Event()
         self._dirty_deliveries: set[str] = set()
@@ -171,21 +165,18 @@ class PostgresRelayState:
                     "INSERT INTO relay_quota(deployment_id) VALUES (%s) ON CONFLICT DO NOTHING",
                     (self.deployment,),
                 )
-                mode = (
-                    self.notifiers["park"] is not None,
-                    self.notifiers["wake"] is not None,
-                )
+                wake_enabled = self.result_notifier is not None
                 await conn.execute(
                     "INSERT INTO relay_runtime_config VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
-                    (self.deployment, *mode),
+                    (self.deployment, False, wake_enabled),
                 )
                 current = await (
                     await conn.execute(
-                        "SELECT park_enabled,wake_enabled FROM relay_runtime_config WHERE deployment_id=%s",
+                        "SELECT wake_enabled FROM relay_runtime_config WHERE deployment_id=%s",
                         (self.deployment,),
                     )
                 ).fetchone()
-                if (current["park_enabled"], current["wake_enabled"]) != mode:
+                if current["wake_enabled"] != wake_enabled:
                     raise ValueError(
                         "relay processes disagree about lifecycle configuration"
                     )
@@ -202,7 +193,7 @@ class PostgresRelayState:
                 await lifecycle_store.open()
                 self._lifecycle_store = lifecycle_store
             self._tasks = [asyncio.create_task(self._listen())]
-            if any(self.notifiers.values()):
+            if self.result_notifier is not None:
                 self._tasks.append(asyncio.create_task(self._dispatch_loop()))
                 self._tasks.append(asyncio.create_task(self._renew_lifecycle_loop()))
             self._tasks.append(asyncio.create_task(self._deliver_loop()))
@@ -228,19 +219,12 @@ class PostgresRelayState:
             await self.store.close()
 
     def _signal(self, key):
-        if key == "l" or key in {"l:park", "l:wake"}:
-            actions = self.notifiers if key == "l" else (key[2:],)
-            for action in actions:
-                if self.notifiers[action] is not None:
-                    self._lifecycle_dirty.add(action)
-                    self._counters["lifecycle_" + action + "_hints"] += 1
-            # Action-specific hints are local. The legacy global key remains
-            # valid for peers, old binaries, and LISTEN reconnect recovery.
+        if key in {"l", "l:wake"}:
+            if self.result_notifier is not None:
+                self._lifecycle_dirty = True
+                self._counters["lifecycle_wake_hints"] += 1
             key = "l"
-        if key.startswith("r:") and (
-            key[2:] in self._response_waiters
-            or key[2:] in self._active_parks
-        ):
+        if key.startswith("r:") and key[2:] in self._response_waiters:
             self._dirty_deliveries.add(key[2:])
             self._delivery_event.set()
         for event in tuple(self._waiters.get(key, ())):
@@ -658,12 +642,7 @@ class PostgresRelayState:
             now = await self._now(conn)
             request_id = uuid4().hex
             sandbox_id = api._registration_sandbox_id(reg)
-            local, park = classify_wait_mode(
-                sandbox_id=sandbox_id,
-                local_wait_requested=local_wait,
-                local_model_waits_enabled=bool(self.local_model_waits),
-                has_park_notifier=bool(self.notifiers["park"]),
-            )
+            local = bool(local_wait and sandbox_id)
             await conn.execute(
                 """INSERT INTO relay_requests(deployment_id,request_id,rollout_id,registration_token,endpoint,method,
                 created_at,expires_at,payload_bytes,reserved_bytes,state,idempotency_key,request_digest,reattachable,sandbox_id,sandbox_generation,
@@ -693,12 +672,7 @@ class PostgresRelayState:
                 "INSERT INTO relay_payloads VALUES (%s,%s,%s,%s,%s)",
                 (self.deployment, request_id, raw, encoded["encoding"], Jsonb(headers)),
             )
-            if park:
-                await conn.execute(
-                    "INSERT INTO relay_lifecycle(deployment_id,request_id,action) VALUES (%s,%s,'park')",
-                    (self.deployment, request_id),
-                )
-            await self._notify(conn, "q:" + rollout_id, *(("l:park",) if park else ()))
+            await self._notify(conn, "q:" + rollout_id)
             request = await self._load(conn, request_id)
             # Take the byte-accounting lock LAST; never serialize payload writes
             # and lifecycle setup behind a deployment-wide quota row.
@@ -773,7 +747,6 @@ class PostgresRelayState:
         request = api.RelayRequest(**values)
         request.durable_lifecycle = True
         if request.state == "completed":
-            request.response_committed.set()
             if not request.delivery_pending and request.completed_response is not None:
                 request.future.set_result(request.completed_response)
         return request
@@ -1004,7 +977,7 @@ class PostgresRelayState:
 
     async def _complete(self, conn, row, response, now, *, defer, parts=None):
         raw, encoding, digest = parts or self._response_parts(response)
-        wake = bool(defer and row["sandbox_id"] and self.notifiers["wake"])
+        wake = bool(defer and row["sandbox_id"] and self.result_notifier)
         # A local wait is delivered at once; its wake waits LOCAL_WAKE_GRACE
         # for the guest's TCP acknowledgment (confirm_local_delivery) and runs
         # only without it: a sandbox hibernated while its call was out.
@@ -1021,11 +994,7 @@ class PostgresRelayState:
             DELETE FROM relay_payloads WHERE deployment_id=%s AND request_id=%s), wake AS (
             INSERT INTO relay_lifecycle(deployment_id,request_id,action,next_attempt_at)
             SELECT deployment_id,request_id,'wake',clock_timestamp()+%s*interval '1 second'
-            FROM changed WHERE delivery_pending OR %s ON CONFLICT DO NOTHING),
-            obsolete_parks AS (
-            UPDATE relay_lifecycle l SET done=true
-            FROM changed r WHERE (l.deployment_id,l.request_id)=(r.deployment_id,r.request_id)
-            AND l.action='park' AND NOT l.done AND l.claim_token IS NULL)
+            FROM changed WHERE delivery_pending OR %s ON CONFLICT DO NOTHING)
             SELECT changed.* FROM changed""",
                 (
                     self.deployment,
@@ -1128,11 +1097,11 @@ class PostgresRelayState:
             if time.monotonic() >= next_reconcile:
                 # A fixed schedule recovers missed hints even during a stream
                 # of unrelated notifications. Hints are never authority.
-                ids = list(self._response_waiters.keys() | self._active_parks.keys())
+                ids = list(self._response_waiters)
                 next_reconcile = time.monotonic() + 0.5
             else:
                 ids = [request_id for request_id in self._dirty_deliveries
-                       if request_id in self._response_waiters or request_id in self._active_parks]
+                       if request_id in self._response_waiters]
             self._dirty_deliveries.clear()
             if not ids:
                 continue
@@ -1146,15 +1115,6 @@ class PostgresRelayState:
                     ).fetchall()
                 self._counters["delivery_status_queries"] += 1
                 self._counters["delivery_status_rows"] += len(rows)
-                # A park notifier may still be queued behind checkpoint work.
-                # Tell it when the durable result supersedes that work, just
-                # for the same durable request identity. This
-                # is only an optimization; worker wake fences remain authority.
-                for row in rows:
-                    park = self._active_parks.get(row["request_id"])
-                    if park is not None and row["state"] == "completed":
-                        park.completed_at = row["completed_at"]
-                        park.response_committed.set()
                 missing = set(ids) - {r["request_id"] for r in rows}
                 for request_id in missing:
                     for future in tuple(self._response_waiters.get(request_id, ())):
@@ -1410,9 +1370,8 @@ class PostgresRelayState:
             "averages": {},
         }
 
-    async def _claim_lifecycle(self, limit, *, action=None):
-        operation = "lifecycle_" + (action or "all") + "_claim_"
-        self._counters[operation + "calls"] += 1
+    async def _claim_lifecycle(self, limit):
+        self._counters["lifecycle_wake_claim_calls"] += 1
         async with self._delivery_store.transaction("relay_claim_lifecycle") as conn:
             # Requests are always locked before operations by mutation paths.
             # Claim only operation rows here and COMMIT before touching requests.
@@ -1420,24 +1379,19 @@ class PostgresRelayState:
                 await conn.execute(
                     """WITH due AS (
                 SELECT l.deployment_id,l.request_id,l.action FROM relay_lifecycle l
-                WHERE l.deployment_id=%s AND l.action=ANY(%s) AND NOT l.done AND l.next_attempt_at<=clock_timestamp()
+                WHERE l.deployment_id=%s AND l.action='wake' AND NOT l.done AND l.next_attempt_at<=clock_timestamp()
                 AND (l.claim_until IS NULL OR l.claim_until<=clock_timestamp())
                 ORDER BY l.next_attempt_at,l.request_id LIMIT %s FOR UPDATE OF l SKIP LOCKED)
                 UPDATE relay_lifecycle l SET claim_token=gen_random_uuid(),claim_until=clock_timestamp()+%s*interval '1 second',attempts=l.attempts+1
                 FROM due JOIN relay_requests r ON (r.deployment_id,r.request_id)=(due.deployment_id,due.request_id)
                 WHERE (l.deployment_id,l.request_id,l.action)=(due.deployment_id,due.request_id,due.action)
                 RETURNING l.*,extract(epoch FROM clock_timestamp())::double precision AS claimed_at,to_jsonb(r) AS request_record""",
-                    (
-                        self.deployment,
-                        [k for k, v in self.notifiers.items() if v is not None and (action is None or k == action)],
-                        limit,
-                        self.claim_seconds,
-                    ),
+                    (self.deployment, limit, self.claim_seconds),
                 )
             ).fetchall()
-        self._counters[operation + "rows"] += len(rows)
+        self._counters["lifecycle_wake_claim_rows"] += len(rows)
         if not rows:
-            self._counters[operation + "empty"] += 1
+            self._counters["lifecycle_wake_claim_empty"] += 1
         return rows
 
     async def _dispatch_loop(self):
@@ -1448,42 +1402,29 @@ class PostgresRelayState:
                 if time.monotonic() >= next_reconcile:
                     # Fixed schedule: unrelated hints cannot postpone retry,
                     # lost-notification, or expired-claim recovery.
-                    self._lifecycle_dirty.update(
-                        action for action, notifier in self.notifiers.items()
-                        if notifier is not None
-                    )
+                    self._lifecycle_dirty = True
                     next_reconcile = time.monotonic() + 0.25
                     self._counters["lifecycle_reconciliations"] += 1
                 try:
-                    # Waiting parks cannot consume wake dispatch admission.
-                    # Each class retains durable overflow rather than rejecting work.
-                    for action in ("wake", "park"):
-                        if action not in self._lifecycle_dirty:
-                            continue
-                        # Clear before awaiting SQL so hints received during a
-                        # claim still schedule another pass.
-                        self._lifecycle_dirty.discard(action)
-                        available = self.concurrency - len(self._active_by_action[action])
+                    if self._lifecycle_dirty:
+                        self._lifecycle_dirty = False
+                        available = self.concurrency - len(self._active)
                         if available <= 0:
-                            self._lifecycle_blocked.add(action)
-                            continue
-                        self._lifecycle_blocked.discard(action)
-                        rows = await self._claim_lifecycle(available, action=action)
-                        if self._closing:
-                            return  # Any claimed work recovers after lease expiry.
-                        for row in rows:
-                            task = asyncio.create_task(self._dispatch(row))
-                            self._active.add(task)
-                            self._active_by_action[action].add(task)
-                            task.add_done_callback(self._dispatch_done)
-                        if len(rows) == available:
-                            # A full batch may leave durable overflow. Scan it
-                            # when capacity returns, not after every ordinary
-                            # completion and not for the unrelated action.
-                            if len(self._active_by_action[action]) < self.concurrency:
-                                self._lifecycle_dirty.add(action)
-                            else:
-                                self._lifecycle_blocked.add(action)
+                            self._lifecycle_blocked = True
+                        else:
+                            self._lifecycle_blocked = False
+                            rows = await self._claim_lifecycle(available)
+                            if self._closing:
+                                return  # Any claimed work recovers after lease expiry.
+                            for row in rows:
+                                task = asyncio.create_task(self._dispatch(row))
+                                self._active.add(task)
+                                task.add_done_callback(self._dispatch_done)
+                            if len(rows) == available:
+                                if len(self._active) < self.concurrency:
+                                    self._lifecycle_dirty = True
+                                else:
+                                    self._lifecycle_blocked = True
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -1499,13 +1440,10 @@ class PostgresRelayState:
 
     def _dispatch_done(self, task):
         self._active.discard(task)
-        for action, active in self._active_by_action.items():
-            if task in active:
-                active.discard(task)
-                if action in self._lifecycle_blocked:
-                    self._lifecycle_blocked.discard(action)
-                    self._counters["lifecycle_" + action + "_capacity_wakeups"] += 1
-                    self._signal("l:" + action)
+        if self._lifecycle_blocked:
+            self._lifecycle_blocked = False
+            self._counters["lifecycle_wake_capacity_wakeups"] += 1
+            self._signal("l:wake")
         if not task.cancelled() and task.exception() is not None:
             LOGGER.warning(
                 "relay lifecycle dispatch interrupted; durable claim will recover (%s)",
@@ -1521,27 +1459,27 @@ class PostgresRelayState:
         async with self._delivery_store.transaction("relay_renew_lifecycle") as conn:
             rows = await (await conn.execute(
                 """WITH owned AS (
-                    SELECT * FROM unnest(%s::text[],%s::text[],%s::uuid[])
-                    AS x(request_id,action,claim_token)
+                    SELECT * FROM unnest(%s::text[],%s::uuid[])
+                    AS x(request_id,claim_token)
                 ), eligible AS (
                     SELECT l.deployment_id,l.request_id,l.action
                     FROM relay_lifecycle l JOIN owned x
-                    ON (l.request_id,l.action,l.claim_token)=(x.request_id,x.action,x.claim_token)
-                    WHERE l.deployment_id=%s AND NOT l.done
-                    ORDER BY l.request_id,l.action FOR UPDATE OF l
+                    ON (l.request_id,l.claim_token)=(x.request_id,x.claim_token)
+                    WHERE l.deployment_id=%s AND l.action='wake' AND NOT l.done
+                    ORDER BY l.request_id FOR UPDATE OF l
                 ) UPDATE relay_lifecycle l
                 SET claim_until=clock_timestamp()+%s*interval '1 second'
                 FROM eligible e
                 WHERE (l.deployment_id,l.request_id,l.action)=(e.deployment_id,e.request_id,e.action)
-                RETURNING l.request_id,l.action""",
-                ([key[0] for key, _ in owned], [key[1] for key, _ in owned],
+                RETURNING l.request_id""",
+                ([request_id for request_id, _ in owned],
                  [token for _, token in owned], self.deployment,
                  lifecycle_renewal(self.claim_seconds).extension),
             )).fetchall()
-        renewed = {(row["request_id"], row["action"]) for row in rows}
-        for key, token in owned:
-            if key not in renewed and self._active_claims.get(key) == token:
-                self._active_claims.pop(key)
+        renewed = {row["request_id"] for row in rows}
+        for request_id, token in owned:
+            if request_id not in renewed and self._active_claims.get(request_id) == token:
+                self._active_claims.pop(request_id)
 
     async def _renew_lifecycle_loop(self):
         while not self._closing:
@@ -1563,7 +1501,7 @@ class PostgresRelayState:
         attributes = {
             "relay.lifecycle.dispatch_lag_seconds": max(0.0, dispatched - claimed),
             "relay.request.id": work["request_id"],
-            "relay.lifecycle.action": work["action"],
+            "relay.lifecycle.action": "wake",
             "relay.lifecycle.attempt": work["attempts"],
             "relay.lifecycle.due_wait_seconds": max(
                 0.0, claimed - work["next_attempt_at"].timestamp(),
@@ -1578,35 +1516,26 @@ class PostgresRelayState:
             await self._dispatch_claimed(work)
 
     async def _dispatch_claimed(self, work):
-        request_id, action = work["request_id"], work["action"]
+        request_id = work["request_id"]
         # The claim hydrates only small request columns, never model bodies.
         request = self._request_value(work["request_record"])
         if request.state == "completed":
             request.expires_at = (
                 None  # Accepted result delivery outlives inference timeout.
             )
-        claim_key = (request_id, action)
-        self._active_claims[claim_key] = work["claim_token"]
-        if action == "park":
-            self._active_parks[request_id] = request
-            self._signal("r:" + request_id)
-        epoch, unavailable, failure = None, False, None
-        deferred = None
+        self._active_claims[request_id] = work["claim_token"]
+        epoch, unavailable, failure, deferred = None, False, None, None
         try:
-            # A committed result makes a queued park obsolete. Never replay it.
-            if not (action == "park" and request.state == "completed"):
-                notifier = self.notifiers[action]
-                if notifier is None:
-                    raise RuntimeError("lifecycle notifier missing")
-                # Keep transport acknowledgment separate from the subsequent
-                # durable completion transaction (measured by PostgresDatabase).
-                # This also records HTTP duration when traces are not sampled.
-                with self.telemetry.span(f"relay.lifecycle.{action}.http"):
-                    epoch = await notifier(request)
+            if self.result_notifier is None:
+                raise RuntimeError("lifecycle notifier missing")
+            # Keep transport acknowledgment separate from the subsequent
+            # durable completion transaction (measured by PostgresDatabase).
+            # This also records HTTP duration when traces are not sampled.
+            with self.telemetry.span("relay.lifecycle.wake.http"):
+                epoch = await self.result_notifier(request)
         except api.RelayLifecycleDeferred as exc:
             trace.get_current_span().set_attribute("relay.lifecycle.retry_delay_seconds", exc.seconds)
             deferred = exc.seconds
-            epoch = exc.transport_epoch
         except api.RelayCallerUnavailable:
             unavailable = True
         except asyncio.CancelledError:
@@ -1614,16 +1543,14 @@ class PostgresRelayState:
         except Exception as exc:
             failure = type(exc).__name__  # No credentials/URLs in durable diagnostics.
         finally:
-            if action == "park":
-                self._active_parks.pop(request_id, None)
-            if self._active_claims.get(claim_key) == work["claim_token"]:
-                self._active_claims.pop(claim_key)
+            if self._active_claims.get(request_id) == work["claim_token"]:
+                self._active_claims.pop(request_id)
         async with self._delivery_store.transaction("relay_dispatch_complete") as conn:
-            row = await self._request_lock(conn, request_id)
+            await self._request_lock(conn, request_id)
             current = await (
                 await conn.execute(
-                    "SELECT claim_token,done FROM relay_lifecycle WHERE deployment_id=%s AND request_id=%s AND action=%s FOR UPDATE",
-                    (self.deployment, request_id, action),
+                    "SELECT claim_token,done FROM relay_lifecycle WHERE deployment_id=%s AND request_id=%s AND action='wake' FOR UPDATE",
+                    (self.deployment, request_id),
                 )
             ).fetchone()
             if (
@@ -1633,65 +1560,31 @@ class PostgresRelayState:
             ):
                 return
             plan = plan_lifecycle_dispatch_outcome(
-                action=action,
                 attempts=work["attempts"],
-                parked_transport_epoch=row["parked_transport_epoch"],
-                wake_transport_epoch=row["wake_transport_epoch"],
                 result_epoch=epoch,
                 unavailable=unavailable,
                 failure=failure,
                 deferred=deferred,
             )
             if isinstance(plan, RetryLifecycle):
-                if plan.record_park_epoch is not None:
-                    await conn.execute(
-                        "UPDATE relay_requests SET accepted_notified_at=COALESCE(accepted_notified_at,%s),parked_transport_epoch=COALESCE(parked_transport_epoch,%s) WHERE deployment_id=%s AND request_id=%s",
-                        (
-                            await self._now(conn),
-                            plan.record_park_epoch,
-                            self.deployment,
-                            request_id,
-                        ),
-                    )
                 await conn.execute(
-                    "UPDATE relay_lifecycle SET claim_token=NULL,claim_until=NULL,last_error=%s,next_attempt_at=clock_timestamp()+%s*interval '1 second' WHERE deployment_id=%s AND request_id=%s AND action=%s",
-                    (
-                        plan.last_error,
-                        plan.delay_seconds,
-                        self.deployment,
-                        request_id,
-                        action,
-                    ),
+                    "UPDATE relay_lifecycle SET claim_token=NULL,claim_until=NULL,last_error=%s,next_attempt_at=clock_timestamp()+%s*interval '1 second' WHERE deployment_id=%s AND request_id=%s AND action='wake'",
+                    (plan.last_error, plan.delay_seconds, self.deployment, request_id),
                 )
                 return
             now = await self._now(conn)
-            if plan.action == "wake":
-                await conn.execute(
-                    "UPDATE relay_requests SET wake_notified_at=%s,wake_transport_epoch=%s,delivery_pending=false,delivery_released_at=%s WHERE deployment_id=%s AND request_id=%s",
-                    (
-                        now if plan.wake_notified else None,
-                        plan.epoch,
-                        now,
-                        self.deployment,
-                        request_id,
-                    ),
-                )
-                if plan.reattach_required:
-                    await self._reattach(conn, row)
-                await self._notify(conn, "r:" + request_id)
-            else:
-                await conn.execute(
-                    "UPDATE relay_requests SET accepted_notified_at=COALESCE(accepted_notified_at,%s),parked_transport_epoch=COALESCE(parked_transport_epoch,%s) WHERE deployment_id=%s AND request_id=%s",
-                    (now, plan.epoch, self.deployment, request_id),
-                )
-                if plan.reattach_required:
-                    await self._reattach(conn, row)
             await conn.execute(
-                "UPDATE relay_lifecycle SET done=true,claim_token=NULL,claim_until=NULL,last_error=%s WHERE deployment_id=%s AND request_id=%s AND action=%s",
+                "UPDATE relay_requests SET wake_notified_at=%s,wake_transport_epoch=%s,delivery_pending=false,delivery_released_at=%s WHERE deployment_id=%s AND request_id=%s",
                 (
-                    plan.last_error,
+                    now if plan.wake_notified else None,
+                    plan.epoch,
+                    now,
                     self.deployment,
                     request_id,
-                    action,
                 ),
+            )
+            await self._notify(conn, "r:" + request_id)
+            await conn.execute(
+                "UPDATE relay_lifecycle SET done=true,claim_token=NULL,claim_until=NULL,last_error=%s WHERE deployment_id=%s AND request_id=%s AND action='wake'",
+                (plan.last_error, self.deployment, request_id),
             )

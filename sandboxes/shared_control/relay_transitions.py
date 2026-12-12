@@ -37,15 +37,12 @@ class CanonicalRelayRequest:
 class RetryLifecycle:
     delay_seconds: float
     last_error: str | None
-    record_park_epoch: str | None
 
 
 @dataclass(frozen=True)
 class CompleteLifecycle:
-    action: str
     wake_notified: bool
     epoch: str | None
-    reattach_required: bool
     last_error: str | None
 
 
@@ -88,19 +85,6 @@ def canonicalize_relay_request(
     )
 
 
-def classify_wait_mode(
-    *,
-    sandbox_id: str | None,
-    local_wait_requested: bool,
-    local_model_waits_enabled: bool,
-    has_park_notifier: bool,
-) -> tuple[bool, bool]:
-    """Return (use_local_wait, enqueue_park_obligation) for an accepted relay call."""
-    local = bool(local_wait_requested and local_model_waits_enabled and sandbox_id)
-    park = bool(sandbox_id and has_park_notifier and not local)
-    return local, park
-
-
 def lifecycle_retry_delay_seconds(
     attempts: int,
     *,
@@ -114,45 +98,20 @@ def lifecycle_retry_delay_seconds(
 
 def plan_lifecycle_dispatch_outcome(
     *,
-    action: str,
     attempts: int,
-    parked_transport_epoch: str | None,
-    wake_transport_epoch: str | None,
     result_epoch: str | None,
     unavailable: bool,
     failure: str | None,
     deferred: float | None,
 ) -> LifecycleDispatchPlan:
-    """Decide whether a dispatched park/wake obligation retries or completes (+ reattach)."""
+    """Decide whether a dispatched wake obligation retries or completes."""
     if failure or deferred is not None:
         return RetryLifecycle(
             delay_seconds=lifecycle_retry_delay_seconds(attempts, deferred=deferred),
             last_error=failure,
-            record_park_epoch=result_epoch if action == "park" else None,
         )
-    if action == "wake":
-        reattach = bool(
-            result_epoch is not None
-            and parked_transport_epoch is not None
-            and result_epoch != parked_transport_epoch
-        )
-        return CompleteLifecycle(
-            action="wake",
-            wake_notified=not unavailable,
-            epoch=result_epoch,
-            reattach_required=reattach,
-            last_error="caller_unavailable" if unavailable else None,
-        )
-    original_epoch = parked_transport_epoch or result_epoch
-    reattach = bool(
-        original_epoch is not None
-        and wake_transport_epoch is not None
-        and original_epoch != wake_transport_epoch
-    )
     return CompleteLifecycle(
-        action="park",
-        wake_notified=False,
+        wake_notified=not unavailable,
         epoch=result_epoch,
-        reattach_required=reattach,
         last_error="caller_unavailable" if unavailable else None,
     )

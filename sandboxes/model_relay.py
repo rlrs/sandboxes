@@ -59,10 +59,6 @@ RESULT_NOTIFIER_KEY = web.AppKey(
     "model_relay_result_notifier",
     Callable[["RelayRequest"], Awaitable[str | None]] | None,
 )
-ACCEPTED_NOTIFIER_KEY = web.AppKey(
-    "model_relay_accepted_notifier",
-    Callable[["RelayRequest"], Awaitable[str | None]] | None,
-)
 TELEMETRY_KEY = web.AppKey("model_relay_telemetry", Telemetry)
 _DISABLED_TELEMETRY = Telemetry.disabled("model-relay")
 RELAY_POSTGRES_REQUIRED = (
@@ -106,10 +102,9 @@ class RelayWorkerResponse:
 class RelayLifecycleDeferred(Exception):
     """An identified retry releases its durable claim until the given delay."""
 
-    def __init__(self, seconds: float, *, transport_epoch: str | None = None):
+    def __init__(self, seconds: float):
         super().__init__("lifecycle deferred")
         self.seconds = max(0.05, min(30.0, seconds))
-        self.transport_epoch = transport_epoch
 
 
 class RelayCallerUnavailable(Exception):
@@ -131,11 +126,6 @@ class RelayRequest:
     headers: dict[str, str]
     created_at: float
     future: asyncio.Future[RelayWorkerResponse]
-    response_committed: asyncio.Event = field(
-        default_factory=asyncio.Event,
-        repr=False,
-        compare=False,
-    )
     expires_at: float | None = None
     payload_bytes: int = 0
     delivered_at: float | None = None
@@ -153,12 +143,10 @@ class RelayRequest:
     completed_response: RelayWorkerResponse | None = None
     completed_bytes: int = 0
     wake_notified_at: float | None = None
-    accepted_notified_at: float | None = None
-    parked_transport_epoch: str | None = None
     reattachable: bool = False
     delivery_pending: bool = False
     # A direct private caller on a node that pauses and thaws its own model
-    # waits (sandbox.direct_local_model_waits): no park; wake only if unacknowledged.
+    # waits: wake only if unacknowledged.
     local_wait: bool = False
     durable_lifecycle: bool = True
 
@@ -185,8 +173,8 @@ class RelayRequest:
             "sandbox_id": self.sandbox_id,
             "sandbox_generation": self.sandbox_generation,
             "reattachable": self.reattachable,
-            "accepted_notified_at": self.accepted_notified_at,
-            "parked_transport_epoch": self.parked_transport_epoch,
+            "accepted_notified_at": None,
+            "parked_transport_epoch": None,
         }
 
 
@@ -211,14 +199,12 @@ def create_model_relay_app(
     worker_retention_seconds: float = DEFAULT_WORKER_RETENTION_SECONDS,
     postgres_store=None,
     postgres_storage_budget_bytes: int = 64 * 1024**3,
-    accepted_notifier: Callable[[RelayRequest], Awaitable[str | None]] | None = None,
     result_notifier: Callable[[RelayRequest], Awaitable[str | None]] | None = None,
     unavailable_callers: Callable[
         [set[tuple[str, int]]], Awaitable[dict[tuple[str, int], str]]
     ]
     | None = None,
     telemetry: Telemetry | None = None,
-    local_model_waits: bool = False,
 ) -> web.Application:
     # Base64 expands worker response bodies by 4/3 inside the JSON control API.
     resolved_telemetry = telemetry or Telemetry.disabled("model-relay")
@@ -243,16 +229,13 @@ def create_model_relay_app(
         completed_request_retention_seconds=completed_request_retention_seconds,
         worker_retention_seconds=worker_retention_seconds,
         storage_budget_bytes=postgres_storage_budget_bytes,
-        accepted_notifier=accepted_notifier,
         result_notifier=result_notifier,
-        local_model_waits=local_model_waits,
     )
     app[SANDBOX_TOKEN_KEY] = sandbox_bearer_token
     app[WORKER_TOKEN_KEY] = worker_bearer_token
     app[POLL_TIMEOUT_KEY] = worker_poll_timeout_seconds
     app[REQUEST_TIMEOUT_KEY] = request_timeout_seconds
     app[LEASE_SECONDS_KEY] = worker_lease_seconds
-    app[ACCEPTED_NOTIFIER_KEY] = accepted_notifier
     app[RESULT_NOTIFIER_KEY] = result_notifier
 
     async def maintain_state(_app: web.Application):

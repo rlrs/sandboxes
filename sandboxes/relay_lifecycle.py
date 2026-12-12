@@ -38,31 +38,24 @@ class RelayLifecycleDispatcher:
         self._active: set[asyncio.Task[str | None]] = set()
         self._wake_session = None
 
-    async def notify(self, request: RelayRequest, *, action: str) -> str | None:
-        if action not in {"park", "wake"}:
-            raise ValueError("unsupported relay sandbox lifecycle action")
+    async def notify(self, request: RelayRequest) -> str | None:
         if self._closed:
             raise RuntimeError("relay lifecycle dispatcher is closed")
         # Keep an accepted operation alive across caller cancellation, including
         # async backoff. HTTP attempts do not reserve executor threads.
-        task = asyncio.create_task(self._notify(request, action=action))
+        task = asyncio.create_task(self._notify(request))
         self._active.add(task)
         try:
             return await _finish_before_cancellation(task)
         finally:
             self._active.discard(task)
 
-    async def _notify(self, request: RelayRequest, *, action: str) -> str | None:
+    async def _notify(self, request: RelayRequest) -> str | None:
         deadline = _relay_lifecycle_deadline(request)
         if self._closed:
             raise RuntimeError("relay lifecycle dispatcher is closed")
-        if action == "park" and getattr(request, "completed_at", None) is not None:
-            get_current_span().add_event(
-                "relay.park.skipped", {"reason": "response_committed"}
-            )
-            return None
         if deadline <= time.monotonic():
-            raise TimeoutError(f"relay {action} deadline exceeded")
+            raise TimeoutError("relay wake deadline exceeded")
         from aiohttp import ClientSession, TCPConnector
 
         if self._wake_session is None:
@@ -77,7 +70,6 @@ class RelayLifecycleDispatcher:
                 self.gateway_url,
                 self.bearer_token,
                 request,
-                action=action,
                 attempt=0,
                 deadline=deadline,
             )
@@ -86,9 +78,7 @@ class RelayLifecycleDispatcher:
             # transport never creates a second sleeping retry controller.
             from .model_relay import RelayLifecycleDeferred
 
-            raise RelayLifecycleDeferred(
-                retry.delay_seconds, transport_epoch=retry.transport_epoch
-            ) from retry
+            raise RelayLifecycleDeferred(retry.delay_seconds) from retry
 
     async def close(self) -> None:
         self._closed = True
@@ -101,12 +91,9 @@ class RelayLifecycleDispatcher:
 class _RelayLifecycleRetry(Exception):
     """An identified, side-effect-safe retry; the response socket is closed."""
 
-    def __init__(
-        self, delay_seconds: float, *, transport_epoch: str | None = None
-    ) -> None:
+    def __init__(self, delay_seconds: float) -> None:
         super().__init__("relay lifecycle retry pending")
         self.delay_seconds = delay_seconds
-        self.transport_epoch = transport_epoch
 
 
 def _relay_lifecycle_deadline(relay_request: RelayRequest) -> float:
@@ -123,15 +110,12 @@ async def _post_lifecycle_attempt(
     bearer_token: str | None,
     relay_request: RelayRequest,
     *,
-    action: str,
     attempt: int,
     deadline: float,
 ) -> str | None:
-    """One bounded HTTP attempt, without reserving a blocking worker thread."""
+    """One bounded HTTP wake attempt, without reserving a blocking worker thread."""
     from aiohttp import ClientTimeout
 
-    if action not in {"wake", "park"}:
-        raise ValueError("unsupported relay sandbox lifecycle action")
     if relay_request.sandbox_id is None:
         return None
     if relay_request.sandbox_generation is None:
@@ -151,13 +135,13 @@ async def _post_lifecycle_attempt(
     inject(headers)
     payload = {
         "generation": relay_request.sandbox_generation,
-        "operation_id": f"relay-{action}:{relay_request.request_id}",
+        "operation_id": f"relay-wake:{relay_request.request_id}",
         "rollout_id": relay_request.rollout_id,
         "request_id": relay_request.request_id,
         "request_created_at": relay_request.created_at,
         "durable_lifecycle": True,
     }
-    url = f"{base}/v1/sandboxes/{quote(relay_request.sandbox_id, safe='')}/{action}"
+    url = f"{base}/v1/sandboxes/{quote(relay_request.sandbox_id, safe='')}/wake"
     async with session.post(
         url,
         json=payload,
@@ -180,7 +164,6 @@ async def _post_lifecycle_attempt(
                     response.headers,
                     io.BytesIO(body),
                 ),
-                action=action,
                 attempt=attempt,
                 deadline=deadline,
             )
@@ -197,7 +180,6 @@ async def _post_lifecycle_attempt(
 def _raise_relay_lifecycle_http_error(
     exc: HTTPError,
     *,
-    action: str,
     attempt: int,
     deadline: float,
 ) -> None:
@@ -214,33 +196,17 @@ def _raise_relay_lifecycle_http_error(
         failure = {}
     finally:
         exc.close()
-    if (
-        action == "park"
-        and exc.code == 409
-        and isinstance(failure, dict)
-        and failure.get("error_code") == "park_deferred"
-        and failure.get("retryable") is True
-    ):
-        try:
-            delay = float(failure["retry_after_seconds"])
-        except (KeyError, TypeError, ValueError):
-            delay = 1.0
-        epoch = exc.headers.get("X-UCloud-Sandbox-Transport-Epoch", "").strip() or None
-        raise _RelayLifecycleRetry(
-            max(0.05, min(30.0, delay)), transport_epoch=epoch
-        ) from exc
     permanent = exc.code in {404, 410} or (
         exc.code == 409
         and isinstance(failure, dict)
         and failure.get("retryable") is False
     )
-    if action == "wake" and permanent:
+    if permanent:
         raise RelayCallerUnavailable(exc.code) from exc
     # Only retry positively identified admission failures here. An
     # unclassified 5xx still reaches the worker's existing retry path.
     capacity_pending = (
-        action == "wake"
-        and exc.code in {429, 503}
+        exc.code in {429, 503}
         and isinstance(failure, dict)
         and failure.get("retryable") is True
     )
@@ -264,16 +230,6 @@ def _raise_relay_lifecycle_http_error(
             },
         )
         raise _RelayLifecycleRetry(delay) from exc
-    # Another lifecycle request can win the fence between enqueue and
-    # this explicit park, and a concurrent status/log read can briefly
-    # hold the same activity fence. The bounded idempotent retry
-    # observes the stable result without giving transient reads a
-    # separate failure policy.
-    if (
-        permanent
-        or exc.code != 409
-        or attempt >= 100
-        or (action == "wake" and time.monotonic() + 0.05 >= deadline)
-    ):
+    if exc.code != 409 or attempt >= 100 or time.monotonic() + 0.05 >= deadline:
         raise exc
     raise _RelayLifecycleRetry(0.05) from exc

@@ -281,10 +281,10 @@
   "test_import": 1
  },
  "test_postgres_relay.py": {
-  "clock": 4,
-  "private": 75,
-  "private_patch": 10,
-  "sleep": 19
+  "clock": 2,
+  "private": 64,
+  "private_patch": 9,
+  "sleep": 14
  },
  "test_postgres_routing_snapshot.py": {
   "private": 1,
@@ -323,9 +323,9 @@
   "private": 1
  },
  "test_relay_lifecycle_dispatch.py": {
-  "private": 16,
-  "private_patch": 9,
-  "sleep": 2
+  "private": 13,
+  "private_patch": 6,
+  "sleep": 1
  },
  "test_repack_node_bundle.py": {
   "private": 3,

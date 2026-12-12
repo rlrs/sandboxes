@@ -1171,11 +1171,8 @@ def cmd_serve_model_relay(args: argparse.Namespace) -> int:
     async def unavailable_callers(candidates: set[tuple[str, int]]) -> dict[tuple[str, int], str]:
         return await asyncio.to_thread(routes.terminal_sandbox_incarnations, candidates)
 
-    async def accepted_notifier(relay_request: RelayRequest) -> str | None:
-        return await lifecycle.notify(relay_request, action="park")
-
     async def result_notifier(relay_request: RelayRequest) -> str | None:
-        return await lifecycle.notify(relay_request, action="wake")
+        return await lifecycle.notify(relay_request)
 
     from .shared_control.database import PostgresDatabase
     from .shared_control.credentials import read_private_dsn
@@ -1203,13 +1200,9 @@ def cmd_serve_model_relay(args: argparse.Namespace) -> int:
         postgres_storage_budget_bytes=(
             config.relay_postgres.storage_budget_bytes
         ),
-        accepted_notifier=accepted_notifier,
         result_notifier=result_notifier,
         unavailable_callers=unavailable_callers,
         telemetry=telemetry,
-        # Workers always pause on a private relay call themselves
-        # (sandbox.direct_local_model_waits is retired true).
-        local_model_waits=True,
     )
 
     async def shutdown_telemetry(_app: object) -> None:

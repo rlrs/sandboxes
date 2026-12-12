@@ -10,7 +10,6 @@ from sandboxes.shared_control.relay_transitions import (
     CompleteLifecycle,
     RetryLifecycle,
     canonicalize_relay_request,
-    classify_wait_mode,
     lifecycle_retry_delay_seconds,
     plan_lifecycle_dispatch_outcome,
 )
@@ -45,96 +44,44 @@ class RelayTransitionsTests(unittest.TestCase):
         self.assertEqual(base.digest, with_trace.digest)
         self.assertEqual(base.reserved_bytes, base.payload_bytes + 4096)
 
-    def test_classify_wait_mode_local_wait_suppresses_gateway_park(self) -> None:
+    def test_wake_dispatch_outcome_completes_or_retries(self) -> None:
         self.assertEqual(
-            classify_wait_mode(
-                sandbox_id="sbx-1",
-                local_wait_requested=True,
-                local_model_waits_enabled=True,
-                has_park_notifier=True,
+            plan_lifecycle_dispatch_outcome(
+                attempts=1,
+                result_epoch="epoch-b",
+                unavailable=False,
+                failure=None,
+                deferred=None,
             ),
-            (True, False),
-        )
-        self.assertEqual(
-            classify_wait_mode(
-                sandbox_id="sbx-1",
-                local_wait_requested=False,
-                local_model_waits_enabled=True,
-                has_park_notifier=True,
-            ),
-            (False, True),
-        )
-        self.assertEqual(
-            classify_wait_mode(
-                sandbox_id=None,
-                local_wait_requested=True,
-                local_model_waits_enabled=True,
-                has_park_notifier=True,
-            ),
-            (False, False),
-        )
-
-    def test_park_and_wake_reattach_is_order_independent(self) -> None:
-        # Park finishes first (epoch A), then wake finishes on migrated epoch B.
-        park_first = plan_lifecycle_dispatch_outcome(
-            action="park",
-            attempts=1,
-            parked_transport_epoch=None,
-            wake_transport_epoch=None,
-            result_epoch="epoch-a",
-            unavailable=False,
-            failure=None,
-            deferred=None,
-        )
-        self.assertIsInstance(park_first, CompleteLifecycle)
-        assert isinstance(park_first, CompleteLifecycle)
-        self.assertFalse(park_first.reattach_required)
-
-        wake_second = plan_lifecycle_dispatch_outcome(
-            action="wake",
-            attempts=1,
-            parked_transport_epoch="epoch-a",
-            wake_transport_epoch=None,
-            result_epoch="epoch-b",
-            unavailable=False,
-            failure=None,
-            deferred=None,
-        )
-        assert isinstance(wake_second, CompleteLifecycle)
-        self.assertTrue(wake_second.reattach_required)
-
-        # Wake finishes first (epoch B), then delayed park receipt arrives (epoch A).
-        park_late = plan_lifecycle_dispatch_outcome(
-            action="park",
-            attempts=1,
-            parked_transport_epoch=None,
-            wake_transport_epoch="epoch-b",
-            result_epoch="epoch-a",
-            unavailable=False,
-            failure=None,
-            deferred=None,
-        )
-        assert isinstance(park_late, CompleteLifecycle)
-        self.assertTrue(park_late.reattach_required)
-
-    def test_deferred_park_still_records_epoch_and_uses_deferral_delay(self) -> None:
-        outcome = plan_lifecycle_dispatch_outcome(
-            action="park",
-            attempts=3,
-            parked_transport_epoch=None,
-            wake_transport_epoch=None,
-            result_epoch="epoch-a",
-            unavailable=False,
-            failure=None,
-            deferred=1.5,
-        )
-        self.assertEqual(
-            outcome,
-            RetryLifecycle(
-                delay_seconds=1.5,
+            CompleteLifecycle(
+                wake_notified=True,
+                epoch="epoch-b",
                 last_error=None,
-                record_park_epoch="epoch-a",
             ),
+        )
+        self.assertEqual(
+            plan_lifecycle_dispatch_outcome(
+                attempts=1,
+                result_epoch=None,
+                unavailable=True,
+                failure=None,
+                deferred=None,
+            ),
+            CompleteLifecycle(
+                wake_notified=False,
+                epoch=None,
+                last_error="caller_unavailable",
+            ),
+        )
+        self.assertEqual(
+            plan_lifecycle_dispatch_outcome(
+                attempts=3,
+                result_epoch=None,
+                unavailable=False,
+                failure=None,
+                deferred=1.5,
+            ),
+            RetryLifecycle(delay_seconds=1.5, last_error=None),
         )
 
     @given(attempts=st.integers(min_value=0, max_value=100))

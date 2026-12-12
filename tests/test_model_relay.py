@@ -365,17 +365,16 @@ class ModelRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response_headers["x-upstream"], "worker")
         self.assertNotEqual(response_headers.get("connection"), "close")
 
-    async def test_a_direct_callers_tunnel_answer_needs_no_park_or_wake(self) -> None:
+    async def test_a_direct_callers_tunnel_answer_needs_no_wake(self) -> None:
         # Node-local model waits: a sandbox on the private plaintext path is
         # answered at once and its acknowledgment cancels the wake.
         from unittest.mock import AsyncMock
         from sandboxes import model_relay
-        park, wake = AsyncMock(return_value="epoch"), AsyncMock(return_value="epoch")
+        wake = AsyncMock(return_value="epoch")
         with patch.object(model_relay, "_direct_caller", lambda _request: True):
             async with relay_app(sandbox_bearer_token="sandbox-token", worker_bearer_token="worker-token",
                                  request_timeout_seconds=5, worker_poll_timeout_seconds=1,
-                                 accepted_notifier=park, result_notifier=wake,
-                                 local_model_waits=True) as relay:
+                                 result_notifier=wake) as relay:
                 worker_headers = {"Authorization": "Bearer worker-token"}
                 _status, registered = await relay.request(
                     "POST", "/v1/relay/rollouts", expected=201, headers=worker_headers,
@@ -395,7 +394,6 @@ class ModelRelayTests(unittest.IsolatedAsyncioTestCase):
                 status, body, _headers = await client_task
                 await asyncio.sleep(0.3)  # Any dispatch would happen now, not after the 5 s grace.
         self.assertEqual((status, body), (200, b'{"answer": 1}'))
-        park.assert_not_awaited()
         wake.assert_not_awaited()
 
     async def test_general_tunnel_exposes_json_and_rejects_invalid_base64_response(

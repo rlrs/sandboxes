@@ -54,47 +54,10 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                         str(server.make_url("/")),
                         "token",
                         request,
-                        action="wake",
                         attempt=0,
                         deadline=lifecycle.time.monotonic() + 30,
                     )
         self.assertEqual(seen, list(cases))
-
-    async def test_async_park_honors_worker_deferral_without_treating_it_as_success(
-        self,
-    ):
-        async def reply(request):
-            return web.json_response(
-                {
-                    "error_code": "park_deferred",
-                    "retryable": True,
-                    "retry_after_seconds": 30,
-                },
-                status=409,
-                headers={"X-UCloud-Sandbox-Transport-Epoch": "original"},
-            )
-
-        app = web.Application()
-        app.router.add_post("/v1/sandboxes/s/park", reply)
-        async with TestServer(app) as server, ClientSession() as session:
-            with self.assertRaises(lifecycle._RelayLifecycleRetry) as caught:
-                await lifecycle._post_lifecycle_attempt(
-                    session,
-                    str(server.make_url("/")),
-                    "token",
-                    SimpleNamespace(
-                        sandbox_id="s",
-                        sandbox_generation=1,
-                        request_id="r",
-                        rollout_id="rollout",
-                        created_at=0,
-                    ),
-                    action="park",
-                    attempt=0,
-                    deadline=lifecycle.time.monotonic() + 30,
-                )
-            self.assertEqual(caught.exception.delay_seconds, 30)
-            self.assertEqual(caught.exception.transport_epoch, "original")
 
     async def test_async_transport_bounds_streamed_bodies_and_actual_http_deadline(
         self,
@@ -135,25 +98,11 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                             str(server.make_url("/")),
                             "token",
                             request,
-                            action="wake",
                             attempt=0,
                             deadline=lifecycle.time.monotonic() + seconds,
                         )
             finally:
                 release.set()
-
-    async def test_completed_response_skips_park(self):
-        dispatcher = lifecycle.RelayLifecycleDispatcher("http://gateway", "token")
-        with patch.object(lifecycle, "_post_lifecycle_attempt") as post:
-            try:
-                self.assertIsNone(
-                    await dispatcher.notify(
-                        SimpleNamespace(completed_at=1), action="park"
-                    )
-                )
-                post.assert_not_called()
-            finally:
-                await dispatcher.close()
 
     async def test_durable_deferral_releases_dispatch_without_sleep(self):
         from sandboxes.model_relay import RelayLifecycleDeferred
@@ -162,67 +111,20 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             lifecycle,
             "_post_lifecycle_attempt",
-            side_effect=lifecycle._RelayLifecycleRetry(30, transport_epoch="original"),
+            side_effect=lifecycle._RelayLifecycleRetry(30),
         ):
             try:
                 with self.assertRaises(RelayLifecycleDeferred) as caught:
                     await asyncio.wait_for(
-                        dispatcher.notify(
-                            SimpleNamespace(durable_lifecycle=True), action="park"
-                        ),
+                        dispatcher.notify(SimpleNamespace(durable_lifecycle=True)),
                         0.5,
                     )
                 self.assertEqual(caught.exception.seconds, 30)
-                self.assertEqual(caught.exception.transport_epoch, "original")
                 self.assertFalse(dispatcher._active)
             finally:
                 await dispatcher.close()
 
-    async def test_completed_response_supersedes_next_durable_park_retry(self):
-        from sandboxes.model_relay import RelayLifecycleDeferred
-
-        dispatcher = lifecycle.RelayLifecycleDispatcher("http://gateway", "token")
-        request = SimpleNamespace(completed_at=None, response_committed=asyncio.Event())
-        with patch.object(
-            lifecycle,
-            "_post_lifecycle_attempt",
-            side_effect=lifecycle._RelayLifecycleRetry(5),
-        ) as post:
-            try:
-                with self.assertRaises(RelayLifecycleDeferred):
-                    await dispatcher.notify(request, action="park")
-                request.completed_at = lifecycle.time.time()
-                request.response_committed.set()
-                self.assertIsNone(await dispatcher.notify(request, action="park"))
-                self.assertEqual(post.call_count, 1)
-            finally:
-                await dispatcher.close()
-
-    async def test_committed_response_does_not_abandon_inflight_park(self):
-        dispatcher = lifecycle.RelayLifecycleDispatcher("http://gateway", "token")
-        entered, release = asyncio.Event(), asyncio.Event()
-        request = SimpleNamespace(completed_at=None, response_committed=asyncio.Event())
-
-        async def post(*_args, **_kwargs):
-            entered.set()
-            await asyncio.wait_for(release.wait(), 2)
-            return "parked-epoch"
-
-        with patch.object(lifecycle, "_post_lifecycle_attempt", side_effect=post):
-            task = asyncio.create_task(dispatcher.notify(request, action="park"))
-            try:
-                await asyncio.wait_for(entered.wait(), 1)
-                request.completed_at = lifecycle.time.time()
-                request.response_committed.set()
-                await asyncio.sleep(0.01)
-                self.assertFalse(task.done())
-                release.set()
-                self.assertEqual(await task, "parked-epoch")
-            finally:
-                release.set()
-                await dispatcher.close()
-
-    async def test_park_threads_do_not_limit_async_wakes_or_lose_context(self):
+    async def test_async_wakes_do_not_lose_context_or_abandon_on_cancel(self):
         trace = ContextVar("test_trace", default="missing")
         trace.set("request-trace")
         dispatcher = lifecycle.RelayLifecycleDispatcher("http://gateway", "token")
@@ -234,15 +136,14 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
             nonlocal count
             self.assertEqual(trace.get(), "request-trace")
             count += 1
-            if count == 512:
+            if count == 256:
                 entered.set()
             await release.wait()
             return "epoch"
 
         with patch.object(lifecycle, "_post_lifecycle_attempt", side_effect=post):
             tasks = [
-                asyncio.create_task(dispatcher.notify(SimpleNamespace(), action=action))
-                for action in ("park", "wake")
+                asyncio.create_task(dispatcher.notify(SimpleNamespace()))
                 for _ in range(256)
             ]
             try:
@@ -255,10 +156,10 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 await dispatcher.close()
         self.assertIsInstance(results[0], asyncio.CancelledError)
-        self.assertEqual(results[1:], ["epoch"] * 511)
+        self.assertEqual(results[1:], ["epoch"] * 255)
         self.assertTrue(dispatcher._wake_session.closed)
         with self.assertRaisesRegex(RuntimeError, "closed"):
-            await dispatcher.notify(SimpleNamespace(), action="wake")
+            await dispatcher.notify(SimpleNamespace())
 
     async def test_lifecycle_failure_releases_slot_and_propagates(self):
         dispatcher = lifecycle.RelayLifecycleDispatcher("http://gateway", "token")
@@ -269,10 +170,8 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=[ValueError("failed"), "epoch"],
             ):
                 with self.assertRaisesRegex(ValueError, "failed"):
-                    await dispatcher.notify(SimpleNamespace(), action="wake")
-                self.assertEqual(
-                    await dispatcher.notify(SimpleNamespace(), action="wake"), "epoch"
-                )
+                    await dispatcher.notify(SimpleNamespace())
+                self.assertEqual(await dispatcher.notify(SimpleNamespace()), "epoch")
         finally:
             await dispatcher.close()
 
@@ -282,7 +181,7 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
         dispatcher = lifecycle.RelayLifecycleDispatcher("http://gateway", "token")
         attempts = {}
 
-        def post(_session, _url, _token, request, *, action, attempt, deadline):
+        def post(_session, _url, _token, request, *, attempt, deadline):
             attempts[request.request_id] = attempts.get(request.request_id, 0) + 1
             if request.request_id != "ready" and attempts[request.request_id] == 1:
                 raise lifecycle._RelayLifecycleRetry(1.0)
@@ -293,10 +192,7 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
             try:
                 results = await asyncio.wait_for(
                     asyncio.gather(
-                        *(
-                            dispatcher.notify(request, action="wake")
-                            for request in requests
-                        ),
+                        *(dispatcher.notify(request) for request in requests),
                         return_exceptions=True,
                     ),
                     3,
@@ -308,19 +204,14 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertFalse(dispatcher._active)
                 self.assertEqual(
-                    await dispatcher.notify(
-                        SimpleNamespace(request_id="ready"), action="wake"
-                    ),
+                    await dispatcher.notify(SimpleNamespace(request_id="ready")),
                     "epoch",
                 )
                 # The durable dispatcher may later retry the same identities;
                 # this transport holds no hidden task or timer in the meantime.
                 self.assertEqual(
                     await asyncio.gather(
-                        *(
-                            dispatcher.notify(request, action="wake")
-                            for request in requests
-                        )
+                        *(dispatcher.notify(request) for request in requests)
                     ),
                     ["epoch"] * 64,
                 )
@@ -336,8 +227,7 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(lifecycle, "_post_lifecycle_attempt") as post:
                 with self.assertRaises(TimeoutError):
                     await dispatcher.notify(
-                        SimpleNamespace(expires_at=lifecycle.time.time() - 1),
-                        action="wake",
+                        SimpleNamespace(expires_at=lifecycle.time.time() - 1)
                     )
                 post.assert_not_called()
         finally:
@@ -351,10 +241,10 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
             side_effect=lifecycle._RelayLifecycleRetry(1),
         ) as post:
             with self.assertRaises(RelayLifecycleDeferred):
-                await dispatcher.notify(SimpleNamespace(), action="wake")
+                await dispatcher.notify(SimpleNamespace())
             await dispatcher.close()
             with self.assertRaisesRegex(RuntimeError, "closed"):
-                await dispatcher.notify(SimpleNamespace(), action="wake")
+                await dispatcher.notify(SimpleNamespace())
             self.assertEqual(post.call_count, 1)
             self.assertFalse(dispatcher._active)
 
@@ -399,15 +289,13 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 str(server.make_url("/")), "token"
             )
             tasks = [
-                asyncio.create_task(
-                    dispatcher.notify(request(str(index)), action="wake")
-                )
+                asyncio.create_task(dispatcher.notify(request(str(index))))
                 for index in range(2)
             ]
             try:
                 await asyncio.wait_for(blocked.wait(), 3)
                 ready = await asyncio.wait_for(
-                    dispatcher.notify(request("ready"), action="wake"),
+                    dispatcher.notify(request("ready")),
                     0.75,
                 )
                 self.assertEqual(ready, "epoch-restored")
@@ -422,10 +310,7 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     await asyncio.gather(
-                        *(
-                            dispatcher.notify(request(str(index)), action="wake")
-                            for index in range(2)
-                        )
+                        *(dispatcher.notify(request(str(index))) for index in range(2))
                     ),
                     ["epoch-restored"] * 2,
                 )
@@ -464,7 +349,6 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
             ):
                 lifecycle._raise_relay_lifecycle_http_error(
                     error,
-                    action="wake",
                     attempt=0,
                     deadline=lifecycle.time.monotonic() + 60,
                 )
@@ -502,8 +386,8 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(lifecycle.asyncio, "sleep") as sleep:
                     for _ in range(80):
                         with self.assertRaises(RelayLifecycleDeferred):
-                            await dispatcher.notify(request, action="wake")
-                    result = await dispatcher.notify(request, action="wake")
+                            await dispatcher.notify(request)
+                    result = await dispatcher.notify(request)
                 self.assertEqual(result, "restored")
                 sleep.assert_not_called()
             finally:
@@ -512,8 +396,8 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(body == calls[0] for body in calls))
         self.assertEqual(calls[0]["operation_id"], "relay-wake:request")
 
-    async def test_capacity_retry_respects_remaining_deadline_and_action(self):
-        for action, retry_after in (("wake", "1"), ("wake", "invalid"), ("park", "1")):
+    async def test_capacity_retry_respects_remaining_deadline(self):
+        for retry_after in ("1", "invalid"):
             calls = []
 
             async def reply(request):
@@ -525,7 +409,7 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             app = web.Application()
-            app.router.add_post("/v1/sandboxes/sandbox/" + action, reply)
+            app.router.add_post("/v1/sandboxes/sandbox/wake", reply)
             async with TestServer(app) as server:
                 dispatcher = lifecycle.RelayLifecycleDispatcher(
                     str(server.make_url("/")), "token"
@@ -543,34 +427,27 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
                                 created_at=1.0,
                                 expires_at=lifecycle.time.time() + 0.5,
                             ),
-                            action=action,
                         )
                     self.assertEqual(len(calls), 1)
                 finally:
                     await dispatcher.close()
 
-    async def test_park_conflicts_retry_with_same_body_and_return_epoch(self):
+    async def test_wake_conflicts_retry_with_same_body_and_return_epoch(self):
         calls = []
 
-        async def park(request):
+        async def wake(request):
             calls.append(await request.json())
             if len(calls) < 3:
                 return web.json_response(
-                    {
-                        "error": (
-                            "lifecycle transition is in progress"
-                            if len(calls) == 1
-                            else "sandbox has active exec/file activity that cannot survive park; use SDK start_agent()"
-                        )
-                    },
+                    {"error": "lifecycle transition is in progress"},
                     status=409,
                 )
             return web.json_response(
-                {}, headers={"X-UCloud-Sandbox-Transport-Epoch": "parked"}
+                {}, headers={"X-UCloud-Sandbox-Transport-Epoch": "restored"}
             )
 
         app = web.Application()
-        app.router.add_post("/v1/sandboxes/sandbox/park", park)
+        app.router.add_post("/v1/sandboxes/sandbox/wake", wake)
         async with TestServer(app) as server:
             dispatcher = lifecycle.RelayLifecycleDispatcher(
                 str(server.make_url("/")), "token"
@@ -585,9 +462,9 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
                 )
                 for _ in range(2):
                     with self.assertRaises(RelayLifecycleDeferred):
-                        await dispatcher.notify(request, action="park")
-                result = await dispatcher.notify(request, action="park")
-                self.assertEqual(result, "parked")
+                        await dispatcher.notify(request)
+                result = await dispatcher.notify(request)
+                self.assertEqual(result, "restored")
             finally:
                 await dispatcher.close()
         self.assertEqual(len(calls), 3)

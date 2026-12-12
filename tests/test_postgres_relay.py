@@ -12,7 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, strategies as st
 
-from tests.support import requires_sdk, wait_until_async
+from tests.support import wait_until_async
 from sandboxes import model_relay as api
 from sandboxes.shared_control import relay
 from sandboxes.shared_control.model import cancel_until_done
@@ -194,7 +194,7 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
                 FROM relay_requests WHERE request_id LIKE 'renew-%%'
                 RETURNING request_id,action,claim_token,claim_until""",
             )).fetchall()
-        self.state._active_claims.update({(r["request_id"], r["action"]): r["claim_token"] for r in rows})
+        self.state._active_claims.update({r["request_id"]: r["claim_token"] for r in rows})
         return rows
 
     async def test_stats_separate_due_deferred_and_claimed_work(self):
@@ -749,25 +749,25 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*occupants, return_exceptions=True)
             await cancel_until_done(waiter)
 
-    async def test_a_local_wait_sends_no_park_and_wakes_only_without_an_acknowledgment(self):
+    async def test_a_local_wait_wakes_only_without_an_acknowledgment(self):
         notified = []
 
         async def notify(request):
             notified.append(request.request_id)
             return "epoch"
-        state = await self.bound_state(accepted_notifier=notify, result_notifier=notify, local_model_waits=True)
+        state = await self.bound_state(result_notifier=notify)
 
         async def rows(request):
             async with state.store.transaction("test") as conn:
                 return await (await conn.execute(
                     "SELECT action,done,next_attempt_at-clock_timestamp() AS due FROM relay_lifecycle "
                     "WHERE request_id=%s ORDER BY action", (request.request_id,))).fetchall()
-        ingress = await self.enqueue(state)  # The TLS ingress (loopback): today's park.
+        ingress = await self.enqueue(state)
         self.assertFalse(ingress.local_wait)
-        self.assertEqual([row["action"] for row in await rows(ingress)], ["park"])
+        self.assertEqual(await rows(ingress), [])
         local = await self.enqueue(state, local_wait=True, idempotency_key="call-1")
         self.assertTrue(local.local_wait)
-        self.assertEqual(await rows(local), [])  # The node pauses; nobody parks.
+        self.assertEqual(await rows(local), [])
         leased = []
         while not any(item.request_id == local.request_id for item in leased):
             leased = await self.poll(state)
@@ -781,12 +781,9 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         await state.confirm_local_delivery(local.request_id)
         self.assertEqual([(row["action"], row["done"]) for row in await rows(local)], [("wake", True)])
         self.assertNotIn(local.request_id, notified)
-        # Without the switch a caller's own claim changes nothing.
-        plain = await self.bound_state(accepted_notifier=notify, result_notifier=notify)
-        self.assertFalse((await self.enqueue(plain, local_wait=True)).local_wait)
 
     async def test_an_unacknowledged_local_answer_is_reattachable(self):
-        state = await self.bound_state(result_notifier=AsyncMock(return_value="epoch"), local_model_waits=True)
+        state = await self.bound_state(result_notifier=AsyncMock(return_value="epoch"))
         local = await self.enqueue(state, local_wait=True, idempotency_key="auto/x",
                                    defer_idempotency_until_disconnect=True)
         (leased,) = await self.poll(state)
@@ -879,66 +876,11 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         await state.reconcile_unavailable_callers(history)
         self.assertLessEqual(len(samples), 2)
 
-    async def test_committed_result_releases_queued_park_even_without_notifications(self):
-        entered, skipped, woke = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        async def park(request):
-            entered.set()
-            await request.response_committed.wait()
-            skipped.set()
-
-        async def wake(request):
-            woke.set()
-            return "epoch"
-
-        state = await self.bound_state(
-            accepted_notifier=park, result_notifier=wake, lifecycle_concurrency=1,
-        )
-        request = await self.enqueue(state)
-        await asyncio.wait_for(entered.wait(), 2)
-        (leased,) = await self.poll(state)
-        # Notifications are hints. The bounded durable read must also wake the
-        # queued park after a lost hint.
-        async def no_notify(_conn, *_keys):
-            pass
-
-        state._notify = no_notify
-        await self.respond(leased, state, defer_delivery=True)
-        await asyncio.wait_for(skipped.wait(), 2)
-        await asyncio.wait_for(woke.wait(), 2)
-        self.assertEqual((await state.wait_for_response(request, timeout_seconds=2)).body, b"answer")
-
-    async def test_wake_progresses_while_park_dispatch_is_full(self):
-        entered, release, woke = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-        async def park(request):
-            entered.set()
-            await release.wait()
-            return "old-epoch"
-
-        async def wake(request):
-            woke.set()
-            return "new-epoch"
-
-        state = await self.bound_state(
-            accepted_notifier=park, result_notifier=wake, lifecycle_concurrency=1,
-        )
-        await self.enqueue(state)
-        await asyncio.wait_for(entered.wait(), 2)
-        (leased,) = await self.poll(state)
-        try:
-            result = await self.respond(leased, state, defer_delivery=True)
-            await asyncio.wait_for(woke.wait(), 2)
-            await state.wait_for_response(result.request, timeout_seconds=2)
-            self.assertFalse(release.is_set())
-        finally:
-            release.set()
-
     async def test_unbound_requests_do_not_amplify_lifecycle_claims(self):
         async def notifier(_request):
             self.fail("unbound requests cannot create sandbox lifecycle work")
 
-        state = await self.bound_state(accepted_notifier=notifier, result_notifier=notifier)
+        state = await self.bound_state(result_notifier=notifier)
         observer = await state.register_rollout("observer")
         before = dict(state._counters)
         started = time.monotonic()
@@ -957,99 +899,42 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual((await state.wait_for_response(request, timeout_seconds=2)).body, b"ok")
         elapsed = time.monotonic() - started
-        # Only the unchanged 250 ms fallback may scan these queues. Allow a
-        # startup/reconnect scan; per-request global scans would exceed this.
-        for action in ("park", "wake"):
-            key = "lifecycle_" + action + "_claim_calls"
-            self.assertLessEqual(state._counters[key] - before.get(key, 0), 3 + int(elapsed / .25))
-            self.assertEqual(state._counters["lifecycle_" + action + "_claim_rows"], 0)
+        key = "lifecycle_wake_claim_calls"
+        self.assertLessEqual(state._counters[key] - before.get(key, 0), 3 + int(elapsed / .25))
+        self.assertEqual(state._counters["lifecycle_wake_claim_rows"], 0)
         self.assertGreater(state._counters["notification_self_ignored"], 0)
 
-    async def test_local_park_hint_does_not_scan_wake_or_rescan_on_completion(self):
-        calls = asyncio.Queue()
-
-        async def park(request):
-            await calls.put(request.request_id)
-
-        async def wake(_request):
-            self.fail("an incomplete request cannot need wake")
-
-        state = await self.bound_state(accepted_notifier=park, result_notifier=wake)
-        before = dict(state._counters)
-        started = time.monotonic()
-        for _ in range(12):
-            request = await self.enqueue(state)
-            self.assertEqual(await asyncio.wait_for(calls.get(), 2), request.request_id)
-        # Drain the completion and NOTIFY generated by the last request.
-        for _ in range(200):
-            if not state._active and not state._pending_notifications:
-                break
-            await asyncio.sleep(.005)
-        self.assertFalse(state._active)
-        elapsed = time.monotonic() - started
-        for action, useful in (("park", 12), ("wake", 0)):
-            key = "lifecycle_" + action + "_claim_calls"
-            self.assertLessEqual(state._counters[key] - before.get(key, 0), useful + 3 + int(elapsed / .25))
-            self.assertEqual(state._counters["lifecycle_" + action + "_claim_rows"], useful)
-        self.assertEqual(state._counters["lifecycle_park_capacity_wakeups"], 0)
-
-    async def test_capacity_release_drains_park_overflow(self):
+    async def test_capacity_release_drains_wake_overflow(self):
         entered, release = asyncio.Queue(), asyncio.Queue()
 
-        async def park(request):
+        async def wake(request):
             await entered.put(request.request_id)
             await release.get()
 
-        state = await self.bound_state(accepted_notifier=park, lifecycle_concurrency=1)
+        state = await self.bound_state(result_notifier=wake, lifecycle_concurrency=1)
         requests = [await self.enqueue(state) for _ in range(4)]
+        for _ in requests:
+            (leased,) = await self.poll(state)
+            await self.respond(leased, state, defer_delivery=True)
         seen = []
         try:
             for _ in requests:
                 seen.append(await asyncio.wait_for(entered.get(), 2))
-                self.assertLessEqual(len(state._active_by_action["park"]), 1)
+                self.assertLessEqual(len(state._active), 1)
                 await release.put(None)
             self.assertEqual(set(seen), {request.request_id for request in requests})
             self.assertEqual(len(seen), len(set(seen)))
-            self.assertGreaterEqual(state._counters["lifecycle_park_capacity_wakeups"], 3)
+            self.assertGreaterEqual(state._counters["lifecycle_wake_capacity_wakeups"], 3)
         finally:
             for _ in requests:
                 await release.put(None)
 
-    async def test_lifecycle_retry_reconciles_during_other_action_hint_stream(self):
-        entered, recovered = asyncio.Event(), asyncio.Event()
-
-        async def park(_request):
-            if not entered.is_set():
-                entered.set()
-                raise api.RelayLifecycleDeferred(.1, transport_epoch="original")
-            recovered.set()
-
+    async def test_peer_receives_legacy_global_lifecycle_notification(self):
         async def wake(_request):
             return None
 
-        state = await self.bound_state(accepted_notifier=park, result_notifier=wake)
-        await self.enqueue(state)
-        await asyncio.wait_for(entered.wait(), 2)
-
-        async def unrelated_hints():
-            while True:
-                state._signal("l:wake")
-                await asyncio.sleep(.005)
-
-        spam = asyncio.create_task(unrelated_hints())
-        try:
-            # The retry has no new hint. Unrelated wake activity must not keep
-            # moving the fallback deadline and strand its durable park row.
-            await asyncio.wait_for(recovered.wait(), 1)
-        finally:
-            await cancel_until_done(spam)
-
-    async def test_peer_receives_legacy_global_lifecycle_notification(self):
-        async def park(_request):
-            return None
-
-        state = await self.bound_state(accepted_notifier=park)
-        peer = await self.new_state(accepted_notifier=park)
+        state = await self.bound_state(result_notifier=wake)
+        peer = await self.new_state(result_notifier=wake)
         received = asyncio.Event()
         original = peer._receive_notification
 
@@ -1059,11 +944,9 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             original(notification)
 
         with patch.object(peer, "_receive_notification", receive):
-            # Register/retry publication until the independently started LISTEN
-            # connection is ready; no assumption about task-start ordering.
             for _ in range(10):
                 async with state.store.transaction("test_legacy_publication") as conn:
-                    await state._notify(conn, "l:park")
+                    await state._notify(conn, "l:wake")
                 try:
                     await asyncio.wait_for(received.wait(), .1)
                     break
@@ -1119,154 +1002,8 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             self.state._receive_notification(SimpleNamespace(pid=12345, payload="l"))
             self.assertTrue(event.is_set())
 
-    async def test_deferred_park_releases_durable_claim_without_losing_intent(self):
-        entered = asyncio.Event()
-
-        async def park(request):
-            entered.set()
-            raise api.RelayLifecycleDeferred(30, transport_epoch="original")
-
-        async def wake(request):
-            return "migrated"
-
-        state = await self.bound_state(accepted_notifier=park, result_notifier=wake)
-        request = await self.enqueue(state, idempotency_key="local-park-migration",
-                                     defer_idempotency_until_disconnect=True)
-        await asyncio.wait_for(entered.wait(), 2)
-        for _ in range(100):
-            async with state.store.transaction("test_deferred") as conn:
-                row = await (await conn.execute(
-                    "SELECT claim_token,done,last_error,next_attempt_at>clock_timestamp() AS deferred FROM relay_lifecycle WHERE request_id=%s",
-                    (request.request_id,),
-                )).fetchone()
-            if row["claim_token"] is None:
-                break
-            await asyncio.sleep(.01)
-        self.assertIsNone(row["claim_token"])
-        self.assertFalse(row["done"])
-        self.assertIsNone(row["last_error"])
-        self.assertTrue(row["deferred"])
-        async with state.store.transaction("test_deferred_transport") as conn:
-            observed = await (await conn.execute(
-                "SELECT parked_transport_epoch FROM relay_requests WHERE request_id=%s",
-                (request.request_id,),
-            )).fetchone()
-        self.assertEqual(observed["parked_transport_epoch"], "original")
-
-        (leased,) = await self.poll(state)
-        await self.respond(leased, state, defer_delivery=True)
-        async with state.store.transaction("inspect_retired_deferred_park") as conn:
-            retired = await (await conn.execute(
-                "SELECT done,claim_token FROM relay_lifecycle WHERE request_id=%s AND action='park'",
-                (request.request_id,),
-            )).fetchone()
-        self.assertTrue(retired["done"])
-        self.assertIsNone(retired["claim_token"])
-        self.assertEqual((await state.wait_for_response(request, timeout_seconds=2)).body, b"answer")
-        async with state.store.transaction("test_migrated_deferred_park") as conn:
-            observed = await (await conn.execute(
-                "SELECT reattachable FROM relay_requests WHERE request_id=%s",
-                (request.request_id,),
-            )).fetchone()
-        self.assertTrue(observed["reattachable"])
-
-    @requires_sdk()
-    async def test_sdk_renewal_preserves_original_transport_through_deferred_park(self):
-        from ucloud_sandboxes_sdk.relay import RelayRequest, _renewed_request
-
-        entered = asyncio.Queue()
-        outcomes = asyncio.Queue()
-
-        async def park(request):
-            await entered.put(request.request_id)
-            deferred, epoch = await outcomes.get()
-            if deferred:
-                raise api.RelayLifecycleDeferred(30, transport_epoch=epoch)
-            return epoch
-
-        async def wake(request):
-            return "migrated"
-
-        state = await self.bound_state(accepted_notifier=park, result_notifier=wake)
-        original = await self.enqueue(
-            state, idempotency_key="deferred-sdk-renew",
-            defer_idempotency_until_disconnect=True,
-        )
-        await asyncio.wait_for(entered.get(), 2)
-        (leased,) = await self.poll(state, lease_seconds=60)
-        sdk_request = RelayRequest.from_payload(leased.envelope())
-        self.assertIsNone(sdk_request.accepted_notified_at)
-        self.assertIsNone(sdk_request.parked_transport_epoch)
-
-        async def park_receipt(*, done):
-            for _ in range(200):
-                async with state.store.transaction("test_park_receipt") as conn:
-                    row = await (await conn.execute(
-                        "SELECT r.accepted_notified_at,r.parked_transport_epoch,l.done,l.claim_token "
-                        "FROM relay_requests r JOIN relay_lifecycle l USING(deployment_id,request_id) "
-                        "WHERE r.request_id=%s AND l.action='park'",
-                        (original.request_id,),
-                    )).fetchone()
-                if row["claim_token"] is None and row["done"] == done:
-                    return row
-                await asyncio.sleep(.01)
-            self.fail("park decision did not commit")
-
-        async def renew(previous):
-            renewed = await state.renew_lease(
-                request_id=leased.request_id, registration_token=self.token,
-                lease_id=leased.lease_id, lease_seconds=60,
-            )
-            # This is the actual SDK parser and strict transition checker. Do
-            # not weaken SDK validation to accommodate a torn server receipt.
-            return _renewed_request({"request": renewed.envelope()}, previous)
-
-        first_receipt = None
-        for attempt, (deferred, epoch) in enumerate((
-            (True, "original"), (True, "migrated"), (False, "migrated"),
-        )):
-            if attempt:
-                async with state.store.transaction("test_retry_park_now") as conn:
-                    await conn.execute(
-                        "UPDATE relay_lifecycle SET next_attempt_at=clock_timestamp() "
-                        "WHERE request_id=%s AND action='park'",
-                        (original.request_id,),
-                    )
-                state._signal("l")
-                await asyncio.wait_for(entered.get(), 2)
-                sdk_request = await renew(sdk_request)
-            await outcomes.put((deferred, epoch))
-            receipt = await park_receipt(done=not deferred)
-            sdk_request = await renew(sdk_request)
-            self.assertEqual(sdk_request.parked_transport_epoch, "original")
-            self.assertIsNotNone(sdk_request.accepted_notified_at)
-            pair = (receipt["accepted_notified_at"], receipt["parked_transport_epoch"])
-            if first_receipt is None:
-                first_receipt = pair
-            self.assertEqual(pair, first_receipt)
-
-        await self.respond(leased, state, defer_delivery=True)
-        self.assertEqual(
-            (await state.wait_for_response(original, timeout_seconds=2)).body,
-            b"answer",
-        )
-        # The successful park ran on the migrated transport, but the caller's
-        # original connection still belongs to the first deferred receipt.
-        # Reattachment must compare wake against that original epoch.
-        reattached = await self.enqueue(
-            state, idempotency_key="deferred-sdk-renew",
-            defer_idempotency_until_disconnect=True,
-        )
-        self.assertEqual(reattached.request_id, original.request_id)
-        self.assertTrue(reattached.reattachable)
-
     async def test_result_and_wake_commit_atomically_and_retry_without_client(self):
         attempts = 0
-        parked = asyncio.Event()
-
-        async def park(req):
-            parked.set()
-            return "epoch"
 
         async def wake(req):
             nonlocal attempts
@@ -1275,11 +1012,8 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
                 raise OSError("temporary overload")
             return "epoch"
 
-        state = await self.bound_state(accepted_notifier=park, result_notifier=wake)
+        state = await self.bound_state(result_notifier=wake)
         req = await self.enqueue(state)
-        await asyncio.wait_for(parked.wait(), 3)
-        # Callback entry precedes its durable lifecycle completion. Allow the
-        # normal poll to wait for that commit rather than racing it at 100 ms.
         (leased,) = await self.poll(state, timeout_seconds=2)
         await self.respond(leased, state, defer_delivery=True)
         self.assertEqual(
@@ -1373,41 +1107,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             release.set()
         await state.wait_for_response(req, timeout_seconds=2)
 
-    async def test_does_not_park_after_result_committed_before_dispatch(self):
-        park_calls = []
-
-        async def park(req):
-            park_calls.append(req.request_id)
-
-        async def wake(req):
-            return None
-
-        state = await self.bound_state(accepted_notifier=park, result_notifier=wake)
-        release = asyncio.Event()
-        claim = state._claim_lifecycle
-
-        async def delayed_claim(*args, **kwargs):
-            await release.wait()
-            return await claim(*args, **kwargs)
-
-        # Hold dispatch admission instead of canceling a task at an arbitrary
-        # pool/transaction boundary. The test controls the lifecycle ordering;
-        # separate shutdown tests cover cancellation and restart recovery.
-        with patch.object(state, "_claim_lifecycle", delayed_claim):
-            req = await self.enqueue(state)
-            (leased,) = await self.poll(state)
-            await self.respond(leased, state, defer_delivery=True)
-            async with state.store.transaction("inspect_obsolete_park") as conn:
-                park = await (await conn.execute(
-                    "SELECT done,attempts FROM relay_lifecycle WHERE request_id=%s AND action='park'",
-                    (req.request_id,),
-                )).fetchone()
-            self.assertTrue(park["done"])
-            self.assertEqual(park["attempts"], 0)
-            release.set()
-            await state.wait_for_response(req, timeout_seconds=3)
-        self.assertEqual(park_calls, [])
-
     async def test_two_http_servers_share_authority(self):
         for _ in range(2):
             store = PostgresDatabase(
@@ -1485,54 +1184,6 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.02)
         await state.maintain()
         self.assertEqual((await state.stats())["reserved_storage_bytes"], 0)
-
-    async def test_wake_does_not_wait_for_park_ack_and_late_transport_proof_reattaches(
-        self,
-    ):
-        entered = asyncio.Event()
-        finish = asyncio.Event()
-
-        async def park(request):
-            entered.set()
-            await finish.wait()
-            return "old-transport"
-
-        async def wake(request):
-            return "new-transport"
-
-        state = await self.bound_state(accepted_notifier=park, result_notifier=wake)
-        req = await self.enqueue(
-            state, idempotency_key="implicit", defer_idempotency_until_disconnect=True
-        )
-        await asyncio.wait_for(entered.wait(), 2)
-        (leased,) = await self.poll(state)
-        await self.respond(leased, state, defer_delivery=True)
-        self.assertEqual(
-            (await state.wait_for_response(req, timeout_seconds=2)).body, b"answer"
-        )
-        finish.set()
-        for _ in range(100):
-            async with state.store.transaction("test_park_completion") as conn:
-                row = await (
-                    await conn.execute(
-                        "SELECT reattachable FROM relay_requests WHERE request_id=%s",
-                        (req.request_id,),
-                    )
-                ).fetchone()
-            if row["reattachable"]:
-                break
-            await asyncio.sleep(0.01)
-        self.assertTrue(row["reattachable"])
-        self.assertEqual(
-            (
-                await self.enqueue(
-                    state,
-                    idempotency_key="implicit",
-                    defer_idempotency_until_disconnect=True,
-                )
-            ).request_id,
-            req.request_id,
-        )
 
     async def test_lost_notifications_still_deliver_committed_response(self):
         peer = await self.new_state()
