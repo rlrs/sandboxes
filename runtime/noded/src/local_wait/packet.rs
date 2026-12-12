@@ -1,50 +1,45 @@
 //! What the node sees of a relay flow: IPv4 and TCP headers, never payloads
-//! (`local_wait.py` `RelayPacket`, `parse_packet`).
+//! (`local_wait.py` `RelayPacket`, `parse_packet`), backed by `ipnet` and `etherparse`.
 
 use std::fmt;
 use std::net::Ipv4Addr;
 
-/// An IPv4 network (Python `ipaddress.IPv4Network`, strict: no host bits).
+use etherparse::{IpNumber, Ipv4HeaderSlice, TcpHeaderSlice};
+
+/// Strict IPv4 network (no host bits set, matching Python `ipaddress.IPv4Network(strict=True)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ipv4Net {
-    address: Ipv4Addr,
-    prefix: u8,
-}
+pub struct Ipv4Net(ipnet::Ipv4Net);
 
 /// `direct_network.NETWORK_CIDR`: every sandbox's guest and host address.
-pub const NETWORK_CIDR: Ipv4Net = Ipv4Net { address: Ipv4Addr::new(100, 96, 0, 0), prefix: 16 };
+pub const NETWORK_CIDR: Ipv4Net = Ipv4Net(match ipnet::Ipv4Net::new(Ipv4Addr::new(100, 96, 0, 0), 16) {
+    Ok(net) => net,
+    Err(_) => unreachable!(),
+});
 
 impl Ipv4Net {
     pub fn new(address: Ipv4Addr, prefix: u8) -> Option<Ipv4Net> {
-        let net = Ipv4Net { address, prefix };
-        (prefix <= 32 && u32::from(address) & !net.mask() == 0).then_some(net)
+        let net = ipnet::Ipv4Net::new(address, prefix).ok()?;
+        (net.addr() == net.network()).then_some(Ipv4Net(net))
     }
 
     /// `a.b.c.d/p`.
     pub fn parse(text: &str) -> Option<Ipv4Net> {
-        let (address, prefix) = text.split_once('/')?;
-        if prefix.is_empty() || prefix.len() > 2 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        Ipv4Net::new(address.parse().ok()?, prefix.parse().ok()?)
+        let net: ipnet::Ipv4Net = text.parse().ok()?;
+        (net.addr() == net.network()).then_some(Ipv4Net(net))
     }
 
     pub fn address(&self) -> Ipv4Addr {
-        self.address
-    }
-
-    fn mask(&self) -> u32 {
-        if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) }
+        self.0.addr()
     }
 
     pub fn contains(&self, address: Ipv4Addr) -> bool {
-        u32::from(address) & self.mask() == u32::from(self.address)
+        self.0.contains(&address)
     }
 }
 
 impl fmt::Display for Ipv4Net {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.address, self.prefix)
+        write!(f, "{}", self.0)
     }
 }
 
@@ -68,18 +63,17 @@ impl RelayPacket {
 
 /// A logged IPv4/TCP header as a `RelayPacket`, or `None`.
 pub fn parse_packet(packet: &[u8], network: Ipv4Net) -> Option<RelayPacket> {
-    if packet.len() < 20 || packet[0] >> 4 != 4 || packet[9] != 6 {
+    let ip = Ipv4HeaderSlice::from_slice(packet).ok()?;
+    if ip.protocol() != IpNumber::TCP {
         return None;
     }
-    let ihl = usize::from(packet[0] & 0x0F) * 4;
-    if packet.len() < ihl + 14 {
-        return None;
-    }
-    let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-    let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
-    let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-    let payload = total.saturating_sub(ihl + usize::from(packet[ihl + 12] >> 4) * 4);
-    let flags = packet[ihl + 13];
+    let ihl = ip.slice().len();
+    let tcp = TcpHeaderSlice::from_slice(packet.get(ihl..)?).ok()?;
+    let total = usize::from(ip.total_len());
+    let payload = total.saturating_sub(ihl + usize::from(tcp.data_offset()) * 4);
+    let flags = tcp.slice()[13];
+    let source = ip.source_addr();
+    let destination = ip.destination_addr();
     if network.contains(source) {
         Some(RelayPacket { guest: source, outbound: true, payload, flags })
     } else if network.contains(destination) {

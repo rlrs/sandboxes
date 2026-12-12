@@ -11,10 +11,13 @@ name = "ucloud-noded"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+etherparse = "0.16"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hmac = "0.12"
+ipnet = "2"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
@@ -26,6 +29,7 @@ libc = "0.2"
 sha2 = "0.10"
 shlex = "1"
 subtle = "2"
+tar = "0.4"
 http-body-util = "0.1.5"
 hyper = { version = "1.11", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["http1", "server", "server-graceful", "tokio"] }

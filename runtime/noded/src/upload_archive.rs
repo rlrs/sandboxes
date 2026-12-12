@@ -13,9 +13,11 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use flate2::read::MultiGzDecoder;
+use tar::{Archive, Builder, EntryType, Header};
 
 pub const TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_ARCHIVE_MEMBERS: usize = 10_000;
@@ -26,7 +28,6 @@ pub const MAX_METADATA_RECORD_BYTES: usize = 64 * 1024;
 pub const IN_MEMORY_ARCHIVE_BYTES: u64 = 1024 * 1024;
 pub const SHELL_UNAVAILABLE_EXIT: i32 = 69;
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 1024 * 1024 * 1024;
-const BLOCK_SIZE: usize = 512;
 const RECORDSIZE: u64 = 10240;
 
 pub fn sandbox_file_write_script() -> &'static str {
@@ -348,18 +349,18 @@ pub fn normalized_archive(
 }
 
 fn write_normalized_tar<W: Write>(source: ArchiveSource<'_>, max_bytes: u64, writer: &mut W) -> Result<(), ArchiveError> {
+    let mut builder = Builder::new(writer);
     for_each_tar_member(source, max_bytes, MAX_ARCHIVE_MEMBERS, |entry, reader| {
         if entry.is_reg {
-            write_pax_regular_file(writer, &entry.canonical_name, entry.mode & 0o777, entry.size, reader)?;
+            append_pax_regular_file(&mut builder, &entry.canonical_name, entry.mode & 0o777, entry.size, reader)?;
         }
         Ok(())
     })?;
-    writer.write_all(&[0u8; BLOCK_SIZE * 2])?;
-    writer.flush()?;
+    builder.finish()?;
     Ok(())
 }
 
-// --- Pure POSIX ustar / PAX / GNU-longname tar reader + bounded gzip ---
+// --- `tar` + `flate2` (zlib-rs) reader & PAX writer ---
 
 struct TarMember {
     raw_name: String,
@@ -370,6 +371,13 @@ struct TarMember {
     is_dir: bool,
     is_link: bool,
     is_sparse: bool,
+}
+
+fn source_len(source: &ArchiveSource<'_>) -> Result<u64, ArchiveError> {
+    match source {
+        ArchiveSource::Bytes(bytes) => Ok(bytes.len() as u64),
+        ArchiveSource::File(file) => Ok(file.metadata()?.len()),
+    }
 }
 
 fn is_gzip(source: &ArchiveSource<'_>) -> Result<bool, ArchiveError> {
@@ -385,68 +393,27 @@ fn is_gzip(source: &ArchiveSource<'_>) -> Result<bool, ArchiveError> {
     }
 }
 
-struct GzipReader {
-    child: Child,
-    stdout: Option<std::process::ChildStdout>,
-    feeder: Option<std::thread::JoinHandle<()>>,
+struct BoundedReader<R> {
+    inner: R,
     remaining: u64,
-    finished: bool,
+    saw_bytes: bool,
 }
 
-impl GzipReader {
-    fn open(source: &ArchiveSource<'_>, max_decompressed: u64) -> Result<Self, ArchiveError> {
-        let mut command = Command::new("gzip");
-        command.arg("-dc").stdout(Stdio::piped()).stderr(Stdio::null());
-        let (child, feeder) = match source {
-            ArchiveSource::File(file) => {
-                let mut cloned = file.try_clone()?;
-                cloned.seek(SeekFrom::Start(0))?;
-                let child = command.stdin(Stdio::from(cloned)).spawn().map_err(|error| {
-                    ArchiveError::Invalid(format!("invalid archive: gzip unavailable: {error}"))
-                })?;
-                (child, None)
-            }
-            ArchiveSource::Bytes(bytes) => {
-                let mut child = command.stdin(Stdio::piped()).spawn().map_err(|error| {
-                    ArchiveError::Invalid(format!("invalid archive: gzip unavailable: {error}"))
-                })?;
-                let mut stdin = child.stdin.take().expect("piped stdin");
-                let owned = bytes.to_vec();
-                let handle = std::thread::spawn(move || {
-                    let _ = stdin.write_all(&owned);
-                    let _ = stdin.flush();
-                });
-                (child, Some(handle))
-            }
-        };
-        let mut child = child;
-        let stdout = child.stdout.take().expect("piped stdout");
-        Ok(GzipReader { child, stdout: Some(stdout), feeder, remaining: max_decompressed, finished: false })
-    }
-
-    fn finish(mut self) -> Result<(), ArchiveError> {
-        self.finished = true;
-        drop(self.stdout.take());
-        let status = self.child.wait()?;
-        if let Some(feeder) = self.feeder.take() {
-            let _ = feeder.join();
-        }
-        if !status.success() {
-            return Err(ArchiveError::Invalid("invalid archive: gzip decompression failed".into()));
-        }
-        Ok(())
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self { inner, remaining: limit, saw_bytes: false }
     }
 }
 
-impl Read for GzipReader {
+impl<R: Read> Read for BoundedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let Some(stdout) = self.stdout.as_mut() else {
-            return Ok(0);
-        };
-        let n = stdout.read(buf)?;
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.saw_bytes = true;
+        }
         if n as u64 > self.remaining {
             self.remaining = 0;
             return Err(io::Error::new(io::ErrorKind::FileTooLarge, "decompressed archive exceeds size limit"));
@@ -456,362 +423,115 @@ impl Read for GzipReader {
     }
 }
 
-impl Drop for GzipReader {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            if let Some(feeder) = self.feeder.take() {
-                let _ = feeder.join();
-            }
-        }
-    }
-}
-
 fn for_each_tar_member(
     source: ArchiveSource<'_>,
     max_bytes: u64,
     max_members: usize,
     mut visit: impl FnMut(&TarMember, &mut dyn Read) -> Result<(), ArchiveError>,
 ) -> Result<(), ArchiveError> {
+    if source_len(&source)? == 0 {
+        return Err(ArchiveError::Invalid("invalid archive: empty file".into()));
+    }
+    let max_stream = max_bytes
+        .saturating_add((max_members as u64).saturating_mul(MAX_NAME_BYTES as u64 + 1024))
+        .saturating_add(4 * 1024 * 1024);
     if is_gzip(&source)? {
-        // Upper bound on decompressed tar bytes for a valid archive of `max_bytes`.
-        let max_decompressed = max_bytes
-            .saturating_add((max_members as u64).saturating_mul(MAX_NAME_BYTES as u64 + 1024))
-            .saturating_add(4 * 1024 * 1024);
-        let mut gz = GzipReader::open(&source, max_decompressed)?;
-        let result = scan_tar(&mut gz, max_members, &mut visit);
-        let finish_result = gz.finish();
-        match (result, finish_result) {
-            (Err(err), _) => Err(err),
-            (Ok(()), Err(err)) => Err(err),
-            (Ok(()), Ok(())) => Ok(()),
-        }
-    } else {
         match source {
             ArchiveSource::Bytes(bytes) => {
-                let mut cursor = Cursor::new(bytes);
-                scan_tar(&mut cursor, max_members, &mut visit)
+                let mut reader = BoundedReader::new(MultiGzDecoder::new(Cursor::new(bytes)), max_stream);
+                scan_tar(&mut reader, max_members, &mut visit)?;
+                // Drain gzip trailer so truncated/corrupted streams fail.
+                let mut sink = [0u8; 4096];
+                while reader.read(&mut sink).map_err(map_io_error)? > 0 {}
+                Ok(())
             }
             ArchiveSource::File(file) => {
                 let mut cloned = file.try_clone()?;
                 cloned.seek(SeekFrom::Start(0))?;
-                let mut reader = io::BufReader::new(cloned);
+                let mut reader = BoundedReader::new(MultiGzDecoder::new(io::BufReader::new(cloned)), max_stream);
+                scan_tar(&mut reader, max_members, &mut visit)?;
+                let mut sink = [0u8; 4096];
+                while reader.read(&mut sink).map_err(map_io_error)? > 0 {}
+                Ok(())
+            }
+        }
+    } else {
+        match source {
+            ArchiveSource::Bytes(bytes) => {
+                let mut reader = BoundedReader::new(Cursor::new(bytes), max_stream);
+                scan_tar(&mut reader, max_members, &mut visit)
+            }
+            ArchiveSource::File(file) => {
+                let mut cloned = file.try_clone()?;
+                cloned.seek(SeekFrom::Start(0))?;
+                let mut reader = BoundedReader::new(io::BufReader::new(cloned), max_stream);
                 scan_tar(&mut reader, max_members, &mut visit)
             }
         }
     }
 }
 
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, ArchiveError> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        match reader.read(&mut buf[offset..]) {
-            Ok(0) => break,
-            Ok(n) => offset += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-                return Err(ArchiveError::TooLarge("archive files exceed allowed size".into()));
-            }
-            Err(error) => return Err(ArchiveError::Invalid(format!("invalid archive: {error}"))),
-        }
-    }
-    Ok(offset)
-}
-
-fn skip_exact<R: Read>(reader: &mut R, mut remaining: u64) -> Result<(), ArchiveError> {
-    let mut scratch = [0u8; 8192];
-    while remaining > 0 {
-        let want = (remaining as usize).min(scratch.len());
-        let got = read_exact_or_eof(reader, &mut scratch[..want])?;
-        if got == 0 {
-            return Err(ArchiveError::Invalid("invalid archive: unexpected end of data".into()));
-        }
-        remaining -= got as u64;
-    }
-    Ok(())
-}
-
-fn parse_tar_number(field: &[u8]) -> Result<u64, ArchiveError> {
-    if field.is_empty() {
-        return Err(ArchiveError::Invalid("invalid archive: empty numeric header field".into()));
-    }
-    // GNU base-256 extension (positive values only).
-    if field[0] & 0x80 != 0 {
-        if field[0] == 0xff {
-            return Err(ArchiveError::Invalid("invalid archive: negative base-256 field".into()));
-        }
-        let mut value: u64 = u64::from(field[0] & 0x7f);
-        for &byte in &field[1..] {
-            value = value
-                .checked_shl(8)
-                .ok_or_else(|| ArchiveError::Invalid("invalid archive: numeric header overflow".into()))?
-                | u64::from(byte);
-        }
-        return Ok(value);
-    }
-    let trimmed = field
-        .split(|&b| b == 0)
-        .next()
-        .unwrap_or(&[])
-        .iter()
-        .copied()
-        .skip_while(|&b| b == b' ')
-        .collect::<Vec<_>>();
-    let end = trimmed.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-    let digits = &trimmed[..end];
-    if digits.is_empty() {
-        return Ok(0);
-    }
-    let text = std::str::from_utf8(digits)
-        .map_err(|_| ArchiveError::Invalid("invalid archive: non-ASCII octal header".into()))?;
-    u64::from_str_radix(text, 8).map_err(|_| ArchiveError::Invalid("invalid archive: invalid octal header".into()))
-}
-
-fn verify_checksum(header: &[u8; BLOCK_SIZE]) -> Result<(), ArchiveError> {
-    let expected = parse_tar_number(&header[148..156])?;
-    let mut unsigned_sum: u64 = 0;
-    let mut signed_sum: i64 = 0;
-    for (idx, &byte) in header.iter().enumerate() {
-        let effective = if (148..156).contains(&idx) { b' ' } else { byte };
-        unsigned_sum += u64::from(effective);
-        signed_sum += i64::from(effective as i8);
-    }
-    if expected == unsigned_sum || (signed_sum >= 0 && expected == signed_sum as u64) {
-        Ok(())
+fn map_io_error(error: io::Error) -> ArchiveError {
+    if error.kind() == io::ErrorKind::FileTooLarge {
+        ArchiveError::TooLarge("archive files exceed allowed size".into())
     } else {
-        Err(ArchiveError::Invalid("invalid archive: bad header checksum".into()))
+        ArchiveError::Invalid(format!("invalid archive: {error}"))
     }
-}
-
-fn cstring_lossy(field: &[u8]) -> Result<String, ArchiveError> {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    String::from_utf8(field[..end].to_vec())
-        .map_err(|_| ArchiveError::Invalid("invalid archive: header string is not UTF-8".into()))
-}
-
-#[derive(Default, Clone)]
-struct PaxAttrs {
-    path: Option<String>,
-    size: Option<u64>,
-    sparse: bool,
-}
-
-fn parse_pax_records(data: &[u8], out: &mut PaxAttrs) -> Result<(), ArchiveError> {
-    let mut cursor = 0;
-    while cursor < data.len() {
-        let rest = &data[cursor..];
-        let Some(space) = rest.iter().position(|&b| b == b' ') else {
-            return Err(ArchiveError::Invalid("invalid archive: malformed PAX header".into()));
-        };
-        let len_str = std::str::from_utf8(&rest[..space])
-            .map_err(|_| ArchiveError::Invalid("invalid archive: malformed PAX length".into()))?;
-        let record_len: usize = len_str
-            .parse()
-            .map_err(|_| ArchiveError::Invalid("invalid archive: malformed PAX length".into()))?;
-        if record_len < space + 2 || cursor + record_len > data.len() || rest[record_len - 1] != b'\n' {
-            return Err(ArchiveError::Invalid("invalid archive: truncated PAX record".into()));
-        }
-        let body = &rest[space + 1..record_len - 1];
-        if let Some(eq) = body.iter().position(|&b| b == b'=') {
-            let key = &body[..eq];
-            let val = &body[eq + 1..];
-            if key == b"path" {
-                let text = std::str::from_utf8(val)
-                    .map_err(|_| ArchiveError::Invalid("invalid archive: non-UTF-8 PAX path".into()))?;
-                out.path = Some(text.to_string());
-            } else if key == b"size" {
-                let text = std::str::from_utf8(val)
-                    .map_err(|_| ArchiveError::Invalid("invalid archive: invalid PAX size".into()))?;
-                let parsed: u64 = text
-                    .parse()
-                    .map_err(|_| ArchiveError::Invalid("invalid archive: invalid PAX size".into()))?;
-                out.size = Some(parsed);
-            } else if key.starts_with(b"GNU.sparse.") {
-                out.sparse = true;
-            }
-        }
-        cursor += record_len;
-    }
-    Ok(())
 }
 
 fn scan_tar<R: Read>(
-    reader: &mut R,
+    reader: &mut BoundedReader<R>,
     max_members: usize,
     visit: &mut impl FnMut(&TarMember, &mut dyn Read) -> Result<(), ArchiveError>,
 ) -> Result<(), ArchiveError> {
-    let mut header = [0u8; BLOCK_SIZE];
-    let mut global_pax = PaxAttrs::default();
-    let mut next_pax: Option<PaxAttrs> = None;
-    let mut next_long_name: Option<String> = None;
-    let mut seen_any_block = false;
+    let mut archive = Archive::new(reader);
+    let entries = archive.entries().map_err(map_io_error)?;
     let mut member_count: usize = 0;
 
-    loop {
-        let got = read_exact_or_eof(reader, &mut header)?;
-        if got == 0 {
-            if !seen_any_block {
-                return Err(ArchiveError::Invalid("invalid archive: empty file".into()));
-            }
-            break;
-        }
-        if got < BLOCK_SIZE {
-            return Err(ArchiveError::Invalid("invalid archive: truncated header".into()));
-        }
-        seen_any_block = true;
-        if header.iter().all(|&b| b == 0) {
-            // End-of-archive zero block; consume the optional second zero block.
-            let _ = read_exact_or_eof(reader, &mut header)?;
-            break;
-        }
-        verify_checksum(&header)?;
-
-        let typeflag = header[156];
-        let header_size = parse_tar_number(&header[124..136])?;
-        let pad = |size: u64| -> u64 { (BLOCK_SIZE as u64 - (size % BLOCK_SIZE as u64)) % BLOCK_SIZE as u64 };
-
-        // Extended metadata headers: refuse oversized metadata BEFORE allocating.
-        if matches!(typeflag, b'x' | b'g' | b'X' | b'L' | b'K') {
-            if header_size > MAX_METADATA_RECORD_BYTES as u64 {
-                return Err(ArchiveError::Invalid("invalid archive: archive metadata record is too large".into()));
-            }
-            let mut meta = vec![0u8; header_size as usize];
-            if read_exact_or_eof(reader, &mut meta)? < meta.len() {
-                return Err(ArchiveError::Invalid("invalid archive: unexpected end of data".into()));
-            }
-            skip_exact(reader, pad(header_size))?;
-            match typeflag {
-                b'g' => parse_pax_records(&meta, &mut global_pax)?,
-                b'x' | b'X' => {
-                    let attrs = next_pax.get_or_insert_with(|| global_pax.clone());
-                    parse_pax_records(&meta, attrs)?;
-                }
-                b'L' => {
-                    let end = meta.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-                    let text = String::from_utf8(meta[..end].to_vec())
-                        .map_err(|_| ArchiveError::Invalid("invalid archive: non-UTF-8 GNU longname".into()))?;
-                    next_long_name = Some(text);
-                }
-                b'K' => {}
-                _ => unreachable!(),
-            }
-            continue;
-        }
-
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(map_io_error)?;
         member_count += 1;
         if member_count > max_members {
             return Err(ArchiveError::Invalid(format!("archive has more than {max_members} members")));
         }
-
-        let pax = next_pax.take().unwrap_or_else(|| global_pax.clone());
-        let long_name = next_long_name.take();
-        let raw_name = if let Some(path) = pax.path {
-            path
-        } else if let Some(long_name) = long_name {
-            long_name
-        } else {
-            let name = cstring_lossy(&header[0..100])?;
-            let is_ustar = &header[257..262] == b"ustar";
-            let prefix = if is_ustar { cstring_lossy(&header[345..500])? } else { String::new() };
-            if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
-        };
-
-        let size = pax.size.unwrap_or(header_size);
-        let mode = parse_tar_number(&header[100..108])? as u32;
+        let mut pax_sparse = false;
+        let mut pax_bytes = 0usize;
+        if let Some(exts) = entry.pax_extensions().map_err(map_io_error)? {
+            for ext_res in exts {
+                let ext = ext_res.map_err(map_io_error)?;
+                pax_bytes = pax_bytes.saturating_add(ext.key_bytes().len() + ext.value_bytes().len());
+                if pax_bytes > MAX_METADATA_RECORD_BYTES {
+                    return Err(ArchiveError::Invalid("invalid archive: archive metadata record is too large".into()));
+                }
+                if ext.key_bytes().starts_with(b"GNU.sparse.") {
+                    pax_sparse = true;
+                }
+            }
+        }
+        let path_bytes = entry.path_bytes();
+        let raw_name = std::str::from_utf8(path_bytes.as_ref())
+            .map_err(|_| ArchiveError::Invalid("invalid archive: header string is not UTF-8".into()))?
+            .to_string();
         let canonical_name = canonical_member_name(&raw_name)?;
-        let is_dir = typeflag == b'5' || (typeflag == 0 && raw_name.ends_with('/'));
-        let is_sparse = typeflag == b'S' || pax.sparse;
-        let is_reg = !is_dir && matches!(typeflag, b'0' | 0 | b'7');
-        let is_link = matches!(typeflag, b'1' | b'2');
+        let entry_type = entry.header().entry_type();
+        let size = entry.size();
+        let mode = entry.header().mode().map_err(map_io_error)?;
+        let is_dir = entry_type == EntryType::Directory || (entry_type == EntryType::Regular && raw_name.ends_with('/'));
+        let is_sparse = entry_type == EntryType::GNUSparse || pax_sparse;
+        let is_reg = !is_dir && matches!(entry_type, EntryType::Regular | EntryType::Continuous);
+        let is_link = matches!(entry_type, EntryType::Link | EntryType::Symlink);
         let member = TarMember { raw_name, canonical_name, mode, size, is_reg, is_dir, is_link, is_sparse };
+        visit(&member, &mut entry)?;
+    }
 
-        // Provide a bounded reader over the member's payload and drain any unread bytes + padding.
-        let mut bounded = ExactReader { inner: reader, remaining: size };
-        visit(&member, &mut bounded)?;
-        let unread = bounded.remaining;
-        if unread > 0 {
-            skip_exact(reader, unread)?;
-        }
-        skip_exact(reader, pad(size))?;
+    if !archive.into_inner().saw_bytes {
+        return Err(ArchiveError::Invalid("invalid archive: empty file".into()));
     }
     Ok(())
 }
 
-struct ExactReader<'a, R: Read> {
-    inner: &'a mut R,
-    remaining: u64,
-}
-
-impl<R: Read> Read for ExactReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 || buf.is_empty() {
-            return Ok(0);
-        }
-        let want = (self.remaining as usize).min(buf.len());
-        let got = self.inner.read(&mut buf[..want])?;
-        if got == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of tar member"));
-        }
-        self.remaining -= got as u64;
-        Ok(got)
-    }
-}
-
-// --- Pure PAX tar writer ---
-
-fn format_pax_record(key: &str, value: &str) -> Vec<u8> {
-    // Format: "<len> <key>=<value>\n" where <len> includes its own decimal digits.
-    let suffix_len = 1 + key.len() + 1 + value.len() + 1;
-    let mut digits = 1usize;
-    loop {
-        let total = digits + suffix_len;
-        let actual_digits = total.to_string().len();
-        if actual_digits == digits {
-            return format!("{total} {key}={value}\n").into_bytes();
-        }
-        digits = actual_digits;
-    }
-}
-
-fn write_tar_header(
-    writer: &mut impl Write,
-    name: &str,
-    mode: u32,
-    size: u64,
-    typeflag: u8,
-) -> Result<(), ArchiveError> {
-    let mut header = [0u8; BLOCK_SIZE];
-    let name_bytes = name.as_bytes();
-    let copy_len = name_bytes.len().min(100);
-    header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    let write_octal = |slot: &mut [u8], val: u64| {
-        let width = slot.len() - 1;
-        let formatted = format!("{val:0width$o}");
-        let bytes = formatted.as_bytes();
-        let start = bytes.len().saturating_sub(width);
-        let len = (bytes.len() - start).min(width);
-        slot[..len].copy_from_slice(&bytes[start..start + len]);
-        slot[width] = 0;
-    };
-    write_octal(&mut header[100..108], u64::from(mode & 0o7777));
-    write_octal(&mut header[108..116], 0); // uid = 0
-    write_octal(&mut header[116..124], 0); // gid = 0
-    write_octal(&mut header[124..136], size.min(0o77777777777));
-    write_octal(&mut header[136..148], 0); // mtime = 0
-    header[148..156].fill(b' ');
-    header[156] = typeflag;
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    let checksum: u64 = header.iter().map(|&b| u64::from(b)).sum();
-    let chk_text = format!("{checksum:06o}\0 ");
-    header[148..156].copy_from_slice(chk_text.as_bytes());
-    writer.write_all(&header)?;
-    Ok(())
-}
-
-fn write_pax_regular_file(
-    writer: &mut impl Write,
+fn append_pax_regular_file<W: Write>(
+    builder: &mut Builder<W>,
     name: &str,
     mode: u32,
     size: u64,
@@ -819,72 +539,84 @@ fn write_pax_regular_file(
 ) -> Result<(), ArchiveError> {
     let needs_pax = name.len() > 100 || !name.is_ascii() || size > 0o77777777777;
     if needs_pax {
-        let mut pax_body = Vec::new();
+        let mut exts: Vec<(&str, Vec<u8>)> = Vec::new();
         if name.len() > 100 || !name.is_ascii() {
-            pax_body.extend_from_slice(&format_pax_record("path", name));
+            exts.push(("path", name.as_bytes().to_vec()));
         }
         if size > 0o77777777777 {
-            pax_body.extend_from_slice(&format_pax_record("size", &size.to_string()));
+            exts.push(("size", size.to_string().into_bytes()));
         }
-        write_tar_header(writer, "PaxHeader", 0o644, pax_body.len() as u64, b'x')?;
-        writer.write_all(&pax_body)?;
-        let pad = (BLOCK_SIZE - (pax_body.len() % BLOCK_SIZE)) % BLOCK_SIZE;
-        if pad > 0 {
-            writer.write_all(&[0u8; BLOCK_SIZE][..pad])?;
-        }
+        let refs: Vec<(&str, &[u8])> = exts.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        builder.append_pax_extensions(refs)?;
     }
-    let header_name = if name.len() <= 100 && name.is_ascii() { name } else { &name[..name.len().min(100)] };
-    write_tar_header(writer, header_name, mode, size, b'0')?;
-    let copied = io::copy(reader, writer)?;
-    if copied != size {
-        return Err(ArchiveError::Invalid("invalid archive: truncated file payload".into()));
+    let mut header = Header::new_ustar();
+    header.set_entry_type(EntryType::Regular);
+    header.set_mode(mode & 0o7777);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(size.min(0o77777777777));
+    if !needs_pax {
+        header.set_path(name).map_err(map_io_error)?;
+    } else {
+        let short: String = name.bytes().take(100).filter(|b| b.is_ascii() && *b != 0).map(char::from).collect();
+        let fallback = if short.is_empty() { "file" } else { &short };
+        header.as_ustar_mut().unwrap().name[..fallback.len().min(100)]
+            .copy_from_slice(&fallback.as_bytes()[..fallback.len().min(100)]);
     }
-    let pad = ((BLOCK_SIZE as u64) - (size % BLOCK_SIZE as u64)) % (BLOCK_SIZE as u64);
-    if pad > 0 {
-        writer.write_all(&[0u8; BLOCK_SIZE][..pad as usize])?;
-    }
+    header.set_cksum();
+    builder.append(&header, reader)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
 
-    fn build_tar(entries: &[(&str, &[u8], u8, u32)]) -> Vec<u8> {
+    fn build_tar(entries: &[(&str, &[u8], EntryType, u32)]) -> Vec<u8> {
         let mut out = Vec::new();
-        for &(name, data, typeflag, mode) in entries {
-            let size = if matches!(typeflag, b'0' | 0 | b'7') { data.len() as u64 } else { 0 };
-            write_tar_header(&mut out, name, mode, size, typeflag).unwrap();
-            if size > 0 {
-                out.extend_from_slice(data);
-                let pad = (BLOCK_SIZE - (data.len() % BLOCK_SIZE)) % BLOCK_SIZE;
-                out.extend(std::iter::repeat_n(0u8, pad));
+        {
+            let mut builder = Builder::new(&mut out);
+            for &(name, data, entry_type, mode) in entries {
+                let mut header = Header::new_ustar();
+                header.set_entry_type(entry_type);
+                header.set_mode(mode);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_mtime(0);
+                let size = if matches!(entry_type, EntryType::Regular | EntryType::Continuous) {
+                    data.len() as u64
+                } else {
+                    0
+                };
+                header.set_size(size);
+                // Write raw path bytes directly so tests can construct absolute / `..` / control-char entries.
+                let raw = name.as_bytes();
+                let n = raw.len().min(100);
+                header.as_ustar_mut().unwrap().name[..n].copy_from_slice(&raw[..n]);
+                header.set_cksum();
+                builder.append(&header, Cursor::new(&data[..size as usize])).unwrap();
             }
+            builder.finish().unwrap();
         }
-        out.extend_from_slice(&[0u8; BLOCK_SIZE * 2]);
         out
     }
 
     fn gzip_bytes(input: &[u8]) -> Vec<u8> {
-        let mut child = Command::new("gzip")
-            .arg("-c")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        output.stdout
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(input).unwrap();
+        enc.finish().unwrap()
     }
 
     #[test]
     fn plans_and_normalizes_plain_and_gzip_archives() {
         let tar = build_tar(&[
-            ("./", b"", b'5', 0o755),
-            ("./tools/run.sh", b"#!", b'0', 0o4755),
-            ("tools", b"", b'5', 0o755),
-            ("empty//leaf/", b"", b'5', 0o755),
+            ("./", b"", EntryType::Directory, 0o755),
+            ("./tools/run.sh", b"#!", EntryType::Regular, 0o4755),
+            ("tools", b"", EntryType::Directory, 0o755),
+            ("empty//leaf/", b"", EntryType::Directory, 0o755),
         ]);
         for payload in [tar.clone(), gzip_bytes(&tar)] {
             let plan = plan_archive(ArchiveSource::Bytes(&payload), 1024 * 1024).unwrap();
@@ -917,16 +649,16 @@ mod tests {
     #[test]
     fn rejects_unsafe_members_and_limits() {
         let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("symlink", build_tar(&[("link", b"", b'2', 0o777)])),
-            ("hardlink", build_tar(&[("link", b"", b'1', 0o644)])),
-            ("fifo", build_tar(&[("fifo", b"", b'6', 0o644)])),
-            ("char", build_tar(&[("tty", b"", b'3', 0o644)])),
-            ("absolute", build_tar(&[("/etc/passwd", b"x", b'0', 0o644)])),
-            ("parent", build_tar(&[("a/../../escape", b"x", b'0', 0o644)])),
-            ("control", build_tar(&[("a\nb", b"x", b'0', 0o644)])),
-            ("duplicate", build_tar(&[("a", b"x", b'0', 0o644), ("./a", b"y", b'0', 0o644)])),
-            ("file parent", build_tar(&[("a", b"x", b'0', 0o644), ("a/b", b"y", b'0', 0o644)])),
-            ("file and dir", build_tar(&[("a", b"x", b'0', 0o644), ("a", b"", b'5', 0o755)])),
+            ("symlink", build_tar(&[("link", b"", EntryType::Symlink, 0o777)])),
+            ("hardlink", build_tar(&[("link", b"", EntryType::Link, 0o644)])),
+            ("fifo", build_tar(&[("fifo", b"", EntryType::Fifo, 0o644)])),
+            ("char", build_tar(&[("tty", b"", EntryType::Char, 0o644)])),
+            ("absolute", build_tar(&[("/etc/passwd", b"x", EntryType::Regular, 0o644)])),
+            ("parent", build_tar(&[("a/../../escape", b"x", EntryType::Regular, 0o644)])),
+            ("control", build_tar(&[("a\nb", b"x", EntryType::Regular, 0o644)])),
+            ("duplicate", build_tar(&[("a", b"x", EntryType::Regular, 0o644), ("./a", b"y", EntryType::Regular, 0o644)])),
+            ("file parent", build_tar(&[("a", b"x", EntryType::Regular, 0o644), ("a/b", b"y", EntryType::Regular, 0o644)])),
+            ("file and dir", build_tar(&[("a", b"x", EntryType::Regular, 0o644), ("a", b"", EntryType::Directory, 0o755)])),
             ("not a tar", vec![b'x'; 1024]),
             ("empty", Vec::new()),
         ];
@@ -936,15 +668,24 @@ mod tests {
         }
         // Oversized PAX metadata bomb
         let mut bomb = Vec::new();
-        let pax = format_pax_record("comment", &"x".repeat(70_000));
-        write_tar_header(&mut bomb, "PaxHeader", 0o644, pax.len() as u64, b'x').unwrap();
-        bomb.extend_from_slice(&pax);
+        {
+            let mut b = Builder::new(&mut bomb);
+            let big_comment = vec![b'x'; 70_000];
+            b.append_pax_extensions([("comment", big_comment.as_slice())]).unwrap();
+            let mut h = Header::new_ustar();
+            h.set_path("a").unwrap();
+            h.set_size(1);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append(&h, Cursor::new(b"x")).unwrap();
+            b.finish().unwrap();
+        }
         assert!(matches!(plan_archive(ArchiveSource::Bytes(&bomb), 1024), Err(ArchiveError::Invalid(_))));
         // Exceeding max_bytes -> TooLarge
-        let big = build_tar(&[("a", b"abc", b'0', 0o644), ("b", b"abc", b'0', 0o644)]);
+        let big = build_tar(&[("a", b"abc", EntryType::Regular, 0o644), ("b", b"abc", EntryType::Regular, 0o644)]);
         assert!(matches!(plan_archive(ArchiveSource::Bytes(&big), 5), Err(ArchiveError::TooLarge(_))));
         // Exceeding max_members -> Invalid
-        let many = build_tar(&[("a", b"", b'0', 0o644), ("b", b"", b'0', 0o644), ("c", b"", b'0', 0o644)]);
+        let many = build_tar(&[("a", b"", EntryType::Regular, 0o644), ("b", b"", EntryType::Regular, 0o644), ("c", b"", EntryType::Regular, 0o644)]);
         assert!(matches!(plan_archive_with_limit(ArchiveSource::Bytes(&many), 1024, 2), Err(ArchiveError::Invalid(_))));
     }
 
@@ -952,8 +693,11 @@ mod tests {
     fn handles_long_pax_names() {
         let long_name = format!("dir/{}/file.txt", "a".repeat(140));
         let mut tar = Vec::new();
-        write_pax_regular_file(&mut tar, &long_name, 0o640, 5, &mut Cursor::new(b"hello")).unwrap();
-        tar.extend_from_slice(&[0u8; BLOCK_SIZE * 2]);
+        {
+            let mut builder = Builder::new(&mut tar);
+            append_pax_regular_file(&mut builder, &long_name, 0o640, 5, &mut Cursor::new(b"hello")).unwrap();
+            builder.finish().unwrap();
+        }
         let plan = plan_archive(ArchiveSource::Bytes(&tar), 1024).unwrap();
         assert_eq!(plan.files, 1);
         assert_eq!(plan.total_bytes, 5);
