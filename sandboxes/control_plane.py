@@ -2944,7 +2944,6 @@ def build_server(
     environment_registry: object | None = None,
     dispatch_environment_roots: bool = False,
     environment_signing_key_file: str = "",
-    base_regeneration: object | None = None,
     sandbox_builds: dict[str, Any] | None = None,
     import_external_images: bool = False,
     registry_disk_monitor: RegistryDiskMonitor | None = None,
@@ -3062,7 +3061,6 @@ def build_server(
     BoundHandler.build_context_store = build_context_store
     from .prepared_images import PreparedImageCatalog, catalog_path
     BoundHandler.prepared_image_catalog = PreparedImageCatalog(catalog_path(image_file))
-    BoundHandler.base_regeneration = base_regeneration
     BoundHandler.metrics_store = metrics_store
     BoundHandler.build_history = build_history
     from .fleet_reader import FleetSnapshotReader

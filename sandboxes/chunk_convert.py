@@ -31,13 +31,12 @@ from tempfile import TemporaryDirectory
 import time
 
 from .chunk_index import BUSY, KNOWN, RESERVED
-from .chunk_store import (bootstrap_chunk_size, with_chunk_size, BLOCK, MAX_BOOTSTRAP_BYTES, Locator, PackWriter, bootstrap_key, chunk_map_from_bootstrap,
+from .chunk_store import (bootstrap_chunk_size, with_chunk_size, MAX_BOOTSTRAP_BYTES, Locator, PackWriter, bootstrap_key, chunk_map_from_bootstrap,
                           blob_layout, chunk_map_key, decode_chunk, encode_tail, pack_key, parse_bootstrap,
                           RAW, ZSTD, store_encoding, tail_key, zstd_compress, zstd_content_size, zstd_decompress)
 from .environment_artifact import (EMPTY_LAYER_DIFF_ID, ENVIRONMENT_ANNOTATION, OCI_IMAGE, RAFS_CONVERTER,
                                    RafsEnvironmentComponent, canonical_bytes, content_digest, load_environment,
                                    publish_environment, require_digest, sign_rafs_component)
-from .erofs_metadata import symlink_targets
 from .managed_registry import RegistryRequestError
 
 _LOG = logging.getLogger(__name__)
@@ -870,247 +869,8 @@ def mount_verifier(*, devices, trusted_keys, work_root, store_node=None):
     return verify
 
 
-# --- Rollback: chunk store -> tar -> OCI push (design §7) ---
+# --- Commands: serve-chunk-index, convert-environment ---
 
-# ``nydus-image unpack`` names each entry's owner and group from the host's
-# /etc/passwd and /etc/group (uid 100 is "postgres" on the gateway, nobody on
-# a converter), so the layer's bytes depend on the host. The verified receipts
-# were made on the M2 converters (worker snapshot 439434667); these are their
-# tables, and every regeneration writes their names.
-REGENERATION_USERS = {
-    0: "root", 1: "daemon", 2: "bin", 3: "sys", 4: "sync", 5: "games", 6: "man", 7: "lp", 8: "mail", 9: "news",
-    10: "uucp", 13: "proxy", 33: "www-data", 34: "backup", 38: "list", 39: "irc", 42: "_apt", 101: "pollinate",
-    102: "syslog", 103: "uuidd", 104: "landscape", 983: "sshd", 984: "fwupd-refresh", 985: "tss", 986: "tcpdump",
-    988: "polkitd", 989: "_chrony", 990: "systemd-resolve", 996: "messagebus", 997: "dhcpcd",
-    998: "systemd-network", 1000: "ucloud", 65534: "nobody"}
-REGENERATION_GROUPS = {
-    0: "root", 1: "daemon", 2: "bin", 3: "sys", 4: "adm", 5: "tty", 6: "disk", 7: "lp", 8: "mail", 9: "news",
-    10: "uucp", 12: "man", 13: "proxy", 15: "kmem", 20: "dialout", 21: "fax", 22: "voice", 24: "cdrom",
-    25: "floppy", 26: "tape", 27: "sudo", 29: "audio", 30: "dip", 33: "www-data", 34: "backup", 37: "operator",
-    38: "list", 39: "irc", 40: "src", 42: "shadow", 43: "utmp", 44: "video", 45: "sasl", 46: "plugdev",
-    50: "staff", 60: "games", 100: "users", 101: "lxd", 102: "_ssh", 103: "syslog", 104: "uuidd", 105: "rdma",
-    106: "landscape", 983: "docker", 984: "fwupd-refresh", 985: "tss", 986: "tcpdump", 987: "crontab",
-    988: "polkitd", 989: "_chrony", 990: "systemd-resolve", 991: "render", 992: "kvm", 993: "clock", 994: "sgx",
-    995: "input", 996: "messagebus", 997: "dhcpcd", 998: "systemd-network", 999: "systemd-journal",
-    1000: "ucloud", 65534: "nogroup"}
-
-
-def _host_name(lookup, ident):
-    try:
-        return lookup(ident)[0]
-    except KeyError:
-        return ""
-
-
-def pin_tar_names(path, users=REGENERATION_USERS, groups=REGENERATION_GROUPS, host_user=None, host_group=None):
-    """Rewrite, in place, each owner or group name this host's lookup wrote to
-    the pinned table's name for that id, and fix the header checksum. Only
-    names equal to the host's own lookup change; nothing else moves."""
-    import grp
-    import pwd
-    host_user = host_user or (lambda uid: _host_name(pwd.getpwuid, uid))
-    host_group = host_group or (lambda gid: _host_name(grp.getgrgid, gid))
-    with open(path, "r+b") as stream:
-        while len(header := bytearray(stream.read(512))) == 512 and any(header):
-            changed = False
-            for id_at, name_at, pinned, host in ((108, 265, users, host_user), (116, 297, groups, host_group)):
-                field = header[id_at:id_at + 8]
-                if field[0] & 0x80 or not field.strip(b"\0 "):
-                    continue  # Base-256 or empty: no lookup.
-                ident = int(field.strip(b"\0 "), 8)
-                written = bytes(header[name_at:name_at + 32]).rstrip(b"\0").decode("utf-8", "replace")
-                wanted = pinned.get(ident, "")
-                if written == host(ident) and written != wanted:
-                    header[name_at:name_at + 32] = wanted.encode().ljust(32, b"\0")
-                    changed = True
-            if changed:
-                old = header[148:156]
-                digits = len(old.rstrip(b"\0 "))
-                header[148:156] = b" " * 8
-                header[148:156] = (b"%0*o" % (digits, sum(header))) + old[digits:]
-                stream.seek(-512, os.SEEK_CUR)
-                stream.write(header)
-            size_field = header[124:136]
-            size = (int.from_bytes(size_field[1:], "big") if size_field[0] & 0x80
-                    else int(size_field.strip(b"\0 ") or b"0", 8))
-            stream.seek((size + 511) // 512 * 512, os.SEEK_CUR)
-
-
-def exact_symlinks(source, destination, targets):
-    """``source`` with each symlink's target as the image has it (``targets``,
-    by path): ``nydus-image unpack``'s tar writer drops '.' components
-    (``.././61/adm1178`` becomes ``../61/adm1178``; M1 gate rollback). Returns
-    ``source`` when nothing differs."""
-    with tarfile.open(source, "r:") as reader:
-        members = reader.getmembers()
-        if all(not member.issym() or targets.get(_normal(member.name), member.linkname) == member.linkname
-               for member in members):
-            return source
-        with tarfile.open(destination, "w", format=tarfile.PAX_FORMAT) as writer:
-            for member in members:
-                if member.issym():
-                    member.linkname = targets.get(_normal(member.name), member.linkname)
-                writer.addfile(member, reader.extractfile(member) if member.isfile() else None)
-    return destination
-
-
-@contextmanager
-def regenerated_layer(registry, index, root, *, work_root, nydus_image="nydus-image", reader=None, access=None,
-                      reserve_bytes=0):
-    """(environment, tar path) for a converted ``image`` layout root: its tree
-    as one uncompressed layer, alive inside the context.
-
-    The blobs are rebuilt uncompressed from verified chunks and a private copy
-    of the bootstrap's chunk table is rewritten to match, so ``nydus-image
-    unpack`` needs no original blob. Scratch needs about three device sizes.
-    """
-    from .environment_rafs import load_rafs_image
-    environment = load_environment(registry, root)
-    base = registry.load(environment.environment.base)
-    if not isinstance(base, RafsEnvironmentComponent) or base.format["layout"] != "image":
-        raise ValueError("unpack supports roots with one image-layout RAFS base")
-    Path(work_root).mkdir(mode=0o700, parents=True, exist_ok=True)
-    if shutil.disk_usage(work_root).free < 3 * base.device_size + reserve_bytes:
-        raise OSError(28, f"regenerating {root} needs {3 * base.device_size + reserve_bytes} free bytes")
-    from .chunk_index import http_range
-    image = load_rafs_image(environment.environment.base, base, index, **(access or {"reader": reader or http_range}))
-    with TemporaryDirectory(dir=work_root) as temporary:
-        scratch = Path(temporary)
-        blobs = scratch / "blobs"
-        blobs.mkdir()
-        _rebuild_blobs(image, blobs)
-        bootstrap = image.bootstrap.read(0, image.bootstrap.size)
-        patched = scratch / "patched.boot"
-        patched.write_bytes(_uncompressed_chunk_table(bootstrap))
-        subprocess.run([nydus_image, "unpack", "--bootstrap", str(patched), "--blob-dir", str(blobs),
-                        "--output", str(scratch / "layer.tar")], check=True, capture_output=True, timeout=3600)
-        shutil.rmtree(blobs)
-        pin_tar_names(scratch / "layer.tar")  # The same bytes on every host, as the receipts'.
-        yield environment, exact_symlinks(scratch / "layer.tar", scratch / "exact.tar", symlink_targets(bootstrap))
-
-
-def regenerated_config(environment, root, diff_id, original=None):
-    """A regenerated image's config. With the image's ``original`` config
-    bytes (the root names their digest) it keeps every field a build inherits
-    (ONBUILD, SHELL, labels, volumes), over one layer; its history entries
-    stay as empty layers. Without them, only the root's process config."""
-    if original is None:
-        return canonical_bytes({"architecture": "amd64", "os": "linux", "config": environment.image_config,
-                                "rootfs": {"type": "layers", "diff_ids": [diff_id]},
-                                "history": [{"created_by": "ucloud-sandboxes unpack-environment", "comment": root}]})
-    if content_digest(original) != environment.source_image:
-        raise ValueError("the image config is not the one the root names")
-    document = json.loads(original)
-    history = [{**item, "empty_layer": True} for item in document.get("history") or () if isinstance(item, dict)]
-    document["rootfs"] = {"type": "layers", "diff_ids": [diff_id]}
-    document["history"] = history + [{"created_by": "ucloud-sandboxes unpack-environment", "comment": root}]
-    return canonical_bytes(document)
-
-
-def unpack_environment(registry, index, root, *, repository, tag, work_root, nydus_image="nydus-image",
-                       reader=None, access=None, image_config=None, diff_id=None, reserve_bytes=0):
-    """Regenerate a single-layer OCI image from a converted root and push it.
-
-    The tree is the image's (M1's rollback check); the manifest, config and
-    layer digests are new. ``image_config``: the original config bytes, kept.
-    ``diff_id``: the layer a verified regeneration produced; anything else
-    is refused before upload.
-    """
-    from .environment_builder import _gzip_layer
-    client = registry.client
-    with regenerated_layer(registry, index, root, work_root=work_root, nydus_image=nydus_image, reader=reader,
-                           access=access, reserve_bytes=reserve_bytes) as (environment, layer):
-        produced, layer_digest, layer_size = _gzip_layer(layer, layer.parent / "layer.tar.gz")
-        if diff_id is not None and produced != diff_id:
-            raise ValueError(f"the regenerated layer {produced} differs from the verified {diff_id}")
-        if not client.blob_exists(repository, layer_digest):
-            client.upload_blob_file(repository, layer.parent / "layer.tar.gz", layer_digest, layer_size)
-    config = regenerated_config(environment, root, produced, image_config)
-    from .environment_artifact import _upload_blob
-    _upload_blob(client, repository, config, content_digest(config))
-    manifest = canonical_bytes(strip_environment_annotation({
-        "schemaVersion": 2, "mediaType": OCI_IMAGE,
-        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": content_digest(config),
-                   "size": len(config)},
-        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer_digest,
-                    "size": layer_size}]}))
-    client.put_manifest(repository, tag, manifest, media_type=OCI_IMAGE)
-    return {"manifest_digest": content_digest(manifest), "diff_id": produced, "root": root,
-            "toolkits": list(environment.environment.toolkits)}
-
-
-def verify_regeneration(registry, index, root, client, repository, digest, *, work_root, nydus_image="nydus-image",
-                        reader=None, access=None):
-    """M1's rollback check for one image while its OCI still exists (M2 plan
-    §5.4): the root's regenerated tree must equal the image's OCI layers. The
-    receipt holds what a later regeneration reproduces and is checked
-    against: the layer's diff ID, and the original config bytes."""
-    import base64
-    document, _ = client.manifest_document(repository, digest)
-    descriptor = document["config"]
-    config = client.blob_bytes(repository, descriptor["digest"], max_bytes=descriptor["size"])
-    if content_digest(config) != descriptor["digest"]:
-        raise ValueError("source OCI config content identity mismatch")
-    with regenerated_layer(registry, index, root, work_root=work_root, nydus_image=nydus_image, reader=reader,
-                           access=access) as (environment, layer):
-        if environment.source_image != descriptor["digest"]:
-            raise ValueError("the root names another image config")
-        hashed = hashlib.sha256()
-        with open(layer, "rb") as stream:
-            while chunk := stream.read(1 << 20):
-                hashed.update(chunk)
-        diff_id, originals = "sha256:" + hashed.hexdigest(), []
-        for position, item in enumerate(document["layers"]):
-            originals.append(layer.parent / f"original-{position}")
-            with client.open_blob(repository, item["digest"]) as response, open(originals[-1], "wb") as stream:
-                shutil.copyfileobj(response, stream, 1 << 20)
-        differences = compare_trees(expected_tree(originals), expected_tree([layer]))
-    return {"repository": repository, "manifest_digest": digest, "root": root, "config_digest": descriptor["digest"],
-            "config": base64.b64encode(config).decode(), "diff_id": diff_id, "verified": not differences,
-            "differences": differences}
-
-
-def _rebuild_blobs(image, directory, range_bytes=8 * 1024 ** 2):
-    """Each blob's uncompressed bytes (its device region), from verified chunks."""
-    files = {}
-    try:
-        for blob, mapped, blocks in image.map.regions:
-            files[blob] = (open(directory / blob, "wb"), mapped * BLOCK)
-            files[blob][0].truncate(blocks * BLOCK)
-        targets = {}  # Chunk digest -> (file, offset) of every place it sits.
-        for index, chunk in enumerate(image.chunks):
-            offset = image.map.offsets[index]
-            for blob, mapped, blocks in image.map.regions:
-                if mapped * BLOCK <= offset < (mapped + blocks) * BLOCK:
-                    targets.setdefault(chunk.digest, []).append((files[blob][0], offset - mapped * BLOCK))
-        queue = list(reversed(image.prefetch_order(range(len(image.chunks)))))
-        while queue:
-            run, _ = image.next_run(queue, lambda chunk: False, limit=range_bytes)
-            verified = image.fetch_run(run, 120.0, limit=range_bytes)
-            for index in run:
-                data = verified.get(image.chunks[index].digest)
-                if data is None:
-                    raise ValueError("a chunk did not verify while rebuilding blobs")
-                for stream, offset in targets[image.chunks[index].digest]:
-                    os.pwrite(stream.fileno(), data, offset)
-    finally:
-        for stream, _ in files.values():
-            stream.close()
-
-
-def _uncompressed_chunk_table(bootstrap):
-    """A private copy whose chunk records name raw data at their own offsets."""
-    import struct
-    data = bytearray(bootstrap)
-    record = struct.Struct("<32sIIIIQQQII")
-    _, _, _, _, offset, size = struct.unpack_from("<QQIIQQ", data, 1024 + 128)
-    for position in range(offset, offset + size, record.size):
-        digest, blob, flags, _, usize, _, uoff, foff, index, crc = record.unpack_from(data, position)
-        record.pack_into(data, position, digest, blob, flags & ~1, usize, usize, uoff, uoff, foff, index, crc)
-    return bytes(data)
-
-
-# --- Commands: serve-chunk-index, convert-environment, unpack-environment ---
 
 def _chunk_store(path):
     from .config import DeploymentConfig
@@ -1181,58 +941,6 @@ def convert_command(args):
 
 # A store node answers 503 when its own S3 fill misses a deadline (a cold
 # cache under load); that is worth waiting for, unlike a 4xx or bad bytes.
-STORE_READ_DELAYS = (2, 4, 8, 16, 30)
-
-
-def _retrying(read, delays=STORE_READ_DELAYS, sleep=time.sleep):
-    def attempt(*args, **kwargs):
-        for delay in (*delays, None):
-            try:
-                return read(*args, **kwargs)
-            except (RegistryRequestError, OSError) as exc:
-                transient = (exc.status_code in (502, 503, 504) if isinstance(exc, RegistryRequestError)
-                             else True)
-                if not transient or delay is None:
-                    raise
-                sleep(delay)
-    return attempt
-
-
-def store_reads(store, token_file):
-    """Locators name the store node: read there, with the token (else None).
-    For regeneration and unpack, not workers: transient store errors are
-    retried for about a minute (STORE_READ_DELAYS)."""
-    if store.store_node is None:
-        return None
-    from .environment_config import read_token
-    from .environment_rafs import store_access
-    reader, getter = store_access(store.store_node.url, read_token(token_file).decode())
-    return {"reader": _retrying(reader), "getter": _retrying(getter), "origin": store.store_node.url}
-
-
-def unpack_command(args):
-    from .managed_registry import manifest_digest_from_image_ref, registry_repository_tag_from_image_ref
-    store = _chunk_store(args.config)
-    registry, index = _registry_and_index(args, store)
-    coordinates = registry_repository_tag_from_image_ref(args.verify_image or args.output_ref)
-    args.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    options = {"work_root": args.work_root, "nydus_image": store.nydus_image,
-               "access": store_reads(store, args.chunk_index_token_file)}
-    if args.verify_image:  # Plan §5.4: a receipt, before the image's OCI is released.
-        digest = manifest_digest_from_image_ref(args.verify_image)
-        if coordinates is None or not digest:
-            raise ValueError("--verify-image needs a pinned image in the managed registry")
-        result = verify_regeneration(registry, index, require_digest(args.root), registry.client, coordinates[0],
-                                     digest, **options)
-    elif coordinates is None or "@" in args.output_ref:
-        raise ValueError("unpack-environment needs an owned output tag")
-    else:
-        result = unpack_environment(registry, index, require_digest(args.root), repository=coordinates[0],
-                                    tag=coordinates[1], **options)
-    print(json.dumps(result, sort_keys=True))
-    return 0
-
-
 def add_commands(subparsers):
     from .environment_config import add_environment_registry_args
     serve = subparsers.add_parser("serve-chunk-index", help="Run the chunk store index (ucloud-chunk-index).")
@@ -1242,28 +950,19 @@ def add_commands(subparsers):
     serve.set_defaults(func=serve_chunk_index)
     from .chunk_store_node import add_commands as add_node_commands
     add_node_commands(subparsers)
-    for name, function, text in (
-            ("convert-environment", convert_command, "Convert a registry image into the chunk store (RAFS v6)."),
-            ("unpack-environment", unpack_command, "Regenerate an OCI image from a chunk-store root (rollback).")):
-        command = subparsers.add_parser(name, help=text)
-        command.add_argument("--config", type=Path, required=True, help="deployment.json with chunk_store")
-        command.add_argument("--chunk-index-token-file", type=Path, required=True)
-        command.add_argument("--work-root", type=Path, required=True)
-        add_environment_registry_args(command)
-        if name == "convert-environment":
-            command.add_argument("--image-ref", required=True)
-            command.add_argument("--environment-signing-key", type=Path, required=True)
-            command.add_argument("--layout", choices=("image", "layer"))
-            command.add_argument("--owner", default="")
-            command.add_argument("--attach-tag", default="", help="also tag an annotated copy for workers")
-            command.add_argument("--nydusd-blobs", action="store_true",
-                                 help="spike: blob-toc blobs nydusd can read through the store node")
-            command.add_argument("--verify-device", action="append", default=[],
-                                 help="NBD device for the full-tree verification mount (root); repeatable")
-        else:
-            command.add_argument("--root", required=True)
-            output = command.add_mutually_exclusive_group(required=True)
-            output.add_argument("--output-ref")
-            output.add_argument("--verify-image", help="compare with this pinned image's OCI layers; push nothing")
-        command.set_defaults(func=function)
+    command = subparsers.add_parser("convert-environment", help="Convert a registry image into the chunk store (RAFS v6).")
+    command.add_argument("--config", type=Path, required=True, help="deployment.json with chunk_store")
+    command.add_argument("--chunk-index-token-file", type=Path, required=True)
+    command.add_argument("--work-root", type=Path, required=True)
+    add_environment_registry_args(command)
+    command.add_argument("--image-ref", required=True)
+    command.add_argument("--environment-signing-key", type=Path, required=True)
+    command.add_argument("--layout", choices=("image", "layer"))
+    command.add_argument("--owner", default="")
+    command.add_argument("--attach-tag", default="", help="also tag an annotated copy for workers")
+    command.add_argument("--nydusd-blobs", action="store_true",
+                         help="spike: blob-toc blobs nydusd can read through the store node")
+    command.add_argument("--verify-device", action="append", default=[],
+                         help="NBD device for the full-tree verification mount (root); repeatable")
+    command.set_defaults(func=convert_command)
 

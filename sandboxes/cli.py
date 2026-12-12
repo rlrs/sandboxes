@@ -907,7 +907,6 @@ def _sandbox_builds(config: DeploymentConfig) -> dict | None:
 
 def cmd_serve_control_plane(args: argparse.Namespace) -> int:
     from .environment_config import environment_registry_from_args, environment_registry_from_deployment
-    from .gateway.base_regeneration import from_deployment as base_regeneration_from_deployment
     config = load_config(args)
     if getattr(args,'check_placement_enabled',False):
         # ucloud-sandbox-placement.service's ExecCondition: routing is always
@@ -965,7 +964,6 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
                                         and config.immutable_environments.dispatch_roots),
         environment_signing_key_file=(config.immutable_environments.signing_key_file
                                       if config.immutable_environments is not None else ""),
-        base_regeneration=base_regeneration_from_deployment(config, args.config),
         sandbox_builds=_sandbox_builds(config),
         import_external_images=config.immutable_environments is not None,
         registry_disk_monitor=RegistryDiskMonitor.from_config(config),

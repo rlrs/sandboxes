@@ -1,8 +1,4 @@
 {
- "test_base_regeneration.py": {
-  "private": 4,
-  "test_import": 3
- },
  "test_bootstrap.py": {
   "clock": 2,
   "private": 7
@@ -105,9 +101,6 @@
   "private": 5,
   "sleep": 5,
   "test_import": 1
- },
- "test_erofs_metadata.py": {
-  "private": 1
  },
  "test_fleet_read_coalescing.py": {
   "new": 1,

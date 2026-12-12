@@ -19,7 +19,6 @@ from ..registry import heartbeat_from_dict
 from ..registry_disk import REGISTRY_DISK_RETRY_AFTER_SECONDS, registry_disk_pressure_payload
 from ..routing import RoutingStore
 from ..telemetry import Telemetry
-from .base_regeneration import BaseRegenerating, BaseReleased
 from .builds import (
     build_terminal_metrics_summary,
     builder_owns_active_build,
@@ -540,28 +539,6 @@ class ImageBuilds:
                 ),
             )
             context_reference = uploaded_build_context_reference(raw, ex.build_context_store)
-        regeneration = getattr(ex, "base_regeneration", None)
-        if regeneration is not None and raw.get("context_archive_digest"):
-            from .base_regeneration import context_dockerfile
-
-            def texts():
-                yield context_dockerfile(
-                    ex.build_context_store, raw["context_archive_digest"], spec.dockerfile
-                )
-                yield from spec.build_args.values()
-
-            contexts, copies = regeneration.contexts(texts())
-            for copy in copies:
-                self.registry_refs.ensure_image_lease(
-                    copy,
-                    registry_operation_lease_owner(
-                        "regenerated-base",
-                        {"id": spec.id, "context": raw["context_archive_digest"]},
-                    ),
-                    touch=True,
-                )
-            if contexts:
-                raw["base_contexts"] = contexts
         body = json.dumps(raw, separators=(",", ":")).encode("utf-8")
         return body, spec, push, context_reference, prepared_resolution
 
@@ -750,11 +727,6 @@ class ImageBuilds:
                 record_terminal_metrics=record_metrics,
             )
             return result
-        except BaseReleased as exc:
-            return BuildDispatch(
-                HTTPStatus.CONFLICT,
-                {"error": str(exc), "error_code": "base_released"},
-            )
         except (json.JSONDecodeError, ValueError) as exc:
             return BuildDispatch(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except RegistryImageReferenceUnavailable:
@@ -762,12 +734,6 @@ class ImageBuilds:
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"error": "registry image-use state is unavailable", "retryable": True},
                 {"Retry-After": "2"},
-            )
-        except BaseRegenerating as exc:
-            return BuildDispatch(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"error": str(exc), "error_code": "base_regenerating", "retryable": True},
-                {"Retry-After": "30", "X-UCloud-Sandbox-Retryable": "true"},
             )
         except RuntimeError as exc:
             return BuildDispatch(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

@@ -234,85 +234,29 @@ def release_originals(roots, client, usage, *, revisions, execute=False):
     return summary
 
 
-def regenerate_image(roots, environments, index, repository, digest, *, work_root, nydus_image, access=None,
-                     reserve_bytes=0):
-    """Push an OCI-released image's verified regeneration as the copy builds
-    take as their base (``ucloud-regenerated``); record its digest, or the error."""
-    from .chunk_convert import unpack_environment
-    from .gateway.base_regeneration import REGENERATED_REPOSITORY, regenerated_tag
-    receipt = roots.regeneration(repository, digest)
-    if receipt is None:
-        raise ValueError(f"{repository}@{digest} has no verified regeneration")
-    try:
-        result = unpack_environment(environments, index, receipt["root"], repository=REGENERATED_REPOSITORY,
-                                    tag=regenerated_tag(repository, digest), work_root=work_root,
-                                    nydus_image=nydus_image, access=access, image_config=receipt["config"],
-                                    diff_id=receipt["diff_id"], reserve_bytes=reserve_bytes)
-    except Exception as exc:
-        roots.mark_regenerated(repository, digest, error=f"{type(exc).__name__}: {exc}")
-        raise
-    roots.mark_regenerated(repository, digest, digest=result["manifest_digest"])
-    return result
-
-
-def regeneration_available(config):
-    """The gateway regenerates released build bases (config) and can (nydus-image here)."""
-    import shutil
-    selected = config.immutable_environments
-    return bool(selected.regenerate_bases and shutil.which(selected.chunk_store.nydus_image))
-
-
-def regenerate_command(config, roots, environments, image):
-    """Run by the gateway per missing copy (or by an operator ahead of builds)."""
-    from .chunk_convert import store_reads
-    from .chunk_index import ChunkIndexClient
-    from .environment_config import read_token
-    from .gateway.base_regeneration import SCRATCH_RESERVE_BYTES, regeneration_claim, regeneration_root
-    if not regeneration_available(config):
-        raise ValueError("regenerate needs immutable_environments.regenerate_bases and chunk_store.nydus_image")
-    repository, _, digest = image.partition("@")
-    store, work_root = config.immutable_environments.chunk_store, regeneration_root(config.control_state_file().parent)
-    with regeneration_claim(work_root, repository, digest) as claimed:
-        if not claimed:
-            return {"image": image, "in_progress": True}
-        os.nice(10)  # Behind the gateway's request threads.
-        index = ChunkIndexClient(store.index_url, read_token(store.read_token_file).decode())
-        return regenerate_image(roots, environments, index, repository, digest, work_root=work_root / "work",
-                                nydus_image=store.nydus_image, access=store_reads(store, store.read_token_file),
-                                reserve_bytes=SCRATCH_RESERVE_BYTES)
-
-
 def gateway_command(args):
     from .config import DeploymentConfig
     from .environment_config import environment_registry_from_deployment
     from .gateway.image_roots import ImageRootsStore, roots_path
     config = DeploymentConfig.from_file(args.config)
-    environments = environment_registry_from_deployment(config)
-    if environments is None:
+    if environment_registry_from_deployment(config) is None:
         raise ValueError("the deployment has no immutable_environments block")
-    roots, command = ImageRootsStore(roots_path(config.image_file())), args.chunk_migrate_command
-    if command == "regenerate":
-        result = regenerate_command(config, roots, environments, args.image)
-    else:
-        if args.out:
-            args.out.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in roots.rows()))
-        result, oci = {}, roots.oci_released()
-        for row in roots.rows():
-            states = result.setdefault(row["wave"], {})
-            for state in (row["state"], "oci_released") if (row["repository"], row["manifest_digest"]) in oci \
-                    else (row["state"],):
-                states[state] = states.get(state, 0) + 1
+    roots = ImageRootsStore(roots_path(config.image_file()))
+    if args.out:
+        args.out.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in roots.rows()))
+    result, oci = {}, roots.oci_released()
+    for row in roots.rows():
+        states = result.setdefault(row["wave"], {})
+        for state in (row["state"], "oci_released") if (row["repository"], row["manifest_digest"]) in oci \
+                else (row["state"],):
+            states[state] = states.get(state, 0) + 1
     print(json.dumps(result, sort_keys=True))
-    return 0 if not (result.get("refused") or result.get("errors")) else 1
+    return 0
 
 
 def add_commands(subparsers):
-    migrate = subparsers.add_parser("chunk-migrate", help="Chunk-store base regeneration and root status.")
+    migrate = subparsers.add_parser("chunk-migrate", help="Chunk-store root status.")
     commands = migrate.add_subparsers(dest="chunk_migrate_command", required=True)
-    regen = commands.add_parser("regenerate", help="Push an OCI-released image's verified regeneration for builds (gateway).")
-    regen.add_argument("--config", type=Path, required=True)
-    regen.add_argument("--image", required=True, help="repository@sha256:digest")
-    regen.set_defaults(func=gateway_command)
     status = commands.add_parser("status", help="image_roots rows per wave and state.")
     status.add_argument("--config", type=Path, required=True)
     status.add_argument("--out", type=Path, help="also write every row (JSON lines)")
