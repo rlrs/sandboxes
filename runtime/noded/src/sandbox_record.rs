@@ -10,37 +10,7 @@ use crate::registry::Registration;
 /// Format UTC epoch nanoseconds identically to Python's
 /// `datetime.fromtimestamp(ns / 1_000_000_000, tz=timezone.utc).isoformat()`.
 pub fn format_utc_timestamp(ns: i64) -> String {
-    // Python rounds float seconds to nearest microsecond; integer truncation of
-    // ns/1000 matches monotonic/wall ns stored by both Python and Rust.
-    let total_us = ns.div_euclid(1_000);
-    let secs = total_us.div_euclid(1_000_000);
-    let micros = total_us.rem_euclid(1_000_000) as u32;
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400) as u32;
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-    let (year, month, day) = civil_from_days(days);
-    if micros == 0 {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}+00:00")
-    }
-}
-
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
+    crate::exec::format_utc_ns(ns)
 }
 
 /// Whether the registration's TTL has elapsed as of `now_ns`.

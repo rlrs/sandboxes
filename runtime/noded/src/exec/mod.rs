@@ -29,4 +29,4 @@ pub use decode::Utf8Decoder;
 pub use error::{ExecError, Reply};
 pub use manager::{ActivityHook, ExecLimits, ExecManager, Guard, StartTimings, new_session_id, valid_session_prefix};
 pub use request::{EventsQuery, ExecRequest, StdinRequest, parse_qs, parse_signal, py_float, py_int, query_bool};
-pub use time::isoformat;
+pub use time::{format_utc_ns, isoformat};

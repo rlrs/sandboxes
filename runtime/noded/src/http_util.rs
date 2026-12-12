@@ -5,11 +5,12 @@ use http_body_util::{BodyExt, Full};
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 
 use crate::Body;
 
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 
 pub fn has_bearer<B>(request: &Request<B>, token: &[u8]) -> bool {

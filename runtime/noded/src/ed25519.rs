@@ -1,4 +1,4 @@
-//! RFC 8032 Ed25519 signature verification (via `ring`) and trusted producer
+//! RFC 8032 Ed25519 signature verification (via `ed25519-dalek`) and trusted producer
 //! key loading (`sandboxes/environment_config.py::load_trusted_keys`).
 
 use std::collections::HashMap;
@@ -7,56 +7,24 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use ring::signature::{ED25519, UnparsedPublicKey};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 const MAX_TRUSTED_KEYS_BYTES: u64 = 64 * 1024;
 
-/// Verify an RFC 8032 Ed25519 signature.
+/// Verify an RFC 8032 Ed25519 signature strictly (rejects malleable/small-order encodings).
 pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
-    UnparsedPublicKey::new(&ED25519, public_key).verify(message, signature).is_ok()
+    let Ok(key) = VerifyingKey::from_bytes(public_key) else {
+        return false;
+    };
+    key.verify_strict(message, &Signature::from_bytes(signature)).is_ok()
 }
 
 /// Strict RFC 4648 base64 decoder (`base64.b64decode(..., validate=True)`).
 pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
-    let bytes = input.as_bytes();
-    if bytes.len() % 4 != 0 {
-        return Err("invalid base64 length".into());
-    }
-    let decode_char = |b: u8| -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
-        let is_last = (idx + 1) * 4 == bytes.len();
-        let a = decode_char(chunk[0]).ok_or("invalid base64 character")?;
-        let b = decode_char(chunk[1]).ok_or("invalid base64 character")?;
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') if is_last => {
-                out.push((a << 2) | (b >> 4));
-            }
-            (c, b'=') if is_last => {
-                let c = decode_char(c).ok_or("invalid base64 character")?;
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
-            }
-            (c, d) => {
-                let c = decode_char(c).ok_or("invalid base64 character")?;
-                let d = decode_char(d).ok_or("invalid base64 character")?;
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
+    BASE64_STANDARD.decode(input).map_err(|e| format!("invalid base64: {e}"))
 }
 
 pub fn content_digest(bytes: &[u8]) -> String {
