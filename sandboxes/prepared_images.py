@@ -6,23 +6,21 @@ admission, output labels/names, publication, and completion status.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import copy
 import gzip
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import posixpath
 import re
 import shlex
-import sqlite3
 import tarfile
 
 from .image_foundations import (openswe_foundation, terminal_foundation_candidates,
                                tmax_foundation, tmax_inline_foundation, require_pinned_reference)
 from .images import _ByteLimitedReader, _validate_context_member, image_build_fingerprint
+from .sqlite_store import SqliteFileStore
 
 MAX_CONTEXT_BYTES = 8 * 1024**2
 MAX_TEXT_BYTES = 256 * 1024
@@ -76,33 +74,21 @@ def safe_rewrite(text, dockerfile='Dockerfile'):
     return True
 
 
-class PreparedImageCatalog:
+class PreparedImageCatalog(SqliteFileStore):
     def __init__(self, path):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
-        with self.connection() as db:
-            db.executescript('''
-                CREATE TABLE IF NOT EXISTS prepared_sources (
-                    source TEXT NOT NULL, preparation TEXT NOT NULL, reference TEXT NOT NULL,
-                    PRIMARY KEY(source, preparation));
-                CREATE TABLE IF NOT EXISTS prepared_foundations (
-                    key TEXT PRIMARY KEY, source TEXT NOT NULL, family TEXT NOT NULL,
-                    base TEXT NOT NULL, payload TEXT NOT NULL);
-                CREATE INDEX IF NOT EXISTS prepared_foundation_source ON prepared_foundations(source);
-                CREATE TABLE IF NOT EXISTS prepared_decisions (
-                    identity TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            ''')
+        super().__init__(path, '''
+            CREATE TABLE IF NOT EXISTS prepared_sources (
+                source TEXT NOT NULL, preparation TEXT NOT NULL, reference TEXT NOT NULL,
+                PRIMARY KEY(source, preparation));
+            CREATE TABLE IF NOT EXISTS prepared_foundations (
+                key TEXT PRIMARY KEY, source TEXT NOT NULL, family TEXT NOT NULL,
+                base TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS prepared_foundation_source ON prepared_foundations(source);
+            CREATE TABLE IF NOT EXISTS prepared_decisions (
+                identity TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        ''')
 
-    @contextmanager
-    def connection(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+    connection = SqliteFileStore._db
 
     def register_source(self, row):
         if row.get('status') != 'ready':

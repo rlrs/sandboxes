@@ -6,7 +6,7 @@ from http import HTTPStatus
 import json
 import sqlite3
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -34,7 +34,6 @@ from .migrations import (
     select_migration_destination,
     validate_staged_migration_metadata,
 )
-from .node_rpc import ProxiedResponse
 from .placement import Placement
 from .registry_refs import (
     RegistryImageReferenceUnavailable,
@@ -53,51 +52,6 @@ def migration_operation_lock(sandbox_id: str):
 
 def precise_elapsed_ms(started: float) -> float:
     return round(max(0.0, (time.monotonic() - started) * 1000), 3)
-
-
-class MigrationExchange(Protocol):
-    """Request-scoped I/O surface required by SandboxMigrations."""
-
-    path: str
-
-    def _read_json_body(self) -> Any: ...
-    def _write_json(
-        self,
-        payload: dict[str, Any],
-        *,
-        status: int = ...,
-        headers: dict[str, str] | None = None,
-    ) -> None: ...
-    def _proxy_request(
-        self,
-        node_url: str,
-        path: str,
-        *,
-        method: str,
-        body: Any = None,
-        timeout_seconds: float = ...,
-        extra_headers: dict[str, str] | None = None,
-    ) -> ProxiedResponse: ...
-    def _heartbeat_for_route(
-        self,
-        *,
-        job_id: str,
-        include_inventory: bool = True,
-    ) -> NodeHeartbeat | None: ...
-    def _ensure_image_on_node(
-        self,
-        heartbeat: NodeHeartbeat,
-        image: str,
-        environment_root: str | None = None,
-    ) -> ProxiedResponse | None: ...
-    def _write_missing_sandbox_route(self, sandbox_id: str) -> None: ...
-    def _write_registry_lease_unavailable(
-        self, exc: RegistryImageReferenceUnavailable
-    ) -> None: ...
-    def _write_routing_store_unavailable(
-        self, exc: sqlite3.DatabaseError
-    ) -> None: ...
-    def _write_wake_unavailable(self, outcome: WakeUnavailable) -> None: ...
 
 
 class SandboxMigrations:
@@ -125,7 +79,7 @@ class SandboxMigrations:
 
     def detach_sandbox(
         self,
-        ex: MigrationExchange,
+        ex: Any,
         sandbox_id: str,
         *,
         publish_for_detach: Callable[[SandboxRoute], tuple[SandboxRoute | None, str]] | None = None,
@@ -200,7 +154,7 @@ class SandboxMigrations:
 
     def publish_route_for_detach(
         self,
-        ex: MigrationExchange,
+        ex: Any,
         route: SandboxRoute,
     ) -> tuple[SandboxRoute | None, str]:
         routing = self._routing(ex)
@@ -263,7 +217,7 @@ class SandboxMigrations:
 
     def finish_sandbox_detach(
         self,
-        ex: MigrationExchange,
+        ex: Any,
         route: SandboxRoute,
     ) -> tuple[SandboxRoute | None, str]:
         routing = self._routing(ex)
@@ -313,7 +267,7 @@ class SandboxMigrations:
 
     def select_destination(
         self,
-        ex: MigrationExchange,
+        ex: Any,
         source: SandboxRoute,
         *,
         requested_node_id: str,
@@ -353,7 +307,7 @@ class SandboxMigrations:
 
     def prepare_destination_image(
         self,
-        ex: MigrationExchange,
+        ex: Any,
         source: SandboxRoute,
         destination: NodeHeartbeat,
     ) -> None:
@@ -376,7 +330,7 @@ class SandboxMigrations:
 
     def relocate_sandbox(
         self,
-        ex: MigrationExchange,
+        ex: Any,
         source: SandboxRoute,
         destination: NodeHeartbeat,
         *,
@@ -525,7 +479,7 @@ class SandboxMigrations:
 
     def migrate_sandbox(
         self,
-        ex: MigrationExchange,
+        ex: Any,
         sandbox_id: str,
         *,
         publish_for_detach: Callable[[SandboxRoute], tuple[SandboxRoute | None, str]] | None = None,
@@ -636,7 +590,7 @@ class SandboxMigrations:
             }
         )
 
-    def cancel_migration(self, ex: MigrationExchange, sandbox_id: str) -> None:
+    def cancel_migration(self, ex: Any, sandbox_id: str) -> None:
         _ = sandbox_id
         ex._write_json(
             {"error": "sandbox migration not found"},

@@ -8,7 +8,7 @@ import json
 import sqlite3
 from threading import RLock
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 from urllib.parse import quote
 
 from ..host_locks import HOST_LOCKS
@@ -152,39 +152,6 @@ def builder_image_dispatch_lock(image_id: str):
     return HOST_LOCKS.hold("image-dispatch", image_id.strip())
 
 
-class BuildExchange(Protocol):
-    """Request-scoped I/O and handler attachments required by ImageBuilds."""
-
-    max_json_body_bytes: int
-    build_context_store: Any
-    runtime_state: Any
-    sandbox_builds: Any
-
-    def _read_raw_body(self, *, max_bytes: int) -> bytes: ...
-    def _write_json(
-        self,
-        payload: dict[str, Any],
-        *,
-        status: int = ...,
-        headers: dict[str, str] | None = None,
-    ) -> None: ...
-    def _proxy_request(
-        self,
-        node_url: str,
-        path: str,
-        *,
-        method: str,
-        body: Any = None,
-        timeout_seconds: float = ...,
-        extra_headers: dict[str, str] | None = None,
-    ) -> ProxiedResponse: ...
-    def _resolve_request_image_reference(
-        self, image: str
-    ) -> tuple[str, dict[str, Any] | None]: ...
-    def _write_image_resolution_error(self, payload: dict[str, Any]) -> None: ...
-    def _dispatched_root(self, image: str) -> str | None: ...
-
-
 class ImageBuilds:
     """Imperative orchestration for image builds, builder selection, and image cache warming."""
 
@@ -227,7 +194,7 @@ class ImageBuilds:
 
     def get_build(
         self,
-        ex: BuildExchange,
+        ex: Any,
         build_key: str,
         *,
         records_for_key: Callable[[str], list[dict[str, Any]]] | None = None,
@@ -270,7 +237,7 @@ class ImageBuilds:
 
     def cancel_build(
         self,
-        ex: BuildExchange,
+        ex: Any,
         build_key: str,
         *,
         records_for_key: Callable[[str], list[dict[str, Any]]] | None = None,
@@ -358,7 +325,7 @@ class ImageBuilds:
             answer["error"] = "image build already finished"
         ex._write_json(answer, status=response.status)
 
-    def records_for_key(self, ex: BuildExchange, build_key: str) -> list[dict[str, Any]]:
+    def records_for_key(self, ex: Any, build_key: str) -> list[dict[str, Any]]:
         """Read one build, using an incarnation-checked owner hint for exact IDs."""
         builders = [
             h for h in self.fleet.ready_heartbeats() if "image-build" in h.capabilities
@@ -424,7 +391,7 @@ class ImageBuilds:
 
     def records_across_nodes(
         self,
-        ex: BuildExchange,
+        ex: Any,
         *,
         record_successful_image: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
@@ -455,7 +422,7 @@ class ImageBuilds:
                     builds.append(enriched)
         return builds
 
-    def record_terminal_metrics(self, ex: BuildExchange, build: dict[str, Any]) -> None:
+    def record_terminal_metrics(self, ex: Any, build: dict[str, Any]) -> None:
         """Retain observed terminal timings after an ephemeral builder exits."""
         if build.get("status") not in {"succeeded", "failed"} or not build.get("build_id"):
             return
@@ -481,7 +448,7 @@ class ImageBuilds:
 
     def record_successful_image(
         self,
-        ex: BuildExchange,
+        ex: Any,
         build: dict[str, Any],
         *,
         record_terminal_metrics: Callable[[dict[str, Any]], None] | None = None,
@@ -508,7 +475,7 @@ class ImageBuilds:
 
     def _prepare_build_payload(
         self,
-        ex: BuildExchange,
+        ex: Any,
         raw: dict[str, Any],
     ) -> tuple[bytes, Any, bool, tuple[str, int] | None, Any]:
         context_reference = uploaded_build_context_reference(raw, ex.build_context_store)
@@ -544,7 +511,7 @@ class ImageBuilds:
 
     def _finalize_build_response(
         self,
-        ex: BuildExchange,
+        ex: Any,
         response: ProxiedResponse,
         *,
         spec: Any,
@@ -579,7 +546,7 @@ class ImageBuilds:
 
     def _dispatch_to_builder(
         self,
-        ex: BuildExchange,
+        ex: Any,
         *,
         body: bytes,
         spec: Any,
@@ -680,7 +647,7 @@ class ImageBuilds:
 
     def dispatch_build(
         self,
-        ex: BuildExchange,
+        ex: Any,
         raw: dict[str, Any],
         *,
         select_builder: Callable[..., NodeHeartbeat | None] | None = None,
@@ -742,7 +709,7 @@ class ImageBuilds:
 
     def ensure_node_build_context(
         self,
-        ex: BuildExchange,
+        ex: Any,
         node_url: str,
         reference: tuple[str, int],
     ) -> ProxiedResponse:
@@ -781,7 +748,7 @@ class ImageBuilds:
 
     def route_image_pull(
         self,
-        ex: BuildExchange,
+        ex: Any,
         *,
         warm_image: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
@@ -850,7 +817,7 @@ class ImageBuilds:
 
     def select_builder_node(
         self,
-        ex: BuildExchange,
+        ex: Any,
         *,
         image_id: str = "",
         reserve: bool = False,
@@ -910,7 +877,7 @@ class ImageBuilds:
 
     def image_cache_candidates(
         self,
-        ex: BuildExchange,
+        ex: Any,
         *,
         resources: ResourceQuantity,
         sandbox_nodes_only: bool,
@@ -925,7 +892,7 @@ class ImageBuilds:
 
     def nodes_with_image(
         self,
-        ex: BuildExchange,
+        ex: Any,
         image: str,
         heartbeats: list[NodeHeartbeat],
         *,
@@ -973,7 +940,7 @@ class ImageBuilds:
 
     def node_has_image(
         self,
-        ex: BuildExchange,
+        ex: Any,
         heartbeat: NodeHeartbeat,
         image: str,
         *,
@@ -1004,7 +971,7 @@ class ImageBuilds:
 
     def ensure_image_on_node(
         self,
-        ex: BuildExchange,
+        ex: Any,
         heartbeat: NodeHeartbeat,
         image: str,
         environment_root: str | None = None,
@@ -1032,7 +999,7 @@ class ImageBuilds:
 
     def warm_image_on_ready_nodes(
         self,
-        ex: BuildExchange,
+        ex: Any,
         image: str,
         *,
         count: int,
@@ -1107,7 +1074,7 @@ class ImageBuilds:
 
     def pull_image_on_node(
         self,
-        ex: BuildExchange,
+        ex: Any,
         heartbeat: NodeHeartbeat,
         image: str,
         *,

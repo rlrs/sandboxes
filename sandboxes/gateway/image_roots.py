@@ -15,13 +15,11 @@ pinned digest; the digest itself resolves from its ``released`` row.
 receipt of a verified regeneration (root, diff ID, the original config bytes)
 and the regenerated copy builds take as their base, or its last error.
 """
-from contextlib import contextmanager
-import os
 from pathlib import Path
-import sqlite3
 import time
 
 from ..environment_artifact import require_digest
+from ..sqlite_store import SqliteFileStore
 
 TRANSITIONS = {"converted": {"switched", "reverted"}, "switched": {"released", "reverted"},
                "reverted": {"switched"}, "released": set()}
@@ -66,44 +64,31 @@ def released_lookup(image_file):
         store.released_digest(repository, tag) or digest and store.released_digest(repository, digest)))
 
 
-class ImageRootsStore:
+class ImageRootsStore(SqliteFileStore):
     def __init__(self, path):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
-        with self._db() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS image_roots (
-                    repository TEXT NOT NULL, manifest_digest TEXT NOT NULL, config_digest TEXT NOT NULL,
-                    old_root TEXT NOT NULL, new_root TEXT NOT NULL, wave TEXT NOT NULL, state TEXT NOT NULL,
-                    build_input INTEGER NOT NULL, updated REAL NOT NULL,
-                    PRIMARY KEY (repository, manifest_digest));
-                CREATE INDEX IF NOT EXISTS image_roots_wave ON image_roots(wave, state);
-                CREATE TABLE IF NOT EXISTS image_roots_journal (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, repository TEXT NOT NULL,
-                    manifest_digest TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL,
-                    new_root TEXT NOT NULL, detail TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS image_tags (
-                    repository TEXT NOT NULL, tag TEXT NOT NULL, manifest_digest TEXT NOT NULL,
-                    recorded REAL NOT NULL, PRIMARY KEY (repository, tag));
-                CREATE TABLE IF NOT EXISTS image_oci_releases (
-                    repository TEXT NOT NULL, manifest_digest TEXT NOT NULL, layer_bytes INTEGER NOT NULL,
-                    released REAL NOT NULL, PRIMARY KEY (repository, manifest_digest));
-                CREATE TABLE IF NOT EXISTS image_regenerations (
-                    repository TEXT NOT NULL, manifest_digest TEXT NOT NULL, root TEXT NOT NULL,
-                    diff_id TEXT NOT NULL, config BLOB NOT NULL, recorded REAL NOT NULL,
-                    regenerated_digest TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
-                    attempted REAL NOT NULL DEFAULT 0, PRIMARY KEY (repository, manifest_digest));
-            """)
-
-    @contextmanager
-    def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        super().__init__(path, """
+            CREATE TABLE IF NOT EXISTS image_roots (
+                repository TEXT NOT NULL, manifest_digest TEXT NOT NULL, config_digest TEXT NOT NULL,
+                old_root TEXT NOT NULL, new_root TEXT NOT NULL, wave TEXT NOT NULL, state TEXT NOT NULL,
+                build_input INTEGER NOT NULL, updated REAL NOT NULL,
+                PRIMARY KEY (repository, manifest_digest));
+            CREATE INDEX IF NOT EXISTS image_roots_wave ON image_roots(wave, state);
+            CREATE TABLE IF NOT EXISTS image_roots_journal (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, repository TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL,
+                new_root TEXT NOT NULL, detail TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS image_tags (
+                repository TEXT NOT NULL, tag TEXT NOT NULL, manifest_digest TEXT NOT NULL,
+                recorded REAL NOT NULL, PRIMARY KEY (repository, tag));
+            CREATE TABLE IF NOT EXISTS image_oci_releases (
+                repository TEXT NOT NULL, manifest_digest TEXT NOT NULL, layer_bytes INTEGER NOT NULL,
+                released REAL NOT NULL, PRIMARY KEY (repository, manifest_digest));
+            CREATE TABLE IF NOT EXISTS image_regenerations (
+                repository TEXT NOT NULL, manifest_digest TEXT NOT NULL, root TEXT NOT NULL,
+                diff_id TEXT NOT NULL, config BLOB NOT NULL, recorded REAL NOT NULL,
+                regenerated_digest TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+                attempted REAL NOT NULL DEFAULT 0, PRIMARY KEY (repository, manifest_digest));
+        """)
 
     def get(self, repository, manifest_digest):
         with self._db() as db:

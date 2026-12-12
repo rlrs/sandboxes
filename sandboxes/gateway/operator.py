@@ -17,7 +17,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 import re
-from typing import Any, Protocol
+from typing import Any
 from urllib.parse import unquote
 
 from ..models import is_operator_drained, utc_now
@@ -31,15 +31,11 @@ def drain_job_id_from_path(path: str) -> str | None:
     return unquote(match.group(1)) if match else None
 
 
-class DrainExchange(Protocol):
-    def _loopback_delete(self, sandbox_id: str) -> tuple[int, dict[str, Any]]: ...
-
-
 class OperatorDrains:
     def __init__(self, store: Any, routing_store: Any) -> None:
         self.store, self.routing_store = store, routing_store
 
-    def drain(self, ex: DrainExchange, job_id: str, *, evict: bool) -> tuple[int, dict[str, Any], dict[str, str]]:
+    def drain(self, ex: Any, job_id: str, *, evict: bool) -> tuple[int, dict[str, Any], dict[str, str]]:
         heartbeat = self.store.get_heartbeat(job_id, include_inventory=False)
         if heartbeat is None:
             return HTTPStatus.NOT_FOUND, {"error": "node not found", "job_id": job_id}, {}

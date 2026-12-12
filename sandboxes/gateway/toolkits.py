@@ -9,11 +9,8 @@ appended to ``EnvironmentManifest.toolkits`` (the slot the signed-artifact
 rules reserve for them), signed by the gateway and dispatched as the sandbox's
 ``environment_root``. Nodes lease, mount and share it like any other root.
 """
-from contextlib import contextmanager
 import hashlib
-import os
 from pathlib import Path
-import sqlite3
 import threading
 import time
 
@@ -21,6 +18,7 @@ from ..environment_artifact import (CommitEnvironmentComponent, EnvironmentCompo
                                     RafsEnvironmentComponent, load_environment, publish_environment, require_digest)
 from ..environment_manifest import EnvironmentManifest
 from ..sandbox import TOOLKIT_REF_RE
+from ..sqlite_store import SqliteFileStore
 
 MAX_COMPONENTS = 33  # The base and at most 32 more: the mount option bound.
 
@@ -33,31 +31,18 @@ def toolkits_path(image_file):
     return Path(image_file).with_name("toolkits.sqlite3")
 
 
-class ToolkitStore:
+class ToolkitStore(SqliteFileStore):
     def __init__(self, path):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
-        with self._db() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS toolkits (
-                    name TEXT NOT NULL, tag TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL,
-                    PRIMARY KEY (name, tag));
-                CREATE TABLE IF NOT EXISTS toolkit_roots (
-                    name TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL, PRIMARY KEY (name, root));
-                CREATE TABLE IF NOT EXISTS toolkit_compositions (
-                    image_root TEXT NOT NULL, toolkits TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL,
-                    PRIMARY KEY (image_root, toolkits));
-            """)
-
-    @contextmanager
-    def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        super().__init__(path, """
+            CREATE TABLE IF NOT EXISTS toolkits (
+                name TEXT NOT NULL, tag TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL,
+                PRIMARY KEY (name, tag));
+            CREATE TABLE IF NOT EXISTS toolkit_roots (
+                name TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL, PRIMARY KEY (name, root));
+            CREATE TABLE IF NOT EXISTS toolkit_compositions (
+                image_root TEXT NOT NULL, toolkits TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL,
+                PRIMARY KEY (image_root, toolkits));
+        """)
 
     def register(self, name, tag, root):
         """Point ``name:tag`` at ``root``; every root a name ever had stays pinnable."""

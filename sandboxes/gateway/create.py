@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import replace
 from http import HTTPStatus
 import random
-from typing import Any, Protocol
+from typing import Any
 from uuid import uuid4
 
 from ..admission import ADMISSION_WAIT_HEADER
@@ -33,7 +33,6 @@ from ..telemetry import Telemetry
 from ..worker_receipts import (
     route_with_sandbox_record, sandbox_create_request_body, sandbox_record_matches_route,
 )
-from .exchange import Exchange
 from .node_rpc import ProxiedResponse
 from .placement import sandbox_required_capabilities
 from .registry_refs import RegistryImageReferenceUnavailable, RegistryReferences
@@ -48,21 +47,6 @@ SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS = 10 * 60
 SHORT_ADMISSION_WAIT_SECONDS = 1.0
 # Rounds of k candidates; a second round resamples without the first.
 CREATE_ROUNDS = 2
-
-
-class CreateExchange(Exchange, Protocol):
-    """The handler's create steps this use case calls back into."""
-
-    def _ensure_image_for_create(self, heartbeat: NodeHeartbeat, image: str,
-                                 environment_root: str | None = None) -> ProxiedResponse | None: ...
-    def _send_existing_sandbox_response(self, route: SandboxRoute, spec: SandboxSpec, *, status: HTTPStatus,
-                                        pending: PendingSandboxDemand | None = None) -> bool: ...
-    def _retry_sandbox_create_on_assigned_node(self, route: SandboxRoute, spec: SandboxSpec) -> None: ...
-    def _confirm_sandbox_observation(self, route: SandboxRoute, confirm: Any = None) -> SandboxRoute | None: ...
-    def _write_create_in_progress_response(self, sandbox_id: str) -> None: ...
-    def _write_no_ready_node(self, demand: Any, error_code: str) -> None: ...
-    def _write_image_pull_failed(self, image_response: ProxiedResponse) -> None: ...
-    def _write_invalid_create_confirmation(self) -> None: ...
 
 
 class CreatePlacement:
@@ -94,7 +78,7 @@ class CreatePlacement:
         )
 
     def create(
-        self, ex: CreateExchange, spec: SandboxSpec, root: Any, *,
+        self, ex: Any, spec: SandboxSpec, root: Any, *,
         excluded_job_ids: tuple[str, ...] = (), last_failure_reason: str = "",
     ) -> None:
         spec_dict = spec.to_dict()
@@ -215,7 +199,7 @@ class CreatePlacement:
         ex._write_no_ready_node(demand, reason or "no_ready_node")
 
     def _attempt(
-        self, ex: CreateExchange, spec: SandboxSpec, route: SandboxRoute,
+        self, ex: Any, spec: SandboxSpec, route: SandboxRoute,
         heartbeat: NodeHeartbeat, pending: PendingSandboxDemand | None, root: Any, *, last: bool,
     ) -> str | None:
         """Dispatch to one candidate: a definite reject's reason, else None

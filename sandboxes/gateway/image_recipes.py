@@ -30,19 +30,17 @@ The store is also the gateway's index of training image names
 Each name carries its environment, the dataset tasks that use it and where it
 came from, so the index answers what a trainer may sample: ``task_ids``.
 """
-from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
 import logging
-import os
 from pathlib import Path
 import re
-import sqlite3
 import threading
 import time
 
 from ..chunk_index import DEADLINE_EXCEEDED, TRANSPORT_FAILURE
+from ..sqlite_store import SqliteFileStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -222,50 +220,24 @@ def build_payload(recipe):
             "push": True, "wait": False}  # Submit and return: ensure polls; never hold a request for a build.
 
 
-class ImageRecipeStore:
+class ImageRecipeStore(SqliteFileStore):
     def __init__(self, path):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
-        db = sqlite3.connect(self.path, timeout=30)
-        try:
-            # oci: present | released (chunk store only) | kept (an EROFS build).
-            # kind: build (a recipe) | prepared (already in the chunk store).
-            # base: a recipe's prepared base, {kind, reference}, as registration matched it.
-            db.executescript("""
-                PRAGMA journal_mode = WAL;
-                CREATE TABLE IF NOT EXISTS recipes (
-                    name TEXT PRIMARY KEY, image_id TEXT NOT NULL, retention TEXT NOT NULL,
-                    registered REAL NOT NULL, environment TEXT, source TEXT NOT NULL DEFAULT '{}');
-                CREATE TABLE IF NOT EXISTS recipe_images (
-                    image_id TEXT PRIMARY KEY, recipe_sha256 TEXT NOT NULL, recipe TEXT NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'absent', build_id TEXT, error TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0, changed REAL NOT NULL,
-                    oci TEXT NOT NULL DEFAULT 'present', kind TEXT NOT NULL DEFAULT 'build', base TEXT);
-                CREATE INDEX IF NOT EXISTS recipes_by_image ON recipes (image_id);
-                CREATE TABLE IF NOT EXISTS name_tasks (
-                    environment TEXT NOT NULL, task_id TEXT NOT NULL, name TEXT NOT NULL,
-                    PRIMARY KEY (environment, task_id));
-                CREATE INDEX IF NOT EXISTS name_tasks_by_name ON name_tasks (name);
-                CREATE INDEX IF NOT EXISTS recipes_by_environment ON recipes (environment, name);
-            """)
-        finally:
-            db.close()
-
-    @contextmanager
-    def _db(self, *, write=True):
-        """One transaction; writers take the lock up front, readers never block (WAL)."""
-        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        try:
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            try:
-                yield db
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-            db.execute("COMMIT")
-        finally:
-            db.close()
+        super().__init__(path, """
+            CREATE TABLE IF NOT EXISTS recipes (
+                name TEXT PRIMARY KEY, image_id TEXT NOT NULL, retention TEXT NOT NULL,
+                registered REAL NOT NULL, environment TEXT, source TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS recipe_images (
+                image_id TEXT PRIMARY KEY, recipe_sha256 TEXT NOT NULL, recipe TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'absent', build_id TEXT, error TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0, changed REAL NOT NULL,
+                oci TEXT NOT NULL DEFAULT 'present', kind TEXT NOT NULL DEFAULT 'build', base TEXT);
+            CREATE INDEX IF NOT EXISTS recipes_by_image ON recipes (image_id);
+            CREATE TABLE IF NOT EXISTS name_tasks (
+                environment TEXT NOT NULL, task_id TEXT NOT NULL, name TEXT NOT NULL,
+                PRIMARY KEY (environment, task_id));
+            CREATE INDEX IF NOT EXISTS name_tasks_by_name ON name_tasks (name);
+            CREATE INDEX IF NOT EXISTS recipes_by_environment ON recipes (environment, name);
+        """, wal=True)
 
     def register(self, recipes, *, now=None):
         """Upsert validated recipes; returns [{name, image_id, changed}]. A name

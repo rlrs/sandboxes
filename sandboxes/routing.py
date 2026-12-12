@@ -1524,7 +1524,7 @@ class RoutingStore:
         self, conn, allocation: SandboxRouteAllocation, spec_hash: str, operation_id: str,
     ) -> tuple[SandboxRoute, PendingSandboxDemand | None]:
         now = utc_now().isoformat()
-        pending = self._get_pending_unlocked(conn, allocation.sandbox_id)
+        pending = self._get_demand_unlocked(conn, "pending", allocation.sandbox_id)
         existing = self._get_sandbox_unlocked(conn, allocation.sandbox_id)
         if existing is not None:
             if (existing.spec_hash and existing.spec_hash != spec_hash) or (
@@ -2288,9 +2288,101 @@ class RoutingStore:
             parameters,
         ).rowcount
 
+    def _demand_spec(self, kind: str) -> tuple[str, str, tuple[str, ...], Any, bool]:
+        if kind == "pending":
+            return (
+                "pending",
+                "sandbox_id",
+                ("sandbox_id", "resources_json", "created_at", "updated_at", "attempts",
+                 "generation", "operation_id", "spec_hash", "failure_reason",
+                 "resource_class", "gpu_json"),
+                _pending_from_row,
+                False,
+            )
+        if kind == "image_builds":
+            return (
+                "image_builds",
+                "image_id",
+                ("image_id", "tag", "created_at", "updated_at", "attempts"),
+                _image_build_from_row,
+                False,
+            )
+        if kind == "prepared_capacity":
+            return (
+                "prepared_capacity",
+                "prepare_id",
+                ("prepare_id", "resources_json", "count", "created_at",
+                 "updated_at", "expires_at", "image"),
+                _prepared_from_row,
+                True,
+            )
+        return (
+            "prepared_builders",
+            "prepare_id",
+            ("prepare_id", "count", "created_at", "updated_at", "expires_at"),
+            _prepared_builder_from_row,
+            True,
+        )
+
+    def _get_demand_unlocked(self, conn: RoutingConnection, kind: str, key: str) -> Any:
+        table, pk, cols, loader, _ = self._demand_spec(kind)
+        row = conn.execute(
+            f"SELECT {', '.join(cols)} FROM {table} WHERE {pk} = ?",
+            (key,),
+        ).fetchone()
+        return loader(row) if row is not None else None
+
+    def _write_demand_row(self, conn: RoutingConnection, kind: str, values: tuple[Any, ...]) -> None:
+        table, pk, cols, _, _ = self._demand_spec(kind)
+        placeholders = ", ".join("?" for _ in cols)
+        updates = ", ".join(f"{col} = excluded.{col}" for col in cols[1:])
+        conn.execute(
+            f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders}) "
+            f"ON CONFLICT({pk}) DO UPDATE SET {updates}",
+            values,
+        )
+
+    def _active_demand_unlocked(self, kind: str, now: datetime) -> dict[str, Any]:
+        table, pk, cols, loader, has_expires_at = self._demand_spec(kind)
+        with self._transaction() as conn:
+            if has_expires_at:
+                conn.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now.isoformat(),))
+            rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY {pk}")
+            items = {getattr(item, pk): item for item in (loader(row) for row in rows) if item is not None}
+            if not has_expires_at:
+                expired = [key for key, item in items.items() if item.is_expired(now)]
+                if expired:
+                    conn.executemany(f"DELETE FROM {table} WHERE {pk} = ?", ((key,) for key in expired))
+                    expired_set = set(expired)
+                    items = {key: item for key, item in items.items() if key not in expired_set}
+        return items
+
+    def _consume_demand(
+        self,
+        kind: str,
+        match_cols: tuple[str, ...],
+        items: Iterable[Any] | None = None,
+    ) -> list[Any]:
+        table, _, _, _, _ = self._demand_spec(kind)
+        active = self._active_demand_unlocked(kind, utc_now())
+        if not active:
+            return []
+        targets = list(items) if items is not None else list(active.values())
+        if not targets:
+            return []
+        where = " AND ".join(f"{col} = ?" for col in match_cols)
+        sql = f"DELETE FROM {table} WHERE {where}"
+        consumed: list[Any] = []
+        with self._transaction() as conn:
+            for item in targets:
+                cursor = conn.execute(sql, tuple(getattr(item, col) for col in match_cols))
+                if cursor.rowcount:
+                    consumed.append(item)
+        return consumed
+
     def get_pending(self, sandbox_id: str) -> PendingSandboxDemand | None:
         with self._connect() as conn:
-            return self._get_pending_unlocked(conn, sandbox_id)
+            return self._get_demand_unlocked(conn, "pending", sandbox_id)
 
     def upsert_pending(
         self,
@@ -2358,43 +2450,15 @@ class RoutingStore:
         self,
         items: Iterable[PendingSandboxDemand] | None = None,
     ) -> list[PendingSandboxDemand]:
-        now = utc_now()
-        pending = self._active_pending_unlocked(now)
-        if not pending:
-            return []
-        targets = list(items) if items is not None else list(pending.values())
-        if not targets:
-            return []
-        consumed: list[PendingSandboxDemand] = []
-        with self._transaction() as conn:
-            for item in targets:
-                cursor = conn.execute(
-                    """
-                    DELETE FROM pending
-                    WHERE sandbox_id = ?
-                      AND updated_at = ?
-                      AND attempts = ?
-                    """,
-                    (
-                        item.sandbox_id,
-                        item.updated_at,
-                        item.attempts,
-                    ),
-                )
-                if cursor.rowcount:
-                    consumed.append(item)
-        if not consumed:
-            return []
-        return consumed
+        return self._consume_demand("pending", ("sandbox_id", "updated_at", "attempts"), items)
 
     def pending_sandboxes(self) -> list[PendingSandboxDemand]:
-        now = utc_now()
-        return list(self._active_pending_unlocked(now).values())
+        return list(self._active_demand_unlocked("pending", utc_now()).values())
 
     def upsert_pending_image_build(self, image_id: str, tag: str) -> None:
         now = utc_now().isoformat()
         with self._transaction() as conn:
-            existing = self._get_image_build_unlocked(conn, image_id)
+            existing = self._get_demand_unlocked(conn, "image_builds", image_id)
             stored = PendingImageBuildDemand(
                 image_id=image_id,
                 tag=tag,
@@ -2412,36 +2476,7 @@ class RoutingStore:
         self,
         items: Iterable[PendingImageBuildDemand] | None = None,
     ) -> list[PendingImageBuildDemand]:
-        now = utc_now()
-        image_builds = self._active_image_builds_unlocked(now)
-        if not image_builds:
-            return []
-        targets = list(items) if items is not None else list(image_builds.values())
-        if not targets:
-            return []
-        consumed: list[PendingImageBuildDemand] = []
-        with self._transaction() as conn:
-            for item in targets:
-                cursor = conn.execute(
-                    """
-                    DELETE FROM image_builds
-                    WHERE image_id = ?
-                      AND tag = ?
-                      AND updated_at = ?
-                      AND attempts = ?
-                    """,
-                    (
-                        item.image_id,
-                        item.tag,
-                        item.updated_at,
-                        item.attempts,
-                    ),
-                )
-                if cursor.rowcount:
-                    consumed.append(item)
-        if not consumed:
-            return []
-        return consumed
+        return self._consume_demand("image_builds", ("image_id", "tag", "updated_at", "attempts"), items)
 
     def upsert_prepared_capacity(
         self,
@@ -2461,7 +2496,7 @@ class RoutingStore:
             )
         now = utc_now()
         with self._transaction() as conn:
-            existing = self._get_prepared_unlocked(conn, prepare_id)
+            existing = self._get_demand_unlocked(conn, "prepared_capacity", prepare_id)
             stored = PreparedCapacityDemand(
                 prepare_id=prepare_id,
                 resources=resources,
@@ -2480,7 +2515,7 @@ class RoutingStore:
         self, prepare_id: str
     ) -> PreparedCapacityDemand | None:
         with self._transaction() as conn:
-            existing = self._get_prepared_unlocked(conn, prepare_id)
+            existing = self._get_demand_unlocked(conn, "prepared_capacity", prepare_id)
             conn.execute(
                 "DELETE FROM prepared_capacity WHERE prepare_id = ?",
                 (prepare_id,),
@@ -2488,9 +2523,7 @@ class RoutingStore:
         return existing
 
     def prepared_capacity(self) -> list[PreparedCapacityDemand]:
-        now = utc_now()
-        prepared = self._active_prepared_unlocked(now)
-        return list(prepared.values())
+        return list(self._active_demand_unlocked("prepared_capacity", utc_now()).values())
 
     def upsert_prepared_builder(
         self,
@@ -2501,7 +2534,7 @@ class RoutingStore:
     ) -> PreparedBuilderDemand:
         now = utc_now()
         with self._transaction() as conn:
-            existing = self._get_prepared_builder_unlocked(conn, prepare_id)
+            existing = self._get_demand_unlocked(conn, "prepared_builders", prepare_id)
             stored = PreparedBuilderDemand(
                 prepare_id=prepare_id,
                 count=max(1, count),
@@ -2516,7 +2549,7 @@ class RoutingStore:
 
     def delete_prepared_builder(self, prepare_id: str) -> PreparedBuilderDemand | None:
         with self._transaction() as conn:
-            existing = self._get_prepared_builder_unlocked(conn, prepare_id)
+            existing = self._get_demand_unlocked(conn, "prepared_builders", prepare_id)
             conn.execute(
                 "DELETE FROM prepared_builders WHERE prepare_id = ?",
                 (prepare_id,),
@@ -2524,174 +2557,28 @@ class RoutingStore:
         return existing
 
     def prepared_builders(self) -> list[PreparedBuilderDemand]:
-        now = utc_now()
-        prepared_builders = self._active_prepared_builders_unlocked(now)
-        return list(prepared_builders.values())
+        return list(self._active_demand_unlocked("prepared_builders", utc_now()).values())
 
     def consume_prepared_builders(
         self,
         items: Iterable[PreparedBuilderDemand] | None = None,
     ) -> list[PreparedBuilderDemand]:
-        now = utc_now()
-        prepared_builders = self._active_prepared_builders_unlocked(now)
-        if not prepared_builders:
-            return []
-        targets = (
-            list(items) if items is not None else list(prepared_builders.values())
-        )
-        if not targets:
-            return []
-        consumed: list[PreparedBuilderDemand] = []
-        with self._transaction() as conn:
-            for item in targets:
-                cursor = conn.execute(
-                    """
-                    DELETE FROM prepared_builders
-                    WHERE prepare_id = ?
-                      AND count = ?
-                      AND updated_at = ?
-                      AND expires_at = ?
-                    """,
-                    (
-                        item.prepare_id,
-                        item.count,
-                        item.updated_at,
-                        item.expires_at,
-                    ),
-                )
-                if cursor.rowcount:
-                    consumed.append(item)
-        if not consumed:
-            return []
-        return consumed
+        return self._consume_demand("prepared_builders", ("prepare_id", "count", "updated_at", "expires_at"), items)
 
     def prepared_builder_count(self) -> int:
-        now = utc_now()
         return sum(
             item.count
-            for item in self._active_prepared_builders_unlocked(now).values()
+            for item in self._active_demand_unlocked("prepared_builders", utc_now()).values()
         )
 
     def pending_image_build_count(self) -> int:
-        now = utc_now()
-        return len(self._active_image_builds_unlocked(now))
+        return len(self._active_demand_unlocked("image_builds", utc_now()))
 
     def pending_demand(self) -> SandboxDemand:
         now = utc_now()
         with self._transaction() as conn:
             self._prune_expired_unlocked(conn, now)
             return self._sandbox_demand_unlocked(conn, now)
-
-    def _active_pending_unlocked(
-        self,
-        now: datetime,
-    ) -> dict[str, PendingSandboxDemand]:
-        with self._transaction() as conn:
-            items = {
-                item.sandbox_id: item
-                for item in (
-                    _pending_from_row(row)
-                    for row in conn.execute(
-                        """
-                        SELECT sandbox_id, resources_json, created_at, updated_at,
-                               attempts, generation, operation_id, spec_hash,
-                               failure_reason, resource_class, gpu_json
-                        FROM pending
-                        ORDER BY sandbox_id
-                        """
-                    )
-                )
-                if item is not None
-            }
-            expired = [
-                sandbox_id for sandbox_id, item in items.items() if item.is_expired(now)
-            ]
-            conn.executemany(
-                "DELETE FROM pending WHERE sandbox_id = ?",
-                ((sandbox_id,) for sandbox_id in expired),
-            )
-        return {
-            sandbox_id: item
-            for sandbox_id, item in items.items()
-            if sandbox_id not in set(expired)
-        }
-
-    def _active_image_builds_unlocked(
-        self,
-        now: datetime,
-    ) -> dict[str, PendingImageBuildDemand]:
-        with self._transaction() as conn:
-            items = {
-                item.image_id: item
-                for item in (
-                    _image_build_from_row(row)
-                    for row in conn.execute(
-                        """
-                        SELECT image_id, tag, created_at, updated_at, attempts
-                        FROM image_builds
-                        ORDER BY image_id
-                        """
-                    )
-                )
-                if item is not None
-            }
-            expired = [
-                image_id for image_id, item in items.items() if item.is_expired(now)
-            ]
-            conn.executemany(
-                "DELETE FROM image_builds WHERE image_id = ?",
-                ((image_id,) for image_id in expired),
-            )
-        return {
-            image_id: item
-            for image_id, item in items.items()
-            if image_id not in set(expired)
-        }
-
-    def _active_prepared_unlocked(
-        self,
-        now: datetime,
-    ) -> dict[str, PreparedCapacityDemand]:
-        with self._transaction() as conn:
-            conn.execute(
-                "DELETE FROM prepared_capacity WHERE expires_at <= ?",
-                (now.isoformat(),),
-            )
-            rows = conn.execute(
-                """
-                SELECT prepare_id, resources_json, count, created_at,
-                       updated_at, expires_at, image
-                FROM prepared_capacity
-                ORDER BY prepare_id
-                """
-            )
-            return {
-                item.prepare_id: item
-                for item in (_prepared_from_row(row) for row in rows)
-                if item is not None
-            }
-
-    def _active_prepared_builders_unlocked(
-        self,
-        now: datetime,
-    ) -> dict[str, PreparedBuilderDemand]:
-        with self._transaction() as conn:
-            conn.execute(
-                "DELETE FROM prepared_builders WHERE expires_at <= ?",
-                (now.isoformat(),),
-            )
-            rows = conn.execute(
-                """
-                SELECT prepare_id, count, created_at, updated_at, expires_at
-                FROM prepared_builders
-                ORDER BY prepare_id
-                """
-            )
-            return {
-                item.prepare_id: item
-                for item in (_prepared_builder_from_row(row) for row in rows)
-                if item is not None
-            }
 
     def _prune_expired_unlocked(
         self,
@@ -2954,23 +2841,6 @@ class RoutingStore:
         ).fetchone()
         return _sandbox_route_from_row(row) if row is not None else None
 
-    def _get_pending_unlocked(
-        self,
-        conn: RoutingConnection,
-        sandbox_id: str,
-    ) -> PendingSandboxDemand | None:
-        row = conn.execute(
-            """
-            SELECT sandbox_id, resources_json, created_at, updated_at, attempts,
-                   generation, operation_id, spec_hash, failure_reason,
-                   resource_class, gpu_json
-            FROM pending
-            WHERE sandbox_id = ?
-            """,
-            (sandbox_id,),
-        ).fetchone()
-        return _pending_from_row(row) if row is not None else None
-
     def _upsert_pending_unlocked(
         self,
         conn: RoutingConnection,
@@ -2986,7 +2856,7 @@ class RoutingStore:
         gpu: GpuSpec | None = None,
     ) -> PendingSandboxDemand:
         timestamp = now.isoformat()
-        existing = self._get_pending_unlocked(conn, sandbox_id)
+        existing = self._get_demand_unlocked(conn, "pending", sandbox_id)
         same_incarnation = bool(
             existing is not None
             and existing.generation == max(0, generation)
@@ -3013,52 +2883,6 @@ class RoutingStore:
         )
         self._write_pending(conn, stored)
         return stored
-
-    def _get_image_build_unlocked(
-        self,
-        conn: RoutingConnection,
-        image_id: str,
-    ) -> PendingImageBuildDemand | None:
-        row = conn.execute(
-            """
-            SELECT image_id, tag, created_at, updated_at, attempts
-            FROM image_builds
-            WHERE image_id = ?
-            """,
-            (image_id,),
-        ).fetchone()
-        return _image_build_from_row(row) if row is not None else None
-
-    def _get_prepared_unlocked(
-        self,
-        conn: RoutingConnection,
-        prepare_id: str,
-    ) -> PreparedCapacityDemand | None:
-        row = conn.execute(
-            """
-            SELECT prepare_id, resources_json, count, created_at,
-                   updated_at, expires_at, image
-            FROM prepared_capacity
-            WHERE prepare_id = ?
-            """,
-            (prepare_id,),
-        ).fetchone()
-        return _prepared_from_row(row) if row is not None else None
-
-    def _get_prepared_builder_unlocked(
-        self,
-        conn: RoutingConnection,
-        prepare_id: str,
-    ) -> PreparedBuilderDemand | None:
-        row = conn.execute(
-            """
-            SELECT prepare_id, count, created_at, updated_at, expires_at
-            FROM prepared_builders
-            WHERE prepare_id = ?
-            """,
-            (prepare_id,),
-        ).fetchone()
-        return _prepared_builder_from_row(row) if row is not None else None
 
     def _write_sandbox_lifecycle(self, conn, route: SandboxRoute) -> None:
         # The caller already checked an existing incarnation under this writer
@@ -3169,31 +2993,10 @@ class RoutingStore:
             (route.sandbox_id, route.generation),
         )
 
-    def _write_pending(
-        self,
-        conn: RoutingConnection,
-        item: PendingSandboxDemand,
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO pending (
-                sandbox_id, resources_json, created_at, updated_at, attempts,
-                generation, operation_id, spec_hash, failure_reason, resource_class,
-                gpu_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(sandbox_id) DO UPDATE SET
-                resources_json = excluded.resources_json,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                attempts = excluded.attempts,
-                generation = excluded.generation,
-                operation_id = excluded.operation_id,
-                spec_hash = excluded.spec_hash,
-                failure_reason = excluded.failure_reason,
-                resource_class = excluded.resource_class,
-                gpu_json = excluded.gpu_json
-            """,
+    def _write_pending(self, conn: RoutingConnection, item: PendingSandboxDemand) -> None:
+        self._write_demand_row(
+            conn,
+            "pending",
             (
                 item.sandbox_id,
                 _resources_json(item.resources),
@@ -3209,52 +3012,17 @@ class RoutingStore:
             ),
         )
 
-    def _write_image_build(
-        self,
-        conn: RoutingConnection,
-        item: PendingImageBuildDemand,
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO image_builds (
-                image_id, tag, created_at, updated_at, attempts
-            )
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(image_id) DO UPDATE SET
-                tag = excluded.tag,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                attempts = excluded.attempts
-            """,
-            (
-                item.image_id,
-                item.tag,
-                item.created_at,
-                item.updated_at,
-                item.attempts,
-            ),
+    def _write_image_build(self, conn: RoutingConnection, item: PendingImageBuildDemand) -> None:
+        self._write_demand_row(
+            conn,
+            "image_builds",
+            (item.image_id, item.tag, item.created_at, item.updated_at, item.attempts),
         )
 
-    def _write_prepared(
-        self,
-        conn: RoutingConnection,
-        item: PreparedCapacityDemand,
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO prepared_capacity (
-                prepare_id, resources_json, count, created_at, updated_at,
-                expires_at, image
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(prepare_id) DO UPDATE SET
-                resources_json = excluded.resources_json,
-                count = excluded.count,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                expires_at = excluded.expires_at,
-                image = excluded.image
-            """,
+    def _write_prepared(self, conn: RoutingConnection, item: PreparedCapacityDemand) -> None:
+        self._write_demand_row(
+            conn,
+            "prepared_capacity",
             (
                 item.prepare_id,
                 _resources_json(item.resources),
@@ -3266,30 +3034,11 @@ class RoutingStore:
             ),
         )
 
-    def _write_prepared_builder(
-        self,
-        conn: RoutingConnection,
-        item: PreparedBuilderDemand,
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO prepared_builders (
-                prepare_id, count, created_at, updated_at, expires_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(prepare_id) DO UPDATE SET
-                count = excluded.count,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                expires_at = excluded.expires_at
-            """,
-            (
-                item.prepare_id,
-                item.count,
-                item.created_at,
-                item.updated_at,
-                item.expires_at,
-            ),
+    def _write_prepared_builder(self, conn: RoutingConnection, item: PreparedBuilderDemand) -> None:
+        self._write_demand_row(
+            conn,
+            "prepared_builders",
+            (item.prepare_id, item.count, item.created_at, item.updated_at, item.expires_at),
         )
 
 def _string(value: object) -> str | None:

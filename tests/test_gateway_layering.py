@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import inspect
 from pathlib import Path
 import subprocess
 import sys
@@ -53,21 +52,6 @@ class GatewayLayeringTests(unittest.TestCase):
                     cwd=GATEWAY.parents[1], capture_output=True, text=True, timeout=60,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_handler_implements_every_exchange_method(self):
-        from sandboxes.control_plane import ControlPlaneHandler
-        from sandboxes.gateway.exchange import Exchange
-
-        def shape(function):
-            # Names, kinds and optionality; Protocol defaults are ``...``.
-            return [(p.name, p.kind, p.default is p.empty)
-                    for p in inspect.signature(function).parameters.values()]
-
-        for name, member in vars(Exchange).items():
-            if name.startswith("__") or not callable(member):
-                continue
-            with self.subTest(method=name):
-                self.assertEqual(shape(getattr(ControlPlaneHandler, name)), shape(member))
 
 
 if __name__ == "__main__":

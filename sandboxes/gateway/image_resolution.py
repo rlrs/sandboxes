@@ -18,7 +18,6 @@ from ..managed_registry import (
     registry_summary,
 )
 from ..registry_disk import RegistryDiskMonitor, RegistryDiskUsage
-from .exchange import Exchange
 from .fleet import FleetView, node_metadata
 from .node_rpc import header_value
 from .registry_refs import managed_registry_image_coordinates, managed_registry_worker_reference
@@ -131,17 +130,17 @@ class ImageResolution:
         return bool(self.registry_url and managed_registry_image_coordinates(
             image_ref, self.registry_url, self.registry_worker_url or "") is not None)
 
-    def inventory(self, ex: Exchange) -> dict[str, Any]:
+    def inventory(self, ex: Any) -> dict[str, Any]:
         snapshot = self.cached_raw_inventory(ex)
         return {"images": self.enrich_records(snapshot.records), "complete": snapshot.complete}
 
-    def cached_raw_inventory(self, ex: Exchange) -> ImageInventorySnapshot:
+    def cached_raw_inventory(self, ex: Any) -> ImageInventorySnapshot:
         return self.inventory_cache.get_or_load(lambda: self.load_raw_inventory(ex))
 
     def invalidate_inventory(self) -> None:
         self.inventory_cache.invalidate()
 
-    def load_raw_inventory(self, ex: Exchange) -> ImageInventorySnapshot:
+    def load_raw_inventory(self, ex: Any) -> ImageInventorySnapshot:
         images: list[dict[str, Any]] = []
         for record in sorted(self.image_manager.list(), key=lambda item: item.id):
             raw = record.to_dict()
@@ -328,7 +327,7 @@ class ImageResolution:
         return monitor.refusal() if monitor is not None else None
 
     def resolve(
-        self, ex: Exchange, image: str, *, reference_kind: str = "auto",
+        self, ex: Any, image: str, *, reference_kind: str = "auto",
     ) -> tuple[str, dict[str, Any] | None]:
         if reference_kind not in {"auto", "name", "registry"}:
             raise ValueError(f"unsupported image reference kind: {reference_kind!r}")

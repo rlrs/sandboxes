@@ -17,7 +17,7 @@ import hashlib
 from http import HTTPStatus
 import json
 import re
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -33,7 +33,7 @@ from ..worker_receipts import (
     route_with_sandbox_record, sandbox_create_request_body, sandbox_record_matches_route,
 )
 from .create import (
-    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, CreateExchange, CreatePlacement, sandbox_incarnation,
+    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, CreatePlacement, sandbox_incarnation,
     image_check_rejection_reason, is_duplicate_sandbox_response, node_create_may_still_be_running,
     node_create_rejection_reason,
 )
@@ -98,12 +98,6 @@ def parse_group_request(raw: object) -> GroupRequest:
     return request
 
 
-class GroupExchange(CreateExchange, Protocol):
-    def _sandbox_record_on_node(self, node_url: str, sandbox_id: str) -> dict[str, Any] | None: ...
-    def _loopback_delete(self, sandbox_id: str) -> tuple[int, dict[str, Any]]: ...
-    def _delete_unowned_create(self, created: SandboxRoute) -> None: ...
-
-
 @dataclass(eq=False)
 class _Member:
     spec: SandboxSpec
@@ -136,7 +130,7 @@ class GroupCreate:
         self.budget = group_budget(target_creates_per_node)
 
     def create(
-        self, ex: GroupExchange, group: SandboxGroup, policy: str, root: Any,
+        self, ex: Any, group: SandboxGroup, policy: str, root: Any,
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
         specs = [SandboxSpec.from_dict({**group.spec, "id": member}) for member in group.member_ids()]
         routes = self.store.sandbox_routes_by_id_readonly([spec.id for spec in specs])
@@ -303,7 +297,7 @@ class GroupCreate:
             activity_epoch=heartbeat.activity_epoch,
         )
 
-    def _run(self, ex: GroupExchange, group: SandboxGroup, request: PlacementRequest,
+    def _run(self, ex: Any, group: SandboxGroup, request: PlacementRequest,
              batches: list[tuple[NodeHeartbeat, list[_Member]]]) -> list[Any]:
         """Each worker's batch on its own thread; member POSTs share one pool."""
 
@@ -315,7 +309,7 @@ class GroupCreate:
             ]]
 
     def _run_batch(
-        self, ex: GroupExchange, group: SandboxGroup, request: PlacementRequest,
+        self, ex: Any, group: SandboxGroup, request: PlacementRequest,
         shared: NodeHeartbeat, members: list[_Member], posts: ThreadPoolExecutor,
     ) -> tuple[dict[str, dict[str, Any]], list[tuple[_Member, str]]]:
         """One worker's members: their results, and the definitely rejected."""
@@ -428,7 +422,7 @@ class GroupCreate:
             ],
         }
 
-    def delete(self, ex: GroupExchange, group_id: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+    def delete(self, ex: Any, group_id: str) -> tuple[int, dict[str, Any], dict[str, str]]:
         """Refuse the group further intents, then delete each member through
         the gateway's own single-sandbox delete."""
 
