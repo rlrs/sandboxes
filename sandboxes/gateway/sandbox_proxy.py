@@ -17,7 +17,7 @@ import math
 from pathlib import Path
 import sqlite3
 from threading import RLock, Thread
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 from urllib import error
 from urllib.parse import quote
 from uuid import uuid4
@@ -50,7 +50,6 @@ from ..routing import (
     SandboxRouteConflictError,
 )
 from ..sandbox import SandboxSpec
-from ..telemetry import Telemetry
 from ..wake_admission import WakeAdmission
 from ..wake_placement import WakePlaced, WakePlacement, WakePlacementPorts, WakeUnavailable
 from ..worker_receipts import (
@@ -406,100 +405,6 @@ class LocalWakeBatcherPool:
 # ---------------------------------------------------------------------------
 # Imperative shell
 # ---------------------------------------------------------------------------
-
-
-class SandboxProxyExchange(Protocol):
-    """Request-scoped I/O surface required by SandboxProxy."""
-
-    command: str
-    path: str
-    headers: Any
-    rfile: Any
-    request: Any
-    server: Any
-    close_connection: bool
-    async_responses: Any
-    exec_routing: Any
-    telemetry: Telemetry
-
-    def _read_raw_body(self, *, max_bytes: int) -> bytes: ...
-    def _request_content_length(self, *, max_bytes: int) -> int: ...
-    def _write_json(
-        self,
-        payload: dict[str, Any],
-        *,
-        status: int = ...,
-        headers: dict[str, str] | None = None,
-    ) -> None: ...
-    def _send_proxied_response(
-        self,
-        response: ProxiedResponse,
-        *,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None: ...
-    def _stream_proxy_request(
-        self,
-        node_url: str,
-        path: str,
-        *,
-        method: str,
-        body: Any = None,
-        timeout_seconds: float = ...,
-        extra_headers: dict[str, str] | None = None,
-        on_success: Callable[[], None] | None = None,
-    ) -> None: ...
-    def _defer_node_response(
-        self,
-        node_url: str,
-        path: str,
-        *,
-        method: str,
-        body: Any = None,
-        extra_headers: dict[str, str] | None = None,
-        event_poll: bool = False,
-    ) -> bool: ...
-    def _defer_placement(
-        self, kind: str, sandbox_id: str, path: str, body: bytes
-    ) -> None: ...
-    def _proxy_request(
-        self,
-        node_url: str,
-        path: str,
-        *,
-        method: str,
-        body: Any = None,
-        timeout_seconds: float = ...,
-        extra_headers: dict[str, str] | None = None,
-    ) -> ProxiedResponse: ...
-    def _build_proxy_request(
-        self,
-        node_url: str,
-        path: str,
-        *,
-        method: str,
-        body: Any = None,
-        extra_headers: dict[str, str] | None = None,
-    ) -> Any: ...
-    def _heartbeat_for_route(
-        self, *, job_id: str, include_inventory: bool = True
-    ) -> NodeHeartbeat | None: ...
-    def _startup_request_admission(
-        self, *, creating: bool = False, weight: int = 1
-    ) -> Any: ...
-    def _route_worker_is_fresh(
-        self, route: SandboxRoute, *, pull: bool = False
-    ) -> bool: ...
-    def _write_route_worker_unreachable(self, route: SandboxRoute) -> None: ...
-    def _write_create_in_progress_response(self, sandbox_id: str) -> None: ...
-    def _write_registry_lease_unavailable(
-        self, exc: RegistryImageReferenceUnavailable
-    ) -> None: ...
-    def _sandbox_record_on_node(
-        self, node_url: str, sandbox_id: str
-    ) -> dict[str, Any] | None: ...
-    def _confirm_sandbox_observation(
-        self, route: SandboxRoute
-    ) -> SandboxRoute: ...
 
 
 class SandboxProxy:

@@ -20,8 +20,6 @@ class ControlStateCacheTests(unittest.TestCase):
     def test_persisted_rows_may_omit_only_defaulted_metric_fields(self):
         # NODE_RUNTIME_METRIC_DEFAULTS holds a new field for one release, so
         # rows the previous gateway wrote still load after an upgrade.
-        from scripts.release.verify_heartbeat_upgrade import verify
-
         def canonical(value):
             return json.dumps(value, allow_nan=False, separators=(",", ":"), sort_keys=True)
 
@@ -35,10 +33,8 @@ class ControlStateCacheTests(unittest.TestCase):
                 payload = canonical(raw)
                 connection.execute("UPDATE control_records SET payload = ?", (payload,))
             with self.assertRaisesRegex(ValueError, "invalid heartbeat"):
-                verify(path)
+                ControlStateStore(path).load_heartbeats()
             with patch.dict(NODE_RUNTIME_METRIC_DEFAULTS, {"memory_working_set_mb": 0}):
-                self.assertEqual(verify(path), 1)
-                # Open a fresh store as the upgraded gateway/autoscaler does.
                 reader = ControlStateStore(path)
                 self.assertEqual(reader.load_heartbeats()["job"].runtime_metrics.memory_working_set_mb, 0)
                 self.assertTrue(reader.get_heartbeat("job").inventory_complete)

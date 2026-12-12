@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 from threading import BoundedSemaphore, Lock
-from typing import Callable, Iterable, Iterator, Protocol, Sequence
+from typing import Callable, Iterator, Protocol, Sequence
 
 from .mount_status import linux_mount_root
 from .environment_manifest import DOCKER_OVERLAY2_ABI, EnvironmentManifest
@@ -247,20 +247,6 @@ class MaterializedRootfs:
         return self.immutable_environment or EnvironmentManifest(base=self.image_id)
 
 
-class ImmutableRootfsStore(Protocol):
-    """Image acquisition/GC contract; sandbox writable lifecycle stays in the manager."""
-    images: Path
-
-    def operation_lease(
-        self, image_ref: str, environment_root: str | None = None
-    ) -> AbstractContextManager[MaterializedRootfs]: ...
-    def mounted_rootfs_lease(self, image_id: str, *, rootfs_identity_sha256: str) -> AbstractContextManager[Path]: ...
-    def warm(self, image_ref: str) -> None: ...
-    def collect_image(self, image_id: str, *, is_referenced: Callable[[str], bool]) -> bool: ...
-    def reconcile_images(self, image_ids: Iterable[str], *, is_referenced: Callable[[str], bool]) -> dict[str, int]: ...
-    def operation_snapshot(self) -> dict[str, int]: ...
-
-
 class DockerOverlay2RootfsStore:
     """Mount Docker's immutable overlay2 layers without flattening the image.
 
@@ -484,36 +470,6 @@ class DockerOverlay2RootfsStore:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
 
-    @contextmanager
-    def mounted_rootfs_lease(
-        self, image_id: str, *, rootfs_identity_sha256: str,
-    ) -> Iterator[Path]:
-        """Lease a known immutable mount for resume, falling back to recovery.
-
-        Resume already owns the durable digest/config binding in its OCI bundle.
-        Reinspect mutable Docker tags only during materialization; a validated
-        COMPLETE marker and live mount under the shared GC fence suffice here.
-        """
-        if not image_id.startswith("sha256:") or not _DIGEST.fullmatch(image_id[7:]):
-            raise DirectWardenError("resume image must be an exact digest")
-        if self._rootfs_identity(image_id) != rootfs_identity_sha256:
-            raise DirectWardenError("overlay image identity changed during remount")
-        descriptor = self._open_digest_lock(image_id[7:])
-        try:
-            self._acquire_digest_lock(descriptor, fcntl.LOCK_SH)
-            rootfs = self._load_overlay2_rootfs(image_id[7:])
-            if rootfs is not None and self._overlay2_mount_present(rootfs):
-                yield rootfs
-                return
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-        # Release SH before recovery, which may need the exclusive digest lock.
-        with self.operation_lease(image_id) as image:
-            if image.image_id != image_id or image.rootfs_identity_sha256 != rootfs_identity_sha256:
-                raise DirectWardenError("overlay image identity changed during remount")
-            yield image.rootfs
-
     def _materialize_locked(
         self,
         *,
@@ -577,103 +533,6 @@ class DockerOverlay2RootfsStore:
             rootfs=rootfs,
             image_config=image_config,
         )
-
-    def reconcile_images(
-        self,
-        referenced_image_ids: Iterable[str],
-        *,
-        is_referenced: Callable[[str], bool],
-    ) -> dict[str, int]:
-        """Reconcile durable roots and collect every unreferenced cache entry."""
-
-        self._validate_docker_driver()
-        self._docker_overlay2_root()
-        roots = frozenset(str(image_id) for image_id in referenced_image_ids)
-        if any(
-            not image_id.startswith("sha256:")
-            or not _DIGEST.fullmatch(image_id[7:])
-            for image_id in roots
-        ):
-            raise ValueError("referenced rootfs image id is invalid")
-        pins = self._list_pinned_images()
-        retained = 0
-        collected = 0
-        for target in sorted(self.images.iterdir(), key=lambda item: item.name):
-            if target.name.startswith("."):
-                continue
-            if not _DIGEST.fullmatch(target.name):
-                raise DirectWardenError(
-                    "overlay2 image cache contains an invalid entry"
-                )
-            image_id = f"sha256:{target.name}"
-            with self._locked(target.name):
-                if not target.exists():
-                    continue
-                _require_private_directory(target)
-                try:
-                    marker = json.loads(
-                        (target / self.COMPLETE).read_text(encoding="ascii")
-                    )
-                except FileNotFoundError:
-                    if image_id in roots or is_referenced(image_id):
-                        raise DirectWardenError(
-                            "referenced overlay2 rootfs publication is incomplete"
-                        )
-                    self._discard_overlay2_target(target)
-                    if target.name in pins:
-                        self._unpin_image(image_id)
-                        pins.pop(target.name)
-                    collected += 1
-                    continue
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise DirectWardenError("overlay2 rootfs marker is invalid") from exc
-                if marker != {
-                    "image_id": image_id,
-                    "rootfs_identity_sha256": self._rootfs_identity(image_id),
-                    "schema": _OVERLAY2_ROOTFS_SCHEMA,
-                    "store": "docker-overlay2",
-                }:
-                    raise DirectWardenError("overlay2 rootfs marker identity is invalid")
-                rooted = image_id in roots or is_referenced(image_id)
-                if rooted:
-                    if target.name not in pins:
-                        self._pin_image(image_id)
-                    retained += 1
-                    continue
-                # Keep the private tag until the cache mount and directory are
-                # safely gone. A crash can then leak a harmless tag, never leave
-                # a cache mount backed by an image Docker may prune.
-                self._discard_overlay2_target(target)
-                if target.name in pins:
-                    self._unpin_image(image_id)
-                    pins.pop(target.name)
-                collected += 1
-
-        orphan_pins_removed = 0
-        for digest, image_id in pins.items():
-            target = self.images / digest
-            if target.exists():
-                continue
-            with self._locked(digest):
-                if target.exists():
-                    continue
-                if image_id in roots or is_referenced(image_id):
-                    raise DirectWardenError(
-                        "referenced Docker image pin has no rootfs cache entry"
-                    )
-                self._unpin_image(image_id)
-                orphan_pins_removed += 1
-
-        missing = sorted(
-            image_id for image_id in roots if not (self.images / image_id[7:]).exists()
-        )
-        if missing:
-            raise DirectWardenError("direct registry references a missing rootfs cache")
-        return {
-            "collected": collected,
-            "orphan_pins_removed": orphan_pins_removed,
-            "retained": retained,
-        }
 
     def collect_image(
         self,

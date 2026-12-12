@@ -1,15 +1,10 @@
 from __future__ import annotations
 
-from .checkpoint_components import MemoryBackingRef, WorkspaceCaptureRef
-
 from dataclasses import dataclass, fields
 from enum import Enum
 import hashlib
 import json
-import os
-from pathlib import Path
 import re
-import stat
 from typing import Any, Sequence
 
 
@@ -27,18 +22,6 @@ _SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _COMMIT = re.compile(r"[0-9a-f]{40,64}\Z")
 _RUNTIME_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}\Z")
-
-
-class HibernationError(RuntimeError):
-    pass
-
-
-class HibernationConflictError(HibernationError):
-    pass
-
-
-class HibernationValidationError(HibernationError):
-    pass
 
 
 class HibernationFileRole(str, Enum):
@@ -221,58 +204,6 @@ class HibernationArtifactFile:
             raise ValueError("artifact file is invalid") from exc
 
 
-@dataclass(frozen=True)
-class LocalHibernationArtifactFile:
-    artifact: HibernationArtifactFile
-    device: int
-    inode: int
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.artifact, HibernationArtifactFile):
-            raise ValueError("local artifact metadata is invalid")
-        _validate_nonnegative_int("artifact device", self.device)
-        _validate_positive_int("artifact inode", self.inode)
-
-    @classmethod
-    def from_path(
-        cls,
-        path: Path,
-        *,
-        role: HibernationFileRole,
-    ) -> "LocalHibernationArtifactFile":
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-            raise ValueError(f"artifact file must be a regular file: {path.name}")
-        return cls(
-            artifact=HibernationArtifactFile(
-                name=path.name,
-                role=role,
-                logical_bytes=info.st_size,
-                allocated_bytes=info.st_blocks * 512,
-            ),
-            device=info.st_dev,
-            inode=info.st_ino,
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "artifact": self.artifact.to_dict(),
-            "device": self.device,
-            "inode": self.inode,
-        }
-
-    @classmethod
-    def from_dict(cls, raw: object) -> "LocalHibernationArtifactFile":
-        if not isinstance(raw, dict):
-            raise ValueError("local artifact file must be a JSON object")
-        _require_exact_keys("local artifact file", raw, {"artifact", "device", "inode"})
-        return cls(
-            artifact=HibernationArtifactFile.from_dict(raw["artifact"]),
-            device=raw["device"],
-            inode=raw["inode"],
-        )
-
-
 def _validate_artifact_inventory(
     label: str,
     files: Sequence[HibernationArtifactFile],
@@ -287,188 +218,6 @@ def _validate_artifact_inventory(
     ):
         if roles.count(required) != 1:
             raise ValueError(f"{label} requires exactly one {required.value} file")
-
-
-@dataclass(frozen=True)
-class HibernationManifest:
-    sandbox_id: str
-    sandbox_generation: int
-    hibernation_generation: int
-    operation_id: str
-    spec_sha256: str
-    container_id: str
-    created_ns: int
-    runtime: HibernationRuntimeFingerprint
-    files: tuple[LocalHibernationArtifactFile, ...]
-    managed_process_sha256: str
-    version: int = HIBERNATION_MANIFEST_VERSION
-    workspace: WorkspaceCaptureRef | None = None
-    memory: MemoryBackingRef | None = None
-
-    def __post_init__(self) -> None:
-        if self.version not in {2, 3}:
-            raise ValueError("unsupported hibernation manifest version")
-        if self.version == 2 and (self.workspace is not None or self.memory is not None):
-            raise ValueError("legacy manifest cannot contain split components")
-        if self.version == 3 and (
-            not isinstance(self.workspace, WorkspaceCaptureRef)
-            or not isinstance(self.memory, MemoryBackingRef)
-        ):
-            raise ValueError("split manifest requires both component identities")
-        _validate_safe_id("sandbox_id", self.sandbox_id)
-        _validate_positive_int("sandbox_generation", self.sandbox_generation)
-        _validate_positive_int("hibernation_generation", self.hibernation_generation)
-        _validate_safe_id("operation_id", self.operation_id)
-        _validate_digest("spec_sha256", self.spec_sha256)
-        if not re.fullmatch(r"[0-9a-f]{64}", self.container_id):
-            raise ValueError("container_id must be a full lowercase Docker id")
-        _validate_positive_int("created_ns", self.created_ns)
-        if not isinstance(self.runtime, HibernationRuntimeFingerprint):
-            raise ValueError("runtime fingerprint is invalid")
-        _validate_digest_or_empty("managed_process_sha256", self.managed_process_sha256)
-        if any(
-            not isinstance(item, LocalHibernationArtifactFile) for item in self.files
-        ):
-            raise ValueError("hibernation manifest local artifact is invalid")
-        _validate_artifact_inventory(
-            "hibernation manifest", tuple(item.artifact for item in self.files)
-        )
-
-    def _unsigned_dict(self) -> dict[str, Any]:
-        payload = {
-            "container_id": self.container_id,
-            "created_ns": self.created_ns,
-            "files": [item.to_dict() for item in self.files],
-            "hibernation_generation": self.hibernation_generation,
-            "managed_process_sha256": self.managed_process_sha256,
-            "operation_id": self.operation_id,
-            "runtime": self.runtime.to_dict(),
-            "sandbox_generation": self.sandbox_generation,
-            "sandbox_id": self.sandbox_id,
-            "spec_sha256": self.spec_sha256,
-            "version": self.version,
-        }
-        if self.version == 3:
-            payload["workspace"] = self.workspace.to_dict()
-            payload["memory"] = self.memory.to_dict()
-        return payload
-
-    @property
-    def metadata_sha256(self) -> str:
-        return _sha256_json(self._unsigned_dict())
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = self._unsigned_dict()
-        payload["metadata_sha256"] = self.metadata_sha256
-        return payload
-
-    @classmethod
-    def from_dict(cls, raw: object) -> "HibernationManifest":
-        if not isinstance(raw, dict):
-            raise ValueError("hibernation manifest must be a JSON object")
-        required_keys = {item.name for item in fields(cls)} | {"metadata_sha256"}
-        if raw.get("version") != 3:
-            required_keys -= {"workspace", "memory"}
-        if set(raw) != required_keys:
-            raise ValueError("hibernation manifest has an invalid schema")
-        files_raw = raw["files"]
-        if not isinstance(files_raw, list):
-            raise ValueError("hibernation manifest files must be a list")
-        manifest = cls(
-            workspace=WorkspaceCaptureRef.from_dict(raw["workspace"]) if raw["version"] == 3 else None,
-            memory=MemoryBackingRef.from_dict(raw["memory"]) if raw["version"] == 3 else None,
-            version=_validate_positive_int("manifest version", raw["version"]),
-            sandbox_id=_validate_safe_id("sandbox_id", raw["sandbox_id"]),
-            sandbox_generation=_validate_nonnegative_int(
-                "sandbox_generation", raw["sandbox_generation"]
-            ),
-            hibernation_generation=_validate_positive_int(
-                "hibernation_generation", raw["hibernation_generation"]
-            ),
-            operation_id=_validate_safe_id("operation_id", raw["operation_id"]),
-            spec_sha256=_validate_digest("spec_sha256", raw["spec_sha256"]),
-            container_id=str(raw["container_id"]),
-            created_ns=_validate_positive_int("created_ns", raw["created_ns"]),
-            runtime=HibernationRuntimeFingerprint.from_dict(raw["runtime"]),
-            files=tuple(
-                LocalHibernationArtifactFile.from_dict(item) for item in files_raw
-            ),
-            managed_process_sha256=_validate_digest_or_empty(
-                "managed_process_sha256", raw["managed_process_sha256"]
-            ),
-        )
-        supplied_digest = _validate_digest("metadata_sha256", raw["metadata_sha256"])
-        if supplied_digest != manifest.metadata_sha256:
-            raise ValueError("hibernation manifest metadata digest does not match")
-        return manifest
-
-    def validate_identity(
-        self,
-        *,
-        sandbox_id: str,
-        sandbox_generation: int,
-        spec_sha256: str,
-        runtime_sha256: str,
-    ) -> None:
-        expected = (
-            _validate_safe_id("sandbox_id", sandbox_id),
-            _validate_positive_int("sandbox_generation", sandbox_generation),
-            _validate_digest("spec_sha256", spec_sha256),
-            _validate_digest("runtime_sha256", runtime_sha256),
-        )
-        actual = (
-            self.sandbox_id,
-            self.sandbox_generation,
-            self.spec_sha256,
-            self.runtime.digest,
-        )
-        if actual != expected:
-            raise HibernationValidationError(
-                "hibernation artifact does not match the requested sandbox "
-                "or runtime"
-            )
-
-    def validate_files(
-        self,
-        root: Path,
-        *,
-        require_stable_device: bool = True,
-    ) -> None:
-        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-        root_flags |= getattr(os, "O_NOFOLLOW", 0)
-        try:
-            root_fd = os.open(root, root_flags)
-        except OSError as exc:
-            raise HibernationValidationError(
-                "cannot safely open hibernation artifact directory"
-            ) from exc
-        try:
-            for item in self.files:
-                artifact = item.artifact
-                flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-                flags |= getattr(os, "O_NOFOLLOW", 0)
-                try:
-                    descriptor = os.open(artifact.name, flags, dir_fd=root_fd)
-                except OSError as exc:
-                    raise HibernationValidationError(
-                        f"cannot safely open hibernation artifact file: {artifact.name}"
-                    ) from exc
-                try:
-                    info = os.fstat(descriptor)
-                    if (
-                        not stat.S_ISREG(info.st_mode)
-                        or (require_stable_device and info.st_dev != item.device)
-                        or info.st_ino != item.inode
-                        or info.st_size != artifact.logical_bytes
-                    ):
-                        raise HibernationValidationError(
-                            "hibernation artifact file identity changed: "
-                            f"{artifact.name}"
-                        )
-                finally:
-                    os.close(descriptor)
-        finally:
-            os.close(root_fd)
 
 
 def hibernation_memory_backing_reservation_mb(

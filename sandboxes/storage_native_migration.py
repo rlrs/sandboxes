@@ -13,7 +13,6 @@ from .hibernation import (
     HIBERNATION_COMPLETE_NAME,
     HIBERNATION_MANIFEST_NAME,
     HibernationArtifactFile,
-    HibernationManifest,
     HibernationRuntimeFingerprint,
     _validate_artifact_inventory,
     _validate_digest,
@@ -32,10 +31,6 @@ SPLIT_MIGRATION_SCHEMA = "storage-native-v3"
 SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS = frozenset({STORAGE_NATIVE_MIGRATION_SCHEMA, SPLIT_MIGRATION_SCHEMA})
 MIGRATION_CONNECTION_POLICY_DISCONNECT = "disconnect"
 MIGRATION_CONNECTION_POLICY_NONE = "none"
-
-
-class StorageNativeMigrationError(RuntimeError):
-    pass
 
 
 def _canonical_json(value: object) -> bytes:
@@ -188,58 +183,6 @@ class StorageNativeSandboxManifest:
         if raw["spec_sha256"] != manifest.spec_sha256:
             raise ValueError("direct migration spec digest does not match")
         return manifest
-
-    @classmethod
-    def from_local(
-        cls,
-        registration: Any,
-        manifest: HibernationManifest,
-        *,
-        source_guest_ip: str | None,
-    ) -> "StorageNativeSandboxManifest":
-        manifest.validate_identity(
-            sandbox_id=registration.sandbox_id,
-            sandbox_generation=registration.sandbox_generation,
-            spec_sha256=registration.spec_sha256,
-            runtime_sha256=manifest.runtime.digest,
-        )
-        expected_container_id = hashlib.sha256(
-            (f"{registration.sandbox_id}:" f"{registration.sandbox_generation}").encode(
-                "utf-8"
-            )
-        ).hexdigest()
-        if (
-            registration.phase != "owned"
-            or registration.runtime_compatibility_sha256
-            != manifest.runtime.node_compatibility_sha256
-            or registration.rootfs_sha256 != manifest.runtime.rootfs_sha256
-            or registration.container_id != manifest.container_id
-            or registration.container_id != expected_container_id
-        ):
-            raise StorageNativeMigrationError(
-                "source registration has another runtime compatibility"
-            )
-        return cls(
-            spec=registration.spec,
-            sandbox_generation=registration.sandbox_generation,
-            create_operation_id=registration.operation_id,
-            hibernation_generation=manifest.hibernation_generation,
-            park_operation_id=manifest.operation_id,
-            captured_ns=manifest.created_ns,
-            runtime=manifest.runtime,
-            source_manifest_sha256=manifest.metadata_sha256,
-            source_guest_ip=source_guest_ip,
-            connection_policy=(
-                MIGRATION_CONNECTION_POLICY_NONE
-                if registration.spec.network == "none"
-                else MIGRATION_CONNECTION_POLICY_DISCONNECT
-            ),
-            files=tuple(item.artifact for item in manifest.files),
-            managed_process_sha256=manifest.managed_process_sha256,
-            schema=SPLIT_RUNTIME_SCHEMA if manifest.version == 3 else STORAGE_NATIVE_RUNTIME_SCHEMA,
-            workspace=manifest.workspace,
-            memory=manifest.memory,
-        )
 
 
 @dataclass(frozen=True)

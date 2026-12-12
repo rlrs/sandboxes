@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 import gzip
-import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from sandboxes.config import DeploymentConfig
 from sandboxes.image_import import import_build_context
@@ -26,8 +24,6 @@ from sandboxes.systemd import (
 import sandboxes.vm_init as vm_init
 
 ROOT = Path(__file__).resolve().parents[1]
-with patch.object(sys, "path", [str(ROOT / "scripts" / "images"), *sys.path]):
-    import prepare_image_pool as pool
 
 MIRROR = {"listen_address": "10.42.0.2", "storage_root": "/work/data/upstream-mirror",
           "upstreams": [{"registry": "docker.io", "port": 5010, "credentials_file": "/etc/hub.env"},
@@ -186,32 +182,10 @@ class BuilderMirrorTests(unittest.TestCase):
 
 
 class ImportRoutingTests(unittest.TestCase):
-    def test_imports_keep_their_identity_and_campaign_pulls_use_the_mirror(self):
+    def test_imports_keep_their_identity(self):
         # Request-time imports are builds of FROM <image>; builders route the
         # pull, so the recorded source and import identity never change.
         self.assertIn(b"FROM ghcr.io/org/tool:1\n", gzip.decompress(import_build_context("ghcr.io/org/tool:1")))
-        mirrors = pool.deployment_mirrors(mirrored())
-        self.assertEqual(pool.upstream_endpoint("docker.io", mirrors), ("http://10.42.0.2:5010", False))
-        self.assertEqual(pool.upstream_endpoint("quay.io", mirrors), ("https://quay.io", True))
-        self.assertEqual(pool.upstream_endpoint("docker.io"), ("https://registry-1.docker.io", True))
-        image_config = b'{"os":"linux","architecture":"amd64","rootfs":{"diff_ids":[]}}'
-        manifest = json.dumps({"schemaVersion": 2, "layers": [],
-                               "config": {"digest": "sha256:" + hashlib.sha256(image_config).hexdigest()}}).encode()
-        urls = []
-
-        def urlopen(request, timeout):
-            urls.append((request.full_url, request.headers))
-            body = manifest if "/manifests/" in request.full_url else image_config
-            response = io.BytesIO(body)
-            response.headers = {}
-            response.__enter__, response.__exit__ = lambda: response, lambda *a: None
-            return response
-        with patch.object(pool.request, "urlopen", side_effect=urlopen), \
-                patch.object(pool, "public_registry_headers", side_effect=AssertionError("no upstream token")):
-            resolved = pool.resolve_source("python:3.11", mirrors)
-        self.assertEqual(urls[0][0], "http://10.42.0.2:5010/v2/library/python/manifests/3.11")
-        self.assertNotIn("Authorization", urls[0][1])
-        self.assertTrue(resolved["reference"].startswith("docker.io/library/python@sha256:"))
 
 
 if __name__ == "__main__":

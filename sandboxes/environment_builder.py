@@ -6,8 +6,6 @@ workspace, memory directory, or checkpoint is accepted as a publication source.
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 from contextvars import ContextVar
-import gzip
-import hashlib
 import json
 import logging
 import os
@@ -17,9 +15,8 @@ import subprocess
 import time
 from tempfile import TemporaryDirectory
 
-from .environment_artifact import OCI_IMAGE, canonical_bytes, content_digest, sign_component
+from .environment_artifact import sign_component
 from .image_rootfs import DirectWardenError, DockerOverlay2RootfsStore
-from .managed_registry import RegistryRequestError
 from .build_deadline import (
     ImageBuildTimeoutError, build_execution_deadline,
     remaining_build_execution_seconds, without_build_execution_deadline,
@@ -340,134 +337,6 @@ class FreshEnvironmentBuilder:
             signing_key=self.signing_key, tag="environment-root-" + uuid.uuid4().hex)
         return attach_environment_to_image(self.registry, image_repository=repository, image_reference=tag,
                                            environment_digest=environment_digest, delete_replaced=True)
-
-    def publish_commit(self, commit, *, image_ref):
-        """C3.1: publish one sandbox commit as the topmost component of its parent.
-
-        The keyless child fetches, verifies and filters the staged upper; this
-        process hashes the filtered tar itself before mkfs and signing. In
-        order: the EROFS component, the gzip OCI layer (the durable truth), the
-        signed root and last the annotated manifest under ``image_ref``. Every
-        step is content addressed, so a re-run publishes the same image.
-        """
-        from .commit_policy import COMMIT_ANNOTATION, CommitRefused, canonical
-        from .environment_artifact import (
-            ENVIRONMENT_ANNOTATION, MAX_COMMIT_DEPTH, CommitEnvironmentComponent, _upload_blob,
-            load_image_environment, publish_environment, sign_commit_component,
-        )
-        from .environment_manifest import EnvironmentManifest
-        from .environment_prepare import FILTERED_NAME
-        from .managed_registry import manifest_digest_from_image_ref, registry_repository_tag_from_image_ref
-        target = registry_repository_tag_from_image_ref(image_ref)
-        source = registry_repository_tag_from_image_ref(commit.parent_image)
-        parent_digest = manifest_digest_from_image_ref(commit.parent_image)
-        if target is None or "@" in image_ref or source is None or not parent_digest:
-            raise ValueError("commit publication requires an owned tag and a pinned parent image")
-        (repository, tag), parent_repository, client = target, source[0], self.registry.client
-        try:
-            attachment = load_image_environment(self.registry, parent_repository, parent_digest, required=False)
-        except RegistryRequestError as exc:
-            if exc.status_code != 404:
-                raise
-            # Chunk store M2 deletes a released image's OCI (plan §5.4); a commit extends OCI layers.
-            raise CommitRefused("commit_parent_released", "the parent image's OCI manifest was released") from exc
-        if attachment is None:
-            raise CommitRefused("commit_requires_environment_root", "the parent image has no signed root")
-        root, parent = attachment
-        if root != commit.parent_root:
-            raise ValueError("the parent image does not carry the committed parent root")
-        if len(parent.components) >= 33 or sum(isinstance(self.registry.load(digest), CommitEnvironmentComponent)
-                                               for digest in parent.components) >= MAX_COMMIT_DEPTH:
-            raise CommitRefused("commit_chain_too_deep", "the parent carries the deepest commit chain")
-        document, _ = client.manifest_document(parent_repository, parent_digest)
-        descriptor, media_type = document.get("config"), document.get("mediaType")
-        docker = media_type == "application/vnd.docker.distribution.manifest.v2+json"
-        if (not docker and media_type != OCI_IMAGE or not isinstance(descriptor, dict)
-                or type(descriptor.get("size")) is not int or not isinstance(document.get("layers"), list)):
-            raise ValueError("the parent image is not one OCI or Docker image manifest")
-        parent_config = client.blob_bytes(parent_repository, descriptor["digest"], max_bytes=descriptor["size"])
-        layer_format = self.layer_format()
-        key = hashlib.sha256(canonical({"format": layer_format, "parent_root": root, "blob": commit.blob_digest,
-                                        "policy": commit.policy.sha256})).hexdigest()
-        self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=self.work_root) as temporary:
-            scratch = Path(temporary)
-            (scratch / "prepare").mkdir(mode=0o700)
-            with _phase("commit_filter"):
-                result = self._prepare_commit(commit, scratch / "prepare")
-            filtered, layer, image = scratch / "prepare" / FILTERED_NAME, scratch / "layer.tar.gz", scratch / "c.erofs"
-            with _phase("commit_compress"):
-                diff_id, layer_digest, layer_size = _gzip_layer(filtered, layer)
-            if diff_id != result.diff_id:
-                raise ValueError("the filtered commit layer changed after preparation")
-            with _phase("mkfs"):
-                self._mkfs(image, filtered, exclude_runtime_mounts=False,
-                           preserve_mtimes=layer_format["layout"] == 2, tar=True)
-            with _phase("sign"):
-                component = sign_commit_component(image, diff_id=diff_id, parent_root=root,
-                    policy_sha256=commit.policy.sha256, layer_format=layer_format, signing_key=self.signing_key)
-            with _phase("publish_component"):
-                component_digest = self.registry.publish(image, component, tag="commit-" + key)
-            if not client.blob_exists(repository, layer_digest):
-                client.upload_blob_file(repository, layer, layer_digest, layer_size)
-        if parent_repository != repository:
-            for item in document["layers"]:
-                if (not client.blob_exists(repository, item["digest"])
-                        and not client.mount_blob(repository, parent_repository, item["digest"])):
-                    raise ValueError("the registry declined a cross-repository layer mount")
-        config = json.loads(parent_config)
-        config["rootfs"]["diff_ids"].append(diff_id)
-        config["history"] = [*config.get("history", ()), {"created_by": "ucloud-sandboxes commit",
-                                                         "comment": commit.image_id}]
-        config_bytes = canonical_bytes(config)
-        config_digest = content_digest(config_bytes)
-        _upload_blob(client, repository, config_bytes, config_digest)
-        environment_digest = publish_environment(
-            self.registry, source_image=config_digest, environment=EnvironmentManifest(
-                parent.environment.base, parent.environment.workspace,
-                (*parent.environment.toolkits, component_digest)),
-            image_config=parent.image_config, signing_key=self.signing_key, tag="commit-root-" + key,
-            source_diff_ids=config["rootfs"]["diff_ids"], parent_root=root, parent_config=parent_config)
-        provenance = {"schema": "ucloud-commit-provenance-v1", "parent_root": root, "diff_id": diff_id,
-                      "policy_sha256": commit.policy.sha256, **{name: getattr(commit, name) for name in (
-                          "sandbox_id", "generation", "operation_id", "image_id", "parent_image")}}
-        manifest = canonical_bytes({
-            "schemaVersion": 2, "mediaType": media_type,
-            "config": {"mediaType": descriptor["mediaType"], "digest": config_digest, "size": len(config_bytes)},
-            "layers": [*document["layers"], {"digest": layer_digest, "size": layer_size, "mediaType": (
-                "application/vnd.docker.image.rootfs.diff.tar.gzip" if docker
-                else "application/vnd.oci.image.layer.v1.tar+gzip")}],
-            "annotations": {ENVIRONMENT_ANNOTATION: environment_digest,
-                            COMMIT_ANNOTATION: canonical(provenance).decode("ascii")}})
-        client.put_manifest(repository, tag, manifest, media_type=media_type)
-        return {"manifest_digest": content_digest(manifest), "environment_root": environment_digest,
-                "component_digest": component_digest, "diff_id": diff_id, "layer_digest": layer_digest,
-                "members": result.members, "drops": result.drops,
-                "bytes": {"exported": commit.blob_size, "filtered": result.size,
-                          "erofs": component.image_size, "oci": layer_size}}
-
-    def _prepare_commit(self, commit, root):
-        from .environment_prepare import commit_result, commit_upper, prepare_commit_in_subprocess
-        if self.preparation_subprocess:
-            return prepare_commit_in_subprocess(self.registry.client, commit, root,
-                                                timeout_seconds=remaining_build_execution_seconds(600))
-        blob = {"digest": commit.blob_digest, "size": commit.blob_size}
-        return commit_result(commit_upper(self.registry.client, commit.repository, blob, commit.policy,
-                                          commit.secret_digests, root), root)
-
-
-def _gzip_layer(source: Path, destination: Path):
-    """(diff ID, gzip digest, gzip size); a fixed header keeps equal tars equal."""
-    from .commit_policy import DigestWriter
-    diff = hashlib.sha256()
-    with source.open("rb") as reader, destination.open("xb") as stream:
-        compressed = DigestWriter(stream)
-        with gzip.GzipFile(filename="", mode="wb", fileobj=compressed, compresslevel=6, mtime=0) as writer:
-            while chunk := reader.read(1 << 20):
-                remaining_build_execution_seconds()
-                diff.update(chunk)
-                writer.write(chunk)
-    return "sha256:" + diff.hexdigest(), compressed.digest, compressed.size
 
 
 def main(argv=None):

@@ -44,11 +44,6 @@
   "private": 5,
   "test_import": 1
  },
- "test_commit_build.py": {
-  "private": 4,
-  "private_patch": 2,
-  "test_import": 3
- },
  "test_control_plane.py": {
   "new": 8,
   "private": 42,
@@ -389,7 +384,7 @@
   "test_import": 2
  },
  "test_storage_native_migration.py": {
-  "clock": 4
+  "clock": 2
  },
  "test_storage_native_s3.py": {
   "private": 4
@@ -406,10 +401,6 @@
   "private": 2
  },
  "test_upstream_mirror.py": {
-  "private": 1
- },
- "test_verifiers_relay_integration.py": {
-  "clock": 2,
   "private": 1
  },
  "test_vm_init.py": {
