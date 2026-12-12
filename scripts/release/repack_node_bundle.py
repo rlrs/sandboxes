@@ -160,7 +160,7 @@ def validate_source_bundle(root: Path, manifest: dict[str, object]) -> None:
 
     nydusd = runtime.get("nydusd")
     if nydusd is not None:  # Optional: the chunk store's RAFS daemon (C2.1).
-        if role != "sandbox" or not isinstance(nydusd, dict):
+        if not isinstance(nydusd, dict):
             raise ValueError("invalid nydusd section")
         for key, file_key in (("sha256", "file"), ("manifest_sha256", "manifest_file"),
                               ("license_sha256", "license_file")):

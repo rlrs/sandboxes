@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.10 - 2026-12-12 (gateway)
+
+- **Fix unbound `UCLOUD_STORAGE_AGENT_BIN` variable in `sandboxes/vm_init.py`:**
+  - Remove the leftover `$SUDO rm -f "$UCLOUD_STORAGE_AGENT_BIN"` line from `vm_init.py` (failed under `set -u` during worker initialization) and add a unit test ensuring every `$UCLOUD_*` variable referenced in rendered init scripts is defined.
+  - Allow `scripts/release/repack_node_bundle.py` to validate source builder bundles carrying an existing `nydusd` section.
+
 ## 0.11.9 - 2026-12-12 (gateway, workers, builders)
 
 - **Dedicated GPU sandboxes and serverless GPU jobs:**

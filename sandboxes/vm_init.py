@@ -2210,7 +2210,6 @@ printf '#!/bin/sh\nexec env PYTHONPATH=%q /usr/bin/python3 -m sandboxes.cli "$@"
   "$UCLOUD_AGENT_RUNTIME_DIR/site-packages" > "$UCLOUD_AGENT_LAUNCHER"
 $SUDO install -m 0755 -o "$UCLOUD_SERVICE_USER" -g "$UCLOUD_SERVICE_GROUP" "$UCLOUD_AGENT_LAUNCHER" "$UCLOUD_AGENT_BIN"
 rm -f "$UCLOUD_AGENT_LAUNCHER"
-$SUDO rm -f "$UCLOUD_STORAGE_AGENT_BIN"
 if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   # The memory filesystem requires a private /run/ucloud-sandboxes. After a
   # reboot, storage-native's RuntimeDirectory would create it 0755 first and

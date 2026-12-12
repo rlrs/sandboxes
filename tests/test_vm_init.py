@@ -900,3 +900,16 @@ else:
         self.assertEqual(result.returncode, 0)
         self.assertEqual(len(calls), 3)
         self.assertEqual(sleep.call_count, 2)
+
+    def test_rendered_init_scripts_define_every_referenced_ucloud_variable(self) -> None:
+        import re
+
+        for role in ("sandbox", "builder"):
+            script = render_vm_init_script(self._options(role=role))
+            assigned = set(re.findall(r"(?:^|[^A-Za-z0-9_])(UCLOUD_[A-Z0-9_]+)=", script))
+            read_vars: set[str] = set()
+            for line in script.splitlines():
+                if "read -r" in line:
+                    read_vars.update(re.findall(r"\bUCLOUD_[A-Z0-9_]+\b", line))
+            used = set(re.findall(r"\$\{?(UCLOUD_[A-Z0-9_]+)(?:\}|[^A-Za-z0-9_])", script))
+            self.assertEqual(sorted(used - assigned - read_vars), [], f"role={role}")
