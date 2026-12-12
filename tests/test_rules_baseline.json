@@ -3,10 +3,6 @@
   "clock": 2,
   "private": 7
  },
- "test_buffered_metrics.py": {
-  "private": 8,
-  "private_patch": 3
- },
  "test_build_publication_deadline.py": {
   "private": 12,
   "sleep": 2,
@@ -45,23 +41,9 @@
   "private": 42,
   "private_patch": 6
  },
- "test_control_state_cache.py": {
-  "private": 26,
-  "private_patch": 6,
-  "test_import": 1
- },
- "test_control_state_pool.py": {
-  "private": 5,
-  "sleep": 1,
-  "test_import": 1
- },
  "test_control_transport.py": {
   "private": 4,
   "private_patch": 2
- },
- "test_correctness_regressions.py": {
-  "private": 5,
-  "test_import": 2
  },
  "test_create_image_wait.py": {
   "clock": 2,
@@ -101,11 +83,6 @@
   "private": 5,
   "sleep": 5,
   "test_import": 1
- },
- "test_fleet_read_coalescing.py": {
-  "new": 1,
-  "private": 1,
-  "private_patch": 1
  },
  "test_fleet_reader.py": {
   "private": 7,
@@ -173,10 +150,6 @@
   "private": 11,
   "sleep": 1,
   "test_import": 1
- },
- "test_image_polling.py": {
-  "new": 1,
-  "private": 70
  },
  "test_image_recipes.py": {
   "private": 1
@@ -251,15 +224,6 @@
  "test_node_http_async.py": {
   "private": 14
  },
- "test_node_http_pools.py": {
-  "private": 3,
-  "private_patch": 3
- },
- "test_node_response_errors.py": {
-  "new": 2,
-  "private": 5,
-  "private_patch": 2
- },
  "test_nydusd_spike.py": {
   "private": 3,
   "private_patch": 1
@@ -297,10 +261,6 @@
  "test_rafs_build_publisher.py": {
   "private": 2
  },
- "test_registry_blob_mount.py": {
-  "private_patch": 7,
-  "test_import": 1
- },
  "test_registry_client_contract.py": {
   "private_patch": 1
  },
@@ -311,9 +271,6 @@
  },
  "test_registry_sweep.py": {
   "clock": 1
- },
- "test_registry_usage_hotpaths.py": {
-  "private_patch": 4
  },
  "test_registry_writer_fence.py": {
   "clock": 1,
@@ -335,16 +292,6 @@
   "private_patch": 1,
   "test_import": 3
  },
- "test_routing_pool.py": {
-  "new": 2,
-  "private": 16,
-  "private_patch": 1,
-  "test_import": 1
- },
- "test_routing_single_statement_reads.py": {
-  "private": 2,
-  "test_import": 1
- },
  "test_run_tests.py": {
   "private_patch": 2
  },
@@ -363,9 +310,6 @@
  "test_split_memory_wiring.py": {
   "private": 3,
   "test_import": 1
- },
- "test_sqlite_permissions.py": {
-  "private": 3
  },
  "test_sqlite_pool.py": {
   "clock": 2,
@@ -406,12 +350,6 @@
  "test_wake_batch.py": {
   "new": 1,
   "private": 4,
-  "test_import": 1
- },
- "test_wake_owner_admission.py": {
-  "new": 3,
-  "private": 7,
-  "private_patch": 2,
   "test_import": 1
  },
  "test_wake_placement.py": {
