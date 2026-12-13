@@ -49,9 +49,9 @@ class EnvironmentBuilderTests(unittest.TestCase):
             builder = FreshEnvironmentBuilder(None, None, root / "scratch")
             for allowlist, direct in ((("*",), True), (("bin",), False)):
                 with self.subTest(allowlist=allowlist), \
-                     patch("sandboxes.environment_builder._inspect_docker_image",
+                     patch("sandboxes.environment_builder.inspect_docker_image",
                            return_value=("sha256:" + "1" * 64, DockerImageConfig())), \
-                     patch("sandboxes.environment_builder._export_docker_image"), \
+                     patch("sandboxes.environment_builder.export_docker_image"), \
                      patch("sandboxes.environment_builder.allowlisted_build_view") as view, \
                      patch("sandboxes.environment_builder.subprocess.run",
                            side_effect=OSError("stop after mkfs")) as run, \

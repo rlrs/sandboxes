@@ -201,7 +201,7 @@ def normalize_directory_times(root: Path):
         os.utime(path, ns=(0, 0), follow_symlinks=False)
 
 
-def _inspect_docker_image(docker_binary: str, image_ref: str) -> tuple[str, DockerImageConfig]:
+def inspect_docker_image(docker_binary: str, image_ref: str) -> tuple[str, DockerImageConfig]:
     output = subprocess.run(
         (docker_binary, "image", "inspect", image_ref),
         check=True,
@@ -216,7 +216,7 @@ def _inspect_docker_image(docker_binary: str, image_ref: str) -> tuple[str, Dock
     return image_id, DockerImageConfig.from_inspection(record.get("Config"))
 
 
-def _export_docker_image(docker_binary: str, image_ref: str, destination: Path) -> None:
+def export_docker_image(docker_binary: str, image_ref: str, destination: Path) -> None:
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     cid = subprocess.run(
         (docker_binary, "create", image_ref),
@@ -290,11 +290,11 @@ class FreshEnvironmentBuilder:
 
     def build(self, image_ref, *, allowlist, tag):
         self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        image_id, image_config = _inspect_docker_image(self.docker_binary, image_ref)
+        image_id, image_config = inspect_docker_image(self.docker_binary, image_ref)
         with TemporaryDirectory(dir=self.work_root) as temporary:
             root = Path(temporary)
             source = root / "source"
-            _export_docker_image(self.docker_binary, image_ref, source)
+            export_docker_image(self.docker_binary, image_ref, source)
             image = root / "component.erofs"
             if _whole_image(allowlist):
                 view, exclude = source, True
