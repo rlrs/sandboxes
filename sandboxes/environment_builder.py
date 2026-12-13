@@ -3,26 +3,28 @@
 The only public input is the existing immutable Docker image adapter. No runtime
 workspace, memory directory, or checkpoint is accepted as a publication source.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import time
 from tempfile import TemporaryDirectory
 
 from .environment_artifact import sign_component
-from .image_rootfs import DirectWardenError, DockerOverlay2RootfsStore
+from .image_rootfs import DockerImageConfig
 from .build_deadline import (
     ImageBuildTimeoutError, build_execution_deadline,
     remaining_build_execution_seconds, without_build_execution_deadline,
 )
 
 _LOG = logging.getLogger(__name__)
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _PUBLICATION_METRICS = ContextVar("environment_publication_metrics", default=None)
 
 
@@ -199,72 +201,115 @@ def normalize_directory_times(root: Path):
         os.utime(path, ns=(0, 0), follow_symlinks=False)
 
 
+def _inspect_docker_image(docker_binary: str, image_ref: str) -> tuple[str, DockerImageConfig]:
+    output = subprocess.run(
+        (docker_binary, "image", "inspect", image_ref),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=remaining_build_execution_seconds(60),
+    ).stdout
+    record = json.loads(output)[0]
+    image_id = str(record["Id"])
+    if not _DIGEST.fullmatch(image_id):
+        raise ValueError("docker image inspect returned an invalid image ID")
+    return image_id, DockerImageConfig.from_inspection(record.get("Config"))
+
+
+def _export_docker_image(docker_binary: str, image_ref: str, destination: Path) -> None:
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cid = subprocess.run(
+        (docker_binary, "create", image_ref),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=remaining_build_execution_seconds(60),
+    ).stdout.strip()
+    if not cid:
+        raise ValueError("docker create returned an empty container ID")
+    try:
+        timeout = remaining_build_execution_seconds(600)
+        exporter = subprocess.Popen(
+            (docker_binary, "export", cid),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            extractor = subprocess.Popen(
+                ("tar", "-x", "--numeric-owner", "-p", "-C", str(destination)),
+                stdin=exporter.stdout,
+                stderr=subprocess.PIPE,
+            )
+            assert exporter.stdout is not None
+            exporter.stdout.close()
+            try:
+                _, extract_err = extractor.communicate(timeout=timeout)
+                _, export_err = exporter.communicate(timeout=remaining_build_execution_seconds(60))
+            except BaseException:
+                extractor.kill()
+                exporter.kill()
+                extractor.wait()
+                exporter.wait()
+                raise
+            if exporter.returncode != 0:
+                raise RuntimeError(f"docker export failed ({exporter.returncode}): {export_err.decode(errors='replace')}")
+            if extractor.returncode != 0:
+                raise RuntimeError(f"tar extract failed ({extractor.returncode}): {extract_err.decode(errors='replace')}")
+        except BaseException:
+            if exporter.poll() is None:
+                exporter.kill()
+                exporter.wait()
+            raise
+    finally:
+        try:
+            with without_build_execution_deadline(), build_execution_deadline(30):
+                subprocess.run(
+                    (docker_binary, "rm", "-f", cid),
+                    check=False,
+                    capture_output=True,
+                    timeout=30,
+                )
+        except (OSError, subprocess.SubprocessError, ImageBuildTimeoutError):
+            _LOG.warning("temporary export container cleanup deferred: %s", cid)
+
+
 @dataclass
 class FreshEnvironmentBuilder:
-    image_store: DockerOverlay2RootfsStore
     registry: object
     signing_key: object
     work_root: Path
+    docker_binary: str = "docker"
     mkfs_erofs: str = "mkfs.erofs"
     # lz4 made SWE-bench images 38% smaller with a faster mkfs; workers read
     # fewer bytes per chunk and the kernel decompresses (docs/images.md).
     compression: str = "lz4"
-    # Commit preparation runs in a fresh keyless interpreter, off the GIL of
-    # concurrent build threads. Test adapters retain the local path.
-    preparation_subprocess: bool = False
     release_published_tag: bool = False
     # Layout 2 (-T 0 --mkfs-time --MZ, erofs-utils 1.9+). Enable only after
     # every worker and gateway accepts layout-2 layer formats.
     preserve_mtimes: bool = False
-    _layer_format: dict | None = field(default=None, init=False, repr=False)
 
     def build(self, image_ref, *, allowlist, tag):
-        if not isinstance(self.image_store, DockerOverlay2RootfsStore):
-            raise ValueError("environment publication requires the immutable OCI build adapter")
         self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        image_id = None
-        try:
-            with self.image_store.operation_lease(image_ref) as source:
-                image_id = source.image_id
-                with TemporaryDirectory(dir=self.work_root) as temporary:
-                    root = Path(temporary)
-                    image = root / "component.erofs"
-                    if _whole_image(allowlist):
-                        # The merged overlay already is the image; copying every
-                        # file into a fresh view only repeated it (13 s for 2.6 GB,
-                        # serialized on the GIL across concurrent publications).
-                        if source.rootfs.is_symlink() or not source.rootfs.is_dir():
-                            raise ValueError("environment publication requires a real source")
-                        view, exclude = source.rootfs, True
-                    else:
-                        view, exclude = root / "view", False
-                        allowlisted_build_view(source.rootfs, view, allowlist)
-                        if self.preserve_mtimes:
-                            normalize_directory_times(view)
-                    # A v1 component records no format. Every EROFS reader
-                    # mounts both layouts (no feature bit), so it follows the switch.
-                    self._mkfs(image, view, exclude_runtime_mounts=exclude, preserve_mtimes=self.preserve_mtimes)
-                    component = sign_component(image, source_image=source.image_id, signing_key=self.signing_key)
-                    digest = self.registry.publish(image, component, tag=tag)
-                    return {"image_id": source.image_id, "component_digest": digest,
-                            "component": component, "image_config": source.image_config}
-        finally:
-            if image_id is not None:
-                # Builders have no sandbox registry users of this temporary
-                # mount. Existing image leases fence concurrent build readers.
-                self._collect_image(image_id)
+        image_id, image_config = _inspect_docker_image(self.docker_binary, image_ref)
+        with TemporaryDirectory(dir=self.work_root) as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            _export_docker_image(self.docker_binary, image_ref, source)
+            image = root / "component.erofs"
+            if _whole_image(allowlist):
+                view, exclude = source, True
+            else:
+                view, exclude = root / "view", False
+                allowlisted_build_view(source, view, allowlist)
+                if self.preserve_mtimes:
+                    normalize_directory_times(view)
+            self._mkfs(image, view, exclude_runtime_mounts=exclude, preserve_mtimes=self.preserve_mtimes)
+            component = sign_component(image, source_image=image_id, signing_key=self.signing_key)
+            digest = self.registry.publish(image, component, tag=tag)
+            return {"image_id": image_id, "component_digest": digest,
+                    "component": component, "image_config": image_config}
 
-    def _collect_image(self, image_id):
-        # Another publisher may still hold a lease on the same image. Cleanup
-        # cannot extend an expired build indefinitely; ordinary image GC can
-        # reclaim a cache entry whose readers have not drained in this budget.
-        try:
-            with without_build_execution_deadline(), build_execution_deadline(10):
-                self.image_store.collect_image(image_id, is_referenced=lambda _: False)
-        except (ImageBuildTimeoutError, subprocess.TimeoutExpired):
-            _LOG.warning("temporary builder image cleanup deferred after its deadline")
-
-    def _mkfs(self, image, view, *, exclude_runtime_mounts, preserve_mtimes, tar=False):
+    def _mkfs(self, image, view, *, exclude_runtime_mounts, preserve_mtimes):
         # -T 0 alone (erofs-utils' default --all-time) sets every mtime to 0.
         # Layout 2: --mkfs-time fixes only the build time and keeps per-file
         # mtimes; --MZ packs inodes and directories into one metadata zone, so
@@ -276,24 +321,8 @@ class FreshEnvironmentBuilder:
             options.append("-z" + self.compression)
         if exclude_runtime_mounts:
             options.append("--exclude-regex=^(" + "|".join(sorted(WHOLE_IMAGE_EXCLUDED)) + ")$")
-        if tar:
-            # A filtered commit layer (erofs-utils 1.8+): --aufs turns its OCI
-            # whiteouts into the overlayfs ones every other lower carries.
-            options += ["--tar=f", "--aufs"]
         subprocess.run((self.mkfs_erofs, *options, str(image), str(view)), check=True, capture_output=True,
                        env={**os.environ, "TMPDIR": str(image.parent)}, timeout=remaining_build_execution_seconds(600))
-
-    def layer_format(self):
-        """Everything besides the layers that decides a layer component's bytes."""
-        if self._layer_format is None:
-            result = subprocess.run((self.mkfs_erofs, "-V"), check=True, capture_output=True,
-                                    text=True, timeout=remaining_build_execution_seconds(60))
-            lines = (result.stdout.strip() or result.stderr.strip()).splitlines()
-            if not lines:
-                raise ValueError("mkfs.erofs reported no version")
-            self._layer_format = {"layout": 2 if self.preserve_mtimes else 1, "mkfs": lines[0].strip(),
-                                  "compression": self.compression or "", "excludes": sorted(WHOLE_IMAGE_EXCLUDED)}
-        return self._layer_format
 
     def publish_image(self, image_ref, *, allowlist):
         with publication_metrics() as metrics:
@@ -302,16 +331,15 @@ class FreshEnvironmentBuilder:
                     return self._publish_image(image_ref, allowlist=allowlist)
             finally:
                 if self.release_published_tag:
-                    # The registry owns the durable artifact. Docker was only
-                    # a temporary extraction cache; rootfs collection releases
-                    # its pin but does not remove the pulled publication tag.
-                    # Remove just this tag, without force: other tags, reader
-                    # pins and containers continue to protect shared layers.
                     try:
                         with without_build_execution_deadline(), build_execution_deadline(30):
-                            self.image_store._checked(self.image_store.docker_binary,
-                                "image", "rm", image_ref, timeout=30)
-                    except (DirectWardenError, OSError, subprocess.SubprocessError, ImageBuildTimeoutError):
+                            subprocess.run(
+                                (self.docker_binary, "image", "rm", image_ref),
+                                check=True,
+                                capture_output=True,
+                                timeout=30,
+                            )
+                    except (OSError, subprocess.SubprocessError, ImageBuildTimeoutError):
                         _LOG.warning("temporary publication tag cleanup deferred: %s", image_ref)
                 _LOG.info("environment publication metrics %s", json.dumps(metrics, sort_keys=True))
 
@@ -326,7 +354,12 @@ class FreshEnvironmentBuilder:
             raise ValueError("environment publication requires an owned image tag")
         repository, tag = coordinates
         with _phase("docker_pull"):
-            self.image_store._checked(self.image_store.docker_binary, "pull", image_ref, timeout=600)
+            subprocess.run(
+                (self.docker_binary, "pull", image_ref),
+                check=True,
+                capture_output=True,
+                timeout=remaining_build_execution_seconds(600),
+            )
         result = self.build(image_ref, allowlist=tuple(allowlist), tag="environment-component-" + uuid.uuid4().hex)
         manifest = EnvironmentManifest(result["component_digest"])
         config = result["image_config"]
@@ -369,9 +402,8 @@ def publish_from_args(args):
     if registry is None or not allowlist:
         raise ValueError("publish-environment requires registry trust and an explicit immutable path allowlist")
     root = args.state_root.absolute() / "environment-build"
-    builder = FreshEnvironmentBuilder(DockerOverlay2RootfsStore(root / "images", docker_binary=args.docker_binary),
-                                      registry, load_signing_key(args.environment_signing_key), root / "scratch",
-                                      preparation_subprocess=True, release_published_tag=True,
+    builder = FreshEnvironmentBuilder(registry, load_signing_key(args.environment_signing_key), root / "scratch",
+                                      docker_binary=args.docker_binary, release_published_tag=True,
                                       preserve_mtimes=args.environment_preserve_mtimes)
     digest = builder.publish_image(args.image_ref, allowlist=allowlist)
     repository, _ = registry_repository_tag_from_image_ref(args.image_ref)

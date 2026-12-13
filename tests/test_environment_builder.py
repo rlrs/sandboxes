@@ -2,13 +2,11 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from contextlib import contextmanager
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from tests.test_images import _uploaded_context
 from sandboxes.environment_builder import FreshEnvironmentBuilder, allowlisted_build_view, publication_metrics
-from sandboxes.image_rootfs import DockerOverlay2RootfsStore
+from sandboxes.image_rootfs import DockerImageConfig
 from sandboxes.images import DockerImageRuntime, ImageBuildSpec, ImageManager, ImageStore
 from sandboxes.sandbox import CommandResult
 
@@ -19,73 +17,41 @@ class EnvironmentBuilderTests(unittest.TestCase):
     def test_publication_releases_only_its_local_tag_after_success_or_failure(self):
         for failure in (False, True):
             with self.subTest(failure=failure):
-                store = Mock(docker_binary="docker")
-                builder = FreshEnvironmentBuilder(store, None, None, Path("/unused"),
-                                                  release_published_tag=True)
+                builder = FreshEnvironmentBuilder(None, None, Path("/unused"), release_published_tag=True)
                 events = []
+
                 def publish(*args, **kwargs):
                     events.append("publication_finished")
                     if failure:
                         raise ValueError("publication failed")
                     return "digest"
-                store._checked.side_effect = lambda *args, **kwargs: events.append("removed")
-                with patch.object(builder, "_publish_image", side_effect=publish):
+
+                with patch.object(builder, "_publish_image", side_effect=publish), \
+                     patch("sandboxes.environment_builder.subprocess.run",
+                           side_effect=lambda *args, **kwargs: events.append("removed")) as run:
                     if failure:
                         with self.assertRaisesRegex(ValueError, "publication failed"):
                             builder.publish_image("registry/owned:latest", allowlist=("*",))
                     else:
                         self.assertEqual(builder.publish_image("registry/owned:latest", allowlist=("*",)), "digest")
                 self.assertEqual(events, ["publication_finished", "removed"])
-                store._checked.assert_called_once_with("docker", "image", "rm", "registry/owned:latest", timeout=30)
+                self.assertEqual(run.call_args.args[0], ("docker", "image", "rm", "registry/owned:latest"))
 
     def test_cleanup_failure_does_not_lose_published_artifact(self):
-        store = Mock(docker_binary="docker")
-        store._checked.side_effect = OSError("busy")
-        builder = FreshEnvironmentBuilder(store, None, None, Path("/unused"), release_published_tag=True)
-        with patch.object(builder, "_publish_image", return_value="digest"):
+        builder = FreshEnvironmentBuilder(None, None, Path("/unused"), release_published_tag=True)
+        with patch.object(builder, "_publish_image", return_value="digest"), \
+             patch("sandboxes.environment_builder.subprocess.run", side_effect=OSError("busy")):
             self.assertEqual(builder.publish_image("registry/owned:latest", allowlist=("*",)), "digest")
 
-    def test_failed_publication_releases_temporary_builder_mount_after_reader_lease(self):
+    def test_whole_image_and_allowlisted_publication_mkfs_flags(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            calls = []
-            class Store(DockerOverlay2RootfsStore):
-                def __init__(self):
-                    pass
-                @contextmanager
-                def operation_lease(self, _):
-                    calls.append("leased")
-                    try:
-                        yield SimpleNamespace(image_id="sha256:" + "1" * 64, rootfs=root)
-                    finally:
-                        calls.append("released")
-                def collect_image(self, image_id, *, is_referenced):
-                    self.assertion = is_referenced(image_id)
-                    calls.append("collected")
-            store = Store()
-            builder = FreshEnvironmentBuilder(store, None, None, root / "scratch")
-            with patch("sandboxes.environment_builder.allowlisted_build_view"), \
-                 patch("sandboxes.environment_builder.subprocess.run", side_effect=OSError("mkfs failed")), \
-                 self.assertRaisesRegex(OSError, "mkfs failed"):
-                builder.build("image", allowlist=("bin",), tag="test")
-            self.assertEqual(calls, ["leased", "released", "collected"])
-            self.assertFalse(store.assertion)
-
-    def test_whole_image_publication_reads_the_overlay_directly(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "rootfs").mkdir()
-            class Store(DockerOverlay2RootfsStore):
-                def __init__(self):
-                    pass
-                @contextmanager
-                def operation_lease(self, _):
-                    yield SimpleNamespace(image_id="sha256:" + "1" * 64, rootfs=root / "rootfs")
-                def collect_image(self, image_id, *, is_referenced):
-                    pass
-            builder = FreshEnvironmentBuilder(Store(), None, None, root / "scratch")
+            builder = FreshEnvironmentBuilder(None, None, root / "scratch")
             for allowlist, direct in ((("*",), True), (("bin",), False)):
                 with self.subTest(allowlist=allowlist), \
+                     patch("sandboxes.environment_builder._inspect_docker_image",
+                           return_value=("sha256:" + "1" * 64, DockerImageConfig())), \
+                     patch("sandboxes.environment_builder._export_docker_image"), \
                      patch("sandboxes.environment_builder.allowlisted_build_view") as view, \
                      patch("sandboxes.environment_builder.subprocess.run",
                            side_effect=OSError("stop after mkfs")) as run, \
@@ -95,7 +61,7 @@ class EnvironmentBuilderTests(unittest.TestCase):
                 self.assertIn("-zlz4", command)
                 self.assertEqual(view.called, not direct)
                 if direct:
-                    self.assertEqual(command[-1], str(root / "rootfs"))
+                    self.assertTrue(command[-1].endswith("/source"))
                     self.assertIn("--exclude-regex=^(dev|proc|run|sys)$", command)
                 else:
                     self.assertTrue(command[-1].endswith("/view"))
@@ -140,16 +106,19 @@ class EnvironmentBuilderTests(unittest.TestCase):
     def test_existing_builder_records_annotated_manifest_only_after_publish(self):
         with TemporaryDirectory() as temporary:
             calls = []
+
             class Executor:
                 def run(self, argv):
                     calls.append(argv)
                     return CommandResult(argv=argv, exit_code=0)
+
             def publish(spec):
                 self.assertEqual(spec.id, "fixture")
                 self.assertTrue(any("push" in command for command in calls))
                 with publication_metrics() as metrics:
                     metrics.update(docker_pull_skipped=1, groups_reused=3)
                 return "sha256:" + "a" * 64
+
             manager = ImageManager(ImageStore(Path(temporary) / "images.sqlite"),
                 DockerImageRuntime(executor=Executor()), environment_publisher=publish)
             identity, materialize = _uploaded_context(("Dockerfile", b"FROM scratch\n"))

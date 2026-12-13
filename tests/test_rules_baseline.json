@@ -4,9 +4,8 @@
   "private": 7
  },
  "test_build_publication_deadline.py": {
-  "private": 12,
-  "sleep": 2,
-  "test_import": 1
+  "private": 2,
+  "sleep": 1
  },
  "test_builder_selection.py": {
   "new": 1,
@@ -73,7 +72,6 @@
   "test_import": 3
  },
  "test_environment_builder.py": {
-  "private": 3,
   "private_patch": 2,
   "test_import": 1
  },
@@ -152,10 +150,6 @@
   "sleep": 1,
   "test_import": 1
  },
- "test_image_rootfs.py": {
-  "clock": 2,
-  "sleep": 1
- },
  "test_image_roots.py": {
   "private": 5,
   "test_import": 1
@@ -202,10 +196,6 @@
  "test_model_relay.py": {
   "private_patch": 1,
   "sleep": 1
- },
- "test_mount_status.py": {
-  "private": 2,
-  "private_patch": 2
  },
  "test_nydusd_spike.py": {
   "private": 3,
