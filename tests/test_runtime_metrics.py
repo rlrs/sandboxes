@@ -27,13 +27,12 @@ class RuntimeMetricsTests(unittest.TestCase):
             return MemoryPressure(0, {"MemTotal": 8192 * 1024, "MemAvailable": available * 1024}, {}, {})
 
         with (
-            patch("sandboxes.runtime_metrics._RESOURCE_EVIDENCE") as background,
+            patch("sandboxes.runtime_metrics._CPU_SAMPLER") as background,
             patch("sandboxes.runtime_metrics.read_memory_pressure", side_effect=[pressure(6000), pressure(100)]),
             patch("sandboxes.runtime_metrics.os.getloadavg", return_value=(0, 0, 0)),
             patch("sandboxes.runtime_metrics.os.cpu_count", return_value=4),
             patch("time.sleep", side_effect=AssertionError("foreground must not sleep")),
         ):
-            background.cached.return_value = None
             background.cached_cpu_percent.side_effect = [25, None]
             first = sample_node_runtime_metrics()
             second = sample_node_runtime_metrics()

@@ -4,14 +4,13 @@ import functools
 import math
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Callable
 
 from .models import NodeRuntimeMetrics, utc_now
 from .resource_evidence import (
-    ResourceEvidenceSampler,
     read_memory_pressure,
-    sample_memory_backing,
     cpu_percent_from_samples as cpu_percent_from_samples,
     read_proc_stat_cpu as read_proc_stat_cpu,
     read_proc_meminfo as read_proc_meminfo,
@@ -20,7 +19,44 @@ from .resource_evidence import (
 from .singleflight_cache import GenerationFencedSingleFlightCache
 
 
-_RESOURCE_EVIDENCE = ResourceEvidenceSampler()
+class _CpuPercentSampler:
+    """Background 1 Hz /proc/stat delta sampler for builder node heartbeats."""
+
+    def __init__(self, proc_root: Path = Path("/proc"), *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._stat_path = proc_root / "stat"
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._started = False
+        self._at: float | None = None
+        self._sample: tuple[int, int] | None = None
+        self._percent: float | None = None
+
+    def cached_cpu_percent(self) -> float | None:
+        with self._lock:
+            if not self._started:
+                self._started = True
+                threading.Thread(target=self._run, name="builder-cpu-sampler", daemon=True).start()
+            if self._at is None or not 0 <= self._clock() - self._at <= 2.0:
+                return None
+            return self._percent
+
+    def _run(self) -> None:
+        while True:
+            now = self._clock()
+            sample = read_proc_stat_cpu(self._stat_path)
+            with self._lock:
+                interval = now - self._at if self._at is not None else None
+                self._percent = (
+                    cpu_percent_from_samples(self._sample, sample)
+                    if interval is not None and 0 < interval <= 2.0
+                    else None
+                )
+                self._sample = sample
+                self._at = now
+            time.sleep(1)
+
+
+_CPU_SAMPLER = _CpuPercentSampler()
 
 DEFAULT_RUNTIME_METRICS_FRESHNESS_SECONDS = 0.2
 _CPU_CHECK_ITERATIONS = 1_000_000
@@ -70,15 +106,11 @@ class SingleFlightRuntimeMetricsSampler:
 def sample_node_runtime_metrics(
     *,
     proc_root: Path | str = "/proc",
-    memory_backing_root: Path | None = None,
 ) -> NodeRuntimeMetrics:
     proc_path = Path(proc_root)
     cpu_count = os.cpu_count() or 0
-    # CPU needs an interval, but foreground admission must not wait for one.
-    # Missing or stale observations remain unknown. Physical memory and PSI
-    # are still read now, independently of the background CPU cadence.
     cpu_percent = (
-        _RESOURCE_EVIDENCE.cached_cpu_percent()
+        _CPU_SAMPLER.cached_cpu_percent()
         if proc_path == Path("/proc") else None
     )
     pressure = read_memory_pressure(proc_path)
@@ -108,10 +140,6 @@ def sample_node_runtime_metrics(
     )
     return NodeRuntimeMetrics(
         collected_at=utc_now(),
-        memory_backing=sample_memory_backing(memory_backing_root, proc_root=proc_path),
-        resource_evidence=_RESOURCE_EVIDENCE.cached()
-        if proc_path == Path("/proc")
-        else None,
         cpu_percent=cpu_percent,
         cpu_vcpu=cpu_vcpu,
         cpu_count=cpu_count,
