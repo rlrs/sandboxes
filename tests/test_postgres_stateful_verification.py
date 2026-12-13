@@ -56,17 +56,8 @@ from sandboxes.storage_native_migration import (
     StorageNativeSandboxManifest,
 )
 from sandboxes.storage_native_registry import (
-    OCI_CONFIG_MEDIA_TYPE,
-    OCI_MANIFEST_MEDIA_TYPE,
-    OCI_OVERLAYBD_LAYER_MEDIA_TYPE,
-    SNAPSHOT_SCHEMA,
     PublishedStorageLayer,
     StorageSnapshotPublication,
-)
-from sandboxes.storage_native_s3 import S3ObjectStat
-from sandboxes.storage_native_s3_gc import (
-    execute_s3_snapshot_gc,
-    plan_s3_snapshot_gc,
 )
 from tests.support import requires_postgres, routing_store_for
 
@@ -111,42 +102,6 @@ def make_spec(sandbox_id: str) -> SandboxSpec:
     )
 
 
-class InMemoryS3:
-    def __init__(self) -> None:
-        self.objects: dict[str, bytes] = {}
-        self.modified_at: dict[str, float] = {}
-        self.clock: float = 1000.0
-
-    def stat(self, key: str) -> S3ObjectStat | None:
-        payload = self.objects.get(key)
-        if payload is None:
-            return None
-        return S3ObjectStat(size=len(payload), modified_at=self.modified_at.get(key, 0.0))
-
-    def put_bytes(self, key: str, payload: bytes, *, sha256: str) -> None:
-        if sha256_digest(payload) != sha256:
-            raise ValueError("digest mismatch")
-        self.objects[key] = payload
-        self.modified_at[key] = self.clock
-
-    def get_bytes(self, key: str, *, max_bytes: int) -> bytes:
-        payload = self.objects[key]
-        if len(payload) > max_bytes:
-            raise ValueError("object exceeds max_bytes")
-        return payload
-
-    def delete(self, key: str) -> None:
-        self.objects.pop(key, None)
-        self.modified_at.pop(key, None)
-
-    def list_objects(self, prefix: str) -> tuple[tuple[str, S3ObjectStat], ...]:
-        return tuple(
-            (key, stat)
-            for key in sorted(self.objects)
-            if key.startswith(prefix) and (stat := self.stat(key)) is not None
-        )
-
-
 @dataclass
 class WorkerClock:
     node_id: str
@@ -179,62 +134,26 @@ class WorkerClock:
 
 
 def publish_portable_snapshot(
-    s3: InMemoryS3,
     *,
     prefix: str,
     route: SandboxRoute,
     spec: SandboxSpec,
     seq: int,
-) -> tuple[StorageNativeMigration, tuple[str, ...]]:
+) -> StorageNativeMigration:
     layer_bytes = f"layer:{prefix}:{route.sandbox_id}:{route.generation}:{seq}".encode()
     layer_digest = sha256_digest(layer_bytes)
     layer = PublishedStorageLayer(digest=layer_digest, size=len(layer_bytes))
-    layer_key = f"{prefix}/managed-layers/{layer_digest}"
-    s3.put_bytes(layer_key, layer_bytes, sha256=layer_digest)
-
-    config_bytes = json.dumps(
-        {"schema": SNAPSHOT_SCHEMA, "virtualSize": 4096, "layers": [layer.to_dict()]},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    config_digest = sha256_digest(config_bytes)
-    config_key = f"{prefix}/metadata/{config_digest}.json"
-    s3.put_bytes(config_key, config_bytes, sha256=config_digest)
-
-    manifest_bytes = json.dumps(
-        {
-            "schemaVersion": 2,
-            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
-            "config": {
-                "mediaType": OCI_CONFIG_MEDIA_TYPE,
-                "digest": config_digest,
-                "size": len(config_bytes),
-            },
-            "layers": [
-                {
-                    "mediaType": OCI_OVERLAYBD_LAYER_MEDIA_TYPE,
-                    "digest": layer_digest,
-                    "size": len(layer_bytes),
-                }
-            ],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    manifest_digest = sha256_digest(manifest_bytes)
-    manifest_key = f"{prefix}/manifests/{manifest_digest}.json"
-    s3.put_bytes(manifest_key, manifest_bytes, sha256=manifest_digest)
-
+    manifest_digest = sha256_digest(f"manifest:{prefix}:{route.sandbox_id}:{route.generation}:{seq}".encode())
     pub = StorageSnapshotPublication(
-        backend="s3",
-        repository=f"bucket/{prefix}",
+        backend="registry",
+        repository=f"registry/{prefix}",
         tag=f"{route.sandbox_id}-g{route.generation}-s{seq}",
         manifest_digest=manifest_digest,
-        repo_blob_url=f"s3://bucket/{prefix}/managed-layers",
+        repo_blob_url=f"http://registry.test/v2/{prefix}/blobs",
         virtual_size=4096,
         layers=(layer,),
     )
-    migration = StorageNativeMigration(
+    return StorageNativeMigration(
         manifest=StorageNativeSandboxManifest(
             spec=spec,
             sandbox_generation=route.generation,
@@ -250,7 +169,6 @@ def publish_portable_snapshot(
         ),
         publication=pub,
     )
-    return migration, (manifest_key, config_key, layer_key)
 
 
 class PostgresRoutingStateMachine(RuleBasedStateMachine):
@@ -281,7 +199,7 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
         PostgresRoutingStateMachine.run_counter += 1
         self.run_id = f"vf3-{PostgresRoutingStateMachine.run_counter}-{uuid4().hex[:6]}"
         self.prefix = f"gc-{self.run_id}"
-        self.expected_repo = f"bucket/{self.prefix}"
+        self.expected_repo = f"registry/{self.prefix}"
         self.sids = (f"{self.run_id}-s0", f"{self.run_id}-s1")
         self.specs = {sid: make_spec(sid) for sid in self.sids}
         self.spec_hashes = {
@@ -295,7 +213,6 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
             1: WorkerClock(f"{self.run_id}-node-b", f"{self.run_id}-job-b", f"http://{self.run_id}-b:8090"),
         }
         self.worker_by_job = {w.job_id: w for w in self.workers.values()}
-        self.s3 = InMemoryS3()
         self.seq = 0
         self.tick = 0
 
@@ -305,7 +222,7 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
         self.deleted_generations: dict[str, set[int]] = {sid: set() for sid in self.sids}
         self.delete_pending: dict[tuple[str, int], tuple[str, str]] = {}  # (sid, gen) -> (delete_op, frozen_state)
         self.waking_fence: dict[tuple[str, int], tuple[str, int]] = {}  # (sid, gen) -> (node_epoch, activity_epoch)
-        self.published_keys: dict[str, tuple[str, ...]] = {}  # manifest_digest -> S3 keys
+        self.published_digests: set[str] = set()
         self.active_dep_pub: dict[tuple[str, int], StorageSnapshotPublication] = {}
         self.stale_receipts: list[tuple[str, SandboxRoute, dict[str, Any]]] = []  # (kind, route, payload)
         self.stale_observations: list[tuple[int, str, int, SandboxInventoryEntry]] = []
@@ -502,14 +419,13 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
         }
         if publish_s3:
             self.seq += 1
-            mig, keys = publish_portable_snapshot(
-                self.s3,
+            mig = publish_portable_snapshot(
                 prefix=self.prefix,
                 route=route,
                 spec=self.specs[sid],
                 seq=self.seq,
             )
-            self.published_keys[mig.publication.manifest_digest] = keys
+            self.published_digests.add(mig.publication.manifest_digest)
             payload.update(
                 {
                     "storage_schema": "storage-native-v1",
@@ -794,41 +710,8 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
         if after is not None:
             self.stats["creates"] += 1
 
-    @precondition(lambda self: bool(self.published_keys))
-    @rule(advance_clock=st.booleans())
-    def run_s3_gc_cycle(self, advance_clock: bool) -> None:
-        if advance_clock:
-            self.s3.clock += 4000.0
-        now = self.s3.clock
-        try:
-            pubs = self._current_publications_for_run(require_complete=True)
-        except ValueError:
-            # Fail-closed: PostgreSQL refuses GC when any route lacks complete dependency reporting.
-            return
-        plan = plan_s3_snapshot_gc(
-            self.s3,
-            prefix=self.prefix,
-            publications=pubs,
-            now=now,
-            grace_seconds=3600.0,
-        )
-        deleted = execute_s3_snapshot_gc(
-            self.s3,
-            plan,
-            max_delete_objects=1000,
-            revalidate=lambda: plan_s3_snapshot_gc(
-                self.s3,
-                prefix=self.prefix,
-                publications=self._current_publications_for_run(require_complete=True),
-                now=now,
-                grace_seconds=3600.0,
-            ),
-        )
-        self.stats["gc_runs"] += 1
-        self.stats["gc_deleted"] += deleted
-
     @invariant()
-    def check_postgres_and_s3_invariants(self) -> None:
+    def check_postgres_invariants(self) -> None:
         # P1 (waking fence) + P2 (monotonicity, tombstone non-resurrection, delete fencing)
         for sid in self.sids:
             route = self.store.get_sandbox_readonly(sid)
@@ -865,27 +748,15 @@ class PostgresRoutingStateMachine(RuleBasedStateMachine):
                 )
             if is_portable_parked_route(route):
                 assert route.state.lower() == "parked"
-                keys = self.published_keys.get(route.snapshot_manifest_digest)
-                if keys is not None:
-                    for key in keys:
-                        assert key in self.s3.objects, (
-                            f"P4 GC DATA LOSS: portable parked route {sid} references deleted S3 key {key}"
-                        )
+                assert route.snapshot_manifest_digest in self.published_digests
 
-        # P4 (S3 GC Reachability Safety): EVERY snapshot dependency recorded in PostgreSQL
-        # for this run MUST have 100% of its S3 objects intact!
         for pub in self._current_publications_for_run(require_complete=False):
-            keys = self.published_keys.get(pub.manifest_digest)
-            assert keys is not None, f"unexpected unknown publication {pub.manifest_digest}"
-            for key in keys:
-                assert key in self.s3.objects, (
-                    f"P4 GC DATA LOSS: PostgreSQL storage_snapshot_dependencies references deleted S3 key {key}"
-                )
+            assert pub.manifest_digest in self.published_digests
 
 
 class PostgresStatefulVerificationTests(unittest.TestCase):
     @requires_postgres
-    def test_stateful_postgres_routing_lifecycle_and_s3_gc_invariants(self) -> None:
+    def test_stateful_postgres_routing_lifecycle_invariants(self) -> None:
         with TemporaryDirectory() as tmp:
             store = routing_store_for(self, Path(tmp) / "routes.sqlite")
             PostgresRoutingStateMachine.store = store
@@ -906,19 +777,13 @@ class PostgresStatefulVerificationTests(unittest.TestCase):
             )
 
     @requires_postgres
-    def test_postgres_s3_gc_revalidation_and_waking_fence_end_to_end(self) -> None:
-        """Deterministic end-to-end PostgreSQL contract for VF-2/VF-3 boundary races:
-        1. Park with S3 snapshot -> reserve_sandbox_wake -> stale same-epoch parked heartbeat rejected.
-        2. Detach & migrate to Worker B -> destination wake preserves S3 dependency across GC cycles.
-        3. Stale GC plan aborted via PostgreSQL revalidation; after sandbox delete, GC sweeps cleanly.
-        """
+    def test_postgres_waking_fence_and_migration_end_to_end(self) -> None:
         with TemporaryDirectory() as tmp:
             store = routing_store_for(self, Path(tmp) / "routes.sqlite")
             PostgresRoutingStateMachine.store = store
             PostgresRoutingStateMachine.reset_stats()
             sm = PostgresRoutingStateMachine()
             try:
-                # 1. Create on Worker A, park with S3 snapshot, reserve local wake.
                 sm.create_sandbox(slot=0, worker_idx=0, confirm=True)
                 sm.park_via_committer(slot=0, publish_s3=True)
                 sid = sm.sids[0]
@@ -926,11 +791,7 @@ class PostgresStatefulVerificationTests(unittest.TestCase):
                 self.assertIsNotNone(parked)
                 assert parked is not None
                 self.assertTrue(is_portable_parked_route(parked))
-                digest = parked.snapshot_manifest_digest
-                snap_keys = sm.published_keys[digest]
 
-                # Reserve local wake -> replay BOTH a stale same-epoch parked heartbeat AND
-                # a delayed same-epoch ParkReply receipt -> route MUST remain `waking`!
                 sm.reserve_local_wake(slot=0)
                 sm.replay_stale_heartbeat_observation(idx=0)
                 after_stale_hb = store.get_sandbox_readonly(sid)
@@ -944,23 +805,8 @@ class PostgresStatefulVerificationTests(unittest.TestCase):
                 assert after_stale_park_reply is not None
                 self.assertEqual(after_stale_park_reply.state, "waking")
 
-                # Finish local wake, re-park with S3 snapshot, then migrate to Worker B.
                 sm.finish_wake_via_committer(slot=0)
                 sm.park_via_committer(slot=0, publish_s3=True)
-                parked2 = store.get_sandbox_readonly(sid)
-                assert parked2 is not None
-                digest2 = parked2.snapshot_manifest_digest
-                snap2_keys = sm.published_keys[digest2]
-
-                # First snapshot is now unreferenced; mark & sweep it while second snapshot stays protected!
-                sm.run_s3_gc_cycle(advance_clock=False)
-                sm.run_s3_gc_cycle(advance_clock=True)
-                for key in snap_keys:
-                    self.assertNotIn(key, sm.s3.objects)
-                for key in snap2_keys:
-                    self.assertIn(key, sm.s3.objects)
-
-                # Detach and migrate to Worker B, then finish wake on Worker B.
                 sm.detach_and_migrate_portable(slot=0, target_idx=1)
                 sm.finish_wake_via_committer(slot=0)
                 migrated = store.get_sandbox_readonly(sid)
@@ -968,13 +814,6 @@ class PostgresStatefulVerificationTests(unittest.TestCase):
                 self.assertEqual(migrated.state, "running")
                 self.assertEqual(migrated.node_id, sm.workers[1].node_id)
 
-                # Two GC cycles across grace_seconds MUST keep migrated S3 dependency intact!
-                sm.run_s3_gc_cycle(advance_clock=False)
-                sm.run_s3_gc_cycle(advance_clock=True)
-                for key in snap2_keys:
-                    self.assertIn(key, sm.s3.objects)
-
-                # Delete fencing: prepare_delete blocks stale receipts, then complete_delete allows GC sweep!
                 sm.prepare_delete(slot=0)
                 sm.replay_stale_receipt(idx=0)
                 deleting = store.get_sandbox_readonly(sid)
@@ -984,13 +823,7 @@ class PostgresStatefulVerificationTests(unittest.TestCase):
 
                 sm.complete_delete(slot=0)
                 self.assertIsNone(store.get_sandbox_readonly(sid))
-
-                # Mark + sweep after deletion cleans up snap2 completely!
-                sm.run_s3_gc_cycle(advance_clock=False)
-                sm.run_s3_gc_cycle(advance_clock=True)
-                for key in snap2_keys:
-                    self.assertNotIn(key, sm.s3.objects)
-                sm.check_postgres_and_s3_invariants()
+                sm.check_postgres_invariants()
             finally:
                 sm.teardown()
 

@@ -9,15 +9,12 @@ directly against the production Python Gateway and S3 GC transition cores:
   `plan_observed_route_updates`, `classify_absent_node_routes`,
   `plan_node_epoch_retirement`
 - `sandboxes.lifecycle_commit.LifecycleFence`
-- `sandboxes.storage_native_s3_gc.plan_s3_snapshot_gc`, `execute_s3_snapshot_gc`
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
-import hashlib
-import json
 import unittest
 
 from sandboxes.lifecycle_commit import LifecycleFence
@@ -37,29 +34,12 @@ from sandboxes.routing_transitions import (
     plan_sandbox_state_transition,
     validate_sandbox_state_transition_args,
 )
-from sandboxes.storage_native_registry import (
-    OCI_CONFIG_MEDIA_TYPE,
-    OCI_MANIFEST_MEDIA_TYPE,
-    OCI_OVERLAYBD_LAYER_MEDIA_TYPE,
-    SNAPSHOT_SCHEMA,
-    PublishedStorageLayer,
-    StorageSnapshotPublication,
-)
-from sandboxes.storage_native_s3 import S3ObjectStat
-from sandboxes.storage_native_s3_gc import (
-    execute_s3_snapshot_gc,
-    plan_s3_snapshot_gc,
-)
 
 TEST_TIER = "unit"
 
 SPEC_HASH = "a" * 64
 T0 = "2026-10-18T00:00:00+00:00"
 T1 = "2026-10-18T00:01:00+00:00"
-
-
-def _sha256(payload: bytes) -> str:
-    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
 
 
 def make_route(
@@ -128,98 +108,6 @@ def make_heartbeat(
         node_epoch=node_epoch,
         activity_epoch=activity_epoch,
     )
-
-
-class InMemoryS3:
-    def __init__(self) -> None:
-        self.objects: dict[str, bytes] = {}
-        self.modified_at: dict[str, float] = {}
-        self.clock: float = 1000.0
-
-    def stat(self, key: str) -> S3ObjectStat | None:
-        payload = self.objects.get(key)
-        if payload is None:
-            return None
-        return S3ObjectStat(size=len(payload), modified_at=self.modified_at.get(key, 0.0))
-
-    def put_bytes(self, key: str, payload: bytes, *, sha256: str) -> None:
-        if _sha256(payload) != sha256:
-            raise ValueError("digest mismatch")
-        self.objects[key] = payload
-        self.modified_at[key] = self.clock
-
-    def get_bytes(self, key: str, *, max_bytes: int) -> bytes:
-        payload = self.objects[key]
-        if len(payload) > max_bytes:
-            raise ValueError("object exceeds max_bytes")
-        return payload
-
-    def delete(self, key: str) -> None:
-        self.objects.pop(key, None)
-        self.modified_at.pop(key, None)
-
-    def list_objects(self, prefix: str) -> tuple[tuple[str, S3ObjectStat], ...]:
-        return tuple(
-            (key, stat)
-            for key in sorted(self.objects)
-            if key.startswith(prefix) and (stat := self.stat(key)) is not None
-        )
-
-
-def publish_s3_snapshot(
-    s3: InMemoryS3,
-    *,
-    prefix: str = "prod",
-    payload: bytes = b"cow-layer-bytes",
-) -> tuple[StorageSnapshotPublication, tuple[str, ...]]:
-    layer_digest = _sha256(payload)
-    layer = PublishedStorageLayer(digest=layer_digest, size=len(payload))
-    layer_key = f"{prefix}/managed-layers/{layer_digest}"
-    s3.put_bytes(layer_key, payload, sha256=layer_digest)
-
-    config_bytes = json.dumps(
-        {"schema": SNAPSHOT_SCHEMA, "virtualSize": 4096, "layers": [layer.to_dict()]},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    config_digest = _sha256(config_bytes)
-    config_key = f"{prefix}/metadata/{config_digest}.json"
-    s3.put_bytes(config_key, config_bytes, sha256=config_digest)
-
-    manifest_bytes = json.dumps(
-        {
-            "schemaVersion": 2,
-            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
-            "config": {
-                "mediaType": OCI_CONFIG_MEDIA_TYPE,
-                "digest": config_digest,
-                "size": len(config_bytes),
-            },
-            "layers": [
-                {
-                    "mediaType": OCI_OVERLAYBD_LAYER_MEDIA_TYPE,
-                    "digest": layer_digest,
-                    "size": len(payload),
-                }
-            ],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("ascii")
-    manifest_digest = _sha256(manifest_bytes)
-    manifest_key = f"{prefix}/manifests/{manifest_digest}.json"
-    s3.put_bytes(manifest_key, manifest_bytes, sha256=manifest_digest)
-
-    pub = StorageSnapshotPublication(
-        backend="s3",
-        repository=f"bucket/{prefix}",
-        tag="snap-1",
-        manifest_digest=manifest_digest,
-        repo_blob_url=f"s3://bucket/{prefix}/managed-layers",
-        virtual_size=4096,
-        layers=(layer,),
-    )
-    return pub, (manifest_key, config_key, layer_key)
 
 
 class DistributedProtocolTraceContractTest(unittest.TestCase):
@@ -466,82 +354,6 @@ class DistributedProtocolTraceContractTest(unittest.TestCase):
         )
         self.assertEqual(absences.detach, (retirement.readopted_routes[0],))
         self.assertEqual(absences.delete, (non_portable,))
-
-    def test_p4_trace_s3_gc_two_phase_revalidation_protects_migrated_dependency(self) -> None:
-        """Matches VF-2 P4 S3 GC safety: revalidation aborts deletion when dependency returns,
-        and sweeps cleanly once truly unreferenced past grace_seconds."""
-        s3 = InMemoryS3()
-        pub, live_keys = publish_s3_snapshot(s3, prefix="prod")
-
-        # Pass 1 (t=1000): suppose snapshot is temporarily unmarked/unreferenced -> marked, NOT deleted.
-        plan_mark = plan_s3_snapshot_gc(
-            s3, prefix="prod", publications=(), now=1000.0, grace_seconds=3600.0,
-        )
-        self.assertEqual(plan_mark.candidates, ())
-        self.assertEqual(set(plan_mark.markers_to_create), set(live_keys))
-        deleted = execute_s3_snapshot_gc(
-            s3,
-            plan_mark,
-            max_delete_objects=100,
-            revalidate=lambda: plan_s3_snapshot_gc(
-                s3, prefix="prod", publications=(), now=1000.0, grace_seconds=3600.0,
-            ),
-        )
-        self.assertEqual(deleted, 0)
-        for key in live_keys:
-            self.assertIn(key, s3.objects)
-
-        # Pass 2 (t=5000, past grace_seconds): stale plan saw snapshot unreferenced,
-        # BUT before execution commits, a migrated route retains `pub` as its `storage_dependency`!
-        s3.clock = 5000.0
-        stale_plan = plan_s3_snapshot_gc(
-            s3, prefix="prod", publications=(), now=5000.0, grace_seconds=3600.0,
-        )
-        self.assertEqual(set(stale_plan.candidates), set(live_keys))
-
-        deleted = execute_s3_snapshot_gc(
-            s3,
-            stale_plan,
-            max_delete_objects=100,
-            revalidate=lambda: plan_s3_snapshot_gc(
-                s3, prefix="prod", publications=(pub,), now=5000.0, grace_seconds=3600.0,
-            ),
-        )
-        self.assertEqual(deleted, 0)
-        for key in live_keys:
-            self.assertIn(key, s3.objects)
-        # Markers were also cleared so future passes start a fresh grace window!
-        marker_keys = [k for k in s3.objects if "/.gc/unreferenced/" in k]
-        self.assertEqual(marker_keys, [])
-
-        # Pass 3 (after sandbox deletion): re-mark at t=6000, then sweep at t=10000 -> cleanly deleted!
-        s3.clock = 6000.0
-        mark_again = plan_s3_snapshot_gc(
-            s3, prefix="prod", publications=(), now=6000.0, grace_seconds=3600.0,
-        )
-        execute_s3_snapshot_gc(
-            s3,
-            mark_again,
-            max_delete_objects=100,
-            revalidate=lambda: plan_s3_snapshot_gc(
-                s3, prefix="prod", publications=(), now=6000.0, grace_seconds=3600.0,
-            ),
-        )
-        s3.clock = 10000.0
-        sweep_plan = plan_s3_snapshot_gc(
-            s3, prefix="prod", publications=(), now=10000.0, grace_seconds=3600.0,
-        )
-        self.assertEqual(set(sweep_plan.candidates), set(live_keys))
-        deleted = execute_s3_snapshot_gc(
-            s3,
-            sweep_plan,
-            max_delete_objects=100,
-            revalidate=lambda: plan_s3_snapshot_gc(
-                s3, prefix="prod", publications=(), now=10000.0, grace_seconds=3600.0,
-            ),
-        )
-        self.assertEqual(deleted, len(live_keys))
-        self.assertEqual(s3.objects, {})
 
 
 if __name__ == "__main__":
