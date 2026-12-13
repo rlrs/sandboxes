@@ -763,12 +763,12 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
     if placement_role:
         import asyncio
         from .shared_control.placement_queue import PlacementQueue, PlacementQueueWorker
-        routing = server.RequestHandlerClass.routing_store
+        routing = server.state.routing_store
         placement_store = PlacementQueue(routing.pool.conninfo, config.deployment_id, schema=routing.schema)
         worker = PlacementQueueWorker(
             placement_store,
             origin=f"http://127.0.0.1:{port}",
-            token=server.RequestHandlerClass.gateway_bearer_token,
+            token=server.state.gateway_bearer_token,
             kinds=("wake",),
         )
         placement_loop = asyncio.new_event_loop()

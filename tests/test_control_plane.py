@@ -115,9 +115,8 @@ def build_server(test, *args, **kwargs):
     )
     server = _build_server(*args[:2], **kwargs)
     if not explicit_public_auth:
-        server.RequestHandlerClass._check_authorized = lambda _self: True
-        server.RequestHandlerClass._check_heartbeat_authorized = lambda _self: True
-    server.RequestHandlerClass.services.heartbeats.identity_error = lambda _heartbeat: None
+        server.state.disable_auth = True
+    server.state.services.heartbeats.identity_error = lambda _heartbeat: None
     return server
 
 

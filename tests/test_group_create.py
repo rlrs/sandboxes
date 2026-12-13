@@ -111,27 +111,27 @@ class GroupFleetTests(unittest.TestCase):
             first, second = fleet.nodes
             second.sample_metrics = lambda: replace(fixed_metrics(), cpu_percent=90.0)  # Ranks behind.
             fleet.heartbeat()
-            handler = fleet.gateway.RequestHandlerClass
-            original = handler._ensure_image_for_create
+            handler = fleet.gateway.state
+            original = handler.ensure_image_for_create
 
-            def first_times_out(self, heartbeat, image, environment_root=None):
+            def first_times_out(heartbeat, image, environment_root=None):
                 if heartbeat.job_id == first.job_id:
                     return timed_out
-                return original(self, heartbeat, image, environment_root)
+                return original(heartbeat, image, environment_root)
 
-            with patch.object(handler, "_ensure_image_for_create", first_times_out):
+            with patch.object(handler, "ensure_image_for_create", first_times_out):
                 created = post_group(fleet, "moved", 3)
             self.assertEqual(created.status, 201, created.body)
             self.assertEqual({fleet.route(f"moved-{i:04d}").job_id for i in range(3)}, {second.job_id})
             self.assertNotIn(("POST", "/v1/sandboxes"), first.requests)
-            with patch.object(handler, "_ensure_image_for_create", lambda *args, **kwargs: timed_out):
+            with patch.object(handler, "ensure_image_for_create", lambda *args, **kwargs: timed_out):
                 refused = post_group(fleet, "later", 2)
             self.assertEqual(refused.status, 503, refused.body)
             self.assertEqual((refused.json()["error_code"], refused.json()["retryable"], refused.json()["counts"]),
                              ("node_request_timeout", True, {"pending": 2}))
             # An image error the worker does not call retryable still fails them.
             unavailable = ProxiedResponse(502, {"Content-Type": "application/json"}, b'{"error": "registry unavailable"}')
-            with patch.object(handler, "_ensure_image_for_create", lambda *args, **kwargs: unavailable):
+            with patch.object(handler, "ensure_image_for_create", lambda *args, **kwargs: unavailable):
                 failed = post_group(fleet, "bad", 1)
             self.assertEqual((failed.status, failed.json()["counts"]), (502, {"failed": 1}))
 

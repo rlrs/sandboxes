@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
 import io
@@ -32,8 +32,9 @@ from opentelemetry.trace import SpanKind
 from starlette.datastructures import Headers
 import uvicorn
 
-from ..build_context_store import ContentLengthReader, store_build_context_exchange
+from ..build_context_store import ContentLengthReader
 from ..deployment import service_health
+from ..exec_routing import ExecRouteUnavailable
 from ..http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
     RequestBodyTooLargeError,
@@ -41,28 +42,45 @@ from ..http_server import (
 )
 from ..metrics import build_metrics_snapshot
 from ..metrics_prometheus import CONTENT_TYPE as PROMETHEUS_CONTENT_TYPE, render_snapshot
+from ..models import utc_now
 from ..registry import heartbeat_to_dict
 from ..routing import MAX_PREPARED_CAPACITY_COUNT, PlacementCommandRejected, RoutingUnavailable
 from ..telemetry import Telemetry, trace_id_hex
+from . import node_rpc
 from .auth import is_sdk_api_request, token_matches
+from .create import create_sandbox_group_request, create_sandbox_request
 from .fleet import (
     list_sandbox_statuses,
     list_sandboxes_across_nodes,
     list_sandboxes_from_cache,
 )
 from .groups import GROUP_PATH
-from .image_recipes import ensure_images as ensure_image_recipes, read_image_index as read_image_index_view, register_image_recipes as register_image_recipes_store
+from .image_recipes import (
+    ensure_images as ensure_image_recipes,
+    read_image_index as read_image_index_view,
+    register_image_recipes as register_image_recipes_store,
+)
 from .operator import CREATES_CANCEL_PATH, CREATES_PATH, demand_payload
 from .registry_refs import RegistryImageReferenceUnavailable
 from .request_parsing import (
     DrainNodePayload,
     PrepareBuilderPayload,
     PrepareCapacityPayload,
+    exec_session_id_from_path,
     prepared_resources_from_payload,
+    sandbox_id_from_path,
     truthy_query_param,
     validate_prepared_resources,
 )
-from .state import GatewayError, GatewayState, image_resolution_error
+from .state import (
+    GatewayError,
+    GatewayResponse,
+    GatewayState,
+    PlacementWait,
+    create_in_progress_error,
+    image_resolution_error,
+    route_worker_unreachable_error,
+)
 from .node_rpc import (
     DEFAULT_MAX_PROXY_ERROR_BYTES,
     DEFAULT_MAX_PROXY_RESPONSE_BYTES,
@@ -73,6 +91,7 @@ from .node_rpc import (
     async_proxy,
     finalize_proxied_response,
     make_async_node_client,
+    node_request_headers,
     node_transport_error_response,
     proxy_content_length,
     proxy_response_too_large,
@@ -84,6 +103,7 @@ _HOP_BY_HOP_RESPONSE_HEADERS = frozenset({
     "content-length",
     "keep-alive",
 })
+DEFAULT_MAX_PROXY_BODY_BYTES = 256 * 1024 * 1024
 DEFAULT_METRICS_EVENT_LIMIT = 500
 FULL_METRICS_EVENT_LIMIT = 10000
 METRICS_RESPONSE_CACHE_TTL_SECONDS = 1.0
@@ -148,74 +168,93 @@ class _DeferredStreamDownload:
     on_success: Callable[[], None] | None = None
 
 
-class GatewayExchange:
-    """Per-request state & response collector (replaces BaseHTTPRequestHandler)."""
-
-    allow_http_keep_alive: bool = False
-    max_json_body_bytes: int = DEFAULT_MAX_JSON_BODY_BYTES
-    telemetry: Telemetry | None = None
+class ProxyCall:
+    """Thin per-request adapter passed to ``SandboxProxy.route_sandbox_request``."""
 
     def __init__(
         self,
+        state: GatewayState,
+        server: UvicornGatewayServer,
         *,
         method: str,
         path: str,
         headers: Headers,
         rfile: Any,
-        server: Any = None,
+        placement_worker: bool = False,
+        placement_request_body: bytes | None = None,
     ) -> None:
-        self.command = method
+        self.state = state
+        self.server = server
+        self.command = method.upper()
         self.path = path
         self.headers = headers
         self.rfile = rfile
-        self.server = server
-        self.request = self  # Compatible with handlers passing `self.request` to defer_proxy_response.
-        self.close_connection = not self.allow_http_keep_alive
+        self.request = self
+        self.placement_worker = placement_worker or state.placement_worker
+        self.placement_queue = None if placement_worker else state.placement_queue
+        self.close_connection = not state.allow_http_keep_alive
+        self._placement_request_body = placement_request_body
         self._request_body_consumed = False
-        self._status: int | None = None
-        self._response_headers: list[tuple[str, str]] = []
-        self._response_body: bytes = b""
+        self._pooled_node_body_origin: str | None = None
+        self._response: GatewayResponse | None = None
         self._deferred: _DeferredNodeRpc | _DeferredProvider | _DeferredStreamDownload | None = None
 
+    @property
+    def routing_store(self) -> Any:
+        return self.state.routing_store
+
+    @property
+    def exec_routing(self) -> Any:
+        return self.state.exec_routing
+
+    @property
+    def metrics_store(self) -> Any:
+        return self.state.metrics_store
+
+    @property
+    def telemetry(self) -> Any:
+        return self.state.telemetry
+
+    @property
+    def services(self) -> Any:
+        return self.state.services
+
+    @property
+    def upload_memory_limiter(self) -> Any:
+        return self.state.upload_memory_limiter
+
+    @property
+    def sandbox_create_limiter(self) -> Any:
+        return self.state.sandbox_create_limiter
+
+    @property
+    def admission_wait_seconds(self) -> float:
+        return self.state.admission_wait_seconds
+
+    @property
+    def runtime_state(self) -> Any:
+        return self.state.runtime_state
+
+    def dispatched_root(self, image: str) -> str | None:
+        return self.state.dispatched_root(image)
+
     def _request_content_length(self, *, max_bytes: int) -> int:
-        if self.headers.get("Transfer-Encoding"):
-            raise ValueError("Transfer-Encoding is not supported; use Content-Length")
-        length_header = self.headers.get("Content-Length")
-        if length_header is None:
-            raise ValueError("Content-Length header is required")
-        try:
-            length = int(length_header)
-        except ValueError as exc:
-            raise ValueError("invalid Content-Length") from exc
-        if length < 0:
-            raise ValueError("Content-Length cannot be negative")
-        if length > max_bytes:
-            raise RequestBodyTooLargeError(f"request body exceeds the {max_bytes} byte limit")
-        return length
+        return _request_content_length(self.headers, max_bytes=max_bytes)
 
     def _read_raw_body(self, *, max_bytes: int) -> bytes:
-        cached = getattr(self, "_placement_request_body", None)
+        cached = self._placement_request_body
         if cached is not None:
             self._placement_request_body = None
             if len(cached) > max_bytes:
                 raise ValueError("placement request exceeds body budget")
             self._request_body_consumed = True
             return cached
-        length = self._request_content_length(max_bytes=max_bytes)
+        length = _request_content_length(self.headers, max_bytes=max_bytes)
         body = self.rfile.read(length) if length else b""
         if len(body) != length:
             raise ValueError("request body ended before Content-Length bytes were read")
         self._request_body_consumed = True
         return body
-
-    def _read_json_body(self) -> object:
-        raw = self._read_raw_body(max_bytes=self.max_json_body_bytes).decode("utf-8")
-        if not raw:
-            raise ValueError("empty request body")
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid JSON: {exc}") from exc
 
     def _write_json(
         self,
@@ -224,28 +263,9 @@ class GatewayExchange:
         status: int = HTTPStatus.OK,
         headers: dict[str, str] | None = None,
     ) -> None:
-        encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
-        self._write_bytes(encoded, "application/json", status=status, headers=headers)
-
-    def _write_bytes(
-        self,
-        body: bytes,
-        content_type: str,
-        *,
-        status: int = HTTPStatus.OK,
-        headers: dict[str, str] | None = None,
-    ) -> None:
-        self._status = int(status)
-        hdrs = [("Content-Type", content_type)]
-        if headers:
-            hdrs.extend((str(k), str(v)) for k, v in headers.items())
-        self._response_headers = hdrs
-        self._response_body = body
-
-    def _write_empty(self, status: int) -> None:
-        self._status = int(status)
-        self._response_headers = []
-        self._response_body = b""
+        self._response = GatewayResponse.json(
+            payload, status=status, headers=headers, close_connection=self.close_connection,
+        )
 
     def _send_proxied_response(
         self,
@@ -253,30 +273,170 @@ class GatewayExchange:
         *,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        status, headers, body = finalize_proxied_response(response)
-        overridden = {k.lower() for k in (extra_headers or {})}
-        out_headers = [
-            (k, v)
-            for k, v in headers.items()
-            if k.lower() not in _HOP_BY_HOP_RESPONSE_HEADERS and k.lower() not in overridden
-        ]
-        if extra_headers:
-            out_headers.extend((str(k), str(v)) for k, v in extra_headers.items())
-        self._status = int(status)
-        self._response_headers = out_headers
-        self._response_body = body
+        self._response = GatewayResponse.from_proxied(response, extra_headers=extra_headers)
 
-    def _store_build_context(self, digest: str) -> None:
-        store_build_context_exchange(self, digest)
+    def _write_error(self, exc: GatewayError) -> None:
+        self._write_json(exc.payload, status=exc.status, headers=exc.headers)
+
+    def _write_create_in_progress_response(self, sandbox_id: str) -> None:
+        self._write_error(create_in_progress_error(sandbox_id))
+
+    def _write_registry_lease_unavailable(self, _exc: Any) -> None:
+        self._write_json(
+            {"error": "registry image-use state is unavailable", "retryable": True},
+            status=HTTPStatus.SERVICE_UNAVAILABLE,
+            headers={"Retry-After": "2"},
+        )
+
+    def _write_route_worker_unreachable(self, route: Any) -> None:
+        self._write_error(route_worker_unreachable_error(route))
 
     def _defer_proxy(self, deferred: _DeferredNodeRpc | _DeferredProvider | _DeferredStreamDownload) -> None:
         self._deferred = deferred
 
-    def _as_tuple(self) -> tuple[int, dict[str, str], bytes]:
-        status = self._status if self._status is not None else int(HTTPStatus.INTERNAL_SERVER_ERROR)
-        headers = dict(self._response_headers)
-        headers.setdefault("Content-Length", str(len(self._response_body)))
-        return status, headers, self._response_body
+    def _defer_placement(self, kind: str, sandbox_id: str, path: str, body: bytes) -> None:
+        headers = {
+            key: self.headers[key]
+            for key in ("X-UCloud-Image-Reference-Kind", "traceparent", "tracestate")
+            if key in self.headers
+        }
+        client = self.placement_queue
+        self.close_connection = True
+        self.server.defer_proxy_response(
+            self,
+            response_provider=lambda: client.response(kind, sandbox_id, path, headers, body),
+        )
+
+    def _heartbeat_for_route(self, *, job_id: str, include_inventory: bool = True) -> Any:
+        fleet = self.state.services.fleet
+        heartbeat = fleet.heartbeat_for_route(job_id=job_id, include_inventory=include_inventory)
+        self._pooled_node_body_origin = fleet.body_keepalive_origin(heartbeat)
+        return heartbeat
+
+    heartbeat_for_route = _heartbeat_for_route
+
+    def _route_worker_is_fresh(self, route: Any, *, pull: bool = False) -> bool:
+        heartbeat = self._heartbeat_for_route(job_id=route.job_id, include_inventory=False)
+        fleet = self.state.services.fleet
+        if pull and heartbeat is not None and not heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds):
+            heartbeat = self.state.services.sandbox_proxy.refresh_worker(self, heartbeat)
+            self._pooled_node_body_origin = fleet.body_keepalive_origin(heartbeat)
+        return bool(
+            heartbeat is not None
+            and heartbeat.node_url
+            and heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds)
+        )
+
+    def _build_proxy_request(
+        self, node_url: str, path: str, *, method: str, body: Any = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> Any:
+        return node_rpc.build_request(
+            node_url, path, method=method, body=body, forwarded_headers=self.headers,
+            extra_headers=extra_headers, node_token=self.state.node_control_bearer_token,
+            telemetry=self.state.telemetry,
+        )
+
+    def _proxy_request(
+        self, node_url: str, path: str, *, method: str, body: Any = None,
+        timeout_seconds: float = DEFAULT_PROXY_TIMEOUT_SECONDS,
+        extra_headers: dict[str, str] | None = None,
+    ) -> ProxiedResponse:
+        def _consumed() -> None:
+            self._request_body_consumed = True
+
+        return node_rpc.proxy(
+            self._build_proxy_request(
+                node_url, path, method=method, body=body, extra_headers=extra_headers,
+            ),
+            node_url, path, method=method, body=body, timeout_seconds=timeout_seconds,
+            telemetry=self.state.telemetry, on_upload_consumed=_consumed,
+            allow_body_keep_alive=(self._pooled_node_body_origin == node_url.rstrip("/")),
+        )
+
+    proxy_request = _proxy_request
+
+    def _stream_proxy_request(
+        self, node_url: str, path: str, *, method: str, body: Any = None,
+        timeout_seconds: float = DEFAULT_PROXY_TIMEOUT_SECONDS,
+        extra_headers: dict[str, str] | None = None,
+        on_success: Callable[[], None] | None = None,
+    ) -> None:
+        proxied = self._build_proxy_request(
+            node_url, path, method=method, body=body, extra_headers=extra_headers,
+        )
+        self._defer_proxy(
+            _DeferredStreamDownload(
+                url=proxied.full_url,
+                method=method,
+                headers=node_request_headers(proxied),
+                body=body,
+                timeout=timeout_seconds,
+                on_success=on_success,
+            )
+        )
+
+    def _defer_node_response(
+        self, node_url: str, path: str, *, method: str, body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None, event_poll: bool = False,
+    ) -> bool:
+        weight = max(1, len(body)) if body is not None else 0
+        limiter = self.state.upload_memory_limiter
+        if weight and not limiter.acquire(blocking=False, weight=weight):
+            return False
+        release = (lambda: limiter.release(weight=weight)) if weight else None
+        try:
+            proxied = self._build_proxy_request(
+                node_url, path, method=method, body=body, extra_headers=extra_headers,
+            )
+            headers = node_request_headers(
+                proxied,
+                allow_body_keep_alive=(self._pooled_node_body_origin == node_url.rstrip("/")),
+            )
+            self.server.defer_proxy_response(
+                self,
+                url=proxied.full_url,
+                headers=headers,
+                method=method,
+                body=body,
+                event_poll=event_poll,
+                release=release,
+            )
+            self.close_connection = True
+            return True
+        except BaseException as exc:
+            if release is not None:
+                release()
+            if not isinstance(exc, (OSError, RuntimeError)):
+                raise
+            self._send_proxied_response(node_transport_error_response(exc))
+            return True
+
+    def _confirm_sandbox_observation(self, route: Any, confirm: Any = None) -> Any:
+        try:
+            return self.state.confirm_sandbox_observation(route, confirm=confirm)
+        except GatewayError as exc:
+            self._write_error(exc)
+            return None
+
+    def _sandbox_record_on_node(self, node_url: str, sandbox_id: str) -> dict[str, Any] | None:
+        return self.state.sandbox_record_on_node(node_url, sandbox_id)
+
+    @contextmanager
+    def _startup_request_admission(self, *, creating: bool = False, weight: int = 1):
+        try:
+            with self.state.startup_request_admission(creating=creating, weight=weight):
+                yield True
+        except GatewayError as exc:
+            self._write_error(exc)
+            yield False
+
+    def as_tuple(self) -> tuple[int, dict[str, str], bytes]:
+        if self._response is None:
+            return GatewayResponse.json(
+                {"error": "not found"}, status=HTTPStatus.NOT_FOUND,
+            ).as_tuple()
+        return self._response.as_tuple()
 
 
 def _build_starlette_headers(
@@ -591,18 +751,14 @@ def _metrics_response_bytes(
 
 
 def _delete_sandbox_in_process(
-    handler_cls: type[GatewayExchange],
-    server: Any,
+    state: GatewayState,
+    server: UvicornGatewayServer,
     sandbox_id: str,
 ) -> tuple[int, dict[str, Any]]:
     path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}"
     try:
-        status, _headers, raw = invoke_in_process(
-            handler_cls,
-            server,
-            method="DELETE",
-            path=path,
-            action=lambda ex: ex.services.sandbox_proxy.route_sandbox_request(ex, sandbox_id, path),
+        status, _headers, raw = run_sandbox_proxy_sync(
+            state, server, method="DELETE", path=path, sandbox_id=sandbox_id,
         )
     except OSError as exc:
         return HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"in-process delete failed: {exc}"}
@@ -615,15 +771,12 @@ def _delete_sandbox_in_process(
 
 def _check_request_auth(
     request: Request,
-    handler_cls: type[Any],
     state: GatewayState,
     auth: str,
 ) -> None:
-    if auth == "none":
+    if auth == "none" or state.disable_auth:
         return
     if auth == "operator":
-        if "_check_authorized" in handler_cls.__dict__ and handler_cls._check_authorized(None):
-            return
         if token_matches(request.headers, state.gateway_bearer_token, allow_ucloud_sandbox_header=True):
             return
         if token_matches(request.headers, state.sandbox_api_token, allow_ucloud_sandbox_header=True):
@@ -639,8 +792,6 @@ def _check_request_auth(
             headers={"WWW-Authenticate": "Bearer"},
         )
     if auth == "heartbeat":
-        if "_check_heartbeat_authorized" in handler_cls.__dict__ and handler_cls._check_heartbeat_authorized(None):
-            return
         if token_matches(request.headers, state.heartbeat_bearer_token, allow_ucloud_sandbox_header=False):
             return
         raise GatewayError(
@@ -650,15 +801,50 @@ def _check_request_auth(
         )
 
 
-def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewayServer) -> FastAPI:
-    """Create the FastAPI ASGI app wired to ``handler_cls`` and ``server``."""
+def _response_from_gateway(
+    result: GatewayResponse,
+    *,
+    close_connection: bool,
+    trace_id: str | None,
+) -> Response:
+    return _build_gateway_response(
+        result.status,
+        list(result.headers),
+        result.body,
+        close_connection=close_connection or result.close_connection,
+        trace_id=trace_id,
+    )
+
+
+async def _await_placement(
+    state: GatewayState,
+    server: UvicornGatewayServer,
+    wait: PlacementWait,
+    *,
+    trace_id: str | None,
+) -> Response:
+    task_id = id(wait)
+    server._active_deferred.add(task_id)
+    try:
+        status, raw_headers, body = await state.placement_queue.response(
+            wait.kind, wait.sandbox_id, wait.path, wait.headers, wait.body,
+        )
+        header_pairs = list(raw_headers.items()) if hasattr(raw_headers, "items") else list(raw_headers)
+        return _build_gateway_response(
+            int(status), header_pairs, body, close_connection=True, trace_id=trace_id,
+        )
+    finally:
+        server._active_deferred.discard(task_id)
+
+
+def create_gateway_app(state: GatewayState, server: UvicornGatewayServer) -> FastAPI:
+    """Create the FastAPI ASGI app wired to ``state`` and ``server``."""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         server._node_client = make_async_node_client()
-        telemetry = getattr(handler_cls, "telemetry", None)
-        if telemetry is not None and telemetry.enabled:
-            telemetry.observe_event_loop_lag(asyncio.get_running_loop(), "gateway-http-io")
+        if state.telemetry is not None and state.telemetry.enabled:
+            state.telemetry.observe_event_loop_lag(asyncio.get_running_loop(), "gateway-http-io")
         try:
             yield
         finally:
@@ -671,14 +857,10 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
 
     @app.exception_handler(GatewayError)
     async def _handle_gateway_error(_request: Request, exc: GatewayError) -> Response:
-        close_conn = not getattr(handler_cls, "allow_http_keep_alive", False)
         return _json_response(
-            exc.payload, status=exc.status, headers=exc.headers, close_connection=close_conn,
+            exc.payload, status=exc.status, headers=exc.headers,
+            close_connection=not state.allow_http_keep_alive,
         )
-
-    def _get_state() -> GatewayState:
-        assert server.state is not None
-        return server.state
 
     async def _native(
         request: Request,
@@ -686,7 +868,6 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
         *,
         auth: str = "operator",
     ) -> Response:
-        state = _get_state()
         target_path = _request_target_path(request)
         headers = request.headers
         method = request.method.upper()
@@ -695,7 +876,7 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
 
         async def _invoke(trace_id: str | None) -> Response:
             try:
-                _check_request_auth(request, handler_cls, state, auth)
+                _check_request_auth(request, state, auth)
                 response = await handler(state, trace_id)
             except GatewayError as exc:
                 return _json_response(
@@ -758,65 +939,16 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
                 span.status = "error"
             return response
 
-    async def _run(request: Request, action: Callable[[Any], None], *, auth: str = "operator") -> Response:
-        target_path = _request_target_path(request)
-        headers = request.headers
-        method = request.method.upper()
-        telemetry = getattr(handler_cls, "telemetry", None)
-
-        def run_sync() -> GatewayExchange:
-            ex = handler_cls(
-                method=method,
-                path=target_path,
-                headers=headers,
-                rfile=_AsgiBodyReader(request),
-                server=server,
-            )
-            if auth == "operator" and not ex._check_authorized():
-                return ex
-            if auth == "heartbeat" and not ex._check_heartbeat_authorized():
-                return ex
-            ex._execute_guarded(lambda: action(ex))
-            return ex
-
-        if telemetry is None or not telemetry.enabled:
-            ex = await anyio.to_thread.run_sync(run_sync)
-            return await _finish_exchange(ex, server=server, trace_id=None)
-
-        route, object_attributes = _normalized_http_route(urlparse(target_path).path)
-        attributes: dict[str, Any] = {
-            "http.request.method": method,
-            "http.route": route,
-            "url.path": urlparse(target_path).path,
-            **object_attributes,
-        }
-        content_length = headers.get("Content-Length")
-        if content_length and content_length.isdigit():
-            attributes["http.request.body.size"] = int(content_length)
-        with telemetry.span(
-            f"{method} {route}",
-            metric_operation="http.server.request",
-            kind=SpanKind.SERVER,
-            parent_context=telemetry.extracted_context(dict(headers.items())),
-            attributes=attributes,
-        ) as span:
-            trace_id = trace_id_hex()
-            ex = await anyio.to_thread.run_sync(run_sync)
-            response = await _finish_exchange(ex, server=server, trace_id=trace_id)
-            span.set_attribute("http.response.status_code", response.status_code)
-            if response.status_code >= 500:
-                span.status = "error"
-            return response
-
     def delete_sandbox(sandbox_id: str) -> tuple[int, dict[str, Any]]:
-        return _delete_sandbox_in_process(handler_cls, server, sandbox_id)
+        return _delete_sandbox_in_process(state, server, sandbox_id)
 
     _register_core_routes(app, _native)
     _register_operator_routes(app, _native, delete_sandbox)
     _register_prepare_routes(app, _native)
     _register_gpu_job_routes(app, _native)
     _register_image_routes(app, _native)
-    _register_sandbox_routes(app, _native, _run, delete_sandbox)
+    _register_sandbox_routes(app, _native, server, delete_sandbox)
+    _register_exec_and_fallback_routes(app, _native, server)
     return app
 
 
@@ -1231,9 +1363,69 @@ def _register_image_routes(app: FastAPI, native: Any) -> None:
 def _register_sandbox_routes(
     app: FastAPI,
     native: Any,
-    run: Any,
+    server: UvicornGatewayServer,
     delete_sandbox: Callable[[str], tuple[int, dict[str, Any]]],
 ) -> None:
+    @app.post("/v1/sandboxes")
+    async def create_sandbox(request: Request) -> Response:
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                body = await _read_raw_body(request, max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            if state.placement_worker:
+                def _run_claimed() -> GatewayResponse | PlacementWait:
+                    with state.routing_store.command_execution(
+                        request.headers.get("X-UCloud-Placement-Command"),
+                        request.headers.get("X-UCloud-Placement-Claim"),
+                        "/v1/sandboxes",
+                        body,
+                    ):
+                        return create_sandbox_request(
+                            state, body, headers=request.headers, placement_worker=True,
+                        )
+                result = await anyio.to_thread.run_sync(_run_claimed)
+            else:
+                result = await anyio.to_thread.run_sync(
+                    lambda: create_sandbox_request(state, body, headers=request.headers)
+                )
+            if isinstance(result, PlacementWait):
+                return await _await_placement(state, server, result, trace_id=trace_id)
+            return _response_from_gateway(
+                result, close_connection=not state.allow_http_keep_alive, trace_id=trace_id,
+            )
+        return await native(request, _handle)
+
+    @app.post(GROUP_PATH)
+    async def create_sandbox_group(request: Request) -> Response:
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                body = await _read_raw_body(request, max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            if state.placement_worker:
+                def _run_claimed() -> GatewayResponse | PlacementWait:
+                    with state.routing_store.command_execution(
+                        request.headers.get("X-UCloud-Placement-Command"),
+                        request.headers.get("X-UCloud-Placement-Claim"),
+                        GROUP_PATH,
+                        body,
+                    ):
+                        return create_sandbox_group_request(
+                            state, body, headers=request.headers, placement_worker=True,
+                        )
+                result = await anyio.to_thread.run_sync(_run_claimed)
+            else:
+                result = await anyio.to_thread.run_sync(
+                    lambda: create_sandbox_group_request(state, body, headers=request.headers)
+                )
+            if isinstance(result, PlacementWait):
+                return await _await_placement(state, server, result, trace_id=trace_id)
+            return _response_from_gateway(
+                result, close_connection=not state.allow_http_keep_alive, trace_id=trace_id,
+            )
+        return await native(request, _handle)
+
     @app.get("/v1/sandboxes")
     async def list_sandboxes(request: Request) -> Response:
         async def _handle(state: GatewayState, trace_id: str | None) -> Response:
@@ -1310,10 +1502,127 @@ def _register_sandbox_routes(
             return _json_response(payload, trace_id=trace_id)
         return await native(request, _handle)
 
+
+def _register_exec_and_fallback_routes(
+    app: FastAPI,
+    native: Any,
+    server: UvicornGatewayServer,
+) -> None:
+    async def _handle_exec(request: Request, state: GatewayState, trace_id: str | None, session_id: str) -> Response:
+        target_path = _request_target_path(request)
+        method = request.method.upper()
+        try:
+            route, heartbeat = await anyio.to_thread.run_sync(
+                lambda: state.exec_routing.resolve(
+                    session_id,
+                    refresh=lambda hb: state.services.sandbox_proxy.refresh_worker(state, hb),
+                )
+            )
+        except ExecRouteUnavailable as exc:
+            raise GatewayError(exc.status, payload=exc.payload, headers=exc.headers) from exc
+        body: bytes | None = None
+        if method in {"POST", "PUT", "PATCH"}:
+            try:
+                body = await _read_raw_body(request, max_bytes=DEFAULT_MAX_PROXY_BODY_BYTES)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+        if method == "GET" and urlparse(target_path).path.endswith("/events"):
+            if request.headers.get("Transfer-Encoding") or request.headers.get("Content-Length", "0") != "0":
+                raise GatewayError(HTTPStatus.BAD_REQUEST, "event polls must not contain a request body")
+            prepared = node_rpc.build_request(
+                route.node_url, target_path, method="GET", body=None,
+                forwarded_headers=request.headers, extra_headers=None,
+                node_token=state.node_control_bearer_token,
+                telemetry=state.telemetry,
+            )
+            client = server._ensure_node_client()
+            task_id = id(request)
+            server._active_deferred.add(task_id)
+            try:
+                proxied = await async_proxy(
+                    client,
+                    method="GET",
+                    url=prepared.full_url,
+                    headers=node_request_headers(prepared, allow_body_keep_alive=True),
+                    body=None,
+                    timeout_seconds=DEFAULT_PROXY_TIMEOUT_SECONDS,
+                    response_limit=DEFAULT_MAX_PROXY_RESPONSE_BYTES,
+                )
+            finally:
+                server._active_deferred.discard(task_id)
+            return _response_from_gateway(
+                GatewayResponse.from_proxied(proxied),
+                close_connection=True,
+                trace_id=trace_id,
+            )
+        allow_ka = state.services.fleet.body_keepalive_origin(heartbeat) == route.node_url.rstrip("/")
+        proxied = await anyio.to_thread.run_sync(
+            lambda: state.proxy_request(
+                route.node_url, target_path, method=method, body=body,
+                forwarded_headers=request.headers, allow_body_keep_alive=allow_ka,
+            )
+        )
+        return _response_from_gateway(
+            GatewayResponse.from_proxied(proxied),
+            close_connection=not state.allow_http_keep_alive,
+            trace_id=trace_id,
+        )
+
+    async def _handle_sandbox_proxy(
+        request: Request, state: GatewayState, trace_id: str | None,
+    ) -> Response:
+        target_path = _request_target_path(request)
+        parsed_path = urlparse(target_path).path
+        method = request.method.upper()
+        sandbox_id = sandbox_id_from_path(parsed_path)
+        if sandbox_id is None:
+            session_id = exec_session_id_from_path(parsed_path)
+            if session_id is not None:
+                return await _handle_exec(request, state, trace_id, session_id)
+            raise GatewayError(HTTPStatus.NOT_FOUND, "not found")
+        from ..http_contract import match_sandbox_http_route
+
+        body_for_wake: bytes | None = None
+        claimed_wake = False
+        if state.placement_worker and method == "POST":
+            action = match_sandbox_http_route(method, parsed_path)
+            if action is not None and action.action == "wake":
+                try:
+                    body_for_wake = await _read_raw_body(request, max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
+                except ValueError as exc:
+                    raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+                claimed_wake = True
+
+        def _run_proxy() -> ProxyCall:
+            call = ProxyCall(
+                state,
+                server,
+                method=method,
+                path=target_path,
+                headers=request.headers,
+                rfile=_AsgiBodyReader(request),
+                placement_worker=state.placement_worker,
+                placement_request_body=body_for_wake,
+            )
+            if claimed_wake:
+                with state.routing_store.command_execution(
+                    request.headers.get("X-UCloud-Placement-Command"),
+                    request.headers.get("X-UCloud-Placement-Claim"),
+                    parsed_path,
+                    body_for_wake,
+                ):
+                    state.services.sandbox_proxy.route_sandbox_request(call, sandbox_id, parsed_path)
+            else:
+                state.services.sandbox_proxy.route_sandbox_request(call, sandbox_id, parsed_path)
+            return call
+
+        call = await anyio.to_thread.run_sync(_run_proxy)
+        return await _finish_proxy_call(call, server=server, trace_id=trace_id)
+
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
-    async def dispatch_dynamic(request: Request, full_path: str = "") -> Response:
+    async def dispatch_sandbox_or_exec(request: Request, full_path: str = "") -> Response:
         del full_path
-        return await run(request, lambda ex: ex.dispatch_dynamic())
+        return await native(request, lambda state, trace_id: _handle_sandbox_proxy(request, state, trace_id))
 
 
 def _gpu_job_int(raw: object, default: int = 0) -> int:
@@ -1485,33 +1794,32 @@ def _register_gpu_job_routes(app: FastAPI, native: Any) -> None:
         return await native(request, _handle)
 
 
-async def _finish_exchange(
-    ex: GatewayExchange,
+async def _finish_proxy_call(
+    call: ProxyCall,
     *,
     server: UvicornGatewayServer,
     trace_id: str | None,
 ) -> Response:
-    if ex._deferred is not None:
-        client = server._node_client
-        if client is None:
-            client = make_async_node_client()
-            server._node_client = client
-        task_id = id(ex)
+    if call._deferred is not None:
+        client = server._ensure_node_client()
+        task_id = id(call)
         server._active_deferred.add(task_id)
         try:
             return await _execute_deferred(
-                ex._deferred,
+                call._deferred,
                 client=client,
-                close_connection=ex.close_connection,
+                close_connection=call.close_connection,
                 trace_id=trace_id,
             )
         finally:
             server._active_deferred.discard(task_id)
-    status = ex._status if ex._status is not None else int(HTTPStatus.NOT_FOUND)
-    body = ex._response_body if ex._status is not None else b'{"error": "not found"}'
-    headers = ex._response_headers if ex._status is not None else [("Content-Type", "application/json")]
-    return _build_gateway_response(
-        status, headers, body, close_connection=ex.close_connection, trace_id=trace_id,
+    if call._response is not None:
+        return _response_from_gateway(
+            call._response, close_connection=call.close_connection, trace_id=trace_id,
+        )
+    return _json_response(
+        {"error": "not found"}, status=HTTPStatus.NOT_FOUND,
+        close_connection=call.close_connection, trace_id=trace_id,
     )
 
 
@@ -1538,15 +1846,14 @@ class UvicornGatewayServer:
         self,
         host: str,
         port: int,
-        handler_cls: type[GatewayExchange],
+        state: GatewayState,
         *,
-        state: GatewayState | None = None,
         reuse_port: bool = False,
         max_request_threads: int = 512,
         on_close: Callable[[], None] | None = None,
     ) -> None:
-        self.RequestHandlerClass = handler_cls
         self.state = state
+        self.RequestHandlerClass = state
         self._sock = _bind_tcp_socket(host, port, reuse_port=reuse_port)
         addr = self._sock.getsockname()
         self.server_address: tuple[str, int] = (str(addr[0]), int(addr[1]))
@@ -1561,7 +1868,12 @@ class UvicornGatewayServer:
         self._uvicorn_server: uvicorn.Server | None = None
         self._node_client: httpx.AsyncClient | None = None
         self._active_deferred: set[int] = set()
-        self.app = create_gateway_app(handler_cls, self)
+        self.app = create_gateway_app(state, self)
+
+    def _ensure_node_client(self) -> httpx.AsyncClient:
+        if self._node_client is None:
+            self._node_client = make_async_node_client()
+        return self._node_client
 
     @property
     def active_deferred_count(self) -> int:
@@ -1655,37 +1967,53 @@ class UvicornGatewayServer:
             self._on_close()
 
 
-def invoke_in_process(
-    handler_cls: type[GatewayExchange],
-    server: Any,
+def run_sandbox_proxy_sync(
+    state: GatewayState,
+    server: UvicornGatewayServer,
     *,
     method: str,
     path: str,
-    action: Callable[[Any], None],
-    payload: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
+    sandbox_id: str,
+    headers: Headers | None = None,
+    body: bytes = b"",
+    placement_worker: bool = False,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Execute an internal gateway operation in-process without loopback TCP."""
-    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
-    req_headers: dict[str, str] = {
-        "Host": "internal",
-        "Accept": "application/json",
-        "Authorization": f"Bearer {handler_cls.gateway_bearer_token}",
-        "Content-Length": str(len(body)),
-    }
-    if payload is not None:
-        req_headers["Content-Type"] = "application/json"
-    if headers:
-        req_headers.update(headers)
-    ex = handler_cls(
+    """Run a sandbox proxy request directly in-process (internal calls & placement worker)."""
+    req_headers: dict[str, str] = dict(headers.items()) if headers is not None else {}
+    req_headers.setdefault("Content-Length", str(len(body)))
+    if body:
+        req_headers.setdefault("Content-Type", "application/json")
+    call = ProxyCall(
+        state,
+        server,
         method=method.upper(),
         path=path,
         headers=Headers(req_headers),
         rfile=io.BytesIO(body),
-        server=server,
+        placement_worker=placement_worker,
+        placement_request_body=body if placement_worker else None,
     )
-    ex._execute_guarded(lambda: action(ex))
-    deferred = ex._deferred
+    try:
+        state.services.sandbox_proxy.route_sandbox_request(call, sandbox_id, urlparse(path).path)
+    except GatewayError as exc:
+        return GatewayResponse.json(exc.payload, status=exc.status, headers=exc.headers).as_tuple()
+    except PlacementCommandRejected as exc:
+        return GatewayResponse.json(
+            {"error": str(exc), "error_code": "placement_command_rejected", "retryable": False},
+            status=HTTPStatus.CONFLICT,
+        ).as_tuple()
+    except RoutingUnavailable:
+        return GatewayResponse.json(
+            {"error": "routing state unavailable", "retryable": True},
+            status=HTTPStatus.SERVICE_UNAVAILABLE,
+        ).as_tuple()
+    except RegistryImageReferenceUnavailable:
+        return GatewayResponse.json(
+            {"error": "registry image-use state is unavailable", "retryable": True},
+            status=HTTPStatus.SERVICE_UNAVAILABLE,
+            headers={"Retry-After": "2"},
+        ).as_tuple()
+    deferred = call._deferred
     if deferred is not None:
         async def _resolve() -> tuple[int, dict[str, str], bytes]:
             if isinstance(deferred, _DeferredProvider):
@@ -1703,40 +2031,72 @@ def invoke_in_process(
                 )
                 return resp.status_code, dict(resp.headers), bytes(resp.body)
         return asyncio.run(_resolve())
-    return ex._as_tuple()
+    return call.as_tuple()
 
 
-def dispatch_in_process_command(
-    handler_cls: type[GatewayExchange],
-    server: Any,
+def dispatch_placement_command(
+    state: GatewayState,
+    server: UvicornGatewayServer,
     command: dict[str, Any],
 ) -> tuple[int, dict[str, str], bytes]:
-    """Run a claimed placement command directly on an in-memory GatewayExchange."""
-    from ..shared_control.placement_queue import CLAIM_HEADER, COMMAND_HEADER
-
-    class CommandExchange(handler_cls):  # type: ignore[valid-type, misc]
-        placement_worker = True
-        placement_queue = None
-
+    """Run a claimed placement command directly against typed gateway use cases."""
+    path = str(command["path"])
     body = bytes(command["body"])
-    headers = Headers({
-        **command["headers"],
-        "Host": "placement",
-        "Authorization": "Bearer " + handler_cls.gateway_bearer_token,
-        COMMAND_HEADER: str(command["command_id"]),
-        CLAIM_HEADER: str(command["claim_token"]),
-        "Content-Type": "application/json",
-        "Content-Length": str(len(body)),
-    })
+    headers = Headers(dict(command.get("headers") or {}))
     try:
-        ex = CommandExchange(
-            method="POST",
-            path=str(command["path"]),
-            headers=headers,
-            rfile=io.BytesIO(body),
-            server=server,
-        )
-        ex.dispatch()
-        return ex._as_tuple()
+        with state.routing_store.command_execution(
+            str(command["command_id"]),
+            str(command["claim_token"]),
+            path,
+            body,
+        ):
+            try:
+                if path == "/v1/sandboxes":
+                    result = create_sandbox_request(
+                        state, body, headers=headers, placement_worker=True,
+                    )
+                    assert isinstance(result, GatewayResponse)
+                    return result.as_tuple()
+                if path == GROUP_PATH:
+                    result = create_sandbox_group_request(
+                        state, body, headers=headers, placement_worker=True,
+                    )
+                    assert isinstance(result, GatewayResponse)
+                    return result.as_tuple()
+                sandbox_id = sandbox_id_from_path(urlparse(path).path)
+                if sandbox_id is None:
+                    return GatewayResponse.json(
+                        {"error": "not found"}, status=HTTPStatus.NOT_FOUND,
+                    ).as_tuple()
+                return run_sandbox_proxy_sync(
+                    state,
+                    server,
+                    method="POST",
+                    path=path,
+                    sandbox_id=sandbox_id,
+                    headers=headers,
+                    body=body,
+                    placement_worker=True,
+                )
+            except GatewayError as exc:
+                return GatewayResponse.json(
+                    exc.payload, status=exc.status, headers=exc.headers,
+                ).as_tuple()
+            except PlacementCommandRejected as exc:
+                return GatewayResponse.json(
+                    {"error": str(exc), "error_code": "placement_command_rejected", "retryable": False},
+                    status=HTTPStatus.CONFLICT,
+                ).as_tuple()
+            except RoutingUnavailable:
+                return GatewayResponse.json(
+                    {"error": "routing state unavailable", "retryable": True},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                ).as_tuple()
+            except RegistryImageReferenceUnavailable:
+                return GatewayResponse.json(
+                    {"error": "registry image-use state is unavailable", "retryable": True},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    headers={"Retry-After": "2"},
+                ).as_tuple()
     except Exception as exc:
         raise ConnectionError("placement command failed in process") from exc

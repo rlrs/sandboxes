@@ -19,7 +19,7 @@ class WakeBatchTests(unittest.TestCase):
     def fixture(self, root, count, *, device_bound=False):
         server = _gateway_server(self, root)
         self.addCleanup(server.server_close)
-        handler = object.__new__(server.RequestHandlerClass)
+        handler = server.state
         if device_bound:
             owner = build_heartbeat(
                 node_id="node", job_id="job", node_url="http://node:8090", node_epoch="boot",

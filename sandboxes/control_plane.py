@@ -2,119 +2,48 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
-from contextlib import contextmanager
-from dataclasses import fields, replace
-from http import HTTPStatus
 import hashlib
+from http import HTTPStatus
 import json
 from pathlib import Path
 from threading import RLock, Thread
 from typing import Any, Callable
-from urllib import error, request
-from urllib.parse import quote, urlparse
-
-from .registry_disk import (
-    REGISTRY_DISK_PRESSURE_ERROR_CODE,
-    REGISTRY_DISK_RETRY_AFTER_SECONDS,
-    RegistryDiskMonitor,
-    registry_disk_pressure_payload,
-)
-from .image_import import (
-    IMPORT_RETRY_AFTER_SECONDS,
-    ImageImportSubmitter,
-    import_build_context,
-    import_image_id,
-)
-from .worker_receipts import (
-    create_incarnation_unowned,
-    route_with_sandbox_record,
-    sandbox_create_request_body,
-    sandbox_record_matches_route,
-)
+from urllib.parse import quote
 
 from .admission import FairCapacity
 from .build_context_store import BuildContextBlobStore
-# Patch node transport via node_rpc; its pools, limits and opener are not imported here.
+from .control_state import ControlStateStore
+from .exec_routing import ExecRoutingService
+from .exec_session_routes import ExecSessionRoutes
 from .gateway import node_rpc
 from .gateway.asgi import (
-    GatewayExchange,
     UvicornGatewayServer,
-    _DeferredStreamDownload,
-    dispatch_in_process_command,
-    invoke_in_process,
+    dispatch_placement_command,
+    run_sandbox_proxy_sync,
 )
-from .gateway.auth import is_sdk_api_request, token_matches
-from .gateway.create import (
-    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, is_duplicate_sandbox_response, node_create_rejection_reason,
-)
+from .gateway.create import SandboxShapeUnschedulableError  # noqa: F401
 from .gateway.fleet import (
-    heartbeat_has_image,
-    route_only_sandbox_record,
-    sandbox_list_bytes,
-)
-from .gateway.groups import GROUP_PATH, parse_group_request
-from .gateway.image_resolution import (
-    TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES,
-    image_reference_kind_from_headers,
-)
-from .gateway.node_rpc import (
-    DEFAULT_PROXY_TIMEOUT_SECONDS, ProxiedResponse,
-    node_request_headers, node_transport_error_response,
-)
-from .gateway.registry_refs import (
-    RegistryImageReferenceUnavailable, registry_operation_lease_owner,
-)
-from .gateway.request_parsing import (
-    exec_session_id_from_path,
-    sandbox_id_from_path,
+    route_only_sandbox_record as _route_only_sandbox_record,  # noqa: F401
+    sandbox_list_bytes as _sandbox_list_bytes,  # noqa: F401
 )
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.image_resolution import GatewayImageStore
-from .gateway.services import GatewayServices, build_services
-from .gateway.state import GatewayError, GatewayRuntimeState, GatewayState
-from .http_server import DEFAULT_MAX_JSON_BODY_BYTES
-from .http_contract import (
-    SANDBOX_GENERATION_HEADER,
-    SANDBOX_OPERATION_ID_HEADER,
-    match_sandbox_http_route,
-)
-from .managed_registry import (
-    RegistryUsageStore,
-    manifest_digest_from_image_ref,
-    registry_repository_tag_from_image_ref,
-)
-from .metrics import (
-    GatewayBusySampler,
-    MetricsStore,
-    record_sandbox_scheduled,
-)
+from .gateway.node_rpc import ProxiedResponse
+from .gateway.services import build_services
+from .gateway.state import GatewayRuntimeState, GatewayState
+from .http_contract import SANDBOX_GENERATION_HEADER, SANDBOX_OPERATION_ID_HEADER
+from .image_import import ImageImportSubmitter, import_build_context
+from .managed_registry import RegistryUsageStore
+from .metrics import GatewayBusySampler, MetricsStore
+from .models import ResourceQuantity, ScalePolicy, utc_now  # noqa: F401
+from .registry_disk import RegistryDiskMonitor
+from .routing import open_routing_store
 from .telemetry import Telemetry
-from .models import (
-    NodeHeartbeat,
-    ResourceQuantity,
-    ScalePolicy,
-    sandbox_route_state_from_observation,
-    utc_now,
-)
-from .control_state import ControlStateStore
-from .exec_routing import ExecRoutingService, ExecRouteUnavailable
-from .exec_session_routes import ExecSessionRoutes
-from .routing import (
-    open_routing_store,
-    ExecRoute,
-    RoutingUnavailable,
-    PendingSandboxDemand,
-    RoutingStore,
-    SandboxGroup,
-    SandboxRoute,
-)
-from .sandbox import SandboxSpec, sandbox_spec_fingerprint, sandbox_specs_match
+from .worker_receipts import route_with_sandbox_record  # noqa: F401
 
 
 DEFAULT_MAX_CONCURRENT_SANDBOX_CREATES = 0
 DEFAULT_MAX_GATEWAY_HTTP_REQUEST_THREADS = 2048
-SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS = 2
-SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS = 5
 # A create's "pull" is the image's attach on an immutable-environment worker
 # (resolve and mount its components): seconds, not an OCI pull's minutes. A
 # create waits for it, up to the admission wait, instead of polling the
@@ -126,19 +55,6 @@ DEFAULT_MAX_BUILD_CONTEXT_STORE_BYTES = 2 * 1024 * 1024 * 1024
 # images must not evict the one it was just told exists. Bytes still bound it.
 DEFAULT_MAX_BUILD_CONTEXT_ENTRIES = 8192
 DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS = 24 * 60 * 60
-NODE_RECONCILE_PROXY_TIMEOUT_SECONDS = 5
-NODE_RECOVERY_PROXY_TIMEOUT_SECONDS = 5
-
-
-class SandboxShapeUnschedulableError(ValueError):
-    def __init__(
-        self,
-        requested: ResourceQuantity,
-        maximum: ResourceQuantity,
-    ) -> None:
-        super().__init__("sandbox resources exceed the schedulable node shape")
-        self.requested = requested
-        self.maximum = maximum
 
 
 class CreateImagePullTasks:
@@ -204,1020 +120,6 @@ def _create_image_pull_pending_response() -> ProxiedResponse:
             }
         ).encode("utf-8"),
     )
-
-
-
-
-class ControlPlaneHandler(GatewayExchange):
-    routing_store: RoutingStore
-    gateway_bearer_token: str
-    sandbox_api_token: str
-    heartbeat_bearer_token: str
-    node_control_bearer_token: str
-    image_manager: Any
-    build_context_store: BuildContextBlobStore
-    metrics_store: MetricsStore
-    runtime_state: GatewayRuntimeState
-    sandbox_create_limiter: FairCapacity | None
-    upload_memory_limiter: FairCapacity
-    admission_wait_seconds = 30.0
-    create_image_pull_tasks: CreateImagePullTasks
-    sandbox_create_busy_sampler: GatewayBusySampler
-    max_concurrent_sandbox_creates: int
-    max_sandbox_resources: ResourceQuantity
-    services: GatewayServices
-    wake_consolidation_policy: ScalePolicy = ScalePolicy()
-    dispatch_environment_roots = False
-    # Toolkit layers (docs/images.md); None without a signing key.
-    toolkit_composer = None
-    image_recipes = None
-    image_recipe_contexts = None
-    gpu_jobs_service = None
-
-    def dispatch(self) -> None:
-        """In-process placement command entry point (create, group, wake)."""
-        self._execute_guarded(self.dispatch_dynamic)
-
-    def _execute_guarded(self, action: Callable[[], None]) -> None:
-        from .routing import PlacementCommandRejected
-        try:
-            action()
-        except GatewayError as exc:
-            self._write_json(exc.payload, status=exc.status, headers=exc.headers)
-        except PlacementCommandRejected as exc:
-            self._write_json(
-                {"error": str(exc), "error_code": "placement_command_rejected", "retryable": False},
-                status=409,
-            )
-        except RoutingUnavailable as exc:
-            self._write_routing_store_unavailable(exc)
-        except RegistryImageReferenceUnavailable as exc:
-            self._write_registry_lease_unavailable(exc)
-
-    def dispatch_dynamic(self) -> None:
-        parsed = urlparse(self.path)
-        if self._route_to_nodes(parsed.path):
-            return
-        self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-
-    def _defer_placement(self, kind, sandbox_id, path, body):
-        headers = {
-            key: self.headers[key]
-            for key in ("X-UCloud-Image-Reference-Kind", "traceparent", "tracestate")
-            if key in self.headers
-        }
-        client = self.placement_queue
-        self.close_connection = True
-        self.server.defer_proxy_response(
-            self.request,
-            trace_headers=self.telemetry.current_trace_headers(),
-            telemetry=self.telemetry,
-            response_provider=lambda: client.response(kind, sandbox_id, path, headers, body),
-        )
-
-    def _route_to_nodes(self, path: str) -> bool:
-        if getattr(self, "placement_worker", False) and self.command == "POST":
-            action = match_sandbox_http_route(self.command, path)
-            if path in ("/v1/sandboxes", GROUP_PATH) or (action and action.action == "wake"):
-                body = self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
-                self._placement_request_body = body
-                with self.routing_store.command_execution(
-                    self.headers.get("X-UCloud-Placement-Command"),
-                    self.headers.get("X-UCloud-Placement-Claim"),
-                    path,
-                    body,
-                ):
-                    return self._route_dynamic_path(path)
-        return self._route_dynamic_path(path)
-
-    def _route_dynamic_path(self, path: str) -> bool:
-        if path == "/v1/sandboxes" and self.command == "POST":
-            self._create_sandbox_on_node()
-            return True
-        if path == GROUP_PATH and self.command == "POST":
-            self._create_sandbox_group()
-            return True
-        sandbox_id = sandbox_id_from_path(path)
-        if sandbox_id is not None:
-            self.services.sandbox_proxy.route_sandbox_request(self, sandbox_id, path)
-            return True
-        session_id = exec_session_id_from_path(path)
-        if session_id is not None:
-            self._route_exec_request(session_id)
-            return True
-        return False
-
-    def _write_retryable_json(
-        self,
-        payload: dict[str, Any],
-        *,
-        status: int = HTTPStatus.SERVICE_UNAVAILABLE,
-        retry_after: int | None = None,
-        retryable_header: bool = True,
-    ) -> None:
-        headers: dict[str, str] | None = None
-        if retry_after is not None:
-            headers = {"Retry-After": str(retry_after)}
-            if retryable_header:
-                headers["X-UCloud-Sandbox-Retryable"] = "true"
-        self._write_json(payload, status=status, headers=headers)
-
-    def _write_routing_store_unavailable(self, _exc: RoutingUnavailable) -> None:
-        self._write_retryable_json({"error": "routing state unavailable", "retryable": True})
-
-    @contextmanager
-    def _startup_request_admission(self, *, creating: bool = False, weight: int = 1):
-        # Queue before reading a body. Uploads reserve bytes independently of
-        # creates; wakes and streamed/control requests do not use either lane.
-        limiter = (self.sandbox_create_limiter if creating else self.upload_memory_limiter)
-        if limiter is not None and not limiter.acquire(
-            timeout=self.admission_wait_seconds, weight=weight
-        ):
-            if creating:
-                self.sandbox_create_busy_sampler.record(
-                    max_concurrent_sandbox_creates=self.max_concurrent_sandbox_creates,
-                )
-            # An unread request body must never become a second request on a
-            # reused reverse-proxy connection.
-            self.close_connection = True
-            self._write_json(
-                {
-                    "error": "gateway admission wait deadline exceeded",
-                    "error_code": "gateway_startup_busy",
-                    "retryable": True,
-                    "max_concurrent_sandbox_creates": self.max_concurrent_sandbox_creates,
-                },
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-                headers={"Retry-After": "1", "X-UCloud-Sandbox-Retryable": "true"},
-            )
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            if limiter is not None:
-                limiter.release(weight=weight)
-
-    def _create_sandbox_on_node(self) -> None:
-        with self._startup_request_admission(creating=True) as admitted:
-            if admitted:
-                self._create_sandbox_admitted()
-
-    def _create_sandbox_admitted(self) -> None:
-        try:
-            body = self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
-            raw = json.loads(body.decode("utf-8")) if body else None
-            if not isinstance(raw, dict):
-                raise ValueError("sandbox payload must be a JSON object")
-            spec = SandboxSpec.from_dict(raw)
-            if spec.environment_root is not None:
-                raise ValueError("environment_root is set by the gateway, not by clients")
-            spec.validate()
-            requested = spec.requested_resources()
-            if not requested.fits_within(self.max_sandbox_resources):
-                raise SandboxShapeUnschedulableError(
-                    requested,
-                    self.max_sandbox_resources,
-                )
-        except SandboxShapeUnschedulableError as exc:
-            self._write_shape_unschedulable(exc)
-            return
-        except (json.JSONDecodeError, ValueError) as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-
-        if getattr(self,'placement_queue',None) is not None:
-            self._defer_placement('create',spec.id,'/v1/sandboxes',body)
-            return
-        self._create_sandbox_on_node_locked(spec)
-
-    def _write_shape_unschedulable(self, exc: SandboxShapeUnschedulableError) -> None:
-        self._write_json(
-            {
-                "error": str(exc),
-                "error_code": "sandbox_shape_unschedulable",
-                "retryable": False,
-                "requested_resources": exc.requested.to_dict(),
-                "maximum_resources": exc.maximum.to_dict(),
-            },
-            status=HTTPStatus.UNPROCESSABLE_ENTITY,
-        )
-
-    def _create_sandbox_group(self) -> None:
-        """C3.2: ``count`` sandboxes of one spec (gateway/groups.py)."""
-        try:
-            body = self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
-            group = parse_group_request(json.loads(body.decode("utf-8")) if body else None)
-            requested = group.member().requested_resources()
-            if not requested.fits_within(self.max_sandbox_resources):
-                raise SandboxShapeUnschedulableError(requested, self.max_sandbox_resources)
-        except SandboxShapeUnschedulableError as exc:
-            self._write_shape_unschedulable(exc)
-            return
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        if getattr(self, "placement_queue", None) is not None:
-            # As a create: the one placement process places it, durably.
-            self._defer_placement("group", group.group_id, GROUP_PATH, body)
-            return
-        limiter = self.sandbox_create_limiter
-        weight = min(group.count, limiter.capacity) if limiter is not None else 1
-        with self._startup_request_admission(creating=True, weight=weight) as admitted:
-            if admitted:
-                self._create_sandbox_group_admitted(group)
-
-    def _create_sandbox_group_admitted(self, group_request: Any) -> None:
-        with self.telemetry.span("gateway.sandbox_group_create", attributes={
-            "sandbox.group.id": group_request.group_id, "sandbox.group.count": group_request.count,
-        }) as root:
-            group = self.routing_store.sandbox_group(group_request.group_id)
-            if group is None:
-                # Resolved once: every retry places members from the stored spec.
-                spec = self._resolve_create_spec(group_request.member(), root)
-                if spec is None:
-                    return
-                template = {key: value for key, value in spec.to_dict().items() if key != "id"}
-                group = self.routing_store.ensure_sandbox_group(SandboxGroup(
-                    group_request.group_id, group_request.request_hash, template, group_request.count))
-            if group.request_hash != group_request.request_hash or group.state != "active":
-                root.status = "error"
-                self._write_json({
-                    "error": f"sandbox group {group_request.group_id} " + (
-                        "exists with a different request" if group.state == "active" else "was deleted"),
-                    "error_code": "sandbox_group_conflict" if group.state == "active" else "sandbox_group_deleted",
-                    "retryable": False,
-                }, status=HTTPStatus.CONFLICT)
-                return
-            status, payload, headers = self.services.groups.create(self, group, group_request.policy, root)
-            self._write_json(payload, status=status, headers=headers)
-
-    def _create_sandbox_on_node_locked(
-        self,
-        spec: SandboxSpec,
-        *,
-        excluded_job_ids: tuple[str, ...] = (),
-        last_failure_reason: str = "",
-        image_resolved: bool = False,
-    ) -> None:
-        requested = spec.requested_resources()
-        with self.telemetry.span(
-            "gateway.sandbox_create",
-            attributes={
-                "sandbox.id": spec.id,
-                "container.image.name": spec.image,
-                "sandbox.request.vcpu": requested.vcpu,
-                "sandbox.request.memory_mb": requested.memory_mb,
-                "sandbox.request.disk_mb": requested.disk_mb,
-                "sandbox.placement.excluded_jobs": len(excluded_job_ids),
-            },
-        ) as root:
-            if not image_resolved:
-                resolved = self._resolve_create_spec(spec, root)
-                if resolved is None:
-                    return
-                spec = resolved
-
-            with self.telemetry.span(
-                "gateway.sandbox_existing_route_check",
-            ) as span:
-                existing = self.routing_store.get_sandbox_readonly(spec.id)
-                span.set_attribute("existing_route", existing is not None)
-                if existing is not None:
-                    if existing.spec and spec.environment_root != existing.spec.get("environment_root"):
-                        # A retry keeps the root its route pinned, even across a switch.
-                        spec = replace(spec, environment_root=existing.spec.get("environment_root"))
-                    pinned_toolkits = tuple(existing.spec.get("toolkits") or ()) if existing.spec else ()
-                    if spec.toolkits and [ref.split("@")[0] for ref in pinned_toolkits] == [
-                            ref.split("@")[0] for ref in spec.toolkits]:
-                        # And the toolkits it pinned, even after a tag moved.
-                        spec = replace(spec, toolkits=pinned_toolkits)
-                    requested_hash = sandbox_spec_fingerprint(spec)
-                    existing_spec_matches = True
-                    if existing.spec:
-                        try:
-                            existing_spec_matches = sandbox_specs_match(
-                                SandboxSpec.from_dict(existing.spec), spec
-                            )
-                        except (TypeError, ValueError):
-                            existing_spec_matches = False
-                    if (
-                        existing.spec_hash and existing.spec_hash != requested_hash
-                    ) or not existing_spec_matches:
-                        root.status = "error"
-                        root.set_attribute("outcome", "generation_spec_conflict")
-                        self._write_json(
-                            {
-                                "error": (
-                                    f"sandbox already exists with different spec: {spec.id}"
-                                )
-                            },
-                            status=HTTPStatus.CONFLICT,
-                        )
-                        return
-                    if self._send_existing_sandbox_response(
-                        existing,
-                        spec,
-                        status=HTTPStatus.OK,
-                    ):
-                        root.set_attribute("outcome", "recovered_existing")
-                        return
-                    if (
-                        existing.spec_hash == requested_hash
-                        and existing.state.lower() in {"creating", "unknown"}
-                    ):
-                        root.set_attribute("outcome", "retry_same_generation")
-                        self._retry_sandbox_create_on_assigned_node(existing, spec)
-                        return
-                    # Age and aggregate active counts cannot fence a delayed
-                    # create. Only generation-aware complete inventory or a
-                    # successful same-generation delete may remove this route.
-                    root.status = "error"
-                    root.set_attribute("outcome", "route_pending")
-                    self._write_create_in_progress_response(spec.id)
-                    return
-
-            self.services.creates.create(
-                self, spec, root, excluded_job_ids=excluded_job_ids,
-                last_failure_reason=last_failure_reason,
-            )
-
-    def _gpu_target_uses_environment_roots(self, spec: SandboxSpec) -> bool:
-        """Return False for GPU sandboxes targeting container-pod workers that
-        cannot mount RAFS environment roots (e.g. ucloud-podworker on UCloud/HPC)."""
-        if spec.gpu is None or spec.environment_root is not None or spec.toolkits:
-            return True
-        from .capabilities import ENVIRONMENT_ROOT_CAPABILITY, GPU_CAPABILITY, has_capability
-
-        heartbeats = self.services.heartbeats.store.load_heartbeats()
-        now = utc_now()
-        ttl = self.services.heartbeats.heartbeat_ttl_seconds
-        return any(
-            hb.is_fresh(now, ttl)
-            and has_capability(hb.capabilities, GPU_CAPABILITY)
-            and has_capability(hb.capabilities, ENVIRONMENT_ROOT_CAPABILITY)
-            for hb in heartbeats.values()
-        )
-
-    def _resolve_create_spec(self, spec: SandboxSpec, root: Any) -> SandboxSpec | None:
-        """Image reference, external import and root dispatch, once per create
-        or group; None once an error response is written."""
-        if not self._gpu_target_uses_environment_roots(spec):
-            return spec
-        if self.image_recipes is not None and self.image_recipes.has(spec.image):
-            status = self.state.recipe_ensurer().ensure([spec.image])[spec.image]
-            root.set_attribute("image_recipe_state", status["state"])
-            if status["state"] != "ready":
-                root.status = "error"
-                root.set_attribute("outcome", "image_recipe_" + status["state"])
-                if status["state"] == "failed":
-                    self._write_json({"error": f"image {spec.image} failed to build: {status.get('error')}",
-                                      "error_code": "image_build_failed", "image_id": status.get("image_id")},
-                                     status=HTTPStatus.CONFLICT)
-                else:
-                    self._write_json({"error": f"image {spec.image} is being built ({status['state']})",
-                                      "error_code": "image_building", "retryable": True,
-                                      "image_id": status.get("image_id")},
-                                     status=HTTPStatus.SERVICE_UNAVAILABLE,
-                                     headers={"Retry-After": "15", "X-UCloud-Sandbox-Retryable": "true"})
-                return None
-            spec = replace(spec, image=status["reference"])
-        with self.telemetry.span(
-            "gateway.sandbox_resolve_image",
-            attributes={"container.image.name": spec.image},
-        ) as span:
-            resolved_image, image_error = self._resolve_request_image_reference(
-                spec.image
-            )
-            span.set_attribute("resolved_image", resolved_image)
-            if image_error is not None:
-                span.status = "error"
-                root.status = "error"
-                root.set_attribute("outcome", "image_reference_unavailable")
-                self._write_image_resolution_error(image_error)
-                return None
-            if resolved_image != spec.image:
-                spec = replace(spec, image=resolved_image)
-                root.set_attribute("resolved_image", resolved_image)
-        imported_image, import_error = self._external_image_import(
-            spec.image, wait=True,
-        )
-        if import_error is not None:
-            root.set_attribute("outcome", str(import_error.get("error_code")))
-            self._write_image_import_error(import_error)
-            return None
-        if imported_image != spec.image:
-            spec = replace(spec, image=imported_image)
-            root.set_attribute("imported_image", imported_image)
-        if self.dispatch_environment_roots and spec.environment_root is None:
-            # Chunk store M2: pin the root for the sandbox's life (plan §3.1).
-            dispatched = self.services.registry_refs.dependency_resolver.root(spec.image)
-            if dispatched is not None:
-                spec = replace(spec, environment_root=dispatched)
-                root.set_attribute("environment_root", dispatched)
-        if spec.toolkits:
-            spec = self._compose_toolkits(spec, root)
-        return spec
-
-    def _compose_toolkits(self, spec: SandboxSpec, root: Any) -> SandboxSpec | None:
-        """Pin the requested toolkits and dispatch the image's root with them on
-        top (docs/images.md); None after writing the refusal."""
-        from .gateway.toolkits import ToolkitError
-        composer = self.toolkit_composer
-        if composer is None:
-            self._write_json({"error": "toolkits are not available on this deployment",
-                              "error_code": "toolkits_unavailable"}, status=HTTPStatus.BAD_REQUEST)
-            return None
-        try:
-            pinned = composer.pin(spec.toolkits)
-            image_root = spec.environment_root or self.services.registry_refs.dependency_resolver.root(spec.image)
-            if image_root is None:
-                raise ToolkitError("toolkits need an image with a signed environment")
-            composed = composer.compose(image_root, pinned)
-        except ToolkitError as exc:
-            root.set_attribute("outcome", "toolkit_refused")
-            self._write_json({"error": str(exc), "error_code": "toolkit_refused"}, status=HTTPStatus.BAD_REQUEST)
-            return None
-        except Exception as exc:  # noqa: BLE001 - registry trouble: the caller may retry.
-            root.set_attribute("outcome", "toolkit_composition_unavailable")
-            self._write_json({"error": f"toolkit composition is unavailable: {exc}",
-                              "error_code": "toolkit_composition_unavailable", "retryable": True},
-                             status=HTTPStatus.SERVICE_UNAVAILABLE,
-                             headers={"Retry-After": "1", "X-UCloud-Sandbox-Retryable": "true"})
-            return None
-        root.set_attribute("environment_root", composed)
-        return replace(spec, toolkits=pinned, environment_root=composed)
-
-    def _write_no_ready_node(self, demand: Any, error_code: str) -> None:
-        self._write_retryable_json(
-            {
-                "error": "no ready node has resources for sandbox request",
-                "error_code": error_code,
-                "retryable": True,
-                "pending_resources": demand.pending_resources.to_dict(),
-                "oldest_pending_seconds": demand.oldest_pending_seconds,
-            },
-            retry_after=SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS,
-        )
-
-    def _persist_failed_sandbox_demand(
-        self,
-        spec: SandboxSpec,
-        route: SandboxRoute,
-        *,
-        failure_reason: str,
-    ) -> None:
-        self.routing_store.upsert_pending(
-            spec.id,
-            spec.requested_resources(),
-            generation=route.generation,
-            operation_id=route.create_operation_id,
-            spec_hash=route.spec_hash,
-            failure_reason=failure_reason,
-        )
-
-    def _write_image_pull_failed(self, image_response: ProxiedResponse) -> None:
-        self._write_json({
-            "error": (
-                "image is not available on selected sandbox node; pull failed. "
-                "For gateway-managed images, resubmit the build by image id "
-                "before creating sandboxes."
-            ),
-            "pull": image_response.json(),
-        }, status=HTTPStatus.BAD_GATEWAY)
-
-    def _write_invalid_create_confirmation(self) -> None:
-        self._write_json({
-            "error": "node create response did not confirm the assigned sandbox generation and spec hash",
-            "retryable": True,
-        }, status=HTTPStatus.BAD_GATEWAY)
-
-    def _confirm_sandbox_observation(self,route,confirm=None):
-        confirmed=(confirm or self.routing_store.confirm_sandbox_observation)(route)
-        if confirmed is None:
-            self._write_json({'error':'sandbox ownership ended before worker confirmation',
-                'error_code':'sandbox_observation_superseded','retryable':False},status=HTTPStatus.GONE)
-            self._delete_unowned_create(route)
-        return confirmed
-
-    def _delete_unowned_create(self, created: SandboxRoute) -> None:
-        """Delete a create's incarnation that lost its route while the worker made it.
-
-        A DELETE that reached the worker before it registered the sandbox found
-        nothing to delete (2026-11-04), so nothing else removes it. Fenced to its
-        generation, so a newer incarnation on the same worker stays.
-        """
-        if not create_incarnation_unowned(self.routing_store.get_sandbox_readonly(created.sandbox_id), created):
-            return
-        operation_id = "unowned-" + hashlib.sha256(
-            f"{created.sandbox_id}\0{created.generation}".encode()).hexdigest()[:32]
-        response = self._proxy_request(
-            created.node_url, f"/v1/sandboxes/{quote(created.sandbox_id, safe='')}", method="DELETE",
-            timeout_seconds=REBOOT_REAP_TIMEOUT_SECONDS,
-            extra_headers={SANDBOX_GENERATION_HEADER: str(created.generation),
-                           SANDBOX_OPERATION_ID_HEADER: operation_id},
-        )
-        self.metrics_store.append("sandbox_unowned_create_delete", {
-            "sandbox_id": created.sandbox_id, "generation": created.generation,
-            "job_id": created.job_id, "status": int(response.status)})
-
-    def _send_existing_sandbox_response(
-        self,
-        route: SandboxRoute,
-        spec: SandboxSpec,
-        *,
-        status: HTTPStatus,
-        pending: PendingSandboxDemand | None = None,
-    ) -> bool:
-        if not self._route_worker_is_fresh(route):
-            return False
-        record = self._sandbox_record_on_node(route.node_url, spec.id)
-        if (
-            record is None
-            or not sandbox_record_matches_route(record, route, spec)
-            or not _sandbox_record_is_ready(record)
-        ):
-            return False
-        route = route_with_sandbox_record(route, record)
-        route=self._confirm_sandbox_observation(route)
-        if route is None:
-            return True
-        self.services.registry_refs.ensure_route_reference(route, touch=True)
-        if pending is not None:
-            record_sandbox_scheduled(
-                self.metrics_store,
-                sandbox_id=spec.id,
-                route=route,
-                resources=spec.requested_resources(),
-                pending=pending,
-            )
-        self.services.registry_refs.record_image_used(spec.image)
-        self._write_json({"sandbox": record, "recovered": True}, status=status)
-        return True
-
-    def _retry_sandbox_create_on_assigned_node(
-        self,
-        route: SandboxRoute,
-        spec: SandboxSpec,
-    ) -> None:
-        """Replay an ambiguous create without changing its node or identity."""
-
-        if route.spec_hash != sandbox_spec_fingerprint(spec):
-            self._write_json(
-                {"error": f"sandbox already exists with different spec: {spec.id}"},
-                status=HTTPStatus.CONFLICT,
-            )
-            return
-        if not self._route_worker_is_fresh(route, pull=True):
-            self._write_route_worker_unreachable(route)
-            return
-        self.services.registry_refs.ensure_route_reference(route, touch=True)
-        heartbeat = self._heartbeat_for_route(job_id=route.job_id)
-        if heartbeat is None:
-            self._write_route_worker_unreachable(route)
-            return
-        image_response = self._ensure_image_for_create(heartbeat, spec.image, spec.environment_root)
-        if image_response is not None and image_response.status >= 400:
-            self._send_proxied_response(image_response)
-            return
-        response = self._proxy_request(
-            route.node_url,
-            "/v1/sandboxes",
-            method="POST",
-            body=sandbox_create_request_body(spec, route),
-            timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
-        )
-        payload = response.json()
-        record = payload.get("sandbox")
-        if 200 <= response.status < 300:
-            if not isinstance(record, dict) or not sandbox_record_matches_route(
-                record, route, spec
-            ):
-                self._write_invalid_create_confirmation()
-                return
-            stored = self._confirm_sandbox_observation(route_with_sandbox_record(route, record))
-            if stored is None:
-                return
-            self.services.registry_refs.ensure_route_reference(stored, touch=True)
-            self.services.registry_refs.record_image_used(spec.image)
-            self._write_json(
-                {"sandbox": record, "recovered": True},
-                status=HTTPStatus.OK,
-            )
-            return
-        if is_duplicate_sandbox_response(response, spec.id) and (
-            self._send_existing_sandbox_response(
-                route,
-                spec,
-                status=HTTPStatus.OK,
-            )
-        ):
-            return
-        rejection_reason = node_create_rejection_reason(response)
-        if rejection_reason is not None:
-            removed = self.routing_store.delete_sandbox_if_current(
-                spec.id,
-                generation=route.generation,
-                create_operation_id=route.create_operation_id,
-            )
-            if removed is not None:
-                self.services.registry_refs.release_route_reference(removed)
-                self._persist_failed_sandbox_demand(
-                    spec,
-                    route,
-                    failure_reason=rejection_reason,
-                )
-                excluded_job_ids = (route.job_id,)
-                self._create_sandbox_on_node_locked(
-                    spec,
-                    excluded_job_ids=excluded_job_ids,
-                    last_failure_reason=rejection_reason,
-                    image_resolved=True,
-                )
-                return
-        # Ambiguous failures retain the identity fence for another identical
-        # replay. A closed admission gate is synchronous and definitive, so its
-        # route was removed above and the request can be placed elsewhere.
-        self._send_proxied_response(response)
-
-    def _write_registry_lease_unavailable(
-        self,
-        _exc: RegistryImageReferenceUnavailable,
-    ) -> None:
-        self._write_retryable_json(
-            {"error": "registry image-use state is unavailable", "retryable": True},
-            retry_after=2,
-            retryable_header=False,
-        )
-
-    def _write_create_in_progress_response(self, sandbox_id: str) -> None:
-        self._write_retryable_json(
-            {
-                "error": "sandbox creation is already in progress",
-                "retryable": True,
-                "sandbox_id": sandbox_id,
-            },
-            retry_after=SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS,
-        )
-
-    def _sandbox_record_on_node(
-        self,
-        node_url: str,
-        sandbox_id: str,
-    ) -> dict[str, Any] | None:
-        response = self._proxy_request(
-            node_url,
-            f"/v1/sandboxes?sandbox_id={quote(sandbox_id, safe='')}",
-            method="GET",
-            timeout_seconds=NODE_RECOVERY_PROXY_TIMEOUT_SECONDS,
-        )
-        if response.status >= 400:
-            return None
-        raw_sandboxes = response.json().get("sandboxes")
-        if not isinstance(raw_sandboxes, list):
-            return None
-        for record in raw_sandboxes:
-            if not isinstance(record, dict):
-                continue
-            spec = record.get("spec")
-            existing_id = spec.get("id") if isinstance(spec, dict) else None
-            if existing_id == sandbox_id:
-                return record
-        return None
-
-    def _route_exec_request(self, session_id: str) -> None:
-        try:
-            route, heartbeat = self.exec_routing.resolve(
-                session_id,
-                refresh=lambda hb: self.services.sandbox_proxy.refresh_worker(self, hb),
-            )
-        except ExecRouteUnavailable as exc:
-            self._write_json(exc.payload, status=exc.status, headers=exc.headers)
-            return
-        self._pooled_node_body_origin = heartbeat.node_url.rstrip("/")
-        try:
-            body = (
-                self._read_raw_body(max_bytes=DEFAULT_MAX_PROXY_BODY_BYTES)
-                if self.command in {"POST", "PUT", "PATCH"}
-                else None
-            )
-        except ValueError as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        if self.command == "GET" and urlparse(self.path).path.endswith("/events"):
-            if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
-                self._write_json({"error": "event polls must not contain a request body"},
-                                 status=HTTPStatus.BAD_REQUEST)
-                return
-            self._defer_node_response(route.node_url, self.path, method="GET", event_poll=True)
-            return
-        response = self._proxy_request(
-            route.node_url,
-            self.path,
-            method=self.command,
-            body=body,
-        )
-        self._send_proxied_response(response)
-
-    def _defer_node_response(self, node_url, path, *, method, body=None,
-                             extra_headers=None, event_poll=False) -> bool:
-        """Detach only an authorized RPC with no gateway response projection.
-
-        Buffered upload bytes move from the bounded HTTP handler to the existing
-        memory budget. If that budget is occupied, retain the handler's bounded
-        synchronous path; never queue/replay a mutation after dispatch.
-        """
-        weight = max(1, len(body)) if body is not None else 0
-        limiter = self.upload_memory_limiter
-        if weight and not limiter.acquire(blocking=False, weight=weight):
-            return False
-        release = (lambda: limiter.release(weight=weight)) if weight else None
-        try:
-            proxied = self._build_proxy_request(
-                node_url, path, method=method, body=body, extra_headers=extra_headers,
-            )
-            headers = node_request_headers(proxied, allow_body_keep_alive=(
-                getattr(self, "_pooled_node_body_origin", None) == node_url.rstrip("/")
-            ))
-            self.server.defer_proxy_response(
-                self.request, url=proxied.full_url, headers=headers,
-                trace_headers=self.telemetry.current_trace_headers(), telemetry=self.telemetry,
-                method=method, body=body, event_poll=event_poll, release=release,
-            )
-            self.close_connection = True
-            return True
-        except BaseException as exc:
-            if release is not None:
-                release()
-            if not isinstance(exc, (OSError, error.URLError, RuntimeError)):
-                raise
-            self._send_proxied_response(node_transport_error_response(exc))
-            return True
-
-    def _heartbeat_for_route(self, *, job_id: str, include_inventory: bool = True) -> NodeHeartbeat | None:
-        # Last lookup wins: the next node RPC of this request may keep its
-        # connection after a framed body only for the worker just resolved.
-        fleet = self.services.fleet
-        heartbeat = fleet.heartbeat_for_route(job_id=job_id, include_inventory=include_inventory)
-        self._pooled_node_body_origin = fleet.body_keepalive_origin(heartbeat)
-        return heartbeat
-
-    heartbeat_for_route = _heartbeat_for_route
-
-    def _route_worker_is_fresh(self, route: SandboxRoute | ExecRoute, *, pull: bool = False) -> bool:
-        heartbeat = self._heartbeat_for_route(
-            job_id=route.job_id,
-            include_inventory=False,
-        )
-        fleet = self.services.fleet
-        if pull and heartbeat is not None and not heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds):
-            # Silence is never loss: every sandbox_worker_unreachable answer
-            # follows one shared pull of the worker (HeartbeatIngest.refresh).
-            heartbeat = self.services.sandbox_proxy.refresh_worker(self, heartbeat)
-            self._pooled_node_body_origin = fleet.body_keepalive_origin(heartbeat)
-        return bool(
-            heartbeat is not None
-            and heartbeat.node_url
-            and heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds)
-        )
-
-    def _write_route_worker_unreachable(self, route: SandboxRoute | ExecRoute) -> None:
-        self._write_retryable_json(
-            {
-                "error": "sandbox worker heartbeat is stale or unavailable",
-                "error_code": "sandbox_worker_unreachable",
-                "retryable": True,
-                "node_id": route.node_id,
-                "job_id": route.job_id,
-            },
-            retry_after=1,
-        )
-
-    def _external_image_import(
-        self, image: str, *, wait: bool,
-    ) -> tuple[str, dict[str, Any] | None]:
-        """Map an external image to its imported managed copy (docs/images.md).
-
-        Only fleets whose workers run immutable environments import; their
-        workers cannot run an image without a signed attachment. Returns the
-        pinned managed reference once the import is published. Otherwise it
-        submits the import and, when ``wait`` is set, returns a pending error.
-        """
-
-        submitter = getattr(self, "image_import_submitter", None)
-        image = image.strip()
-        if submitter is None or not image:
-            return image, None
-        images = self.services.images
-        if images.is_managed(image):
-            return image, None
-        import_id = import_image_id(image)
-        resolved, resolution_error = images.resolve(self, import_id, reference_kind="name")
-        if resolution_error is None and manifest_digest_from_image_ref(resolved):
-            return resolved, None
-        pressure = images.disk_refusal()
-        if pressure is not None:
-            # The import would push its layers and environment into a full
-            # registry; the create retries once retention has freed space.
-            return image, (
-                registry_disk_pressure_payload(pressure, action="image imports")
-                | {"image": image, "import_id": import_id}
-                if wait else None
-            )
-        failure = self._image_import_failure(import_id)
-        submitter.ensure_submitted(import_id, image)
-        if not wait:
-            return image, None
-        if failure:
-            return image, {
-                "error": f"importing {image} failed: {failure}",
-                "error_code": "image_import_failed",
-                "retryable": False,
-                "image": image,
-                "import_id": import_id,
-            }
-        return image, {
-            "error": f"image {image} is being imported for immutable workers",
-            "error_code": "image_import_pending",
-            "retryable": True,
-            "image": image,
-            "import_id": import_id,
-        }
-
-    def _image_import_failure(self, import_id: str) -> str:
-        try:
-            records = self.services.builds.records_for_key(self, import_id)
-        except Exception:
-            return ""
-        if not records:
-            return ""
-        latest = sorted(
-            records,
-            key=lambda item: (str(item.get("created_at") or ""), str(item.get("build_id") or "")),
-        )[-1]
-        if str(latest.get("status") or "") != "failed":
-            return ""
-        return str(latest.get("error") or latest.get("log_tail") or "build failed")[-500:]
-
-    def _write_image_import_error(self, payload: dict[str, Any]) -> None:
-        retryable = payload.get("retryable") is True
-        retry_after = (
-            REGISTRY_DISK_RETRY_AFTER_SECONDS
-            if payload.get("error_code") == REGISTRY_DISK_PRESSURE_ERROR_CODE
-            else IMPORT_RETRY_AFTER_SECONDS
-        )
-        self._write_retryable_json(
-            payload,
-            status=HTTPStatus.SERVICE_UNAVAILABLE if retryable else HTTPStatus.BAD_REQUEST,
-            retry_after=retry_after if retryable else None,
-        )
-
-    def _write_image_resolution_error(self, payload: dict[str, Any]) -> None:
-        transient = payload.get("error_code") in TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES
-        self._write_retryable_json(
-            payload,
-            status=HTTPStatus.SERVICE_UNAVAILABLE if transient else HTTPStatus.BAD_REQUEST,
-            retry_after=1 if transient else None,
-        )
-
-    def _resolve_request_image_reference(self, image: str) -> tuple[str, dict[str, Any] | None]:
-        """Resolve with the reference kind this request's header selects."""
-        try:
-            reference_kind = image_reference_kind_from_headers(self.headers)
-        except ValueError as exc:
-            return image, {
-                "error": str(exc),
-                "error_code": "invalid_image_reference_kind",
-                "retryable": False,
-            }
-        return self.services.images.resolve(self, image, reference_kind=reference_kind)
-
-    def _ensure_image_for_create(
-        self, heartbeat: NodeHeartbeat, image: str, environment_root: str | None = None,
-    ) -> ProxiedResponse | None:
-        if environment_root and self._dispatched_root(image) == environment_root:
-            # The create attaches its pinned chunk-store root itself. The node's
-            # pull would resolve the annotation, the released old root (M2 §3.3).
-            return None
-        if not image.strip() or heartbeat_has_image(
-            heartbeat,
-            image,
-            require_digest=self.services.registry_refs.requires_digest_identity(image),
-        ):
-            return None
-
-        def pull() -> ProxiedResponse | None:
-            # The route can be canceled while this task runs. Protect the
-            # registry image independently of that route's lifetime.
-            self.services.registry_refs.ensure_image_lease(
-                image,
-                registry_operation_lease_owner("create-image-pull", key),
-                touch=True,
-            )
-            return self.services.builds.ensure_image_on_node(self, heartbeat, image, environment_root)
-
-        key = (
-            heartbeat.job_id,
-            heartbeat.node_epoch,
-            heartbeat.node_url or "",
-            image,
-            environment_root,
-        )
-        return self.create_image_pull_tasks.run(key, pull)
-
-    def _dispatched_root(self, image: str) -> str | None:
-        if not self.dispatch_environment_roots:
-            return None
-        roots = getattr(self.services.registry_refs.dependency_resolver, "image_roots", None)
-        coordinates = registry_repository_tag_from_image_ref(image)
-        digest = manifest_digest_from_image_ref(image)
-        return roots.dispatch_root(coordinates[0], digest) if roots is not None and coordinates and digest else None
-
-    dispatched_root = _dispatched_root
-
-    def _proxy_request(
-        self, node_url: str, path: str, *, method: str, body: Any = None,
-        timeout_seconds: float = DEFAULT_PROXY_TIMEOUT_SECONDS,
-        extra_headers: dict[str, str] | None = None,
-    ) -> ProxiedResponse:
-        # Transport flags stay on this request: the body-reuse origin it last
-        # resolved, and whether a streamed upload consumed the request body.
-        def upload_consumed() -> None:
-            self._request_body_consumed = True
-
-        return node_rpc.proxy(
-            self._build_proxy_request(
-                node_url, path, method=method, body=body, extra_headers=extra_headers,
-            ),
-            node_url, path, method=method, body=body, timeout_seconds=timeout_seconds,
-            telemetry=self.telemetry, on_upload_consumed=upload_consumed,
-            allow_body_keep_alive=(
-                getattr(self, "_pooled_node_body_origin", None) == node_url.rstrip("/")
-            ),
-        )
-
-    proxy_request = _proxy_request
-
-    def _build_proxy_request(
-        self, node_url: str, path: str, *, method: str, body: Any = None,
-        extra_headers: dict[str, str] | None = None,
-    ) -> request.Request:
-        return node_rpc.build_request(
-            node_url, path, method=method, body=body, forwarded_headers=self.headers,
-            extra_headers=extra_headers, node_token=self.node_control_bearer_token,
-            telemetry=self.telemetry,
-        )
-
-    def _stream_proxy_request(
-        self,
-        node_url: str,
-        path: str,
-        *,
-        method: str,
-        body: Any = None,
-        timeout_seconds: float = DEFAULT_PROXY_TIMEOUT_SECONDS,
-        extra_headers: dict[str, str] | None = None,
-        on_success: Callable[[], None] | None = None,
-    ) -> None:
-        proxied = self._build_proxy_request(
-            node_url, path, method=method, body=body, extra_headers=extra_headers,
-        )
-        self._defer_proxy(
-            _DeferredStreamDownload(
-                url=proxied.full_url,
-                method=method,
-                headers=node_request_headers(proxied),
-                body=body,
-                timeout=timeout_seconds,
-                on_success=on_success,
-            )
-        )
-
-    def _check_authorized(self) -> bool:
-        if token_matches(self.headers, self.gateway_bearer_token, allow_ucloud_sandbox_header=True):
-            return True
-        if token_matches(self.headers, self.sandbox_api_token, allow_ucloud_sandbox_header=True):
-            if is_sdk_api_request(self.command, urlparse(self.path).path):
-                return True
-            self._write_json(
-                {"error": "sandbox API key is not authorized for this endpoint"},
-                status=HTTPStatus.FORBIDDEN,
-            )
-            return False
-        return self._write_unauthorized()
-
-    def _check_heartbeat_authorized(self) -> bool:
-        if token_matches(self.headers, self.heartbeat_bearer_token, allow_ucloud_sandbox_header=False):
-            return True
-        return self._write_unauthorized()
-
-    def _write_unauthorized(self) -> bool:
-        self._write_json(
-            {"error": "unauthorized"},
-            status=HTTPStatus.UNAUTHORIZED,
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-        return False
 
 
 def build_server(
@@ -1308,10 +210,6 @@ def build_server(
         max_entries=DEFAULT_MAX_BUILD_CONTEXT_ENTRIES,
         max_age_seconds=DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS,
     )
-
-    class BoundHandler(ControlPlaneHandler):
-        pass
-
     resolved_wake_policy = wake_consolidation_policy or ScalePolicy()
     exec_routing = ExecRoutingService(
         store,
@@ -1322,58 +220,81 @@ def build_server(
     placement_queue = None
     if queue_placement:
         if placement_worker:
-            raise ValueError('placement_worker cannot also enqueue placements')
-        from .shared_control.placement_queue import (
-            IsolatedPlacementResponses, PlacementQueue, PlacementQueueClient)
+            raise ValueError("placement_worker cannot also enqueue placements")
         from .shared_control.database import postgres_transaction_observer, process_pool_share
+        from .shared_control.placement_queue import (
+            IsolatedPlacementResponses,
+            PlacementQueue,
+            PlacementQueueClient,
+        )
         placement_queue = IsolatedPlacementResponses(
-            PlacementQueueClient(PlacementQueue(routing_store.pool.conninfo,
-                deployment_id, schema=routing_store.schema,
-                max_connections=process_pool_share(16),
-                observe=postgres_transaction_observer(resolved_telemetry))),
+            PlacementQueueClient(
+                PlacementQueue(
+                    routing_store.pool.conninfo,
+                    deployment_id,
+                    schema=routing_store.schema,
+                    max_connections=process_pool_share(16),
+                    observe=postgres_transaction_observer(resolved_telemetry),
+                )
+            ),
             on_loop_started=(
                 (lambda loop: resolved_telemetry.observe_event_loop_lag(loop, "placement-queue-io"))
-                if resolved_telemetry.enabled else None))
+                if resolved_telemetry.enabled
+                else None
+            ),
+        )
     from .fleet_reader import FleetSnapshotReader
-    fleet_reader = (FleetSnapshotReader(routing_file, heartbeat_ttl_seconds)
-                    if isolate_fleet_reads else None)
+    fleet_reader = (
+        FleetSnapshotReader(routing_file, heartbeat_ttl_seconds)
+        if isolate_fleet_reads
+        else None
+    )
     server_holder: list[Any] = [None]
     state_holder: list[Any] = [None]
     image_import_submitter = (
-        ImageImportSubmitter(_in_process_image_import(
-            build_context_store,
-            lambda: state_holder[0],
-        ))
-        if import_external_images else None
+        ImageImportSubmitter(_in_process_image_import(build_context_store, lambda: state_holder[0]))
+        if import_external_images
+        else None
     )
     dependency_resolver = None
     if environment_registry is not None:
         from .environment_dependencies import EnvironmentDependencyResolver
         from .gateway.image_roots import ImageRootsStore
         dependency_resolver = EnvironmentDependencyResolver(
-            environment_registry, image_roots=ImageRootsStore(routing_store))
+            environment_registry, image_roots=ImageRootsStore(routing_store),
+        )
     from .gateway.image_recipes import ImageRecipeStore
     image_recipes = ImageRecipeStore(routing_store)
     image_recipe_contexts = BuildContextBlobStore(
-        image_file.parent / f"{image_file.stem}-recipe-contexts", max_blob_bytes=DEFAULT_MAX_PROXY_BODY_BYTES)
+        image_file.parent / f"{image_file.stem}-recipe-contexts",
+        max_blob_bytes=DEFAULT_MAX_PROXY_BODY_BYTES,
+    )
     toolkit_composer = None
     if dependency_resolver is not None and environment_signing_key_file:
         from .environment_config import load_signing_key
         from .gateway.toolkits import ToolkitComposer, ToolkitStore
         try:
             toolkit_composer = ToolkitComposer(
-                environment_registry, ToolkitStore(routing_store),
-                load_signing_key(environment_signing_key_file))
+                environment_registry,
+                ToolkitStore(routing_store),
+                load_signing_key(environment_signing_key_file),
+            )
         except (OSError, ValueError) as exc:
             # Toolkit requests are refused; the gateway serves everything else.
             import logging
             logging.getLogger(__name__).warning("toolkit layers are unavailable: %s", exc)
     services = build_services(
-        store=store, routing_store=routing_store, metrics_store=metrics_store,
-        telemetry=resolved_telemetry, heartbeat_ttl_seconds=heartbeat_ttl_seconds,
-        registry_url=registry_url, registry_worker_url=registry_worker_url,
-        registry_usage_store=registry_usage_store, registry_disk_monitor=registry_disk_monitor,
-        image_manager=image_manager, deployment_id=deployment_id,
+        store=store,
+        routing_store=routing_store,
+        metrics_store=metrics_store,
+        telemetry=resolved_telemetry,
+        heartbeat_ttl_seconds=heartbeat_ttl_seconds,
+        registry_url=registry_url,
+        registry_worker_url=registry_worker_url,
+        registry_usage_store=registry_usage_store,
+        registry_disk_monitor=registry_disk_monitor,
+        image_manager=image_manager,
+        deployment_id=deployment_id,
         dependency_resolver=dependency_resolver,
         create_target_concurrency_per_node=int(create_target_concurrency_per_node),
         delete_on_worker=_worker_delete(node_control_bearer_token, resolved_telemetry),
@@ -1383,7 +304,7 @@ def build_server(
         routing_store,
         deployment_id,
         signer=gpu_jobs_signer,
-        handler_cls=BoundHandler,
+        get_state=lambda: state_holder[0],
         get_server=lambda: server_holder[0],
     )
     gpu_jobs_reaper_stop, gpu_jobs_reaper_thread = _start_gpu_jobs_reaper_thread(
@@ -1438,9 +359,6 @@ def build_server(
         allow_http_keep_alive=False,
     )
     state_holder[0] = state
-    BoundHandler.state = state
-    for field_info in fields(state):
-        setattr(BoundHandler, field_info.name, getattr(state, field_info.name))
 
     def _cleanup_resources() -> None:
         if pull_stop_event is not None:
@@ -1465,8 +383,7 @@ def build_server(
         server = UvicornGatewayServer(
             host,
             port,
-            BoundHandler,
-            state=state,
+            state,
             reuse_port=bool(reuse_port),
             max_request_threads=max_http_request_threads,
             on_close=_cleanup_resources,
@@ -1475,13 +392,20 @@ def build_server(
         if placement_queue is not None:
             from .shared_control.placement_queue import InProcessPlacementWorker, create_concurrency
             claims = InProcessPlacementWorker(
-                PlacementQueue(routing_store.pool.conninfo, deployment_id, schema=routing_store.schema,
-                               max_connections=process_pool_share(16)),
-                dispatch=lambda command: dispatch_in_process_command(BoundHandler, server, command),
-                create_concurrency=create_concurrency(state.wake_consolidation_policy, max(1, process_count))
-                if create_claim_budget is None else create_claim_budget)
+                PlacementQueue(
+                    routing_store.pool.conninfo,
+                    deployment_id,
+                    schema=routing_store.schema,
+                    max_connections=process_pool_share(16),
+                ),
+                dispatch=lambda command: dispatch_placement_command(state, server, command),
+                create_concurrency=(
+                    create_concurrency(state.wake_consolidation_policy, max(1, process_count))
+                    if create_claim_budget is None
+                    else create_claim_budget
+                ),
+            )
             state.placement_claims = claims
-            BoundHandler.placement_claims = claims
             placement_queue.start(claims.run(asyncio.Event()))
         return server
     except BaseException:
@@ -1496,7 +420,7 @@ def _start_periodic_thread(
     *,
     immediate: bool = False,
 ) -> tuple[Any, Any]:
-    from threading import Event, Thread
+    from threading import Event
 
     stop_event = Event()
     interval = max(1.0, float(interval_seconds))
@@ -1520,36 +444,34 @@ def _start_periodic_thread(
 def _gpu_job_lifecycle_notifier(
     action: str,
     *,
-    handler_cls: type[GatewayExchange],
+    get_state: Callable[[], Any],
     get_server: Callable[[], Any],
 ) -> Callable[[Any], None]:
-    from threading import Thread
-
     def _notify(record: Any) -> None:
         sandbox_id = str(getattr(record, "caller_sandbox_id", "") or "").strip()
         generation = int(getattr(record, "caller_sandbox_generation", 0) or 0)
         if not sandbox_id or generation <= 0:
             return
-        payload = {
+        payload = json.dumps({
             "generation": generation,
             "operation_id": f"gpu-job-{action}:{record.job_id}",
             "request_id": str(record.job_id),
             "durable_lifecycle": True,
-        }
+        }).encode("utf-8")
         path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}/{action}"
 
         def _send() -> None:
-            server = get_server()
-            if server is None:
+            state, server = get_state(), get_server()
+            if state is None or server is None:
                 return
             try:
-                invoke_in_process(
-                    handler_cls,
+                run_sandbox_proxy_sync(
+                    state,
                     server,
                     method="POST",
                     path=path,
-                    payload=payload,
-                    action=lambda ex: ex.dispatch_dynamic(),
+                    sandbox_id=sandbox_id,
+                    body=payload,
                 )
             except Exception:
                 pass
@@ -1564,17 +486,18 @@ def _build_gpu_jobs_service(
     deployment_id: str,
     *,
     signer: Any | None = None,
-    handler_cls: type[GatewayExchange] | None = None,
+    get_state: Callable[[], Any] | None = None,
     get_server: Callable[[], Any] | None = None,
 ) -> tuple[Any, Any]:
     from .gpu_jobs import GpuJobService, PostgresGpuJobStore
 
     def notifier(action: str):
-        if handler_cls is None or get_server is None:
+        if get_state is None or get_server is None:
             return None
         return _gpu_job_lifecycle_notifier(
-            action, handler_cls=handler_cls, get_server=get_server,
+            action, get_state=get_state, get_server=get_server,
         )
+
     pg_store = PostgresGpuJobStore(
         routing_store.pool.conninfo,
         deployment_id=deployment_id,
@@ -1657,18 +580,6 @@ def _in_process_image_import(build_context_store, get_state):
     return submit
 
 
-_sandbox_list_bytes = sandbox_list_bytes
-_route_only_sandbox_record = route_only_sandbox_record
-
-
-def _sandbox_record_is_ready(
-    record: dict[str, Any],
-) -> bool:
-    """Return true only for externally usable lifecycle states."""
-
-    return sandbox_route_state_from_observation(record.get("state")) is not None
-
-
 def _worker_delete(node_token: str, telemetry: Telemetry):
     """The fenced worker DELETE a gateway issues on its own, outside a request."""
 
@@ -1688,6 +599,3 @@ def _worker_delete(node_token: str, telemetry: Telemetry):
         return response.status, response.json()
 
     return delete
-
-
-

@@ -8,23 +8,93 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import hashlib
 from http import HTTPStatus
+import json
 import logging
 from threading import RLock
 import time
-from typing import Any, Callable, Generic, TypeVar
-from urllib.parse import urlparse
+from typing import Any, Callable, Generic, Iterator, TypeVar
+from urllib.parse import quote, urlparse
 
+from ..http_contract import SANDBOX_GENERATION_HEADER, SANDBOX_OPERATION_ID_HEADER
 from ..http_server import DEFAULT_MAX_JSON_BODY_BYTES
 from . import node_rpc
-from .node_rpc import DEFAULT_PROXY_TIMEOUT_SECONDS, ProxiedResponse
+from .node_rpc import (
+    DEFAULT_PROXY_TIMEOUT_SECONDS,
+    ProxiedResponse,
+    finalize_proxied_response,
+)
 
 K = TypeVar("K")
 V = TypeVar("V")
 
 DEFAULT_BUILD_OWNER_CACHE_LIMIT = 4096
+NODE_RECOVERY_PROXY_TIMEOUT_SECONDS = 5
+SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS = 5
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GatewayResponse:
+    """Typed HTTP response returned by gateway use cases."""
+
+    status: int
+    body: bytes
+    headers: tuple[tuple[str, str], ...] = ()
+    close_connection: bool = False
+
+    @classmethod
+    def json(
+        cls,
+        payload: Any,
+        *,
+        status: int = HTTPStatus.OK,
+        headers: dict[str, str] | None = None,
+        close_connection: bool = False,
+    ) -> GatewayResponse:
+        encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+        hdrs: list[tuple[str, str]] = [("Content-Type", "application/json")]
+        if headers:
+            hdrs.extend((str(k), str(v)) for k, v in headers.items())
+        return cls(int(status), encoded, tuple(hdrs), close_connection=close_connection)
+
+    @classmethod
+    def from_proxied(
+        cls,
+        response: ProxiedResponse,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> GatewayResponse:
+        status, headers, body = finalize_proxied_response(response)
+        hop_by_hop = {"connection", "transfer-encoding", "content-length", "keep-alive"}
+        overridden = {k.lower() for k in (extra_headers or {})}
+        out_headers = [
+            (k, v)
+            for k, v in headers.items()
+            if k.lower() not in hop_by_hop and k.lower() not in overridden
+        ]
+        if extra_headers:
+            out_headers.extend((str(k), str(v)) for k, v in extra_headers.items())
+        return cls(int(status), body, tuple(out_headers))
+
+    def as_tuple(self) -> tuple[int, dict[str, str], bytes]:
+        hdrs = dict(self.headers)
+        hdrs.setdefault("Content-Length", str(len(self.body)))
+        return self.status, hdrs, self.body
+
+
+@dataclass(frozen=True)
+class PlacementWait:
+    """Returned when a create/group/wake should await the durable placement queue."""
+
+    kind: str
+    sandbox_id: str
+    path: str
+    headers: dict[str, str]
+    body: bytes
 
 
 class GatewayError(Exception):
@@ -230,6 +300,7 @@ class GatewayState:
     admission_wait_seconds: float = 30.0
     allow_http_keep_alive: bool = False
     max_json_body_bytes: int = DEFAULT_MAX_JSON_BODY_BYTES
+    disable_auth: bool = False
 
     def proxy_request(
         self,
@@ -270,6 +341,140 @@ class GatewayState:
         return self.services.fleet.heartbeat_for_route(
             job_id=job_id, include_inventory=include_inventory,
         )
+
+    def route_worker_is_fresh(self, route: Any, *, pull: bool = False) -> bool:
+        from ..models import utc_now
+        fleet = self.services.fleet
+        heartbeat = fleet.heartbeat_for_route(job_id=route.job_id, include_inventory=False)
+        if pull and heartbeat is not None and not heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds):
+            heartbeat = self.services.sandbox_proxy.refresh_worker(self, heartbeat)
+        return bool(
+            heartbeat is not None
+            and heartbeat.node_url
+            and heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds)
+        )
+
+    def ensure_image_for_create(
+        self,
+        heartbeat: Any,
+        image: str,
+        environment_root: str | None = None,
+    ) -> ProxiedResponse | None:
+        from .fleet import heartbeat_has_image
+        from .registry_refs import registry_operation_lease_owner
+
+        if environment_root and self.dispatched_root(image) == environment_root:
+            return None
+        if not image.strip() or heartbeat_has_image(
+            heartbeat,
+            image,
+            require_digest=self.services.registry_refs.requires_digest_identity(image),
+        ):
+            return None
+
+        key = (
+            heartbeat.job_id,
+            heartbeat.node_epoch,
+            heartbeat.node_url or "",
+            image,
+            environment_root,
+        )
+
+        def pull() -> ProxiedResponse | None:
+            self.services.registry_refs.ensure_image_lease(
+                image,
+                registry_operation_lease_owner("create-image-pull", key),
+                touch=True,
+            )
+            return self.services.builds.ensure_image_on_node(self, heartbeat, image, environment_root)
+
+        return self.create_image_pull_tasks.run(key, pull)
+
+    def sandbox_record_on_node(self, node_url: str, sandbox_id: str) -> dict[str, Any] | None:
+        response = self.proxy_request(
+            node_url,
+            f"/v1/sandboxes?sandbox_id={quote(sandbox_id, safe='')}",
+            method="GET",
+            timeout_seconds=NODE_RECOVERY_PROXY_TIMEOUT_SECONDS,
+        )
+        if response.status >= 400:
+            return None
+        raw_sandboxes = response.json().get("sandboxes")
+        if not isinstance(raw_sandboxes, list):
+            return None
+        for record in raw_sandboxes:
+            if not isinstance(record, dict):
+                continue
+            spec = record.get("spec")
+            existing_id = spec.get("id") if isinstance(spec, dict) else None
+            if existing_id == sandbox_id:
+                return record
+        return None
+
+    def delete_unowned_create(self, created: Any) -> None:
+        from ..worker_receipts import create_incarnation_unowned
+        from .heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
+
+        if not create_incarnation_unowned(
+            self.routing_store.get_sandbox_readonly(created.sandbox_id), created,
+        ):
+            return
+        operation_id = "unowned-" + hashlib.sha256(
+            f"{created.sandbox_id}\0{created.generation}".encode()
+        ).hexdigest()[:32]
+        response = self.proxy_request(
+            created.node_url,
+            f"/v1/sandboxes/{quote(created.sandbox_id, safe='')}",
+            method="DELETE",
+            timeout_seconds=REBOOT_REAP_TIMEOUT_SECONDS,
+            extra_headers={
+                SANDBOX_GENERATION_HEADER: str(created.generation),
+                SANDBOX_OPERATION_ID_HEADER: operation_id,
+            },
+        )
+        self.metrics_store.append("sandbox_unowned_create_delete", {
+            "sandbox_id": created.sandbox_id,
+            "generation": created.generation,
+            "job_id": created.job_id,
+            "status": int(response.status),
+        })
+
+    def confirm_sandbox_observation(self, route: Any, confirm: Any = None) -> Any:
+        confirmed = (confirm or self.routing_store.confirm_sandbox_observation)(route)
+        if confirmed is None:
+            self.delete_unowned_create(route)
+            raise GatewayError(
+                HTTPStatus.GONE,
+                "sandbox ownership ended before worker confirmation",
+                error_code="sandbox_observation_superseded",
+                retryable=False,
+            )
+        return confirmed
+
+    @contextmanager
+    def startup_request_admission(self, *, creating: bool = False, weight: int = 1) -> Iterator[None]:
+        limiter = self.sandbox_create_limiter if creating else self.upload_memory_limiter
+        admitted = limiter is None or limiter.acquire(
+            timeout=self.admission_wait_seconds, weight=weight,
+        )
+        if not admitted:
+            if creating:
+                self.sandbox_create_busy_sampler.record(
+                    max_concurrent_sandbox_creates=self.max_concurrent_sandbox_creates,
+                )
+            raise GatewayError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "gateway admission wait deadline exceeded",
+                error_code="gateway_startup_busy",
+                payload={"max_concurrent_sandbox_creates": self.max_concurrent_sandbox_creates},
+                retryable=True,
+                retry_after=1,
+            )
+        try:
+            yield
+        finally:
+            if limiter is not None:
+                limiter.release(weight=weight)
 
     def dispatched_root(self, image: str) -> str | None:
         if not self.dispatch_environment_roots:
@@ -531,3 +736,24 @@ def wake_unavailable_error(routing_store: Any, outcome: Any) -> GatewayError:
         return missing_sandbox_route_error(routing_store, outcome.missing_sandbox_id)
     payload, headers = build_wake_unavailable_response(outcome)
     return GatewayError(HTTPStatus.SERVICE_UNAVAILABLE, payload=payload, headers=headers)
+
+
+def create_in_progress_error(sandbox_id: str) -> GatewayError:
+    return GatewayError(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "sandbox creation is already in progress",
+        payload={"sandbox_id": sandbox_id},
+        retryable=True,
+        retry_after=SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS,
+    )
+
+
+def route_worker_unreachable_error(route: Any) -> GatewayError:
+    return GatewayError(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "sandbox worker heartbeat is stale or unavailable",
+        error_code="sandbox_worker_unreachable",
+        payload={"node_id": route.node_id, "job_id": route.job_id},
+        retryable=True,
+        retry_after=1,
+    )

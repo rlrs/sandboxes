@@ -311,7 +311,7 @@ class GroupCreate:
         heartbeat, node_url = detached_heartbeat(shared), shared.node_url or ""
         results: dict[str, dict[str, Any]] = {}
         rejected: list[tuple[_Member, str]] = []
-        image_response = ex._ensure_image_for_create(heartbeat, request.image)  # Once per worker.
+        image_response = ex.ensure_image_for_create(heartbeat, request.image)  # Once per worker.
         if image_response is not None and image_response.json().get("error_code") == "image_warmup_pending":
             # The pull continues; the members keep their incarnations here.
             return {m.id: _result(m.id, "creating", m.route, error_code="image_warmup_pending")
@@ -328,7 +328,7 @@ class GroupCreate:
                                                  pull=image_response.json())
             return results, rejected
         responses = [posts.submit(
-            in_context(ex._proxy_request), node_url, "/v1/sandboxes", method="POST",
+            in_context(ex.proxy_request), node_url, "/v1/sandboxes", method="POST",
             body=sandbox_create_request_body(member.spec, member.route),
             timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
         ) for member in members]
@@ -336,7 +336,7 @@ class GroupCreate:
         for member, future in zip(members, responses):
             response, route = future.result(), member.route
             duplicate = is_duplicate_sandbox_response(response, member.id)
-            record = (ex._sandbox_record_on_node(node_url, member.id) if duplicate
+            record = (ex.sandbox_record_on_node(node_url, member.id) if duplicate
                       else response.json().get("sandbox") if 200 <= response.status < 300 else None)
             reason = node_create_rejection_reason(response)
             if isinstance(record, dict) and sandbox_record_matches_route(record, route, member.spec):
@@ -372,7 +372,7 @@ class GroupCreate:
         ) if accepted else []
         for (member, record), route in zip(accepted, confirmed):
             if route is None:  # Deleted while it was being created.
-                ex._delete_unowned_create(route_with_sandbox_record(member.route, record))
+                ex.delete_unowned_create(route_with_sandbox_record(member.route, record))
                 results[member.id] = _result(member.id, "deleted")
                 continue
             record_sandbox_scheduled(

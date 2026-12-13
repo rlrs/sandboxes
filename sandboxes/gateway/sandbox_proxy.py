@@ -93,7 +93,7 @@ GATEWAY_ROUTE_HINT_HEADER = "X-UCloud-Gateway-Route"
 
 def gateway_route_hint_headers(ex: Any, route: SandboxRoute | None) -> dict[str, str] | None:
     """Emit an internal live-route hint only when fronted by ucloud-gatewayd."""
-    headers = getattr(ex, "headers", None)
+    headers = ex if hasattr(ex, "get") else getattr(ex, "headers", None)
     if route is None or headers is None or headers.get(GATEWAY_FRONT_DOOR_HEADER) != "1":
         return None
     if (
@@ -1454,7 +1454,7 @@ class SandboxProxy:
         return program, changed
 
     def read_worker_heartbeat(self, ex: Any, node_url: str) -> Any:
-        response = ex._proxy_request(
+        response = ex.proxy_request(
             node_url,
             "/v1/heartbeat",
             method="GET",

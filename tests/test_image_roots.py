@@ -171,22 +171,22 @@ class GatewayDispatchTests(unittest.TestCase):
     def test_a_create_with_its_dispatched_root_skips_the_node_pull(self):
         # The node's pull resolves the annotation: after release, the deleted
         # old root. A create pinned to the dispatched root attaches it itself.
-        from sandboxes.control_plane import ControlPlaneHandler
+        from sandboxes.gateway.state import GatewayState
         roots = SimpleNamespace(dispatch_root=lambda repository, digest: D["5"] if repository == "managed/a" else None)
         pulls = []
-        handler = SimpleNamespace(
+        state = SimpleNamespace(
             services=SimpleNamespace(registry_refs=SimpleNamespace(
                 dependency_resolver=SimpleNamespace(image_roots=roots), requires_digest_identity=lambda image: False)),
             create_image_pull_tasks=SimpleNamespace(run=lambda key, pull: pulls.append(key)),
             dispatch_environment_roots=True)
-        handler._dispatched_root = lambda image: ControlPlaneHandler._dispatched_root(handler, image)
+        state.dispatched_root = lambda image: GatewayState.dispatched_root(state, image)
         heartbeat = SimpleNamespace(job_id="j", node_epoch="e", node_url="http://n", images=[], image_cache=None)
         image = "10.42.0.2:5000/managed/a@" + D["1"]
-        self.assertIsNone(ControlPlaneHandler._ensure_image_for_create(handler, heartbeat, image, D["5"]))
+        self.assertIsNone(GatewayState.ensure_image_for_create(state, heartbeat, image, D["5"]))
         self.assertEqual(pulls, [])
-        with mock.patch("sandboxes.control_plane.heartbeat_has_image", return_value=False):
-            ControlPlaneHandler._ensure_image_for_create(handler, heartbeat, image, D["6"])  # Not its dispatched root.
-            ControlPlaneHandler._ensure_image_for_create(handler, heartbeat, image)
+        with mock.patch("sandboxes.gateway.fleet.heartbeat_has_image", return_value=False):
+            GatewayState.ensure_image_for_create(state, heartbeat, image, D["6"])  # Not its dispatched root.
+            GatewayState.ensure_image_for_create(state, heartbeat, image)
         self.assertEqual(len(pulls), 2)
 
     def test_clients_cannot_choose_a_root_and_only_capable_workers_take_one(self):

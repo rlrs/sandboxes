@@ -73,25 +73,28 @@ class CreateImageWaitTests(unittest.TestCase):
         self.assertEqual(timeout.read, 1800)
 
     def test_only_workers_with_an_unknown_cache_cost_an_image_probe(self):
-        handler = object.__new__(cp.ControlPlaneHandler)
-        handler.services = gateway_services()
+        from types import SimpleNamespace
+
+        handler = SimpleNamespace(
+            services=gateway_services(),
+            proxy_request=Mock(return_value=cp.ProxiedResponse(
+                200, {}, b'{"images": [{"tag": "image:v1"}]}')),
+        )
         known = build_heartbeat(node_id="known", job_id="known", node_url="http://known",
                                 cached_images=("image:v1",))
         absent = replace(known, node_id="absent", job_id="absent", node_url="http://absent",
                          cached_images=())
         unknown = replace(known, node_id="unknown", job_id="unknown", node_url="http://unknown",
                           cached_images_known=False)
-        handler._proxy_request = Mock(return_value=cp.ProxiedResponse(
-            200, {}, b'{"images": [{"tag": "image:v1"}]}'))
         nodes = [unknown, known, absent]
         self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes), {"known", "unknown"})
-        handler._proxy_request.assert_called_once_with("http://unknown", "/v1/images", method="GET")
+        handler.proxy_request.assert_called_once_with("http://unknown", "/v1/images", method="GET")
         self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes, probe_uncached=False), {"known"})
-        handler._proxy_request.reset_mock()
+        handler.proxy_request.reset_mock()
         # Without the heartbeat cache every worker is probed, in order.
         self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes, use_heartbeat_cache=False),
                          {"known", "unknown", "absent"})
-        self.assertEqual([call.args[0] for call in handler._proxy_request.call_args_list],
+        self.assertEqual([call.args[0] for call in handler.proxy_request.call_args_list],
                          ["http://unknown", "http://known", "http://absent"])
 
     def test_task_failure_is_propagated_and_does_not_leak_capacity(self):

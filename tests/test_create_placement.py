@@ -93,15 +93,15 @@ class TwoGatewayTests(unittest.TestCase):
             first, second = fleet.nodes
             second.sample_metrics = lambda: replace(fixed_metrics(), cpu_percent=90.0)  # Ranks behind.
             fleet.heartbeat()
-            handler = fleet.gateway.RequestHandlerClass
-            original = handler._ensure_image_for_create
+            handler = fleet.gateway.state
+            original = handler.ensure_image_for_create
 
-            def first_times_out(self, heartbeat, image, environment_root=None):
+            def first_times_out(heartbeat, image, environment_root=None):
                 if heartbeat.job_id == first.job_id:
                     return timed_out
-                return original(self, heartbeat, image, environment_root)
+                return original(heartbeat, image, environment_root)
 
-            with patch.object(handler, "_ensure_image_for_create", first_times_out):
+            with patch.object(handler, "ensure_image_for_create", first_times_out):
                 fleet.create("moved")
             self.assertEqual(fleet.route("moved").job_id, second.job_id)
             self.assertNotIn(("POST", "/v1/sandboxes"), first.requests)
@@ -242,23 +242,26 @@ class CreateLoopTests(unittest.TestCase):
     def run_create(self, answers, **spec):
         calls, written = [], []
 
-        def proxy(node_url, path, *, method, body=None, timeout_seconds=0, extra_headers=None):
+        def proxy(node_url, path, *, method, body=None, timeout_seconds=0, forwarded_headers=None, extra_headers=None):
+            del forwarded_headers
             calls.append((node_url.split("//")[1].split(":")[0], extra_headers))
             answer = answers[calls[-1][0]]
             return answer(body) if callable(answer) else answer
 
-        ex = SimpleNamespace(
-            _ensure_image_for_create=lambda *_args: None, _proxy_request=proxy,
-            _send_existing_sandbox_response=lambda *_args, **_kwargs: False,
-            _send_proxied_response=lambda response, **_kwargs: written.append(response.status),
-            _write_json=lambda payload, *, status=200, headers=None: written.append((status, payload)),
-            _write_no_ready_node=lambda _demand, code: written.append((503, code)),
-            _write_create_in_progress_response=lambda _id: written.append("in progress"),
-            _retry_sandbox_create_on_assigned_node=lambda *_args: written.append("retry"),
-            _confirm_sandbox_observation=lambda route, confirm: confirm(route),
+        from sandboxes.gateway.state import GatewayError
+        state = SimpleNamespace(
+            ensure_image_for_create=lambda *_args: None,
+            proxy_request=proxy,
+            confirm_sandbox_observation=lambda route, confirm: confirm(route),
         )
         root = SimpleNamespace(set_attribute=lambda *_args: None, status="ok")
-        self.placement.create(ex, SandboxSpec.from_dict({"id": "s", "image": "harness/base:1", **SPEC, **spec}), root)
+        try:
+            resp = self.placement.create(
+                state, SandboxSpec.from_dict({"id": "s", "image": "harness/base:1", **SPEC, **spec}), root,
+            )
+            written.append(resp.status)
+        except GatewayError as exc:
+            written.append((exc.status, exc.payload.get("error_code") or exc.payload))
         return calls, written
 
     def test_an_accepted_create_is_confirmed_and_stays_charged(self):
