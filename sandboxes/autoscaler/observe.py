@@ -643,7 +643,6 @@ def observe_provider_nodes(
         [dict[str, NodeHeartbeat], str | None, int],
         dict[str, tuple[NodeHeartbeat | None, bool]],
     ] = probe_nodes,
-    quarantine_fn: Callable[..., tuple[list[ProviderInstance], dict[str, NodeHeartbeat]]] | None = None,
 ) -> ProviderObservation:
     """Normalize provider continuity and heartbeat evidence into node state."""
     del provider_state
@@ -708,33 +707,19 @@ def observe_provider_nodes(
 
     retired_routes: list[SandboxRoute] = []
     if provider.requires_guest_continuity:
-        if quarantine_fn is not None:
-            jobs, heartbeats = quarantine_fn(
-                jobs,
-                heartbeats,
-                control_state=control_state,
-                policy=policy,
-                deployment_id=deployment_id,
-                route_reservations=route_reservations,
-                execution_authorized=execution_authorized,
-                bearer_token=node_control_bearer_token,
-                routing_store=routing_store if execution_authorized else None,
-                retired_routes=retired_routes,
-            )
-        else:
-            jobs, heartbeats = quarantine_unverified_guests(
-                jobs,
-                heartbeats,
-                control_state=control_state,
-                policy=policy,
-                deployment_id=deployment_id,
-                route_reservations=route_reservations,
-                execution_authorized=execution_authorized,
-                bearer_token=node_control_bearer_token,
-                routing_store=routing_store if execution_authorized else None,
-                retired_routes=retired_routes,
-                probe_nodes_fn=probe_nodes_fn,
-            )
+        jobs, heartbeats = quarantine_unverified_guests(
+            jobs,
+            heartbeats,
+            control_state=control_state,
+            policy=policy,
+            deployment_id=deployment_id,
+            route_reservations=route_reservations,
+            execution_authorized=execution_authorized,
+            bearer_token=node_control_bearer_token,
+            routing_store=routing_store if execution_authorized else None,
+            retired_routes=retired_routes,
+            probe_nodes_fn=probe_nodes_fn,
+        )
 
     observed_nodes = merge_jobs_and_heartbeats(
         jobs,

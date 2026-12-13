@@ -1096,14 +1096,16 @@ class LocalFleet:
             phase=InstancePhase.RUNNING if state == "RUNNING" else InstancePhase.UNAVAILABLE,
             interrupted_at=interrupted_at,
         )
+        from sandboxes.autoscaler import quarantine_unverified_guests
+
         owned = tuple(r for r in routes.sandbox_routes_readonly() if r.job_id == node.job_id)
         retired: list = []
-        jobs, heartbeats = cli._quarantine_unverified_guests(
+        jobs, heartbeats = quarantine_unverified_guests(
             [job], store.load_heartbeats(), control_state=store,
             policy=ScalePolicy(heartbeat_ttl_seconds=self.heartbeat_ttl_seconds),
             deployment_id=self.deployment_id, route_reservations={node.job_id: owned},
             execution_authorized=True, bearer_token=self.tokens.node_control,
-            routing_store=routes, retired_routes=retired,
+            routing_store=routes, retired_routes=retired, probe_nodes_fn=cli._probe_nodes,
         )
         return jobs[0], heartbeats[node.job_id], retired
 

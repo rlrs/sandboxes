@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
 from typing import Any
+
+from pydantic import StrictStr, model_validator
+from pydantic.dataclasses import dataclass
 
 from .checkpoint_components import MemoryBackingRef, WorkspaceCaptureRef
 from .checkpoint_registry import CheckpointReference, MemoryArtifactPublication, OCI_INDEX, MAX_HEADER
@@ -15,13 +17,12 @@ from .hibernation import (
     HibernationArtifactFile,
     HibernationRuntimeFingerprint,
     _validate_artifact_inventory,
-    _validate_digest,
     _validate_digest_or_empty,
-    _validate_positive_int,
     _validate_safe_id,
 )
 from .sandbox import SandboxSpec, sandbox_spec_fingerprint
 from .storage_native_registry import StorageSnapshotPublication
+from .validation import PosInt, STRICT_ARBITRARY_CONFIG, Sha256HexStr
 
 
 STORAGE_NATIVE_RUNTIME_SCHEMA = "storage-native-runtime-v2"
@@ -32,35 +33,38 @@ SUPPORTED_STORAGE_NATIVE_MIGRATION_SCHEMAS = frozenset({STORAGE_NATIVE_MIGRATION
 MIGRATION_CONNECTION_POLICY_DISCONNECT = "disconnect"
 MIGRATION_CONNECTION_POLICY_NONE = "none"
 
+_MANIFEST_KEYS = frozenset({
+    "captured_ns", "create_operation_id", "files", "hibernation_generation",
+    "managed_process_sha256", "park_operation_id", "connection_policy", "runtime",
+    "sandbox_generation", "schema", "source_manifest_sha256", "source_guest_ip",
+    "spec", "spec_sha256",
+})
+
 
 def _canonical_json(value: object) -> bytes:
-    return json.dumps(
-        value,
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("ascii")
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_ARBITRARY_CONFIG)
 class StorageNativeSandboxManifest:
     spec: SandboxSpec
-    sandbox_generation: int
-    create_operation_id: str
-    hibernation_generation: int
-    park_operation_id: str
-    captured_ns: int
+    sandbox_generation: PosInt
+    create_operation_id: StrictStr
+    hibernation_generation: PosInt
+    park_operation_id: StrictStr
+    captured_ns: PosInt
     runtime: HibernationRuntimeFingerprint
-    source_manifest_sha256: str
-    source_guest_ip: str | None
-    connection_policy: str
+    source_manifest_sha256: Sha256HexStr
+    source_guest_ip: StrictStr | None
+    connection_policy: StrictStr
     files: tuple[HibernationArtifactFile, ...]
-    managed_process_sha256: str = ""
-    schema: str = STORAGE_NATIVE_RUNTIME_SCHEMA
+    managed_process_sha256: StrictStr = ""
+    schema: StrictStr = STORAGE_NATIVE_RUNTIME_SCHEMA
     workspace: WorkspaceCaptureRef | None = None
     memory: MemoryBackingRef | None = None
 
-    def __post_init__(self) -> None:
+    @model_validator(mode="after")
+    def _validate_manifest(self) -> "StorageNativeSandboxManifest":
         if self.schema not in {STORAGE_NATIVE_RUNTIME_SCHEMA, SPLIT_RUNTIME_SCHEMA}:
             raise ValueError("unsupported storage-native runtime schema")
         if self.schema == SPLIT_RUNTIME_SCHEMA:
@@ -69,45 +73,28 @@ class StorageNativeSandboxManifest:
         elif self.workspace is not None or self.memory is not None:
             raise ValueError("legacy checkpoint cannot carry split components")
         self.spec.validate()
-        _validate_positive_int("sandbox generation", self.sandbox_generation)
-        _validate_positive_int("hibernation generation", self.hibernation_generation)
         _validate_safe_id("create operation", self.create_operation_id)
         _validate_safe_id("park operation", self.park_operation_id)
-        _validate_positive_int("capture timestamp", self.captured_ns)
-        _validate_digest("source manifest digest", self.source_manifest_sha256)
         _validate_digest_or_empty("managed-process digest", self.managed_process_sha256)
-        expected_connection_policy = (
-            MIGRATION_CONNECTION_POLICY_NONE
-            if self.spec.network == "none"
-            else MIGRATION_CONNECTION_POLICY_DISCONNECT
-        )
-        if self.connection_policy != expected_connection_policy:
-            raise ValueError(
-                "direct migration connection policy does not match sandbox networking"
-            )
-        if self.source_guest_ip is not None and not isinstance(
-            self.source_guest_ip, str
-        ):
-            raise ValueError("source guest IP is invalid")
+        expected_policy = MIGRATION_CONNECTION_POLICY_NONE if self.spec.network == "none" else MIGRATION_CONNECTION_POLICY_DISCONNECT
+        if self.connection_policy != expected_policy:
+            raise ValueError("direct migration connection policy does not match sandbox networking")
         if self.spec.network == "none":
             if self.source_guest_ip is not None:
-                raise ValueError(
-                    "network=none migration cannot carry a source guest IP"
-                )
+                raise ValueError("network=none migration cannot carry a source guest IP")
         else:
             if self.source_guest_ip is None:
                 raise ValueError("networked migration requires its source guest IP")
             try:
-                source_guest_ip = ipaddress.ip_address(self.source_guest_ip)
+                guest_ip = ipaddress.ip_address(self.source_guest_ip)
             except ValueError as exc:
                 raise ValueError("source guest IP is invalid") from exc
-            if not isinstance(source_guest_ip, ipaddress.IPv4Address):
+            if not isinstance(guest_ip, ipaddress.IPv4Address):
                 raise ValueError("source guest IP must be IPv4")
-            if source_guest_ip not in NETWORK_CIDR:
+            if guest_ip not in NETWORK_CIDR:
                 raise ValueError("source guest IP is outside the direct network")
-        if any(not isinstance(item, HibernationArtifactFile) for item in self.files):
-            raise ValueError("direct migration artifact metadata is invalid")
         _validate_artifact_inventory("direct migration", self.files)
+        return self
 
     @property
     def sandbox_id(self) -> str:
@@ -140,28 +127,11 @@ class StorageNativeSandboxManifest:
 
     @classmethod
     def from_dict(cls, raw: object) -> "StorageNativeSandboxManifest":
-        required_keys = {
-            "captured_ns",
-            "create_operation_id",
-            "files",
-            "hibernation_generation",
-            "managed_process_sha256",
-            "park_operation_id",
-            "connection_policy",
-            "runtime",
-            "sandbox_generation",
-            "schema",
-            "source_manifest_sha256",
-            "source_guest_ip",
-            "spec",
-            "spec_sha256",
-        }
-        if isinstance(raw, dict) and raw.get("schema") == SPLIT_RUNTIME_SCHEMA:
-            required_keys |= {"workspace", "memory"}
-        if not isinstance(raw, dict) or set(raw) != required_keys:
+        split = isinstance(raw, dict) and raw.get("schema") == SPLIT_RUNTIME_SCHEMA
+        required = _MANIFEST_KEYS | ({"workspace", "memory"} if split else set())
+        if not isinstance(raw, dict) or set(raw) != required:
             raise ValueError("direct migration manifest has an invalid schema")
-        files = raw["files"]
-        if not isinstance(files, list):
+        if not isinstance(raw["files"], list):
             raise ValueError("direct migration files must be a list")
         manifest = cls(
             spec=SandboxSpec.from_dict(raw["spec"]),
@@ -174,34 +144,34 @@ class StorageNativeSandboxManifest:
             runtime=HibernationRuntimeFingerprint.from_dict(raw["runtime"]),
             source_manifest_sha256=raw["source_manifest_sha256"],
             source_guest_ip=raw["source_guest_ip"],
-            files=tuple(HibernationArtifactFile.from_dict(item) for item in files),
+            files=tuple(HibernationArtifactFile.from_dict(item) for item in raw["files"]),
             managed_process_sha256=raw["managed_process_sha256"],
             schema=raw["schema"],
-            workspace=(WorkspaceCaptureRef.from_dict(raw["workspace"]) if raw["schema"] == SPLIT_RUNTIME_SCHEMA else None),
-            memory=(MemoryBackingRef.from_dict(raw["memory"]) if raw["schema"] == SPLIT_RUNTIME_SCHEMA else None),
+            workspace=WorkspaceCaptureRef.from_dict(raw["workspace"]) if split else None,
+            memory=MemoryBackingRef.from_dict(raw["memory"]) if split else None,
         )
         if raw["spec_sha256"] != manifest.spec_sha256:
             raise ValueError("direct migration spec digest does not match")
         return manifest
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_ARBITRARY_CONFIG)
 class StorageNativeMigration:
     """Portable runtime metadata fenced to one durable block publication."""
 
     manifest: StorageNativeSandboxManifest
     publication: StorageSnapshotPublication
-    schema: str = STORAGE_NATIVE_MIGRATION_SCHEMA
+    schema: StrictStr = STORAGE_NATIVE_MIGRATION_SCHEMA
     memory_publication: MemoryArtifactPublication | None = None
     checkpoint_publication: CheckpointReference | None = None
 
-    def __post_init__(self) -> None:
+    @model_validator(mode="after")
+    def _validate_migration(self) -> "StorageNativeMigration":
         if self.schema not in {STORAGE_NATIVE_MIGRATION_SCHEMA, SPLIT_MIGRATION_SCHEMA}:
             raise ValueError("unsupported storage-native migration schema")
         if self.schema == SPLIT_MIGRATION_SCHEMA:
             if (self.manifest.schema != SPLIT_RUNTIME_SCHEMA
-                    or not isinstance(self.memory_publication, MemoryArtifactPublication)
-                    or not isinstance(self.checkpoint_publication, CheckpointReference)):
+                    or self.memory_publication is None or self.checkpoint_publication is None):
                 raise ValueError("split migration requires a complete two-component publication")
             if (self.publication.backend != "registry"
                     or self.checkpoint_publication.repository != self.publication.repository
@@ -209,22 +179,23 @@ class StorageNativeMigration:
                     or self.memory_publication.source_manifest_sha256 != self.manifest.source_manifest_sha256
                     or self.checkpoint_publication.media_type != OCI_INDEX):
                 raise ValueError("split migration components do not share one identity")
-            expected_files = {file.name: file.logical_bytes for file in self.manifest.files}
-            actual_files = {file.name: file.logical_bytes for file in self.memory_publication.files
-                            if file.name not in {HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME}}
+            expected_files = {item.name: item.logical_bytes for item in self.manifest.files}
+            actual_files = {item.name: item.logical_bytes for item in self.memory_publication.files
+                            if item.name not in {HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME}}
             if actual_files != expected_files or not {
                 HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME
-            } <= {file.name for file in self.memory_publication.files}:
+            } <= {item.name for item in self.memory_publication.files}:
                 raise ValueError("split migration memory inventory is incomplete")
-            if (sum(file.logical_bytes for file in self.memory_publication.files) > self.manifest.memory.quota_bytes
-                    or any(file.logical_bytes > MAX_HEADER for file in self.memory_publication.files
-                           if file.name in {HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME})):
+            if (sum(item.logical_bytes for item in self.memory_publication.files) > self.manifest.memory.quota_bytes
+                    or any(item.logical_bytes > MAX_HEADER for item in self.memory_publication.files
+                           if item.name in {HIBERNATION_MANIFEST_NAME, HIBERNATION_COMPLETE_NAME})):
                 raise ValueError("split migration memory inventory exceeds its quota")
         elif (self.manifest.schema != STORAGE_NATIVE_RUNTIME_SCHEMA
               or self.memory_publication is not None or self.checkpoint_publication is not None):
             raise ValueError("legacy migration cannot omit or carry split components")
         if self.publication.virtual_size <= 0:
             raise ValueError("storage-native migration has no virtual size")
+        return self
 
     @property
     def reference(self):
@@ -241,11 +212,7 @@ class StorageNativeMigration:
         return hashlib.sha256(_canonical_json(self.to_dict())).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
-        result = {
-            "manifest": self.manifest.to_dict(),
-            "publication": self.publication.to_dict(),
-            "schema": self.schema,
-        }
+        result = {"manifest": self.manifest.to_dict(), "publication": self.publication.to_dict(), "schema": self.schema}
         if self.schema == SPLIT_MIGRATION_SCHEMA:
             result.update(memory_publication=self.memory_publication.to_dict(),
                           checkpoint_publication=self.checkpoint_publication.to_dict())
@@ -253,10 +220,8 @@ class StorageNativeMigration:
 
     @classmethod
     def from_dict(cls, raw: object) -> "StorageNativeMigration":
-        required = {"manifest", "publication", "schema"}
         split = isinstance(raw, dict) and raw.get("schema") == SPLIT_MIGRATION_SCHEMA
-        if split:
-            required |= {"memory_publication", "checkpoint_publication"}
+        required = {"manifest", "publication", "schema"} | ({"memory_publication", "checkpoint_publication"} if split else set())
         if not isinstance(raw, dict) or set(raw) != required:
             raise ValueError("storage-native migration has an invalid schema")
         return cls(

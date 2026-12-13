@@ -974,15 +974,16 @@ class CliTests(unittest.TestCase):
                 raise TimeoutError("hung worker")
             return {"deleted": True}
 
-        with temporary_root() as root, patch.object(
-            cli, "_delete_gateway_sandbox", side_effect=delete,
-        ):
+        from sandboxes.autoscaler import replay_pending_deletes
+
+        with temporary_root() as root:
             def cycle(pending, skip=(), budget=2, path="state.sqlite"):
                 # A fresh store each cycle: the rotation survives restarts.
-                results = cli._replay_pending_deletes(
+                results = replay_pending_deletes(
                     pending, skip_job_ids=set(skip), budget=budget,
                     provider_state=AutoscalerStateStore(postgres_routing_file(self, root / path)),
                     deployment_id="prod-a", gateway_url="http://gw", bearer_token="t",
+                    delete_gateway_sandbox=delete, timeout_seconds=30.0,
                 )
                 return sorted((r["sandbox_id"], r["request_succeeded"]) for r in results)
 

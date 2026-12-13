@@ -460,28 +460,17 @@ def _run_maintenance_actions(
     assert_provider_fence: Callable[[], None],
     ports: AutoscalerPorts,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if ports.replay_pending_deletes is not None:
-        pending_delete_results = ports.replay_pending_deletes(
-            [route for route in sandbox_routes if route.delete_operation_id],
-            skip_job_ids=quarantined_job_ids,
-            provider_state=provider_state,
-            deployment_id=operation_deployment_id,
-            budget=config.autoscaler_max_pending_delete_retries_per_cycle,
-            gateway_url=detach_gateway_url,
-            bearer_token=gateway_control_bearer_token,
-        )
-    else:
-        pending_delete_results = replay_pending_deletes(
-            [route for route in sandbox_routes if route.delete_operation_id],
-            skip_job_ids=quarantined_job_ids,
-            provider_state=provider_state,
-            deployment_id=operation_deployment_id,
-            budget=config.autoscaler_max_pending_delete_retries_per_cycle,
-            gateway_url=detach_gateway_url,
-            bearer_token=gateway_control_bearer_token,
-            delete_gateway_sandbox=ports.delete_gateway_sandbox,
-            timeout_seconds=ports.pending_delete_timeout_seconds,
-        )
+    pending_delete_results = replay_pending_deletes(
+        [route for route in sandbox_routes if route.delete_operation_id],
+        skip_job_ids=quarantined_job_ids,
+        provider_state=provider_state,
+        deployment_id=operation_deployment_id,
+        budget=config.autoscaler_max_pending_delete_retries_per_cycle,
+        gateway_url=detach_gateway_url,
+        bearer_token=gateway_control_bearer_token,
+        delete_gateway_sandbox=ports.delete_gateway_sandbox,
+        timeout_seconds=ports.pending_delete_timeout_seconds,
+    )
     stuck_start_results: list[dict[str, Any]] = []
     stuck_budget = config.autoscaler_max_stuck_start_deletes_per_cycle
     unrouted_budget = config.autoscaler_max_unrouted_sandbox_deletes_per_cycle
@@ -518,17 +507,12 @@ def _run_maintenance_actions(
             )
         ]
         assert_provider_fence()
-        if ports.delete_stuck_starts is not None:
-            stuck_start_results = ports.delete_stuck_starts(
-                due, bearer_token=node_control_bearer_token
-            )
-        else:
-            stuck_start_results = delete_stuck_starts(
-                due,
-                bearer_token=node_control_bearer_token,
-                delete_node_sandbox=ports.delete_node_sandbox,
-                timeout_seconds=ports.pending_delete_timeout_seconds,
-            )
+        stuck_start_results = delete_stuck_starts(
+            due,
+            bearer_token=node_control_bearer_token,
+            delete_node_sandbox=ports.delete_node_sandbox,
+            timeout_seconds=ports.pending_delete_timeout_seconds,
+        )
     return pending_delete_results, stuck_start_results
 
 
@@ -739,7 +723,6 @@ def run_reconcile_cycle(
         node_control_bearer_token=node_control_bearer_token,
         routing_store=routing_store,
         probe_nodes_fn=ports.probe_nodes,
-        quarantine_fn=ports.quarantine_unverified_guests,
     )
     jobs = observation.jobs
     nodes = observation.nodes
@@ -954,40 +937,22 @@ def run_reconcile_cycle(
         if intent.state == "canceling"
     }
     pending_drain_job_ids = active_drain_job_ids | canceling_drain_job_ids
-    soft_drain_fn = ports.apply_soft_drain
-    if soft_drain_fn is not None:
-        soft_drain_result, soft_drain_move_results = soft_drain_fn(
-            decision,
-            sandbox_nodes,
-            control_state=control_state,
-            policy=effective_policy,
-            route_reservations=routes_by_job,
-            blocked_job_ids=(
-                pending_drain_job_ids | set(stops.stop_job_ids) | quarantined_job_ids
-            ),
-            pending_wake_sandbox_ids=pending_wake_sandbox_ids or set(),
-            gateway_url=detach_gateway_url,
-            bearer_token=gateway_control_bearer_token,
-            execute=bool(execution_requested and execution_authorized),
-            assert_provider_fence=assert_provider_fence,
-        )
-    else:
-        soft_drain_result, soft_drain_move_results = apply_soft_drain(
-            decision,
-            sandbox_nodes,
-            control_state=control_state,
-            policy=effective_policy,
-            route_reservations=routes_by_job,
-            blocked_job_ids=(
-                pending_drain_job_ids | set(stops.stop_job_ids) | quarantined_job_ids
-            ),
-            pending_wake_sandbox_ids=pending_wake_sandbox_ids or set(),
-            gateway_url=detach_gateway_url,
-            bearer_token=gateway_control_bearer_token,
-            execute=bool(execution_requested and execution_authorized),
-            assert_provider_fence=assert_provider_fence,
-            post_migration=ports.post_gateway_migration,
-        )
+    soft_drain_result, soft_drain_move_results = apply_soft_drain(
+        decision,
+        sandbox_nodes,
+        control_state=control_state,
+        policy=effective_policy,
+        route_reservations=routes_by_job,
+        blocked_job_ids=(
+            pending_drain_job_ids | set(stops.stop_job_ids) | quarantined_job_ids
+        ),
+        pending_wake_sandbox_ids=pending_wake_sandbox_ids or set(),
+        gateway_url=detach_gateway_url,
+        bearer_token=gateway_control_bearer_token,
+        execute=bool(execution_requested and execution_authorized),
+        assert_provider_fence=assert_provider_fence,
+        post_migration=ports.post_gateway_migration,
+    )
 
     # 4. Plan bootstraps and journal + apply provider mutations.
     bootstrap_records, completed_bootstrap_results, bootstrap_intents = (

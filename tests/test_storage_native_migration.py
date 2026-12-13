@@ -125,7 +125,7 @@ class StorageNativeMigrationTests(unittest.TestCase):
 
     def test_runtime_manifest_requires_positive_sandbox_generation(self) -> None:
         runtime = self.runtime()
-        with self.assertRaisesRegex(ValueError, "sandbox generation.*positive"):
+        with self.assertRaises(ValueError):
             StorageNativeSandboxManifest(
                 spec=self.spec(),
                 sandbox_generation=0,

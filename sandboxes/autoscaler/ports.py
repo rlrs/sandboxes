@@ -36,8 +36,4 @@ class AutoscalerPorts:
     scale_decision_to_dict: Callable[[Any], dict[str, Any]]
     dashboard_scale_policy_to_dict: Callable[[Any], dict[str, Any]]
     vm_bootstrap_intent_to_dict: Callable[[Any], dict[str, Any]]
-    apply_soft_drain: Callable[..., tuple[dict[str, Any], list[dict[str, Any]]]] | None = None
-    replay_pending_deletes: Callable[..., list[dict[str, Any]]] | None = None
-    delete_stuck_starts: Callable[..., list[dict[str, Any]]] | None = None
-    quarantine_unverified_guests: Callable[..., tuple[list[ProviderInstance], dict[str, NodeHeartbeat]]] | None = None
     pending_delete_timeout_seconds: float = 30.0

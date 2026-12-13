@@ -224,20 +224,22 @@ class SoftDrainMoverTests(unittest.TestCase):
             replace(worker(job_id), heartbeat=store.get_heartbeat(job_id))
             for job_id in ("200", "300")
         ]
-        with patch.object(cli, "_post_gateway_sandbox_migration", side_effect=post):
-            return cli._apply_soft_drain(
-                decision,
-                nodes,
-                control_state=store,
-                policy=policy or ScalePolicy(drain_on_park_moves_per_cycle=2),
-                route_reservations={"300": tuple(routes)},
-                blocked_job_ids=set(blocked),
-                pending_wake_sandbox_ids={"waking-soon"},
-                gateway_url="http://127.0.0.1:8080",
-                bearer_token="gateway-secret",
-                execute=execute,
-                assert_provider_fence=lambda: None,
-            )
+        from sandboxes.autoscaler import apply_soft_drain
+
+        return apply_soft_drain(
+            decision,
+            nodes,
+            control_state=store,
+            policy=policy or ScalePolicy(drain_on_park_moves_per_cycle=2),
+            route_reservations={"300": tuple(routes)},
+            blocked_job_ids=set(blocked),
+            pending_wake_sandbox_ids={"waking-soon"},
+            gateway_url="http://127.0.0.1:8080",
+            bearer_token="gateway-secret",
+            execute=execute,
+            assert_provider_fence=lambda: None,
+            post_migration=post,
+        )
 
     def store(self, root):
         store = ControlStateStore(postgres_routing_file(self, root / "routes.sqlite"))

@@ -6,49 +6,42 @@ Worker-side memory artifact publication and restoration live in Rust
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import re
+from dataclasses import fields
+from typing import Annotated, Literal
+
+from pydantic import Field, StrictStr, field_validator, model_validator
+from pydantic.dataclasses import dataclass
+
+from .validation import NonNegInt, PosInt, STRICT_CONFIG, Sha256HexStr, validate_dict
 
 OCI_IMAGE = "application/vnd.oci.image.manifest.v1+json"
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 MAX_HEADER = 1024 * 1024
-_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_Sha256Digest = Annotated[StrictStr, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
+_SafeName = Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class CheckpointReference:
-    repository: str
-    tag: str
-    manifest_digest: str
-    media_type: str
-    size: int
+    repository: StrictStr
+    tag: _SafeName
+    manifest_digest: _Sha256Digest
+    media_type: Literal["application/vnd.oci.image.manifest.v1+json", "application/vnd.oci.image.index.v1+json"]
+    size: PosInt
 
-    def __post_init__(self) -> None:
-        if (
-            not isinstance(self.repository, str)
-            or not self.repository
-            or ".." in self.repository.split("/")
-            or not isinstance(self.tag, str)
-            or not _NAME.fullmatch(self.tag)
-            or not isinstance(self.manifest_digest, str)
-            or not _DIGEST.fullmatch(self.manifest_digest)
-            or not isinstance(self.media_type, str)
-            or self.media_type not in {OCI_IMAGE, OCI_INDEX}
-            or type(self.size) is not int
-            or self.size <= 0
-        ):
-            raise ValueError("invalid checkpoint reference")
+    @field_validator("repository")
+    @classmethod
+    def _validate_repository(cls, value: str) -> str:
+        if not value or ".." in value.split("/"):
+            raise ValueError("invalid checkpoint repository")
+        return value
 
     @property
     def backend(self) -> str:
         return "registry"
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            name: getattr(self, name)
-            for name in ("repository", "tag", "manifest_digest", "media_type", "size")
-        }
+        return {item.name: getattr(self, item.name) for item in fields(self)}
 
     def descriptor(self, component: str) -> dict[str, object]:
         return {
@@ -60,94 +53,49 @@ class CheckpointReference:
 
     @classmethod
     def from_dict(cls, raw: object) -> "CheckpointReference":
-        if not isinstance(raw, dict) or set(raw) != {
-            "repository",
-            "tag",
-            "manifest_digest",
-            "media_type",
-            "size",
-        }:
-            raise ValueError("invalid checkpoint reference schema")
-        return cls(**raw)
+        return validate_dict(cls, raw, label="checkpoint reference", require_all=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class MemoryArtifactBlob:
-    name: str
-    digest: str
-    size: int
-    logical_bytes: int
-
-    def __post_init__(self) -> None:
-        if (
-            not isinstance(self.name, str)
-            or not _NAME.fullmatch(self.name)
-            or self.name in {".", ".."}
-            or not isinstance(self.digest, str)
-            or not _DIGEST.fullmatch(self.digest)
-            or type(self.size) is not int
-            or self.size <= 0
-            or type(self.logical_bytes) is not int
-            or self.logical_bytes < 0
-        ):
-            raise ValueError("invalid memory artifact blob")
+    name: _SafeName
+    digest: _Sha256Digest
+    size: PosInt
+    logical_bytes: NonNegInt
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            name: getattr(self, name)
-            for name in ("name", "digest", "size", "logical_bytes")
-        }
+        return {item.name: getattr(self, item.name) for item in fields(self)}
 
     @classmethod
     def from_dict(cls, raw: object) -> "MemoryArtifactBlob":
-        if not isinstance(raw, dict) or set(raw) != {
-            "name",
-            "digest",
-            "size",
-            "logical_bytes",
-        }:
-            raise ValueError("invalid memory artifact schema")
-        return cls(**raw)
+        return validate_dict(cls, raw, label="memory artifact", require_all=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=STRICT_CONFIG)
 class MemoryArtifactPublication:
     reference: CheckpointReference
-    source_manifest_sha256: str
+    source_manifest_sha256: Sha256HexStr
     files: tuple[MemoryArtifactBlob, ...]
 
-    def __post_init__(self) -> None:
+    @model_validator(mode="after")
+    def _validate_publication(self) -> "MemoryArtifactPublication":
         if (
-            not isinstance(self.source_manifest_sha256, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", self.source_manifest_sha256)
-            or not isinstance(self.reference, CheckpointReference)
-            or not isinstance(self.files, tuple)
-            or not self.files
-            or any(not isinstance(file, MemoryArtifactBlob) for file in self.files)
-            or len({file.name for file in self.files}) != len(self.files)
+            not self.files
+            or len({item.name for item in self.files}) != len(self.files)
             or self.reference.media_type != OCI_IMAGE
         ):
             raise ValueError("invalid memory publication")
+        return self
 
     def to_dict(self) -> dict[str, object]:
         return {
             "reference": self.reference.to_dict(),
             "source_manifest_sha256": self.source_manifest_sha256,
-            "files": [file.to_dict() for file in self.files],
+            "files": [item.to_dict() for item in self.files],
         }
 
     @classmethod
     def from_dict(cls, raw: object) -> "MemoryArtifactPublication":
-        if not isinstance(raw, dict) or set(raw) != {
-            "reference",
-            "source_manifest_sha256",
-            "files",
-        }:
-            raise ValueError("invalid memory publication schema")
-        if not isinstance(raw["files"], list):
+        if not isinstance(raw, dict) or not isinstance(raw.get("files"), list):
             raise ValueError("invalid memory publication file inventory")
-        return cls(
-            CheckpointReference.from_dict(raw["reference"]),
-            raw["source_manifest_sha256"],
-            tuple(MemoryArtifactBlob.from_dict(file) for file in raw["files"]),
-        )
+        return validate_dict(cls, raw, label="memory publication", require_all=True)

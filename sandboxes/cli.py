@@ -31,20 +31,16 @@ from .autoscaler import (
     apply_prepared_provider_operations as apply_prepared_provider_operations,
     apply_route_reservations_to_heartbeats as apply_route_reservations_to_heartbeats,
     apply_route_reservations_to_nodes as apply_route_reservations_to_nodes,
-    apply_soft_drain as _autoscaler_apply_soft_drain,
     build_activity_sandbox_warm_resources as build_activity_sandbox_warm_resources,
     builder_pool_nodes as builder_pool_nodes,
-    delete_stuck_starts as _autoscaler_delete_stuck_starts,
     demand_with_build_warm_resources as demand_with_build_warm_resources,
     is_managed_compute_instance as is_managed_compute_instance,
     partition_storage_native_detachable_stop_job_ids as partition_storage_native_detachable_stop_job_ids,
     probe_nodes as _autoscaler_probe_nodes,
     probe_unreachable_node as _autoscaler_probe_unreachable_node,
     provider_for_pool as _autoscaler_provider_for_pool,
-    quarantine_unverified_guests as _autoscaler_quarantine_unverified_guests,
     quota_blocked_roles as quota_blocked_roles,
     reconcile_named_pools as _autoscaler_reconcile_named_pools,
-    replay_pending_deletes as _autoscaler_replay_pending_deletes,
     run_reconcile_cycle as _autoscaler_run_reconcile_cycle,
     sandbox_pool_nodes as sandbox_pool_nodes,
     sandbox_route_reservations as sandbox_route_reservations,
@@ -1853,10 +1849,6 @@ def _post_gateway_sandbox_migration(
     )[0]
 
 
-def _apply_soft_drain(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    return _autoscaler_apply_soft_drain(*args, post_migration=_post_gateway_sandbox_migration, **kwargs)
-
-
 def _post_gateway_sandbox_detach(
     gateway_url: str,
     sandbox_id: str,
@@ -1900,18 +1892,6 @@ def _delete_gateway_sandbox(
 _PENDING_DELETE_REPLAY_TIMEOUT_SECONDS = 30.0
 
 
-def _delete_stuck_starts(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-    return _autoscaler_delete_stuck_starts(
-        *args, delete_node_sandbox=_delete_bounded_json, timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS, **kwargs
-    )
-
-
-def _replay_pending_deletes(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-    return _autoscaler_replay_pending_deletes(
-        *args, delete_gateway_sandbox=_delete_gateway_sandbox, timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS, **kwargs
-    )
-
-
 def _probe_unreachable_node(
     heartbeat: NodeHeartbeat, bearer_token: str | None, heartbeat_ttl_seconds: int = 60,
 ) -> tuple[NodeHeartbeat | None, bool]:
@@ -1924,10 +1904,6 @@ def _probe_nodes(
     heartbeats: dict[str, NodeHeartbeat], bearer_token: str | None, ttl_seconds: int,
 ) -> dict[str, tuple[NodeHeartbeat | None, bool]]:
     return _autoscaler_probe_nodes(heartbeats, bearer_token, ttl_seconds, probe_one=_probe_unreachable_node)
-
-
-def _quarantine_unverified_guests(*args: Any, **kwargs: Any) -> tuple[list[ProviderInstance], dict[str, NodeHeartbeat]]:
-    return _autoscaler_quarantine_unverified_guests(*args, probe_nodes_fn=_probe_nodes, **kwargs)
 
 
 def _autoscaler_ports() -> AutoscalerPorts:
@@ -1948,10 +1924,6 @@ def _autoscaler_ports() -> AutoscalerPorts:
         scale_decision_to_dict=scale_decision_to_dict,
         dashboard_scale_policy_to_dict=dashboard_scale_policy_to_dict,
         vm_bootstrap_intent_to_dict=vm_bootstrap_intent_to_dict,
-        apply_soft_drain=_apply_soft_drain,
-        replay_pending_deletes=_replay_pending_deletes,
-        delete_stuck_starts=_delete_stuck_starts,
-        quarantine_unverified_guests=_quarantine_unverified_guests,
         pending_delete_timeout_seconds=_PENDING_DELETE_REPLAY_TIMEOUT_SECONDS,
     )
 

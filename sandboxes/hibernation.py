@@ -13,20 +13,13 @@ from pydantic.dataclasses import dataclass
 from .validation import NonNegInt, PosInt, STRICT_CONFIG, Sha256HexStr, validate_dict
 
 
-MIB = 1024 * 1024
-HIBERNATION_SCHEMA_VERSION = 1
-HIBERNATION_MANIFEST_VERSION = 2
 HIBERNATION_MANIFEST_NAME = "manifest.json"
 HIBERNATION_COMPLETE_NAME = "COMPLETE"
 HIBERNATION_ALLOCATOR_CHUNK_MB = 1024
 HIBERNATION_FIXED_OVERHEAD_MB = 64
-MAX_HIBERNATION_JSON_BYTES = 1024 * 1024
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
-_SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-_COMMIT = re.compile(r"[0-9a-f]{40,64}\Z")
-_RUNTIME_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}\Z")
 
 
 class HibernationFileRole(str, Enum):
@@ -49,20 +42,6 @@ def _sha256_json(payload: object) -> str:
     return hashlib.sha256(_canonical_json(payload)).hexdigest()
 
 
-def _require_exact_keys(
-    label: str,
-    raw: dict[str, Any],
-    expected: set[str],
-) -> None:
-    actual = set(raw)
-    if actual != expected:
-        missing = sorted(expected - actual)
-        extra = sorted(actual - expected)
-        raise ValueError(
-            f"{label} has invalid schema; missing={missing}, extra={extra}"
-        )
-
-
 def _validate_safe_id(label: str, value: object) -> str:
     if not isinstance(value, str) or not _SAFE_ID.fullmatch(value):
         raise ValueError(f"{label} must be a safe 1-128 character identifier")
@@ -81,12 +60,6 @@ def _validate_digest_or_empty(label: str, value: object) -> str:
     if value == "":
         return ""
     return _validate_digest(label, value)
-
-
-def _validate_runtime_value(label: str, value: object) -> str:
-    if not isinstance(value, str) or not _RUNTIME_VALUE.fullmatch(value):
-        raise ValueError(f"{label} contains unsupported characters")
-    return value
 
 
 def _validate_nonnegative_int(label: str, value: object) -> int:
