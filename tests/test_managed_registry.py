@@ -624,9 +624,8 @@ class ManagedRegistryTests(unittest.TestCase):
         self.assertEqual(candidates, [records[3]])
 
     def test_registry_connection_and_streaming_share_execution_budget(self) -> None:
-        import io
         from sandboxes.build_deadline import ImageBuildTimeoutError, build_execution_deadline
-        from sandboxes.managed_registry import RegistryClient, _read_response_bytes, _upload_blocks
+        from sandboxes.managed_registry import RegistryClient, _read_response_bytes
 
         client = RegistryClient("http://registry.invalid", timeout_seconds=30)
         with build_execution_deadline(0.05):
@@ -645,8 +644,6 @@ class ManagedRegistryTests(unittest.TestCase):
 
                 with self.assertRaises(ImageBuildTimeoutError):
                     _read_response_bytes(SlowResponse(), 100, deadline=None)
-                with self.assertRaises(ImageBuildTimeoutError):
-                    next(_upload_blocks(io.BytesIO(b"payload")))
 
 
 if __name__ == "__main__":

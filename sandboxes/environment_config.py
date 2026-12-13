@@ -408,10 +408,6 @@ class EnvironmentDeploymentConfig:
     # image-roots.sqlite3, else the annotation). Only once every worker runs
     # 0.9.0 with a chunk store: a dispatched root needs both capabilities.
     dispatch_roots: StrictBool = False
-    # Volume-free builds (M2 plan §5.4): the gateway regenerates an
-    # OCI-released image a build names from its chunk-store root (nydus-image
-    # on the gateway); release-oci may then release build inputs.
-    regenerate_bases: StrictBool = False
     # Chunk-store (RAFS) images, off by default (C2.13, design §9 M1).
     chunk_store: ChunkStoreConfig | None = None
 
@@ -432,8 +428,6 @@ class EnvironmentDeploymentConfig:
             raise ValueError("immutable environment producer trust is required")
         if self.builder_enabled and not self.signing_key_file:
             raise ValueError("immutable environment builder requires signing_key_file")
-        if self.regenerate_bases and (self.chunk_store is None or self.chunk_store.store_node is None):
-            raise ValueError("immutable environment regenerate_bases reads roots through chunk_store.store_node")
         if self.builder_enabled and (self.chunk_store is None or self.chunk_store.nydus_image_sha256 is None):
             raise ValueError("immutable environment builder needs a chunk_store with nydus_image_sha256")
         return self
@@ -476,8 +470,6 @@ class EnvironmentDeploymentConfig:
         # Older releases reject unknown fields: write the switch only once set,
         # so a release rollback still reads configs rendered with it off.
         raw = asdict(self) | {"worker_enabled": True}
-        if not self.regenerate_bases:
-            del raw["regenerate_bases"]
         if self.device_budget_percent == DEFAULT_DEVICE_BUDGET_PERCENT:
             del raw["device_budget_percent"]
         if self.chunk_store is None:

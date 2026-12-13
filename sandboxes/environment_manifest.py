@@ -14,7 +14,6 @@ import re
 from typing import Any
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-DOCKER_OVERLAY2_ABI = "ucloud-overlay2-rootfs-v1"
 HOST_EROFS_ABI = "ucloud-host-erofs-environment-v1"
 
 
@@ -78,20 +77,3 @@ class EnvironmentManifest:
             self.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True
         )
         return hashlib.sha256(canonical.encode("ascii")).hexdigest()
-
-    def rootfs_fingerprint(self, backend_abi: str) -> str:
-        """Resolve only qualified ABIs, preserving existing checkpoint bytes.
-
-        Docker currently supplies a single already-composed OCI image. The
-        manifest digest is deliberately not substituted for its legacy rootfs
-        fingerprint. A composed environment requires a qualified backend first.
-        """
-        if backend_abi == HOST_EROFS_ABI:
-            return hashlib.sha256((backend_abi + "\0" + self.sha256).encode("ascii")).hexdigest()
-        if backend_abi != DOCKER_OVERLAY2_ABI:
-            raise ValueError("unqualified rootfs backend ABI")
-        if self.workspace is not None or self.toolkits:
-            raise ValueError("Docker rootfs requires one already-composed image")
-        return hashlib.sha256(
-            (backend_abi + "\0" + self.base).encode("ascii")
-        ).hexdigest()

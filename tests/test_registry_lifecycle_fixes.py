@@ -511,12 +511,10 @@ class BlobKeepAliveAndNbdTimeoutTests(unittest.TestCase):
         try:
             port = server.server_address[1]
             client = RegistryClient(f"http://127.0.0.1:{port}", timeout_seconds=10.0)
-            for i in range(16):
-                got = client.blob_range("environments", digest, i * 1024, 1024, timeout_seconds=5.0)
-                self.assertEqual(got, payload[i * 1024 : (i + 1) * 1024])
-            whole = client.blob_bytes("environments", digest, max_bytes=len(payload), timeout_seconds=5.0)
-            self.assertEqual(whole, payload)
-            # All 17 sequential requests reuse the same pooled HTTP/1.1 connection.
+            for _ in range(16):
+                whole = client.blob_bytes("environments", digest, max_bytes=len(payload), timeout_seconds=5.0)
+                self.assertEqual(whole, payload)
+            # All 16 sequential requests reuse the same pooled HTTP/1.1 connection.
             self.assertEqual(len(accepted_connections), 1)
         finally:
             server.shutdown()

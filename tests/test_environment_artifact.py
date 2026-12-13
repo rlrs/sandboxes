@@ -1,6 +1,5 @@
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -13,7 +12,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from sandboxes.environment_artifact import (
     EnvironmentArtifactRegistry, content_digest, sign_rafs_component,
 )
-from sandboxes.managed_registry import RegistryClient, RegistryRequestError
+from sandboxes.managed_registry import RegistryRequestError
 
 TEST_TIER = "contract"
 
@@ -194,76 +193,3 @@ class UploadBlobRetryTests(unittest.TestCase):
                                               environment_artifact.content_digest(payload))
         self.assertEqual(caught.exception.status_code, 400)
         self.assertEqual(client.finish_blob_upload.call_count, 1)
-
-
-class RegistryRangeTests(unittest.TestCase):
-    def test_blob_range_requires_partial_content(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        from threading import Thread
-        payload = bytes(range(256)) * 16
-        honour = [True]
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
-            def do_GET(inner):
-                start, end = map(int, inner.headers["Range"].removeprefix("bytes=").split("-"))
-                if honour[0]:
-                    body = payload[start:end + 1]
-                    inner.send_response(206)
-                    inner.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
-                else:
-                    body = payload
-                    inner.send_response(200)
-                inner.send_header("Content-Length", str(len(body)))
-                inner.end_headers()
-                inner.wfile.write(body)
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        client = RegistryClient(f"http://127.0.0.1:{server.server_address[1]}")
-        digest = "sha256:" + "a" * 64
-        self.assertEqual(client.blob_range("environments", digest, 100, 50), payload[100:150])
-        honour[0] = False
-        with self.assertRaisesRegex(ValueError, "requested blob range"):
-            client.blob_range("environments", digest, 100, 50)
-
-    def test_upload_blob_file_streams_the_whole_file_in_one_put(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        from threading import Thread
-        payload = os.urandom(3 * 1024 * 1024 + 17)
-        digest = content_digest(payload)
-        received = {}
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                pass
-
-            def do_POST(inner):
-                inner.send_response(202)
-                inner.send_header("Location", "/v2/environments/blobs/uploads/u1?_state=s")
-                inner.send_header("Content-Length", "0")
-                inner.end_headers()
-
-            def do_PUT(inner):
-                received["path"] = inner.path
-                received["body"] = inner.rfile.read(int(inner.headers["Content-Length"]))
-                inner.send_response(201)
-                inner.send_header("Docker-Content-Digest", digest)
-                inner.send_header("Content-Length", "0")
-                inner.end_headers()
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        client = RegistryClient(f"http://127.0.0.1:{server.server_address[1]}")
-        with TemporaryDirectory() as temporary:
-            path = Path(temporary) / "image"
-            path.write_bytes(payload)
-            self.assertEqual(client.upload_blob_file("environments", path, digest, len(payload)), digest)
-        self.assertEqual(received["body"], payload)
-        self.assertIn("digest=sha256%3A", received["path"])

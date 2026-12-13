@@ -16,7 +16,6 @@ from sandboxes.managed_registry import (
 from sandboxes.registry_retention import (
     ENVIRONMENT_REASON,
     SNAPSHOT_REASON,
-    EnvironmentBlobIndex,
     ImageEnvironmentIndex,
     ManagedImage,
     RegistryTagClock,
@@ -394,14 +393,7 @@ class LruEvictionTests(unittest.TestCase):
         self.assertIn("ucloud-managed/p:latest", live)
         self.assertIn(f"ucloud-managed/w@{digest('7')}", live)
 
-    def test_managed_images_group_aliases_and_include_environment_blobs(self) -> None:
-        registry = FakeRegistry()
-        root, component = digest("1"), digest("2")
-        registry.add_environment_root(root, base=component)
-        registry.documents[(ENVIRONMENTS, component)] = {
-            "layers": [{"digest": digest("e"), "size": 900}],
-        }
-        environment_blobs = EnvironmentBlobIndex(registry, ENVIRONMENTS)
+    def test_managed_images_group_aliases(self) -> None:
         records = [
             RegistryTag("ucloud-managed/a", "latest", digest("a")),
             RegistryTag("ucloud-managed/a", "ucloud-digest-sha256-" + "a" * 64, digest("a")),
@@ -411,15 +403,13 @@ class LruEvictionTests(unittest.TestCase):
         images = managed_images(
             records,
             tag_time=lambda record: NOW - timedelta(hours=3 if record.tag == "latest" else 2),
-            blobs=lambda _repository, _digest: {
-                digest("l"): 50, **environment_blobs.blobs(root),
-            },
+            blobs=lambda _repository, _digest: {digest("l"): 50},
         )
 
         self.assertEqual(len(images), 1)
         self.assertEqual(len(images[0].tags), 2)
         self.assertEqual(images[0].last_used, NOW - timedelta(hours=2))
-        self.assertEqual(images[0].blobs, {digest("l"): 50, digest("e"): 900})
+        self.assertEqual(images[0].blobs, {digest("l"): 50})
 
 
 class ExecuteReferencePruneTests(unittest.TestCase):

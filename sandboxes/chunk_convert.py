@@ -23,7 +23,6 @@ import os
 import shutil
 from pathlib import Path
 import socket
-import stat
 import subprocess
 import tarfile
 import threading
@@ -31,12 +30,12 @@ from tempfile import TemporaryDirectory
 import time
 
 from .chunk_index import BUSY, KNOWN, RESERVED
-from .chunk_store import (bootstrap_chunk_size, with_chunk_size, MAX_BOOTSTRAP_BYTES, Locator, PackWriter, bootstrap_key, chunk_map_from_bootstrap,
+from .chunk_store import (MAX_BOOTSTRAP_BYTES, Locator, PackWriter, bootstrap_key, chunk_map_from_bootstrap,
                           blob_layout, chunk_map_key, decode_chunk, encode_tail, pack_key, parse_bootstrap,
                           RAW, ZSTD, store_encoding, tail_key, zstd_compress, zstd_content_size, zstd_decompress)
 from .environment_artifact import (EMPTY_LAYER_DIFF_ID, ENVIRONMENT_ANNOTATION, OCI_IMAGE, RAFS_CONVERTER,
-                                   RafsEnvironmentComponent, canonical_bytes, content_digest, load_environment,
-                                   publish_environment, require_digest, sign_rafs_component)
+                                   canonical_bytes, content_digest, publish_environment, require_digest,
+                                   sign_rafs_component)
 from .managed_registry import RegistryRequestError
 
 _LOG = logging.getLogger(__name__)
@@ -77,6 +76,12 @@ def strip_environment_annotation(document):
                    if name != ENVIRONMENT_ANNOTATION}
     stripped = {name: value for name, value in document.items() if name != "annotations"}
     return stripped | ({"annotations": annotations} if annotations else {})
+
+
+def _normal(name):
+    name = name[2:] if name.startswith("./") else name
+    name = name.strip("/")
+    return "" if name == "." else name
 
 
 def _path_order(member):
@@ -489,71 +494,6 @@ class RafsConverter:
         return {chunk_id for chunk_id, (_, _, clen, flags) in zip(ids, found.entries)
                 if (clen, flags) != (chunks[chunk_id][3], ZSTD if chunks[chunk_id][2] & 1 else RAW)}
 
-    def extend(self, parent_root, layer, diff_id, *, image_config, repository):
-        """A root one layer above ``parent_root``, a whole-image chunk-store root:
-        sandbox builds (docs/images.md). ``layer`` is the filtered commit
-        layer (an uncompressed OCI layer tar) and ``diff_id`` its digest. No OCI
-        image is read or written: the parent's merged bootstrap is the merge's
-        ``--parent-bootstrap``, so only the new layer is converted. The config
-        uploaded to ``repository`` names the parent's layers and this one, with
-        ``image_config`` (Entrypoint, Cmd, Env, WorkingDir, User)."""
-        from .environment_artifact import _upload_blob
-        if self.layout != "image":
-            raise ValueError("sandbox builds extend whole-image roots only")
-        parent = load_environment(self.registry, parent_root)
-        base = self.registry.load(parent.environment.base)
-        if (parent.environment.workspace is not None or parent.environment.toolkits
-                or not isinstance(base, RafsEnvironmentComponent) or base.format["layout"] != "image"):
-            raise ValueError("the parent is not one whole-image chunk-store root")
-        diff_ids = [*base.source_layers, require_digest(diff_id)]
-        config = canonical_bytes({"architecture": "amd64", "os": "linux",
-                                  "config": {key: image_config[key] for key in IMAGE_CONFIG_KEYS},
-                                  "rootfs": {"type": "layers", "diff_ids": diff_ids}})
-        config_digest = content_digest(config)
-        _upload_blob(self.registry.client, repository, config, config_digest)
-        self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        timer = time.monotonic()
-
-        def lap(name):
-            nonlocal timer
-            self.metrics[name + "_s"] = round(time.monotonic() - timer, 3)
-            timer = time.monotonic()
-
-        with TemporaryDirectory(dir=self.work_root) as temporary:
-            scratch = Path(temporary)
-            result, _ = self._layer(None, None, diff_id, scratch, local=layer)
-            lap("extend_layer")
-            compressed = self.store.get(bootstrap_key(self.store.prefix, base.bootstrap["digest"][7:]),
-                                        MAX_BOOTSTRAP_BYTES)
-            bootstrap = zstd_decompress(compressed, zstd_content_size(compressed, MAX_BOOTSTRAP_BYTES))
-            if content_digest(bootstrap) != base.bootstrap["digest"]:
-                raise ValueError("parent bootstrap identity mismatch")
-            merged = self._stack(bootstrap, result, scratch)
-            self._step("image_merged")
-            lap("extend_merge")
-            signed = [self._component(merged, config_digest, diff_ids)]
-            self._step("verified")
-            lap("extend_component")
-            published = self._publish(signed, config_digest, image_config, diff_ids)
-            lap("extend_publish")
-            return {**published, "metrics": dict(self.metrics), "config": config_digest, "config_size": len(config)}
-
-    def _stack(self, parent, result, scratch):
-        """``result``'s layer merged above the merged bootstrap ``parent``."""
-        (scratch / "parent.boot").write_bytes(parent)
-        (scratch / "layer.boot").write_bytes(result.bootstrap)
-        output = scratch / "stacked.boot"
-        subprocess.run([self.nydus_image, "merge", "--parent-bootstrap", str(scratch / "parent.boot"),
-                        "--original-blob-ids", result.blob_id, "-B", str(output), "-J", str(scratch / "stacked.json"),
-                        str(scratch / "layer.boot")], check=True, capture_output=True, timeout=600)
-        merged = output.read_bytes()
-        if not result.blob_id:
-            # A layer without file data (directories, modes, deletions): nydus-image
-            # merge (v2.4.5) then writes its 1 MiB default chunk size, which nydus
-            # itself refuses. Every chunk is the parent's, so its size is the parent's.
-            merged = with_chunk_size(merged, bootstrap_chunk_size(parent))
-        return merged
-
     def _merge(self, results, scratch):
         paths = []
         for position, result in enumerate(results):
@@ -684,117 +624,6 @@ def rafs_build_publisher(registry, store, index, signing_key, work_root):
             _measure("rafs_" + name, value)
         return result["image_manifest"]
     return publish
-
-# --- Verification: the converted tree against the OCI layers (§3 step 7) ---
-
-def _normal(name):
-    name = name[2:] if name.startswith("./") else name
-    name = name.strip("/")
-    return "" if name == "." else name
-
-
-def expected_tree(layer_tars):
-    """The final tree OCI semantics give: path -> attributes, hardlink groups
-    (numbered: a layer replacing one member, as conda's pyc rewrites do, drops only it)."""
-    tree, labels = {}, iter(range(1 << 62))
-    for path in layer_tars:
-        with tarfile.open(path, "r:*") as reader:
-            members = reader.getmembers()
-            # A layer's whiteouts and opaque markers hide only lower layers.
-            for member in members:
-                parent, _, base = _normal(member.name).rpartition("/")
-                prefix = parent + "/" if parent else ""
-                if base == _OPAQUE:
-                    for existing in [key for key in tree if key.startswith(prefix) and key != parent]:
-                        del tree[existing]
-                elif base.startswith(".wh."):
-                    victim = prefix + base[4:]
-                    for existing in [key for key in tree if key == victim or key.startswith(victim + "/")]:
-                        del tree[existing]
-            for member in members:
-                name = _normal(member.name)
-                base = name.rpartition("/")[2]
-                if not name or base.startswith(".wh."):
-                    continue
-                if member.islnk():
-                    target = _normal(member.linkname)
-                    if target in tree:
-                        if tree[target][-1] is None:
-                            tree[target] = tree[target][:-1] + (next(labels),)
-                        tree[name] = tree[target]
-                    continue
-                for existing in [key for key in tree if key.startswith(name + "/")] if not member.isdir() else ():
-                    del tree[existing]
-                content = hashlib.sha256(reader.extractfile(member).read()).hexdigest() if member.isfile() else (
-                    member.linkname if member.issym() else None)
-                xattrs = tuple(sorted((key[len("SCHILY.xattr."):], value) for key, value in member.pax_headers.items()
-                                      if key.startswith("SCHILY.xattr.") and not key.startswith(
-                                          "SCHILY.xattr.trusted.overlay.")))
-                kind = "dir" if member.isdir() else "symlink" if member.issym() else "file" if member.isfile() else (
-                    "char" if member.ischr() else "block" if member.isblk() else "fifo")
-                # Symlink permission bits are not portable (Linux reports 0777).
-                tree[name] = (kind, None if kind == "symlink" else member.mode & 0o7777, member.uid, member.gid,
-                              member.size if member.isfile() else 0, content,
-                              None if member.isdir() else int(member.mtime), xattrs, None)
-    return tree
-
-
-def scan_tree(root):
-    """The same attributes read from a mounted tree."""
-    tree, inodes = {}, {}
-    root = Path(root)
-    for directory, names, files in os.walk(root):
-        for name in names + files:
-            path = Path(directory) / name
-            info = path.lstat()
-            relative = str(path.relative_to(root))
-            mode = info.st_mode
-            kind = ("dir" if stat.S_ISDIR(mode) else "symlink" if stat.S_ISLNK(mode) else "file" if stat.S_ISREG(mode)
-                    else "char" if stat.S_ISCHR(mode) else "block" if stat.S_ISBLK(mode) else "fifo")
-            content = None
-            if kind == "file":
-                with open(path, "rb") as stream:
-                    content = hashlib.file_digest(stream, "sha256").hexdigest() if hasattr(hashlib, "file_digest") \
-                        else hashlib.sha256(stream.read()).hexdigest()
-            elif kind == "symlink":
-                content = os.readlink(path)
-            try:
-                names_ = os.listxattr(path, follow_symlinks=False)
-            except OSError:
-                names_ = []
-            xattrs = tuple(sorted((key, os.getxattr(path, key, follow_symlinks=False).decode(errors="surrogateescape"))
-                                  for key in names_ if not key.startswith("trusted.overlay.")))
-            group = None
-            if kind == "file" and info.st_nlink > 1:
-                group = inodes.setdefault((info.st_dev, info.st_ino), relative)
-            tree[relative] = (kind, None if kind == "symlink" else stat.S_IMODE(mode), info.st_uid, info.st_gid,
-                              info.st_size if kind == "file" else 0, content,
-                              None if kind == "dir" else int(info.st_mtime), xattrs, group)
-    return tree
-
-
-def compare_trees(expected, actual, *, limit=20):
-    """Differences, as text; directory times are not compared (layout 2)."""
-    def groups(tree):
-        found = {}
-        for name, attributes in tree.items():
-            if attributes[-1] is not None:
-                found.setdefault(attributes[-1], set()).add(name)
-        return sorted(sorted(group) for group in found.values() if len(group) > 1)
-    differences = []
-    for name in sorted(set(expected) | set(actual)):
-        if name not in actual or name not in expected:
-            differences.append(f"{name}: {'missing' if name not in actual else 'unexpected'}")
-        elif expected[name][:-1] != actual[name][:-1]:
-            differences.append(f"{name}: expected {expected[name][:-1]}, found {actual[name][:-1]}")
-        if len(differences) >= limit:
-            return differences
-    wanted, found = groups(expected), groups(actual)
-    if wanted != found:
-        differences.append("hardlink groups differ: " + "; ".join(",".join(group[:4]) for group in (
-            [group for group in wanted if group not in found] + [group for group in found if group not in wanted])[:3]))
-    return differences
-
 
 # --- Commands: serve-chunk-index, convert-environment ---
 

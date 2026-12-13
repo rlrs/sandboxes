@@ -28,19 +28,7 @@ def manifest_readers(routing_store):
             for ref in refs if (coordinates := registry_repository_tag_from_image_ref(ref))}
 
 
-def receipt_binds(row, receipt):
-    """A verified regeneration receipt for this row's root and config."""
-    import base64
-    from .environment_artifact import content_digest
-    try:
-        return (receipt.get("verified") is True and receipt.get("root") == row["new_root"]
-                and content_digest(base64.b64decode(receipt["config"], validate=True)) == row["config_digest"])
-    except (KeyError, TypeError, ValueError):
-        return False
-
-
-def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute=False,
-                include_build_inputs=False, receipts=None):
+def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute=False):
     """Delete the OCI manifest of each released image that is not a build input,
     after remembering its tags, so its tag and digest references resolve from
     image_roots. Deletes are fenced inside the usage store's writer transaction."""
@@ -48,25 +36,17 @@ def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute
     from .managed_registry import RegistryRequestError, is_digest_protection_tag
     from .registry_retention import REFERENCE_PRUNE_BATCH, list_repository_tags
     readers, done = manifest_readers(routing_store), roots.oci_released()
-    regenerable, receipts = roots.regenerable(), receipts or {}
     summary = {"wave": wave, "execute": execute, "images": 0, "build_inputs": 0, "gone": 0, "read_by_routes": 0,
-               "leased": {}, "released": 0, "layer_bytes": 0, "unique_layer_bytes": 0, "errors": {},
-               "no_receipt": 0}
-    listed, pending, sizes, receipted = {}, [], {}, {}
+               "leased": {}, "released": 0, "layer_bytes": 0, "unique_layer_bytes": 0, "errors": {}}
+    listed, pending, sizes = {}, [], {}
     for row in roots.rows(wave=wave, state="released"):
         key = (row["repository"], row["manifest_digest"])
         if keys is not None and key not in keys:
             continue
         summary["images"] += 1
-        if key in receipts and receipt_binds(row, receipts[key]):
-            receipted[key] = receipts[key]
         if row["build_input"]:
             summary["build_inputs"] += 1
-            if not include_build_inputs:
-                continue
-            if key not in receipted and key not in regenerable:
-                summary["no_receipt"] += 1
-                continue
+            continue
         try:
             if key[0] not in listed:
                 listed[key[0]] = list_repository_tags(client, key[0])
@@ -91,12 +71,8 @@ def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute
     for start in range(0, len(pending), REFERENCE_PRUNE_BATCH):
         batch, deleted = pending[start:start + REFERENCE_PRUNE_BATCH], []
         if execute:
-            import base64
             for key, tags, _layers in batch:  # Remembered before any delete.
                 roots.record_tags(*key, tags)
-                if key in receipted:
-                    roots.record_regeneration(*key, root=receipted[key]["root"], diff_id=receipted[key]["diff_id"],
-                                              config=base64.b64decode(receipted[key]["config"]))
         with usage.lease_fence() if execute else nullcontext(usage.snapshot()) as snapshot:
             now, holders = datetime.now(timezone.utc), {}
             for lease in snapshot.leases.values():

@@ -11,42 +11,14 @@ import dataclasses
 import os
 from pathlib import Path
 import threading
-from urllib.parse import urlsplit
 
 from .chunk_index import http_range, http_request
-from .chunk_store import bootstrap_devices, chunk_map_regions, pack_key, zstd_decompress
+from .chunk_store import bootstrap_devices, chunk_map_regions, zstd_decompress
 from .environment_artifact import content_digest
 
 
 def store_prefix(base_url):
     return base_url.rstrip("/") + "/v1/objects/"
-
-
-def store_locator(locator, base_url, prefix):
-    """``locator`` with its packs named on the store node, as the index names them for workers."""
-    packs = tuple((digest, store_prefix(base_url) + pack_key(prefix, digest).removeprefix(prefix + "/"))
-                  for digest, _ in locator.packs)
-    return dataclasses.replace(locator, packs=packs)
-
-
-def on_origin(locator, origin):
-    """With a store node configured, ``locator`` with every URL on ``origin``.
-
-    Stored locators keep the store node URL of the day they were built (the
-    index and S3 hold them for good), so a store node that moves leaves them
-    naming the old one; only the object path is the locator's to say. Anything
-    that is not a store object path (S3, a presigned URL) is refused: workers
-    fail closed, never reach S3."""
-    if origin is None:
-        return locator
-
-    def rebased(url):
-        parts = urlsplit(url)
-        if parts.query or parts.fragment or not parts.path.startswith("/v1/objects/"):
-            raise ValueError("chunk locator names a source other than the configured store node")
-        return store_prefix(origin) + parts.path.removeprefix("/v1/objects/")
-    return dataclasses.replace(locator, packs=tuple((digest, rebased(url)) for digest, url in locator.packs),
-                               meta={name: rebased(url) for name, url in locator.meta.items()})
 
 
 def store_access(base_url, token):

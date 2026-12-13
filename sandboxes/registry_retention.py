@@ -596,30 +596,6 @@ def manifest_blob_sizes(
     return blobs
 
 
-class EnvironmentBlobIndex:
-    """Whole-image blob sizes of each environment root's components."""
-
-    def __init__(self, client: RegistryClient, repository: str) -> None:
-        self.client = client
-        self.repository = repository
-        self._roots: dict[str, dict[str, int]] = {}
-        self._components: dict[str, dict[str, int]] = {}
-
-    def blobs(self, root: str) -> dict[str, int]:
-        if not root:
-            return {}
-        if root not in self._roots:
-            blobs: dict[str, int] = {}
-            for component in environment_components(self.client, self.repository, root) or ():
-                if component not in self._components:
-                    self._components[component] = manifest_blob_sizes(
-                        self.client, self.repository, component
-                    )
-                blobs.update(self._components[component])
-            self._roots[root] = blobs
-        return self._roots[root]
-
-
 def execute_reference_prune(
     client: RegistryClient,
     records: ReferenceRetentionDecision | Iterable[RegistryTag],

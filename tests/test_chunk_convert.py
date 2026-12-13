@@ -2,7 +2,6 @@
 write-path step (design §3), granularity, and the tree verifier."""
 import dataclasses
 import hashlib
-import json
 from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
@@ -15,28 +14,16 @@ from unittest.mock import patch
 from tests.chunk_store_support import (REPOSITORY, ChunkStoreFixture, layer, pseudo_random, push_image,
                                        sample_images, signing)
 from sandboxes import chunk_convert, chunk_index, chunk_store
-from sandboxes.chunk_convert import (STEPS, compare_trees, expected_tree, overlay_whiteouts,
+from sandboxes.chunk_convert import (STEPS, overlay_whiteouts,
                                             path_ordered_layer, strip_environment_annotation)
-from sandboxes.environment_artifact import (ENVIRONMENT_ANNOTATION, RafsEnvironmentComponent, load_image_environment,
-                                                   load_environment)
+from sandboxes.environment_artifact import (ENVIRONMENT_ANNOTATION, RafsEnvironmentComponent, load_environment,
+                                                   load_image_environment)
 
 TEST_TIER = "contract"
 
 
 class Crash(Exception):
     pass
-
-
-CONFIG = {"Entrypoint": [], "Cmd": [], "Env": [], "WorkingDir": "", "User": ""}
-
-
-def commit_layer(root):
-    """A filtered commit layer (uncompressed, sorted) over sample image A."""
-    path = Path(root) / "commit.tar"
-    blob, diff_id = layer([("etc", "dir"), ("etc/.wh.hosts", b""), ("opt", "dir"), ("opt/.wh..wh..opq", b""),
-                           ("opt/fresh", pseudo_random("fresh", 40_000))], compress=False)
-    path.write_bytes(blob)
-    return path, diff_id
 
 
 class ConverterTests(unittest.TestCase):
@@ -67,63 +54,6 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(len(store.packs()), len(packs_after_a) + 1)
         self.assertGreater(new_a, 5)
         self.assertNotEqual(first["root"], second["root"])
-
-    def test_a_layer_extends_a_chunk_store_root_without_any_oci(self):
-        store = self.store()
-        parent = store.converter.convert(REPOSITORY, "a")["root"]
-        base = store.registry.load(load_environment(store.registry, parent).environment.base)
-        tar, diff_id = commit_layer(store.root)
-        config = {"Entrypoint": [], "Cmd": ["bash"], "Env": ["PATH=/bin", "A=1"], "WorkingDir": "/app", "User": ""}
-        store.converter.metrics.clear()
-        tags_before = set(store.client.tags)
-        result = store.converter.extend(parent, tar, diff_id, image_config=config, repository="ucloud-managed/x")
-        environment = load_environment(store.registry, result["root"])
-        component = store.registry.load(environment.environment.base)
-        self.assertEqual(component.source_layers, (*base.source_layers, diff_id))
-        self.assertEqual((environment.source_image, environment.image_config), (result["config"], config))
-        self.assertEqual(environment.environment.toolkits, ())
-        written = json.loads(store.client.blobs[result["config"]])
-        self.assertEqual(written["rootfs"]["diff_ids"], [*base.source_layers, diff_id])
-        # Only the new file's chunk is packed; the parent's bootstrap is the merge's base.
-        self.assertEqual(store.converter.metrics.get("chunks_new"), 1)
-        devices = chunk_store.parse_bootstrap(self.bootstrap(store, component)).devices
-        parent_devices = chunk_store.parse_bootstrap(self.bootstrap(store, base)).devices
-        self.assertEqual([d[0] for d in devices[:-1]], [d[0] for d in parent_devices])
-        # No image manifest: the new tags are the component's and the root's.
-        self.assertEqual(sorted(tag.split("-")[0] + "-" + tag.split("-")[1] if tag.startswith("rafs-root") else
-                                tag.split("-")[0] for tag in set(store.client.tags) - tags_before),
-                         ["rafs", "rafs-root"])
-        again = store.converter.extend(parent, tar, diff_id, image_config=config, repository="ucloud-managed/x")
-        self.assertEqual(again["root"], result["root"])
-
-    def test_a_layer_without_file_data_extends_a_root(self):
-        # Directories and deletions only: no blob, so nydus-image merge writes its
-        # 1 MiB default chunk size; the root keeps the parent's 256 KiB.
-        store = self.store()
-        parent = store.converter.convert(REPOSITORY, "a")["root"]
-        path = Path(store.root) / "metadata-only.tar"
-        blob, diff_id = layer([("opt", "dir"), ("opt/app", "dir"), ("etc/.wh.hosts", b"")], compress=False)
-        path.write_bytes(blob)
-        config = {"Entrypoint": [], "Cmd": ["bash"], "Env": [], "WorkingDir": "/", "User": ""}
-        result = store.converter.extend(parent, path, diff_id, image_config=config, repository="ucloud-managed/x")
-        component = store.registry.load(load_environment(store.registry, result["root"]).environment.base)
-        bootstrap = self.bootstrap(store, component)
-        self.assertEqual(chunk_store.bootstrap_chunk_size(bootstrap), chunk_store.CHUNK_BYTES)
-        self.assertEqual(component.source_layers[-1], diff_id)
-
-    def test_only_whole_image_chunk_store_roots_are_extended(self):
-        store = ChunkStoreFixture(self, signer=self.signer, layout="layer")
-        sample_images(store.client)
-        parent = store.converter.convert(REPOSITORY, "a")["root"]
-        tar, diff_id = commit_layer(store.root)
-        with self.assertRaises(ValueError):
-            store.converter.extend(parent, tar, diff_id, image_config=CONFIG, repository="ucloud-managed/x")
-
-    @staticmethod
-    def bootstrap(store, component):
-        key = chunk_store.bootstrap_key(store.index.store.prefix, component.bootstrap["digest"][7:])
-        compressed = store.objects.objects[key]
-        return chunk_store.zstd_decompress(compressed, chunk_store.zstd_content_size(compressed, 1 << 30))
 
     def test_a_rerun_converges_on_the_same_root_without_new_packs(self):
         store = self.store()
@@ -330,42 +260,8 @@ class TreeTests(unittest.TestCase):
             paths[-1].write_bytes(blob)
         return paths
 
-    def test_expected_tree_applies_whiteouts_opaques_and_hardlinks(self):
-        tars = self.tars(layer([("d/x", b"1"), ("d/y", b"2"), ("e/z", b"3"), ("f", b"4")]),
-                         layer([("d/.wh.x", b""), ("e/.wh..wh..opq", b""), ("e/new", b"5"), ("g", ("link", "f"))]))
-        tree = expected_tree(tars)
-        self.assertEqual(sorted(tree), ["d/y", "e/new", "f", "g"])
-        self.assertIsNotNone(tree["g"][-1])
-        self.assertEqual(tree["g"][-1], tree["f"][-1])
-        actual = {name: value[:-1] + (None,) for name, value in tree.items()}
-        actual["g"] = actual["g"][:-1] + ("f",)
-        actual["f"] = actual["f"][:-1] + ("f",)
-        self.assertEqual(compare_trees(tree, actual), [])
-        unlinked = {**actual, "g": actual["g"][:-1] + (None,)}
-        self.assertEqual(compare_trees(tree, unlinked), ["hardlink groups differ: f,g"])
-        broken = dict(actual)
-        broken["d/y"] = ("file", 0o600) + broken["d/y"][2:]
-        del broken["e/new"]
-        self.assertEqual(len(compare_trees(tree, broken)), 2)
-
-    def test_a_replaced_hardlink_member_leaves_its_group(self):
-        # conda: lib/x.pyc is a link into pkgs/; a later layer rewrites lib/x.pyc.
-        tars = self.tars(layer([("pkgs/x.pyc", b"old"), ("lib/x.pyc", ("link", "pkgs/x.pyc")),
-                                ("pkgs/y", b"y"), ("lib/y", ("link", "pkgs/y")), ("lib/y2", ("link", "pkgs/y"))]),
-                         layer([("lib/x.pyc", b"new"), ("pkgs/.wh.y", b"")]),
-                         layer([("pkgs/z", b"z"), ("lib/z", ("link", "pkgs/z"))]))
-        tree = expected_tree(tars)
-        self.assertIsNone(tree["lib/x.pyc"][-1])
-        self.assertEqual(tree["lib/y"][-1], tree["lib/y2"][-1])
-        self.assertNotEqual(tree["lib/y"][-1], tree["lib/z"][-1])
-        actual = {name: value[:-1] + (None,) for name, value in tree.items()}
-        for name, label in (("lib/y", "lib/y"), ("lib/y2", "lib/y"), ("pkgs/z", "lib/z"), ("lib/z", "lib/z")):
-            actual[name] = actual[name][:-1] + (label,)
-        self.assertEqual(compare_trees(tree, actual), [])
-
-    def test_a_layer_out_of_path_order_is_rewritten_in_order_with_the_same_tree(self):
+    def test_a_layer_out_of_path_order_is_rewritten_in_order(self):
         # OpenSWE's slim layers: whiteouts first, then './' directories, then a return to r/.
-        lower = self.tars(layer([("r/a/X/f", b"x"), ("r/a/Y/g", b"y"), ("t/keep", b"k")]))
         upper = self.tars(layer([("t/.wh.keep", b""), ("./t", "dir"), ("r/a/.wh.X", b""), ("./r", "dir"),
                                  ("z/data", b"d"), ("q/link", ("link", "z/data")), ("z/late", ("link", "z/data"))]))[0]
         ordered = self.root / "ordered.tar"
@@ -374,7 +270,6 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(list(members), ["q/link", "./r", "r/a/.wh.X", "./t", "t/.wh.keep", "z/data", "z/late"])
         self.assertTrue(members["q/link"].isfile() and members["z/data"].linkname == "q/link")
         self.assertEqual(members["z/late"].linkname, "q/link")
-        self.assertEqual(expected_tree(lower + [ordered]), expected_tree(lower + [upper]))
         self.assertFalse(path_ordered_layer(ordered, self.root / "again.tar"))
         self.assertFalse((self.root / "again.tar").exists())
 

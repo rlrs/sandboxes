@@ -40,7 +40,6 @@ from .registry_disk import (
 from .registry_retention import (
     ENVIRONMENT_REASON,
     SNAPSHOT_REASON,
-    EnvironmentBlobIndex,
     ImageEnvironmentIndex,
     ManagedImage,
     ReferenceRetentionDecision,
@@ -166,24 +165,9 @@ def run_lru_eviction(
         else None
     )
     routing_store = open_routing_store(config.routing_file())
-    environments = (
-        (
-            ImageEnvironmentIndex(client),
-            EnvironmentBlobIndex(client, config.immutable_environments.repository),
-        )
-        if config.immutable_environments is not None
-        else None
-    )
 
     def blobs(repository: str, digest: str) -> dict[str, int]:
-        result = manifest_blob_sizes(client, repository, digest)
-        if environments is not None:
-            roots, environment_blobs = environments
-            try:
-                result.update(environment_blobs.blobs(roots.root(repository, digest)))
-            except (RegistryRequestError, ValueError):
-                pass
-        return result
+        return manifest_blob_sizes(client, repository, digest)
 
     from .gateway.image_roots import retention_view
 
