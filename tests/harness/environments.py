@@ -20,6 +20,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import socketserver
+import stat
 import tarfile
 import threading
 from typing import Mapping, Sequence
@@ -33,7 +35,6 @@ from sandboxes.environment_artifact import (
     OCI_IMAGE, EnvironmentArtifactRegistry, attach_environment_to_image, canonical_bytes, content_digest,
     publish_environment, sign_rafs_component,
 )
-from sandboxes.environment_backend import EnvironmentBackendServer
 from sandboxes.environment_manifest import EnvironmentManifest
 from sandboxes.image_rootfs import DockerImageConfig
 from sandboxes.managed_registry import (
@@ -378,12 +379,48 @@ class FakeEnvironmentBackend:
         return {"active_components": self._active(), "over_cache_budget": False}
 
 
+class _EnvironmentRpcHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        try:
+            raw = self.rfile.readline(65537)
+            if len(raw) > 65536 or not raw.endswith(b"\n"):
+                raise ValueError("environment request exceeds its bound")
+            request = json.loads(raw)
+            method = request.get("method") if isinstance(request, dict) else None
+            if method in ("metrics", "pressure") and set(request) == {"method"}:
+                result = getattr(self.server.backend, method)()
+            elif method in ("ensure", "drop") and set(request) == {"method", "digest"}:
+                result = getattr(self.server.backend, method)(request["digest"])
+            else:
+                raise ValueError("invalid environment backend request")
+            response = {"result": result}
+        except (ValueError, OSError, RuntimeError) as exc:
+            response = {"error": str(exc)}
+        self.wfile.write(canonical_bytes(response) + b"\n")
+
+
+class _EnvironmentBackendServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 1024
+
+    def __init__(self, path: Path, backend: FakeEnvironmentBackend) -> None:
+        self.backend = backend
+        path = Path(path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.exists():
+            if not stat.S_ISSOCK(path.lstat().st_mode):
+                raise ValueError("environment endpoint is not a socket")
+            path.unlink()
+        super().__init__(str(path), _EnvironmentRpcHandler)
+        path.chmod(0o600)
+
+
 class EnvironmentBackendService:
     """One node's backend, served on its unix socket; outlives agent restarts."""
 
     def __init__(self, socket_path: Path, backend: FakeEnvironmentBackend) -> None:
         self.socket_path, self.backend = socket_path, backend
-        self.server = EnvironmentBackendServer(socket_path, backend)
+        self.server = _EnvironmentBackendServer(socket_path, backend)
         self._thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01},
                                         daemon=True)
         self._thread.start()

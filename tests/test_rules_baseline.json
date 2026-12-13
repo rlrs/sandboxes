@@ -56,19 +56,9 @@
  "test_environment_artifact.py": {
   "private": 2
  },
- "test_environment_backend.py": {
-  "private": 4,
-  "sleep": 1,
-  "test_import": 1
- },
  "test_environment_bootstrap.py": {
   "private": 17,
   "test_import": 3
- },
- "test_environment_rafs.py": {
-  "clock": 2,
-  "sleep": 4,
-  "test_import": 1
  },
  "test_fleet_reader.py": {
   "private": 7,

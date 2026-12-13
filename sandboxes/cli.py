@@ -219,26 +219,6 @@ def build_parser() -> argparse.ArgumentParser:
     environment_key.add_argument("--directory", type=Path, required=True)
     environment_key.set_defaults(func=cmd_provision_environment_key)
 
-    environment_io = subparsers.add_parser(
-        "serve-environment-io", help="Run the optional nodewide authenticated immutable image backend.",
-    )
-    environment_io.add_argument("--root", type=Path, required=True)
-    environment_io.add_argument("--socket", type=Path, required=True)
-    environment_io.add_argument("--cache-bytes", type=int, default=1024 ** 3)
-    # Accepted and ignored for one release: units rendered by 0.10.0 may pass
-    # them, and the backend now always loads on demand.
-    environment_io.add_argument("--disable-prefetch", action="store_true", help=argparse.SUPPRESS)
-    environment_io.add_argument("--shared-traces", action="store_true", help=argparse.SUPPRESS)
-    environment_io.add_argument("--chunk-index-url", default="", help="ucloud-chunk-index, for RAFS components")
-    environment_io.add_argument("--chunk-index-token-file", type=Path)
-    environment_io.add_argument("--chunk-concurrent-misses", type=int, default=32)
-    environment_io.add_argument("--attach-concurrency", type=int, default=1, help="concurrent component attaches")
-    environment_io.add_argument("--chunk-store-url", default="",
-                                help="read RAFS images only from this store node, with the index read token")
-    environment_io.add_argument("--nydusd", default="", help="serve RAFS images with this nydusd (C2.1)")
-    environment_io.add_argument("--nydusd-sha256", default="", help="the nydusd binary's pinned sha256")
-    add_environment_registry_args(environment_io)
-    environment_io.set_defaults(func=cmd_serve_environment_io)
     from .chunk_convert import add_commands as add_chunk_store_commands
     add_chunk_store_commands(subparsers)
     from .chunk_migrate import add_commands as add_chunk_migrate_commands
@@ -705,24 +685,6 @@ def cmd_toolkit_list(args: argparse.Namespace) -> int:
 def cmd_provision_environment_key(args: argparse.Namespace) -> int:
     from .environment_keys import provision
     print(json.dumps(provision(args.directory), sort_keys=True))
-    return 0
-
-
-def cmd_serve_environment_io(args: argparse.Namespace) -> int:
-    from .environment_backend import serve_backend
-    from .environment_config import environment_registry_from_args, read_token
-    if bool(args.chunk_index_url) != bool(args.chunk_index_token_file) or (args.chunk_store_url
-                                                                         and not args.chunk_index_url):
-        raise ValueError("--chunk-index-url and --chunk-index-token-file go together; --chunk-store-url needs them")
-    if bool(args.nydusd) != bool(args.nydusd_sha256) or (args.nydusd and not args.chunk_store_url):
-        raise ValueError("--nydusd and --nydusd-sha256 go together and need --chunk-store-url")
-    chunk_index = (args.chunk_index_url, read_token(args.chunk_index_token_file).decode()) \
-        if args.chunk_index_url else None
-    serve_backend(environment_registry_from_args(args), root=args.root, socket_path=args.socket,
-                  cache_bytes=args.cache_bytes, chunk_index=chunk_index,
-                  concurrent_misses=args.chunk_concurrent_misses, chunk_store_url=args.chunk_store_url or None,
-                  attach_concurrency=args.attach_concurrency,
-                  nydusd=(args.nydusd, args.nydusd_sha256) if args.nydusd else None)
     return 0
 
 

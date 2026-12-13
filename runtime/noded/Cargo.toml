@@ -24,6 +24,7 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 quick-xml = "0.37"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }

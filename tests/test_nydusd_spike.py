@@ -10,7 +10,6 @@ import shutil
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
-import threading
 import unittest
 from unittest import mock
 from urllib import request as urllib_request
@@ -195,36 +194,6 @@ class VirtualBlobTests(unittest.TestCase):
             with self.subTest(blob=blob):
                 self.assertEqual(self.get(component_hex, blob, 0, len(expected), url=no_index_url), expected)
 
-    def test_nydusd_attach_loads_only_what_nydusd_reads(self):
-        from dataclasses import replace
-        from sandboxes.chunk_store import ChunkMap, zstd_decompress
-        from sandboxes.environment_rafs import load_nydusd_image, store_access, store_prefix
-        self.store.index.service.store_url = self.url
-        component_digest = load_environment(self.store.registry, self.roots[0]).components[0]
-        loaded = self.store.registry.load(component_digest)
-        self.store.index.writer.register(component_digest, loaded.bootstrap["digest"], loaded.chunk_map)
-        client = ChunkStoreClient(self.url, WRITE)
-        keys = [item["key"] for item in locator_objects(self.store.index.reader.locator(component_digest), self.url)]
-        self.assertEqual(client.wait(client.warm([{"key": key} for key in keys])["job"], timeout=60)["failed"], 0)
-        _reader, getter = store_access(self.url, READ)
-        base = store_prefix(self.url) + "meta/"
-        expected_boot = zstd_decompress(
-            getter(base + loaded.bootstrap["digest"][7:] + ".boot.zst", loaded.bootstrap["size"] + (1 << 20)),
-            loaded.bootstrap["size"],
-        )
-        expected_map = ChunkMap.decode(
-            getter(base + loaded.chunk_map["digest"][7:] + ".map", loaded.chunk_map["size"])
-        )
-        with TemporaryDirectory() as meta:
-            light = load_nydusd_image(component_digest, loaded, getter=getter, meta_root=meta, origin=self.url)
-            self.assertEqual(light.path.read_bytes(), expected_boot)
-            self.assertEqual((light.map.regions, light.image_size), (expected_map.regions, expected_map.device_size))
-            light.close()
-            self.assertFalse(light.path.exists())
-            wrong = replace(loaded, chunk_map={**loaded.chunk_map, "digest": loaded.bootstrap["digest"]})
-            with self.assertRaises((ValueError, RegistryRequestError)):
-                load_nydusd_image(component_digest, wrong, getter=getter, meta_root=meta, origin=self.url)
-
     def test_warming_a_component_covers_its_blob_tails_and_layouts(self):
         self.store.index.service.store_url = self.url
         component = load_environment(self.store.registry, self.roots[0]).components[0]
@@ -267,68 +236,6 @@ class TailLivenessTests(unittest.TestCase):
             service.register(
                 {"component": "sha256:" + "c" * 64, "bootstrap": component.bootstrap["digest"], "chunk_map": component.chunk_map}
             )
-
-
-class NydusdDeviceTests(unittest.TestCase):
-    def test_a_refused_device_raises_its_own_error(self):
-        from types import SimpleNamespace
-        from sandboxes.environment_nydusd import NydusdDevice
-        with TemporaryDirectory() as directory:
-            path = Path(directory, "not-a-device")
-            path.write_bytes(b"")
-            image = SimpleNamespace(authenticate=lambda keys: None, bootstrap=SimpleNamespace(path=path))
-            with self.assertRaisesRegex(ValueError, "real Linux NBD device"):
-                NydusdDevice(path, image, None, trusted_keys={})
-
-    def test_a_shared_cache_keeps_a_blob_until_its_last_image_detaches(self):
-        from sandboxes.environment_nydusd import NydusdFactory
-        with TemporaryDirectory() as directory:
-            binary = Path(directory, "nydusd-bin")
-            binary.write_bytes(b"pinned")
-            with self.assertRaisesRegex(ValueError, "pinned sha256"):
-                NydusdFactory(str(binary), "0" * 64, "http://store", "token", Path(directory, "nydusd"))
-            factory = NydusdFactory(
-                str(binary), hashlib.sha256(b"pinned").hexdigest(), "http://store", "token", Path(directory, "nydusd")
-            )
-            base, top = "a" * 64, "b" * 64
-            for blob in (base, top):
-                for suffix in (".blob.data", ".blob.meta"):
-                    (factory.cache / (blob + suffix)).write_bytes(b"x")
-            factory.acquire((base, top))
-            factory.acquire((base,))
-            factory.release((base, top))
-            self.assertEqual(sorted(path.name[:1] for path in factory.cache.iterdir()), ["a", "a"])
-            self.assertGreater(factory.cache_bytes(), 0)
-            factory.release((base,))
-            self.assertEqual(list(factory.cache.iterdir()), [])
-            self.assertEqual(factory.cache_bytes(), 0)
-
-    def test_only_a_blobs_first_daemon_starts_alone(self):
-        from sandboxes.environment_nydusd import NydusdFactory
-        with TemporaryDirectory() as directory:
-            binary = Path(directory, "nydusd-bin")
-            binary.write_bytes(b"pinned")
-            factory = NydusdFactory(
-                str(binary), hashlib.sha256(b"pinned").hexdigest(), "http://store", "token", Path(directory, "nydusd")
-            )
-            base, a, b = "a" * 64, "b" * 64, "c" * 64
-
-            def attempt(blobs):
-                done = threading.Event()
-                thread = threading.Thread(target=lambda: (factory.starting(blobs).__enter__(), done.set()))
-                thread.start()
-                return done.wait(0.3), thread
-
-            with factory.starting((base, a)):
-                self.assertTrue(attempt((b,))[0])
-                waited, thread = attempt((base, b))
-                self.assertFalse(waited)
-            thread.join(2)
-            self.assertTrue(attempt((base, a))[0])
-            factory.acquire((base,))
-            factory.release((base,))
-            with factory.starting((base,)):
-                self.assertFalse(attempt((base,))[0])
 
 
 @unittest.skipUnless(shutil.which("go"), "requires Go toolchain")

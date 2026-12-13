@@ -9,6 +9,7 @@ TRUST_FILE = "/etc/ucloud-sandboxes/environment/producers.json"
 KEY_FILE = "/etc/ucloud-sandboxes/environment/producer.pem"
 SOCKET = "/run/ucloud-environment/io.sock"
 SERVICE = "ucloud-environment-io.service"
+NODED_BIN = "/usr/local/libexec/ucloud-noded"
 NBD_MODULES_LOAD = "/etc/modules-load.d/ucloud-sandboxes-nbd.conf"
 CHUNK_TOKEN_FILE = "/etc/ucloud-sandboxes/environment/chunk-index.token"
 WRITE_TOKEN_FILE = "/etc/ucloud-sandboxes/environment/chunk-index-write.token"  # Builders only.
@@ -79,7 +80,7 @@ Group=root
 PrivateMounts=no
 RuntimeDirectory=ucloud-environment
 RuntimeDirectoryMode=0700
-ExecStart=$UCLOUD_AGENT_BIN serve-environment-io --root $UCLOUD_STATE_DIR/environment-io --socket {SOCKET} --cache-bytes {options.environment_cache_bytes}{"" if options.environment_attach_concurrency == 1 else f" --attach-concurrency {int(options.environment_attach_concurrency)}"}{chunk_flags}{registry_flags}
+ExecStart={NODED_BIN} serve-environment-io --root $UCLOUD_STATE_DIR/environment-io --socket {SOCKET} --cache-bytes {options.environment_cache_bytes}{"" if options.environment_attach_concurrency == 1 else f" --attach-concurrency {int(options.environment_attach_concurrency)}"}{chunk_flags}{registry_flags}
 Restart=no
 # Every attached image holds NBD connections, sockets and, for RAFS, its
 # bootstrap: a 512-rollout burst hit the default 1024 at about 140 images.

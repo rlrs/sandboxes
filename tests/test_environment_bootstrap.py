@@ -93,12 +93,6 @@ class EnvironmentBootstrapTests(unittest.TestCase):
                     self.assertEqual("--attach-concurrency 4" in script, attach == 4)  # Absent at the default.
                     self.assertEqual(options.environment_device_budget_percent, budget)
 
-    def test_the_backend_command_still_accepts_units_rendered_by_0_10_0(self):
-        from sandboxes import cli
-        common = ["serve-environment-io", "--root", "/state/environment-io", "--socket", "/run/io.sock"]
-        self.assertEqual(cli.build_parser().parse_args([*common, "--disable-prefetch", "--shared-traces"]).socket,
-                         Path("/run/io.sock"))
-
     def test_worker_and_builder_lifetimes_and_key_separation(self):
         with TemporaryDirectory() as temporary:
             key = provision(Path(temporary) / "key")
@@ -107,7 +101,7 @@ class EnvironmentBootstrapTests(unittest.TestCase):
             common = {"environment_registry_url": "http://registry:5000",
                       "environment_repository": "environments", "environment_trusted_keys_json": public}
             worker = render_vm_init_script(vm_fixtures.VmInitTests._options(**common))
-            self.assertIn("serve-environment-io", worker)
+            self.assertIn("/usr/local/libexec/ucloud-noded serve-environment-io", worker)
             self.assertIn("LimitNOFILE=65536", worker.split("ENVIRONMENT_IO_SERVICE")[1])  # Not 1024 (512-burst EMFILE).
             # Never restarted beneath live devices; restarted only when this init
             # loaded nbd, so a backend started at boot without devices sees them.

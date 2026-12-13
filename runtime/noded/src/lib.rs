@@ -6,6 +6,7 @@ pub mod create;
 pub mod dedicated;
 pub mod ed25519;
 pub mod environment;
+pub mod environment_io;
 pub mod exec;
 pub mod exec_fence;
 pub mod exec_front;
