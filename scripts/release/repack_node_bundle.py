@@ -92,7 +92,9 @@ def validate_digest(path: Path, expected: str, description: str) -> None:
         )
 
 
-def validate_source_bundle(root: Path, manifest: dict[str, object]) -> None:
+def validate_source_bundle(
+    root: Path, manifest: dict[str, object], *, replacing_direct_runsc: bool = False
+) -> None:
     runtime = manifest.get("runtime")
     if manifest.get("version") != 1 or not isinstance(runtime, dict):
         raise ValueError("unsupported package bundle manifest")
@@ -123,15 +125,20 @@ def validate_source_bundle(root: Path, manifest: dict[str, object]) -> None:
     if role == "sandbox":
         direct = runtime["direct_runsc"]
         sidecars = direct.get("sidecars", [])
-        expected = (
-            {"runtime/direct/gvisor-bin/" + name for name in GVISOR_SIDECARS}
-            if direct.get("commit") == GVISOR_COMMIT
-            else set()
-        )
         if not isinstance(sidecars, list) or any(
             not isinstance(item, dict) for item in sidecars
         ):
             raise ValueError("invalid gVisor companion manifest")
+        if replacing_direct_runsc and direct.get("commit") != GVISOR_COMMIT:
+            expected = {
+                str(item.get("file")) for item in sidecars if item.get("file")
+            }
+        else:
+            expected = (
+                {"runtime/direct/gvisor-bin/" + name for name in GVISOR_SIDECARS}
+                if direct.get("commit") == GVISOR_COMMIT
+                else set()
+            )
         if {item.get("file") for item in sidecars} != expected or len(sidecars) != len(
             expected
         ):
@@ -698,7 +705,11 @@ def main() -> None:
         manifest = json.loads(
             (bundle_root / "package-bundle.json").read_text(encoding="utf-8")
         )
-        validate_source_bundle(bundle_root, manifest)
+        validate_source_bundle(
+            bundle_root,
+            manifest,
+            replacing_direct_runsc=args.direct_runsc is not None,
+        )
         add_runtime_debs(bundle_root, manifest, args.extra_runtime_deb)
 
         agent_archive = bundle_root / "runtime/agent/node-agent-runtime.tar"

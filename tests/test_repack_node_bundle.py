@@ -255,6 +255,19 @@ class RepackNodeBundleTests(unittest.TestCase):
             result = VmInitTests._run_bundle_validator(validator, complete)
             self.assertEqual(result.returncode, 0, result.stderr)
             validate_source_bundle(complete, full_manifest)
+            # An older source bundle with a previous pinned gVisor commit and sidecar
+            # set must still validate when direct_runsc is being replaced.
+            old_complete = root / "old_complete"
+            old_manifest = write_bundle(old_complete, "sandbox")
+            replace_direct_runtime(
+                old_complete, old_manifest, source / "runsc", GVISOR_COMMIT, helper
+            )
+            old_manifest["runtime"]["direct_runsc"]["commit"] = "0" * 40
+            validate_source_bundle(
+                old_complete, old_manifest, replacing_direct_runsc=True
+            )
+            with self.assertRaisesRegex(ValueError, "companion executable set mismatch"):
+                validate_source_bundle(old_complete, old_manifest)
             full_manifest["runtime"]["direct_runsc"].pop("build_manifest")
             manifest_path.write_text(json.dumps(full_manifest))
             result = VmInitTests._run_bundle_validator(validator, complete)
