@@ -67,23 +67,6 @@ def _row_factory(cursor):
     return lambda values: _Row(zip(names, values))
 
 
-class _Connection:
-    """DB-API parameter-style boundary; SQL dialects are explicit methods below."""
-
-    def __init__(self, connection):
-        self.connection = connection
-
-    def execute(self, query, parameters=()):
-        # Domain queries use qmark parameters and contain no question-mark
-        # literals/operators. Values always remain separate bound parameters.
-        return self.connection.execute(query.replace("?", "%s"), parameters)
-
-    def executemany(self, query, parameters):
-        cursor = self.connection.cursor()
-        cursor.executemany(query.replace("?", "%s"), parameters)
-        return cursor
-
-
 def _transactional(method, isolation=None):
     @wraps(method)
     def call(self, *args, **kwargs):
@@ -252,7 +235,7 @@ class PostgresRoutingStore(RoutingStore):
             )
         for key in sorted(keys - touched):
             conn.execute(
-                """INSERT INTO worker_capacity_revisions(identity,revision) VALUES (?,1)
+                """INSERT INTO worker_capacity_revisions(identity,revision) VALUES (%s,1)
                 ON CONFLICT(identity) DO UPDATE SET revision=worker_capacity_revisions.revision+1""",
                 (key,),
             )
@@ -296,22 +279,6 @@ class PostgresRoutingStore(RoutingStore):
         if not self._same_capacity_projection(previous, route):
             self._fence_route(conn, route)
         return super()._write_sandbox_lifecycle(conn, route)
-
-    def _write_sandbox_migration(self, conn, migration):
-        self._capacity_fence(
-            conn,
-            (
-                migration.source_node_id,
-                migration.source_job_id,
-                migration.source_node_url,
-            ),
-            (
-                migration.destination_node_id,
-                migration.destination_job_id,
-                migration.destination_node_url,
-            ),
-        )
-        return super()._write_sandbox_migration(conn, migration)
 
     def reserve_sandbox_wakes(self, requests):
         with self._transaction() as conn:
@@ -382,8 +349,8 @@ class PostgresRoutingStore(RoutingStore):
         if identity is None:
             return None
         row = conn.execute(
-            """SELECT * FROM gateway_commands WHERE command_id=?
-            AND claim_token=? AND state='running' AND claim_until>clock_timestamp()
+            """SELECT * FROM gateway_commands WHERE command_id=%s
+            AND claim_token=%s AND state='running' AND claim_until>clock_timestamp()
             FOR UPDATE""",
             identity,
         ).fetchone()
@@ -416,7 +383,7 @@ class PostgresRoutingStore(RoutingStore):
                 and row["generation"] is None
             ):
                 conn.execute(
-                    "UPDATE gateway_commands SET generation=? WHERE command_id=?",
+                    "UPDATE gateway_commands SET generation=%s WHERE command_id=%s",
                     (route.generation, row["command_id"]),
                 )
 
@@ -436,7 +403,7 @@ class PostgresRoutingStore(RoutingStore):
                 # an external DELETE has no command context and cannot grant
                 # that permission. Release and permission commit together.
                 conn.execute(
-                    "UPDATE gateway_commands SET generation=NULL WHERE command_id=?",
+                    "UPDATE gateway_commands SET generation=NULL WHERE command_id=%s",
                     (command["command_id"],),
                 )
             return removed
@@ -446,8 +413,8 @@ class PostgresRoutingStore(RoutingStore):
         with self._transaction() as conn:
             rows = conn.execute(
                 """UPDATE gateway_commands SET state='done',claim_token=NULL,claim_until=NULL,
-                result_status=410,result_headers=?::jsonb,result_body=?,completed_at=clock_timestamp()
-                WHERE sandbox_id=? AND kind='create' AND state!='done' RETURNING command_id""",
+                result_status=410,result_headers=%s::jsonb,result_body=%s,completed_at=clock_timestamp()
+                WHERE sandbox_id=%s AND kind='create' AND state!='done' RETURNING command_id""",
                 (
                     json.dumps({"Content-Type": "application/json"}),
                     b'{"error":"sandbox creation was cancelled by deletion","error_code":"sandbox_create_cancelled","retryable":false}',
@@ -456,7 +423,7 @@ class PostgresRoutingStore(RoutingStore):
             ).fetchall()
             if rows:
                 conn.execute(
-                    "DELETE FROM pending WHERE sandbox_id=? AND operation_id=ANY(?) AND failure_reason='queued_create'",
+                    "DELETE FROM pending WHERE sandbox_id=%s AND operation_id=ANY(%s) AND failure_reason='queued_create'",
                     (sandbox_id, [str(row["command_id"]) for row in rows]),
                 )
             return len(rows)
@@ -467,7 +434,7 @@ class PostgresRoutingStore(RoutingStore):
             return [dict(row) for row in conn.execute(
                 """SELECT sandbox_id, state, attempts, created_at, deadline, next_attempt_at
                 FROM gateway_commands WHERE kind='create' AND state!='done'
-                ORDER BY created_at LIMIT ?""", (max(1, int(limit)),))]
+                ORDER BY created_at LIMIT %s""", (max(1, int(limit)),))]
 
     def allocate_sandbox_create_with_pending(self, allocation, **kwargs):
         with self._transaction() as conn:
@@ -483,7 +450,7 @@ class PostgresRoutingStore(RoutingStore):
         if command["kind"] != "create" or command["sandbox_id"] != route.sandbox_id:
             raise PlacementCommandRejected("placement command allocation differs")
         conn.execute(
-            "UPDATE gateway_commands SET generation=? WHERE command_id=?",
+            "UPDATE gateway_commands SET generation=%s WHERE command_id=%s",
             (route.generation, command["command_id"]),
         )
 
@@ -495,10 +462,10 @@ class PostgresRoutingStore(RoutingStore):
         # row to lock); its route row then orders every other writer, and each
         # later statement reads the newest commit.
         conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(?,0))",
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
             (self.schema + "/create/" + sandbox_id,),
         )
-        conn.execute("SELECT 1 FROM sandboxes WHERE sandbox_id=? FOR UPDATE", (sandbox_id,))
+        conn.execute("SELECT 1 FROM sandboxes WHERE sandbox_id=%s FOR UPDATE", (sandbox_id,))
 
     def reserve_create_intent(self, allocation, **kwargs):
         with self._transaction() as conn:
@@ -519,7 +486,7 @@ class PostgresRoutingStore(RoutingStore):
     def confirm_create(self, route):
         with self._transaction() as conn:
             conn.execute(
-                "SELECT 1 FROM sandboxes WHERE sandbox_id=? FOR UPDATE", (route.sandbox_id,)
+                "SELECT 1 FROM sandboxes WHERE sandbox_id=%s FOR UPDATE", (route.sandbox_id,)
             )
             return super().confirm_create(route)
 
@@ -545,7 +512,7 @@ class PostgresRoutingStore(RoutingStore):
     def confirm_creates(self, routes, **kwargs):
         with self._transaction() as conn:
             for sandbox_id in sorted(route.sandbox_id for route in routes):
-                conn.execute("SELECT 1 FROM sandboxes WHERE sandbox_id=? FOR UPDATE", (sandbox_id,))
+                conn.execute("SELECT 1 FROM sandboxes WHERE sandbox_id=%s FOR UPDATE", (sandbox_id,))
             return super().confirm_creates(routes, **kwargs)
 
     def migrate(self):
@@ -601,7 +568,7 @@ class PostgresRoutingStore(RoutingStore):
             # One SQL statement has one coherent snapshot under autocommit;
             # do not pay BEGIN/SET/COMMIT for each exact-owner lookup.
             with self.pool.connection() as conn:
-                return _Connection(conn).execute(query, parameters).fetchone()
+                return conn.execute(query, parameters).fetchone()
         except psycopg.Error as exc:
             raise RoutingUnavailable("PostgreSQL routing read failed") from exc
 
@@ -615,7 +582,7 @@ class PostgresRoutingStore(RoutingStore):
         try:
             # One statement under autocommit has one coherent snapshot.
             with self.pool.connection() as conn:
-                yield _Connection(conn)
+                yield conn
         except psycopg.Error as exc:
             raise RoutingUnavailable("PostgreSQL routing read failed") from exc
 
@@ -632,7 +599,7 @@ class PostgresRoutingStore(RoutingStore):
             ):
                 # One snapshot across every query: GC's completeness check and
                 # all other multi-query domain reads rely on it.
-                yield _Connection(conn)
+                yield conn
         except psycopg.Error as exc:
             raise RoutingUnavailable("PostgreSQL routing read failed") from exc
 
@@ -715,11 +682,10 @@ class PostgresRoutingStore(RoutingStore):
                             else "SERIALIZABLE"
                         )),
                     ):
-                        adapted = _Connection(conn)
-                        token = self._current.set(adapted)
+                        token = self._current.set(conn)
                         capacity_token = self._capacity_touched.set(set())
                         try:
-                            yield adapted
+                            yield conn
                             self.validate_authority()
                             body_done = time.monotonic()
                         finally:
@@ -746,7 +712,7 @@ class PostgresRoutingStore(RoutingStore):
     def sandbox_route_rows_readonly(self, *, node_identity=None):
         """Fresh rows for readers that memoize validation of identical rows."""
         where = (
-            "WHERE node_id=? OR job_id=? OR node_url IN (?,?)" if node_identity else ""
+            "WHERE node_id=%s OR job_id=%s OR node_url IN (%s,%s)" if node_identity else ""
         )
         with self._connect() as conn:
             return conn.execute(
@@ -758,7 +724,7 @@ class PostgresRoutingStore(RoutingStore):
         conn.execute(
             """INSERT INTO sandbox_storage_dependencies
             SELECT value->>0,(value->>1)::bigint,value->>2
-            FROM jsonb_array_elements(?::jsonb)
+            FROM jsonb_array_elements(%s::jsonb)
             ON CONFLICT(sandbox_id) DO UPDATE SET generation=excluded.generation,
                 storage_snapshot_json=excluded.storage_snapshot_json
             WHERE excluded.storage_snapshot_json!='{}' """,

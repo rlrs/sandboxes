@@ -42,7 +42,7 @@ class PostgresRoutingSnapshotTests(unittest.TestCase):
         self.directory.cleanup()
 
     def test_gc_roots_use_the_snapshot_that_passed_completeness(self):
-        from sandboxes.shared_control.routing_repository import _Connection
+        import psycopg
 
         first = {"root": "already-published"}
         later = {"root": "not-in-the-checked-snapshot"}
@@ -55,13 +55,13 @@ class PostgresRoutingSnapshotTests(unittest.TestCase):
                 storage_snapshot=first,
             )
         )
-        original_execute = _Connection.execute
+        original_execute = psycopg.Connection.execute
         inserted = False
 
-        def interleaved_execute(adapter, query, parameters=()):
+        def interleaved_execute(conn, query, parameters=None, **kwargs):
             nonlocal inserted
-            result = original_execute(adapter, query, parameters)
-            if "LEFT JOIN sandbox_storage_dependencies" in query and not inserted:
+            result = original_execute(conn, query, parameters, **kwargs)
+            if isinstance(query, str) and "LEFT JOIN sandbox_storage_dependencies" in query and not inserted:
                 inserted = True
                 # Another connection publishes a new route after the complete
                 # snapshot was checked. Its roots must wait for the next scan.
@@ -80,7 +80,7 @@ class PostgresRoutingSnapshotTests(unittest.TestCase):
                     )
             return result
 
-        with patch.object(_Connection, "execute", interleaved_execute):
+        with patch.object(psycopg.Connection, "execute", interleaved_execute):
             self.assertEqual(
                 self.store.storage_snapshot_dependencies_readonly(
                     require_complete=True
