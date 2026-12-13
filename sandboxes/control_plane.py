@@ -259,7 +259,6 @@ class ControlPlaneHandler(GatewayExchange):
     wake_consolidation_policy: ScalePolicy = ScalePolicy()
     server_version = "ucloud-sandboxes-control-plane/0.1"
     dispatch_environment_roots = False
-    async_proxy_enabled = True
     # Toolkit layers (docs/images.md); None without a signing key.
     toolkit_composer = None
     image_recipes = None
@@ -1584,10 +1583,7 @@ class ControlPlaneHandler(GatewayExchange):
         except ValueError as exc:
             self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
-        if (self.command == "GET" and urlparse(self.path).path.endswith("/events")
-                and self.async_proxy_enabled):
-            # This route has one transport selected at server bootstrap. After
-            # parsing/auth/authoritative resolution, only asynchronous I/O remains.
+        if self.command == "GET" and urlparse(self.path).path.endswith("/events"):
             if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
                 self._write_json({"error": "event polls must not contain a request body"},
                                  status=HTTPStatus.BAD_REQUEST)
@@ -1610,8 +1606,6 @@ class ControlPlaneHandler(GatewayExchange):
         memory budget. If that budget is occupied, retain the handler's bounded
         synchronous path; never queue/replay a mutation after dispatch.
         """
-        if not self.async_proxy_enabled:
-            return False
         weight = max(1, len(body)) if body is not None else 0
         limiter = self.upload_memory_limiter
         if weight and not limiter.acquire(blocking=False, weight=weight):
@@ -1915,7 +1909,6 @@ class ControlPlaneHandler(GatewayExchange):
 def build_server(
     host: str,
     port: int,
-    control_state_file: Path,
     *,
     gateway_bearer_token: str,
     sandbox_api_token: str,
@@ -1924,10 +1917,8 @@ def build_server(
     deployment_id: str,
     routing_file: Path,
     image_file: Path,
-    metrics_file: Path,
     heartbeat_ttl_seconds: int = 120,
     isolate_fleet_reads: bool = False,
-    async_proxy_responses: bool = True,
     queue_placement: bool = False,
     placement_worker: bool = False,
     registry_url: str | None = None,
@@ -1983,7 +1974,6 @@ def build_server(
     if create_target_concurrency_per_node < 1:
         raise ValueError("create target concurrency per node must be positive")
     resolved_telemetry = telemetry or Telemetry.disabled("ucloud-sandbox-gateway")
-    del control_state_file, metrics_file
     routing_store = open_routing_store(routing_file)
     routing_store.telemetry = resolved_telemetry
     store = ControlStateStore(routing_store)
@@ -2023,8 +2013,8 @@ def build_server(
     BoundHandler.placement_worker = placement_worker
     placement_queue=None
     if queue_placement:
-        if not async_proxy_responses or placement_worker:
-            raise ValueError('queued placement requires asynchronous public responses')
+        if placement_worker:
+            raise ValueError('placement_worker cannot also enqueue placements')
         from .shared_control.placement_queue import (
             IsolatedPlacementResponses, PlacementQueue, PlacementQueueClient)
         from .shared_control.database import postgres_transaction_observer, process_pool_share
@@ -2130,7 +2120,6 @@ def build_server(
     BoundHandler.sandbox_create_busy_sampler = GatewayBusySampler(metrics_store)
     BoundHandler.create_image_pull_tasks = CreateImagePullTasks(ENVIRONMENT_ATTACH_WAIT_SECONDS)
     BoundHandler.telemetry = resolved_telemetry
-    BoundHandler.async_proxy_enabled = bool(async_proxy_responses)
 
     def _cleanup_resources() -> None:
         if pull_stop_event is not None:

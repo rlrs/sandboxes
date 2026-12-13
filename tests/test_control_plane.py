@@ -113,11 +113,7 @@ def build_server(test, *args, **kwargs):
         "image_file",
         heartbeat_file.with_name(f"{heartbeat_file.stem}-images.json"),
     )
-    kwargs.setdefault(
-        "metrics_file",
-        heartbeat_file.with_name(f"{heartbeat_file.stem}-metrics.sqlite"),
-    )
-    server = _build_server(*args, **kwargs)
+    server = _build_server(*args[:2], **kwargs)
     if not explicit_public_auth:
         server.RequestHandlerClass._check_authorized = lambda _self: True
         server.RequestHandlerClass._check_heartbeat_authorized = lambda _self: True
@@ -825,10 +821,8 @@ class ControlPlaneTests(unittest.TestCase):
             gateway = _build_server(
                 "127.0.0.1",
                 0,
-                root / "control-state.sqlite",
                 routing_file=postgres_routing_file(self, root / "routes.sqlite"),
                 image_file=root / "images.json",
-                metrics_file=root / "metrics.sqlite",
                 gateway_bearer_token="gateway-secret",
                 sandbox_api_token="sandbox-api-secret",
                 heartbeat_bearer_token="heartbeat-secret",
@@ -930,10 +924,8 @@ class ControlPlaneTests(unittest.TestCase):
                     _build_server(
                         "127.0.0.1",
                         0,
-                        root / "control-state.sqlite",
                         routing_file=postgres_routing_file(self, root / "routes.sqlite"),
                         image_file=root / "images.json",
-                        metrics_file=root / "metrics.sqlite",
                         deployment_id="test-deployment",
                         **credentials,
                     )
@@ -943,10 +935,8 @@ class ControlPlaneTests(unittest.TestCase):
             gateway = _build_server(
                 "127.0.0.1",
                 0,
-                root / "control-state.sqlite",
                 routing_file=postgres_routing_file(self, root / "routes.sqlite"),
                 image_file=root / "images.json",
-                metrics_file=root / "metrics.sqlite",
                 gateway_bearer_token="gateway-secret",
                 sandbox_api_token="sandbox-api-secret",
                 heartbeat_bearer_token="heartbeat-secret",
@@ -991,10 +981,8 @@ class ControlPlaneTests(unittest.TestCase):
             gateway = _build_server(
                 "127.0.0.1",
                 0,
-                root / "control-state.sqlite",
                 routing_file=postgres_routing_file(self, route_file),
                 image_file=root / "images.json",
-                metrics_file=root / "metrics.sqlite",
                 gateway_bearer_token="gateway-secret",
                 sandbox_api_token="sandbox-api-secret",
                 heartbeat_bearer_token="heartbeat-secret",
@@ -1025,7 +1013,6 @@ class ControlPlaneTests(unittest.TestCase):
                 root,
                 routing_file=root / "routes.sqlite",
                 gateway_bearer_token="secret-token",
-                metrics_file=root / "metrics.sqlite",
             )
             with _running_server(gateway) as base:
                 unauthorized_metrics = self._json_request(
@@ -1051,7 +1038,6 @@ class ControlPlaneTests(unittest.TestCase):
                 routing_file=root / "routes.sqlite",
                 gateway_bearer_token="secret-token",
                 sandbox_api_token="sandbox-api-secret",
-                metrics_file=root / "metrics.sqlite",
             )
             with _running_server(gateway) as base:
                 statuses = {}

@@ -1030,10 +1030,7 @@ class SandboxProxy:
         http_route: SandboxHttpRoute | None,
         wait_ms: int,
     ) -> bool:
-        if not getattr(ex, "async_proxy_enabled", True) or (
-            ex.headers.get("Transfer-Encoding")
-            or ex.headers.get("Content-Length", "0") != "0"
-        ):
+        if ex.headers.get("Transfer-Encoding") or ex.headers.get("Content-Length", "0") != "0":
             return False
         routing_store, path = self._routing(ex), ex.path
 

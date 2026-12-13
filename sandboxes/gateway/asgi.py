@@ -31,7 +31,7 @@ from opentelemetry.trace import SpanKind
 from starlette.datastructures import Headers
 import uvicorn
 
-from ..build_context_store import ContentLengthReader
+from ..build_context_store import store_build_context_exchange
 from ..deployment import service_health
 from ..http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
@@ -257,34 +257,7 @@ class GatewayExchange:
         self._response_body = body
 
     def _store_build_context(self, digest: str) -> None:
-        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0]
-        if content_type.strip().lower() != "application/gzip":
-            self.close_connection = True
-            self._write_json(
-                {"error": "build contexts require Content-Type: application/gzip"},
-                status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-            )
-            return
-        try:
-            length = self._request_content_length(max_bytes=self.build_context_store.max_blob_bytes)
-            result = self.build_context_store.put_with_status(
-                digest,
-                ContentLengthReader(self.rfile, length),
-                content_length=length,
-            )
-            self.build_context_store.gc(protected=(digest,))
-        except RequestBodyTooLargeError as exc:
-            self.close_connection = True
-            self._write_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-            return
-        except (OSError, ValueError) as exc:
-            self.close_connection = True
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        self._write_json(
-            {"digest": digest, "size": length, "deduplicated": result.deduplicated},
-            status=HTTPStatus.OK if result.deduplicated else HTTPStatus.CREATED,
-        )
+        store_build_context_exchange(self, digest)
 
     def _defer_proxy(self, deferred: _DeferredNodeRpc | _DeferredProvider | _DeferredStreamDownload) -> None:
         self._deferred = deferred
@@ -869,25 +842,24 @@ def _register_gpu_job_routes(app: FastAPI, run: Any) -> None:
     async def cancel_gpu_job(request: Request, job_id: str) -> Response:
         return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: (HTTPStatus.OK, svc.cancel(job_id))))
 
+    def _worker_lease(body: dict[str, Any]) -> dict[str, str]:
+        return {
+            "worker_id": str(body.get("worker_id") or "").strip(),
+            "lease_token": str(body.get("lease_token") or "").strip(),
+        }
+
     @app.post("/v1/gpu-jobs/{job_id}/heartbeat")
     async def heartbeat_gpu_job(request: Request, job_id: str) -> Response:
-        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
-            body = ex._read_json_body()
-            return HTTPStatus.OK, svc.heartbeat(
-                job_id,
-                worker_id=str(body.get("worker_id") or "").strip(),
-                lease_token=str(body.get("lease_token") or "").strip(),
-            )
-        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
+        return await run(request, lambda ex: _gpu_job_handle(
+            ex, lambda svc: (HTTPStatus.OK, svc.heartbeat(job_id, **_worker_lease(ex._read_json_body()))),
+        ))
 
     @app.post("/v1/gpu-jobs/{job_id}/events")
     async def append_gpu_job_event(request: Request, job_id: str) -> Response:
         def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
             body = ex._read_json_body()
             ev = svc.append_event(
-                job_id,
-                worker_id=str(body.get("worker_id") or "").strip(),
-                lease_token=str(body.get("lease_token") or "").strip(),
+                job_id, **_worker_lease(body),
                 stream=str(body.get("stream") or "stdout").strip(),
                 data=str(body.get("data") or ""),
             )
@@ -900,9 +872,7 @@ def _register_gpu_job_routes(app: FastAPI, run: Any) -> None:
             body = ex._read_json_body()
             raw_exit = body.get("exit_code")
             return HTTPStatus.OK, svc.commit(
-                job_id,
-                worker_id=str(body.get("worker_id") or "").strip(),
-                lease_token=str(body.get("lease_token") or "").strip(),
+                job_id, **_worker_lease(body),
                 status=str(body.get("status") or "").strip(),
                 exit_code=None if raw_exit is None else _gpu_job_int(raw_exit),
                 stdout_tail=str(body.get("stdout_tail") or ""),
@@ -1105,7 +1075,6 @@ def dispatch_in_process_command(
     class CommandExchange(handler_cls):  # type: ignore[valid-type, misc]
         placement_worker = True
         placement_queue = None
-        async_proxy_enabled = False
 
     body = bytes(command["body"])
     headers = Headers({

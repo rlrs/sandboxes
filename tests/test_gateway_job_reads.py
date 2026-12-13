@@ -59,7 +59,7 @@ class NodeServer(ThreadingHTTPServer):
 
 
 class GatewayJobReadTests(unittest.TestCase):
-    async_proxy_responses = True
+    max_http_request_threads = 2
 
     def setUp(self):
         self.stack = ExitStack()
@@ -105,12 +105,12 @@ class GatewayJobReadTests(unittest.TestCase):
         self.stack.enter_context(running(self.node))
         self.addCleanup(self.release.set)
         self.gateway = build_server(
-            "127.0.0.1", 0, self.root / "control.sqlite",
+            "127.0.0.1", 0,
             gateway_bearer_token="operator", sandbox_api_token="public",
             heartbeat_bearer_token="heartbeat", node_control_bearer_token="node-private",
             deployment_id="test", routing_file=postgres_routing_file(self, self.root / "routing.sqlite"),
-            image_file=self.root / "images.json", metrics_file=self.root / "metrics.sqlite",
-            max_http_request_threads=2, async_proxy_responses=self.async_proxy_responses,
+            image_file=self.root / "images.json",
+            max_http_request_threads=2,
         )
         self.stack.enter_context(running(self.gateway))
         self.handler = self.gateway.RequestHandlerClass
@@ -263,46 +263,6 @@ class HeldJobReadTests(GatewayJobReadTests):
         # Bytes below the cached count exist only in the sandbox.
         status, _headers, body = self.read(self.get(below))
         self.assertEqual(status, 409)
-
-
-class SynchronousJobReadTests(GatewayJobReadTests):
-    async_proxy_responses = False
-
-    def test_synchronous_reads_get_the_wait_in_their_deadline(self):
-        self.release.set()
-        deadlines = []
-        proxy = self.handler._proxy_request
-
-        def recording_proxy(handler, node_url, path, **kwargs):
-            deadlines.append((path, kwargs.get("timeout_seconds")))
-            return proxy(handler, node_url, path, **kwargs)
-
-        with patch.object(self.handler, "_proxy_request", recording_proxy):
-            for path in ("/v1/sandboxes/s/jobs/job-1?wait_ms=99999&after=2.0.0",
-                         "/v1/sandboxes/s/jobs/job-1/logs/stdout?offset=0&limit=10&wait_ms=1500",
-                         "/v1/sandboxes/s/jobs/job-1"):
-                status, _headers, body = self.read(self.get(path))
-                self.assertEqual(status, 200, body)
-        self.assertEqual(deadlines, [
-            ("/v1/sandboxes/s/jobs/job-1?wait_ms=99999&after=2.0.0", DEFAULT_PROXY_TIMEOUT_SECONDS + 25),
-            ("/v1/sandboxes/s/jobs/job-1/logs/stdout?offset=0&limit=10&wait_ms=1500",
-             DEFAULT_PROXY_TIMEOUT_SECONDS + 1.5),
-            ("/v1/sandboxes/s/jobs/job-1", DEFAULT_PROXY_TIMEOUT_SECONDS),
-        ])
-        self.assertEqual([path for path, _ in self.calls], [path for path, _ in deadlines])
-        self.assertEqual(self.cached().stdout_bytes, 20)
-
-    def test_synchronous_log_reads_cache_their_record(self):
-        self.release.set()
-        status, _headers, body = self.read(self.get("/v1/sandboxes/s/jobs/job-1/logs/stdout?offset=0"))
-        self.assertEqual(status, 200)
-        self.assertEqual(self.cached().stdout_bytes, 20)
-        self.answers["/v1/sandboxes/s/jobs/job-1/logs/stderr?offset=0"] = (
-            200, {"stream": "stderr", "offset": 0, "next_offset": 0, "data": "", "eof": True,
-                  "job": {"job_id": "job-1"}})
-        status, _headers, body = self.read(self.get("/v1/sandboxes/s/jobs/job-1/logs/stderr?offset=0"))
-        self.assertEqual(status, 502)
-        self.assertIn("invalid managed process state", body["error"])
 
 
 class ParkedJobReadTests(GatewayJobReadTests):

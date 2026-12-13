@@ -85,8 +85,7 @@
   "test_import": 2
  },
  "test_gateway_job_reads.py": {
-  "private": 2,
-  "private_patch": 1
+  "private": 1
  },
  "test_gateway_processes.py": {
   "clock": 3,

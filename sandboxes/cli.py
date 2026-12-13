@@ -761,7 +761,6 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
     server = build_server(
         '127.0.0.1' if placement_role else args.host,
         listen_port,
-        config.control_state_file(),
         routing_file=config.routing_file(),
         gateway_bearer_token=read_required_token_file(
             config.gateway_token_file(), "gateway bearer token"
@@ -781,7 +780,6 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
         queue_placement=not placement_role,
         placement_worker=placement_role,
         image_file=config.image_file(),
-        metrics_file=config.metrics_path(),
         registry_url=config.registry_url,
         registry_worker_url=config.registry_worker_url,
         registry_usage_file=config.registry_usage_file(),

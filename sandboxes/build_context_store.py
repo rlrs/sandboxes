@@ -12,7 +12,7 @@ import re
 import stat
 from threading import RLock, get_ident
 import time
-from typing import BinaryIO, Collection, Iterator
+from typing import Any, BinaryIO, Collection, Iterator
 from urllib.parse import unquote
 
 from .http_server import JsonHttpHandler, RequestBodyTooLargeError
@@ -303,42 +303,42 @@ class BuildContextBlobStore:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def store_build_context_exchange(ex: Any, digest: str) -> None:
+    content_type = (ex.headers.get("Content-Type") or "").split(";", 1)[0]
+    if content_type.strip().lower() != "application/gzip":
+        ex.close_connection = True
+        ex._write_json(
+            {"error": "build contexts require Content-Type: application/gzip"},
+            status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+        )
+        return
+    try:
+        length = ex._request_content_length(max_bytes=ex.build_context_store.max_blob_bytes)
+        result = ex.build_context_store.put_with_status(
+            digest,
+            ContentLengthReader(ex.rfile, length),
+            content_length=length,
+        )
+        ex.build_context_store.gc(protected=(digest,))
+    except RequestBodyTooLargeError as exc:
+        ex.close_connection = True
+        ex._write_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        return
+    except (OSError, ValueError) as exc:
+        ex.close_connection = True
+        ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        return
+    ex._write_json(
+        {"digest": digest, "size": length, "deduplicated": result.deduplicated},
+        status=HTTPStatus.OK if result.deduplicated else HTTPStatus.CREATED,
+    )
+
+
 class BuildContextHttpHandler(JsonHttpHandler):
     build_context_store: BuildContextBlobStore
 
     def _store_build_context(self, digest: str) -> None:
-        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0]
-        if content_type.strip().lower() != "application/gzip":
-            self.close_connection = True
-            self._write_json(
-                {"error": "build contexts require Content-Type: application/gzip"},
-                status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-            )
-            return
-        try:
-            length = self._request_content_length(
-                max_bytes=self.build_context_store.max_blob_bytes
-            )
-            result = self.build_context_store.put_with_status(
-                digest,
-                ContentLengthReader(self.rfile, length),
-                content_length=length,
-            )
-            self.build_context_store.gc(protected=(digest,))
-        except RequestBodyTooLargeError as exc:
-            self.close_connection = True
-            self._write_json(
-                {"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE
-            )
-            return
-        except (OSError, ValueError) as exc:
-            self.close_connection = True
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        self._write_json(
-            {"digest": digest, "size": length, "deduplicated": result.deduplicated},
-            status=HTTPStatus.OK if result.deduplicated else HTTPStatus.CREATED,
-        )
+        store_build_context_exchange(self, digest)
 
 
 def build_context_digest_from_path(path: str) -> str | None:

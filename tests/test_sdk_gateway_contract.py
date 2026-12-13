@@ -167,10 +167,8 @@ class SdkGatewayContractTests(unittest.TestCase):
                 gateway = build_server(
                     "127.0.0.1",
                     0,
-                    routing_file,
                     routing_file=routing_file,
                     image_file=root / "images.json",
-                    metrics_file=root / "metrics.sqlite",
                     gateway_bearer_token="gateway-secret",
                     sandbox_api_token="sdk-secret",
                     heartbeat_bearer_token="heartbeat-secret",

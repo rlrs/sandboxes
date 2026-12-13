@@ -1007,7 +1007,6 @@ class LocalFleet:
             server = build_server(
                 "127.0.0.1",
                 0,
-                gateway_root / "control-state.sqlite",
                 gateway_bearer_token=self.tokens.gateway,
                 sandbox_api_token=self.tokens.sandbox_api,
                 heartbeat_bearer_token=self.tokens.heartbeat,
@@ -1015,7 +1014,6 @@ class LocalFleet:
                 deployment_id=self.deployment_id,
                 routing_file=routing_file,
                 image_file=gateway_root / "images.json",
-                metrics_file=gateway_root / "metrics.sqlite",
                 heartbeat_ttl_seconds=self.heartbeat_ttl_seconds,
                 **self.gateway_options,
             )
