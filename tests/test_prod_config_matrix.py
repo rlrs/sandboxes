@@ -195,11 +195,11 @@ class ProdConfigMatrixTests(unittest.TestCase):
                             self.assertTrue(opts.dedicated_enabled)
                             self.assertTrue(opts.dedicated_only)
                             self.assertIn("AllowedCPUs=", script)
-                            self.assertIn("--network-relays-json", script)
+                            self.assertIn('"network_relays":', script)
                         elif name == "shared-ccx63":
                             self.assertEqual(opts.environment_cache_bytes, 128 * 1024**3)
                             self.assertFalse(opts.dedicated_enabled)
-                            self.assertIn("--network-relays-json", script)
+                            self.assertIn('"network_relays":', script)
                         else:
                             self.assertIn("nydus-image", script)
 

@@ -449,161 +449,63 @@ def build_standalone_noded_config(
     }
 
 
+_INT_FIELDS = frozenset({
+    "storage_hard_capacity_bytes",
+    "storage_max_concurrent_operations",
+    "storage_max_concurrent_prepares",
+    "storage_max_ublk_devices",
+    "storage_device_pool_low_watermark",
+    "storage_device_pool_high_watermark",
+    "storage_compact_after_layers",
+    "storage_compact_after_bytes",
+    "storage_published_local_cache_bytes",
+    "storage_trim_before_seal_bytes",
+    "storage_snapshot_max_concurrent_publications",
+    "total_memory_mb",
+    "total_disk_mb",
+    "memory_backing_hard_capacity_bytes",
+    "workspace_initial_grant_mb",
+    "max_concurrent_startups",
+    "max_concurrent_restores",
+    "max_concurrent_image_pulls",
+    "dedicated_host_reserved_cores",
+    "dedicated_host_reserved_memory_mb",
+    "dedicated_max_sandboxes_per_node",
+})
+_FLOAT_FIELDS = frozenset({"total_vcpu", "idle_park_seconds", "heartbeat_interval_seconds"})
+_NULLABLE_STR_FIELDS = frozenset({
+    "application_memory_root",
+    "trusted_keys_file",
+    "checkpoint_registry_url",
+    "checkpoint_registry_repository",
+    "heartbeat_url",
+})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Write standalone ucloud-noded JSON configuration")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--job-id", required=True)
-    parser.add_argument("--node-id", required=True)
-    parser.add_argument("--node-url", required=True)
-    parser.add_argument("--deployment-id", required=True)
-    parser.add_argument("--agent-version", default="")
-    parser.add_argument("--init-version", default="")
-    parser.add_argument("--state-root", required=True)
-    parser.add_argument("--image-cache-root", required=True)
-    parser.add_argument("--volume-mount-root", required=True)
-    parser.add_argument("--storage-backend-socket", required=True)
-    parser.add_argument("--storage-backend-global-config", required=True)
-    parser.add_argument("--storage-journal-path", required=True)
-    parser.add_argument("--storage-runtime-root", required=True)
-    parser.add_argument("--storage-hard-capacity-bytes", type=int, required=True)
-    parser.add_argument("--storage-upper-mode", default="hybridLogStructured")
-    parser.add_argument("--storage-max-concurrent-operations", type=int, default=8)
-    parser.add_argument("--storage-max-concurrent-prepares", type=int, default=32)
-    parser.add_argument("--storage-max-ublk-devices", type=int, default=0)
-    parser.add_argument("--storage-device-pool-enabled", action="store_true")
-    parser.add_argument("--storage-device-pool-low-watermark", type=int, default=64)
-    parser.add_argument("--storage-device-pool-high-watermark", type=int, default=64)
-    parser.add_argument("--storage-compact-after-layers", type=int, default=8)
-    parser.add_argument("--storage-compact-after-bytes", type=int, default=4 * 1024 * 1024 * 1024)
-    parser.add_argument("--storage-published-local-cache-bytes", type=int, default=4 * 1024 * 1024 * 1024)
-    parser.add_argument("--storage-trim-before-seal-bytes", type=int, default=256 * 1024 * 1024)
-    parser.add_argument("--storage-snapshot-backend", default="")
-    parser.add_argument("--storage-snapshot-max-concurrent-publications", type=int, default=4)
-    parser.add_argument("--storage-snapshot-registry-url", default="")
-    parser.add_argument("--storage-snapshot-repository", default="")
-    parser.add_argument("--storage-snapshot-s3-endpoint", default="")
-    parser.add_argument("--storage-snapshot-s3-bucket", default="")
-    parser.add_argument("--storage-snapshot-s3-region", default="")
-    parser.add_argument("--storage-snapshot-s3-prefix", default="")
-    parser.add_argument("--storage-snapshot-s3-credential-process", default="")
-    parser.add_argument("--runsc", required=True)
-    parser.add_argument("--runsc-commit", default="")
-    parser.add_argument("--init-binary", required=True)
-    parser.add_argument("--managed-init-binary", required=True)
-    parser.add_argument("--network", default="none")
-    parser.add_argument("--total-vcpu", type=float, required=True)
-    parser.add_argument("--total-memory-mb", type=int, required=True)
-    parser.add_argument("--total-disk-mb", type=int, required=True)
-    parser.add_argument("--memory-backing-hard-capacity-bytes", type=int, default=0)
-    parser.add_argument("--application-memory-root", default="")
-    parser.add_argument("--workspace-initial-grant-mb", type=int, default=512)
-    parser.add_argument("--max-concurrent-startups", type=int, default=8)
-    parser.add_argument("--max-concurrent-restores", type=int, default=8)
-    parser.add_argument("--max-concurrent-image-pulls", type=int, default=8)
-    parser.add_argument("--idle-park-seconds", type=float, default=0.0)
-    parser.add_argument("--direct-network-allow-tcp", action="append", default=[])
-    parser.add_argument("--network-relays-json", default="")
-    parser.add_argument("--environment-registry-url", default="")
-    parser.add_argument("--environment-registry-repository", default="")
-    parser.add_argument("--environment-backend-socket", default="")
-    parser.add_argument("--environment-rafs", action="store_true")
-    parser.add_argument("--trusted-keys-file", default="")
-    parser.add_argument("--checkpoint-registry-url", default="")
-    parser.add_argument("--checkpoint-registry-repository", default="")
-    parser.add_argument("--heartbeat-url", default="")
-    parser.add_argument("--heartbeat-bearer-token-file", default="")
-    parser.add_argument("--heartbeat-interval-seconds", type=float, default=20.0)
-    parser.add_argument("--heartbeat-label", action="append", default=[])
-    parser.add_argument("--dedicated-enabled", action="store_true")
-    parser.add_argument("--dedicated-only", action="store_true")
-    parser.add_argument("--dedicated-host-reserved-cores", type=int, default=1)
-    parser.add_argument("--dedicated-host-reserved-memory-mb", type=int, default=2048)
-    parser.add_argument("--dedicated-max-sandboxes-per-node", type=int, default=0)
+    parser.add_argument("--input-json", required=True, help="JSON input file path, or '-' for stdin")
     args = parser.parse_args(argv)
-
-    hb_token = ""
-    if args.heartbeat_bearer_token_file:
-        hb_token = Path(args.heartbeat_bearer_token_file).read_text(encoding="utf-8").strip()
-
-    labels: dict[str, str] = {}
-    for entry in args.heartbeat_label:
-        if "=" in entry:
-            k, v = entry.split("=", 1)
-            labels[k] = v
-
-    relays: dict[str, str] | None = None
-    if args.network_relays_json:
-        relays = json.loads(args.network_relays_json)
-
-    payload = build_standalone_noded_config(
-        job_id=args.job_id,
-        node_id=args.node_id,
-        node_url=args.node_url,
-        deployment_id=args.deployment_id,
-        agent_version=args.agent_version,
-        init_version=args.init_version,
-        state_root=args.state_root,
-        image_cache_root=args.image_cache_root,
-        volume_mount_root=args.volume_mount_root,
-        storage_backend_socket=args.storage_backend_socket,
-        storage_backend_global_config=args.storage_backend_global_config,
-        storage_journal_path=args.storage_journal_path,
-        storage_runtime_root=args.storage_runtime_root,
-        storage_hard_capacity_bytes=args.storage_hard_capacity_bytes,
-        storage_upper_mode=args.storage_upper_mode,
-        storage_max_concurrent_operations=args.storage_max_concurrent_operations,
-        storage_max_concurrent_prepares=args.storage_max_concurrent_prepares,
-        storage_max_ublk_devices=args.storage_max_ublk_devices,
-        storage_device_pool_enabled=args.storage_device_pool_enabled,
-        storage_device_pool_low_watermark=args.storage_device_pool_low_watermark,
-        storage_device_pool_high_watermark=args.storage_device_pool_high_watermark,
-        storage_compact_after_layers=args.storage_compact_after_layers,
-        storage_compact_after_bytes=args.storage_compact_after_bytes,
-        storage_published_local_cache_bytes=args.storage_published_local_cache_bytes,
-        storage_trim_before_seal_bytes=args.storage_trim_before_seal_bytes,
-        storage_snapshot_backend=args.storage_snapshot_backend,
-        storage_snapshot_max_concurrent_publications=args.storage_snapshot_max_concurrent_publications,
-        storage_snapshot_registry_url=args.storage_snapshot_registry_url,
-        storage_snapshot_repository=args.storage_snapshot_repository,
-        storage_snapshot_s3_endpoint=args.storage_snapshot_s3_endpoint,
-        storage_snapshot_s3_bucket=args.storage_snapshot_s3_bucket,
-        storage_snapshot_s3_region=args.storage_snapshot_s3_region,
-        storage_snapshot_s3_prefix=args.storage_snapshot_s3_prefix,
-        storage_snapshot_s3_credential_process=args.storage_snapshot_s3_credential_process,
-        runsc=args.runsc,
-        runsc_commit=args.runsc_commit,
-        init_binary=args.init_binary,
-        managed_init_binary=args.managed_init_binary,
-        network=args.network,
-        total_vcpu=args.total_vcpu,
-        total_memory_mb=args.total_memory_mb,
-        total_disk_mb=args.total_disk_mb,
-        memory_backing_hard_capacity_bytes=args.memory_backing_hard_capacity_bytes,
-        application_memory_root=args.application_memory_root or None,
-        workspace_initial_grant_mb=args.workspace_initial_grant_mb,
-        max_concurrent_startups=args.max_concurrent_startups,
-        max_concurrent_restores=args.max_concurrent_restores,
-        max_concurrent_image_pulls=args.max_concurrent_image_pulls,
-        idle_park_seconds=args.idle_park_seconds,
-        direct_network_allow_tcp=tuple(args.direct_network_allow_tcp),
-        network_relays=relays,
-        environment_registry_url=args.environment_registry_url,
-        environment_registry_repository=args.environment_registry_repository,
-        environment_backend_socket=args.environment_backend_socket,
-        environment_rafs=args.environment_rafs,
-        trusted_keys_file=args.trusted_keys_file or None,
-        checkpoint_registry_url=args.checkpoint_registry_url or None,
-        checkpoint_registry_repository=args.checkpoint_registry_repository or None,
-        heartbeat_url=args.heartbeat_url or None,
-        heartbeat_bearer_token=hb_token or None,
-        heartbeat_interval_seconds=args.heartbeat_interval_seconds,
-        labels=labels,
-        dedicated_enabled=args.dedicated_enabled,
-        dedicated_only=args.dedicated_only,
-        dedicated_host_reserved_cores=args.dedicated_host_reserved_cores,
-        dedicated_host_reserved_memory_mb=args.dedicated_host_reserved_memory_mb,
-        dedicated_max_sandboxes_per_node=args.dedicated_max_sandboxes_per_node,
-    )
+    raw = sys.stdin.read() if args.input_json == "-" else Path(args.input_json).read_text(encoding="utf-8")
+    spec = json.loads(raw)
+    if not isinstance(spec, dict):
+        raise ValueError("standalone noded config input must be a JSON object")
+    token_file = spec.pop("heartbeat_bearer_token_file", "")
+    if token_file and not spec.get("heartbeat_bearer_token"):
+        spec["heartbeat_bearer_token"] = Path(token_file).read_text(encoding="utf-8").strip()
+    for key in _INT_FIELDS:
+        if key in spec and isinstance(spec[key], str):
+            spec[key] = int(spec[key])
+    for key in _FLOAT_FIELDS:
+        if key in spec and isinstance(spec[key], str):
+            spec[key] = float(spec[key])
+    for key in _NULLABLE_STR_FIELDS:
+        if key in spec and spec[key] == "":
+            spec[key] = None
+    if isinstance(spec.get("direct_network_allow_tcp"), list):
+        spec["direct_network_allow_tcp"] = tuple(spec["direct_network_allow_tcp"])
+    payload = build_standalone_noded_config(**spec)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.output.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -449,9 +449,9 @@ class DedicatedConfigAndScalingTests(unittest.TestCase):
                 dedicated_max_sandboxes_per_node=1,
             )
         )
-        self.assertIn("--dedicated-enabled", script)
-        self.assertIn("--dedicated-only", script)
-        self.assertIn("--dedicated-max-sandboxes-per-node 1", script)
+        self.assertIn('"dedicated_enabled": true', script)
+        self.assertIn('"dedicated_only": true', script)
+        self.assertIn('"dedicated_max_sandboxes_per_node": 1', script)
         self.assertIn("AllowedCPUs=${UCLOUD_HOST_RESERVED_CPUS}", script)
 
     def test_demand_partition_and_dedicated_create_intent_product_override(self) -> None:

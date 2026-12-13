@@ -421,14 +421,15 @@ class NodeHeartbeatDeploymentTests(unittest.TestCase):
                           "UCLOUD_DIRECT_NETWORK": "sandbox"}
                 if role == "sandbox":
                     from sandboxes import standalone_noded_config
-                    [cfg_line] = [line for line in script.splitlines() if "sandboxes.standalone_noded_config" in line]
-                    expanded = re.sub(r"\$\{(\w+)\}", lambda m: values.get(m.group(1), "1"), cfg_line)
-                    tokens = shlex.split(expanded)
-                    idx = tokens.index("sandboxes.standalone_noded_config")
-                    argv = tokens[idx + 1:]
+                    spec_block = script.split("<<NODED_SPEC\n", 1)[1].split("\nNODED_SPEC", 1)[0]
+                    expanded = re.sub(r"\$\{(\w+)\}", lambda m: values.get(m.group(1), "1"), spec_block)
+                    in_path = Path(raw) / "noded-input.json"
+                    in_path.write_text(expanded, encoding="utf-8")
                     out_path = Path(raw) / "noded-standalone.json"
-                    argv[argv.index("--output") + 1] = str(out_path)
-                    self.assertEqual(standalone_noded_config.main(argv), 0)
+                    self.assertEqual(
+                        standalone_noded_config.main(["--output", str(out_path), "--input-json", str(in_path)]),
+                        0,
+                    )
                     hb = json.loads(out_path.read_text(encoding="utf-8"))["heartbeat"]
                     self.assertEqual(
                         (hb["push_url"], hb["push_bearer_token"], hb["push_interval_secs"], hb["labels"]),

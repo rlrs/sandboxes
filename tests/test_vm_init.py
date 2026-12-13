@@ -381,7 +381,7 @@ else:
         with self.assertRaisesRegex(ValueError, "requires registry checkpoint"):
             render_vm_init_script(self._options(storage_native_snapshot_backend="s3"))
         script = render_vm_init_script(self._options())
-        self.assertIn("--checkpoint-registry-url", script)
+        self.assertIn('"checkpoint_registry_url":', script)
 
     @staticmethod
     def _run_bundle_validator(validator, root):
@@ -534,18 +534,17 @@ else:
         self.assertNotIn("UCLOUD_STATE_DIR=/work/ucloud-sandboxes/state", script)
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES=64", script)
         self.assertIn(
-            '--storage-max-ublk-devices "${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}"',
+            '"storage_max_ublk_devices": "${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}"',
             script,
         )
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS=4", script)
         self.assertIn(
-            "--storage-snapshot-max-concurrent-publications "
-            '"${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}"',
+            '"storage_snapshot_max_concurrent_publications": "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}"',
             script,
         )
         self.assertIn("UCLOUD_DIRECT_IDLE_PARK_SECONDS=60.0", script)
         self.assertIn(
-            '--idle-park-seconds "${UCLOUD_DIRECT_IDLE_PARK_SECONDS}"',
+            '"idle_park_seconds": "${UCLOUD_DIRECT_IDLE_PARK_SECONDS}"',
             script,
         )
 
@@ -554,7 +553,7 @@ else:
         # Unset, the prepare bound follows the node's create target.
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES=32", script)
         self.assertIn(
-            '--storage-max-concurrent-prepares "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}"',
+            '"storage_max_concurrent_prepares": "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}"',
             script,
         )
         # The backend prewarms, and the daemon reports, the same pool bounds.
@@ -566,8 +565,11 @@ else:
             script,
         )
         self.assertIn(
-            '--storage-device-pool-low-watermark "${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}" '
-            '--storage-device-pool-high-watermark "${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}"',
+            '"storage_device_pool_low_watermark": "${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}"',
+            script,
+        )
+        self.assertIn(
+            '"storage_device_pool_high_watermark": "${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}"',
             script,
         )
         script = render_vm_init_script(self._options(

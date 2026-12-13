@@ -36,7 +36,7 @@ class SplitMemoryWiringTests(unittest.TestCase):
         raw["sandbox"]["direct_ram_memory_backing"] = True
         self.assertTrue(DeploymentConfig.from_dict(raw).sandbox.direct_ram_memory_backing)
         script = render_vm_init_script(vm_fixtures.VmInitTests._options(direct_ram_memory_backing=True))
-        self.assertIn(' --application-memory-root "${UCLOUD_APPLICATION_MEMORY_ROOT}"', script)
+        self.assertIn('"application_memory_root": "${UCLOUD_APPLICATION_MEMORY_ROOT}"', script)
         self.assertIn("--ram-capacity-bytes", script)
         self.assertIn("UCLOUD_DIRECT_RAM_MEMORY_BACKING=1", script)
         syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
@@ -46,12 +46,12 @@ class SplitMemoryWiringTests(unittest.TestCase):
         options = vm_fixtures.VmInitTests._options
         split = render_vm_init_script(options())
         builder = render_vm_init_script(options(role="builder"))
-        self.assertIn(' --memory-backing-hard-capacity-bytes "${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}"', split)
-        self.assertIn(' --checkpoint-registry-url "${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}"', split)
+        self.assertIn('"memory_backing_hard_capacity_bytes": "${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}"', split)
+        self.assertIn('"checkpoint_registry_url": "${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}"', split)
         self.assertIn("${UCLOUD_STORAGE_NATIVE_REPOSITORY}", split)
         self.assertIn("-m sandboxes.memory_filesystem", split)
         self.assertIn("ExecStartPre=/usr/bin/env PYTHONPATH=", split)
-        self.assertIn('--storage-runtime-root "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"', split)
+        self.assertIn('"storage_runtime_root": "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"', split)
         # Formatting is restricted to a newly-created owned image by the
         # dedicated provisioner, never inline shell device commands.
         self.assertEqual(split.count("mkfs"), builder.count("mkfs"))
@@ -62,33 +62,37 @@ class SplitMemoryWiringTests(unittest.TestCase):
 
     def test_cli_forwards_only_explicit_split_settings(self):
         with TemporaryDirectory() as raw:
+            in_path = Path(raw) / "noded-input.json"
             out = Path(raw) / "noded-standalone.json"
-            rc = standalone_noded_config.main([
-                "--output", str(out),
-                "--deployment-id", "test",
-                "--job-id", "job",
-                "--node-id", "node-1",
-                "--node-url", "http://10.0.0.1:8090",
-                "--state-root", "/tmp/state",
-                "--image-cache-root", "/tmp/images",
-                "--volume-mount-root", "/tmp/mounts",
-                "--storage-backend-socket", "/tmp/backend.sock",
-                "--storage-backend-global-config", "/tmp/backend.json",
-                "--storage-journal-path", "/tmp/journal.sqlite",
-                "--storage-runtime-root", "/tmp/mounts/.runtime",
-                "--storage-hard-capacity-bytes", "123456",
-                "--runsc", "/tmp/runsc",
-                "--runsc-commit", "a" * 40,
-                "--init-binary", "/tmp/init",
-                "--managed-init-binary", "/tmp/managed-init",
-                "--total-vcpu", "4",
-                "--total-memory-mb", "8192",
-                "--total-disk-mb", "32768",
-                "--memory-backing-hard-capacity-bytes", "123456",
-                "--application-memory-root", "/run/test-memory",
-                "--checkpoint-registry-url", "http://registry:5000",
-                "--checkpoint-registry-repository", "snapshots/memory-checkpoints",
-            ])
+            in_path.write_text(json.dumps({
+                "deployment_id": "test",
+                "job_id": "job",
+                "node_id": "node-1",
+                "node_url": "http://10.0.0.1:8090",
+                "agent_version": "",
+                "init_version": "",
+                "state_root": "/tmp/state",
+                "image_cache_root": "/tmp/images",
+                "volume_mount_root": "/tmp/mounts",
+                "storage_backend_socket": "/tmp/backend.sock",
+                "storage_backend_global_config": "/tmp/backend.json",
+                "storage_journal_path": "/tmp/journal.sqlite",
+                "storage_runtime_root": "/tmp/mounts/.runtime",
+                "storage_hard_capacity_bytes": "123456",
+                "runsc": "/tmp/runsc",
+                "runsc_commit": "a" * 40,
+                "init_binary": "/tmp/init",
+                "managed_init_binary": "/tmp/managed-init",
+                "network": "none",
+                "total_vcpu": "4",
+                "total_memory_mb": "8192",
+                "total_disk_mb": "32768",
+                "memory_backing_hard_capacity_bytes": "123456",
+                "application_memory_root": "/run/test-memory",
+                "checkpoint_registry_url": "http://registry:5000",
+                "checkpoint_registry_repository": "snapshots/memory-checkpoints",
+            }), encoding="utf-8")
+            rc = standalone_noded_config.main(["--output", str(out), "--input-json", str(in_path)])
             self.assertEqual(rc, 0)
             cfg = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(cfg["create"]["application_memory_root"], "/run/test-memory")

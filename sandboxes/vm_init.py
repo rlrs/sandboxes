@@ -52,8 +52,6 @@ STATIC_RUNTIME_RECEIPT_SCHEMA = 2
 DEFAULT_DIRECT_RUNSC = "/usr/local/libexec/ucloud-gvisor/runsc"
 DEFAULT_MANAGED_INIT = "/usr/local/libexec/ucloud-sandbox-init"
 DEFAULT_NODED = "/usr/local/libexec/ucloud-noded"
-# The Python agent's socket behind ucloud-noded, the node's front door.
-NODE_AGENT_SOCKET = "/run/ucloud-sandboxes/node-agent/agent.sock"
 # Creates /run/ucloud-sandboxes private at boot, before any unit runs.
 RUNTIME_TMPFILES = "/etc/tmpfiles.d/ucloud-sandboxes.conf"
 DEFAULT_STORAGE_NATIVE_BACKEND = "/usr/local/libexec/ucloud-storage-native-backend"
@@ -133,9 +131,6 @@ SANDBOX_RUNTIME_PACKAGES = (
 BUILDER_RUNTIME_PACKAGES = (
     *SANDBOX_RUNTIME_PACKAGES,
     "docker-buildx-plugin",
-    # mkfs.erofs (1.9+ for layout 2) for toolkit (publish-environment) and
-    # commit components; the gateway installs it from these debs too.
-    "erofs-utils",
 )
 RUNTIME_KERNEL_MODULES = (
     # UCloud project mounts use virtiofs.  The host may have loaded this module
@@ -602,16 +597,6 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
                 "direct runtime has no guaranteed writable disk after Docker, "
                 "swap, storage cache, and safety headroom"
             )
-        direct_network_allow_flags = "".join(
-            " --direct-network-allow-tcp " + shlex.quote(endpoint)
-            for endpoint in options.direct_network_allow_tcp
-        )
-        if options.network_relays:
-            direct_network_allow_flags += " --network-relays-json " + shlex.quote(
-                json.dumps(
-                    options.network_relays, sort_keys=True, separators=(",", ":")
-                )
-            )
         direct_agent_command = ""
         node_service_user = "root"
         node_service_group = "root"
@@ -662,50 +647,12 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
                 " --ram-root $UCLOUD_APPLICATION_MEMORY_ROOT"
                 " --ram-capacity-bytes $UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES --ram-swappable\n"
             )
-        storage_cfg_flags = (
-            " --storage-backend-socket \"${UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET}\""
-            " --storage-backend-global-config \"${UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG}\""
-            " --storage-journal-path \"${UCLOUD_STORAGE_NATIVE_ROOT}/journal.sqlite\""
-            f" --storage-runtime-root \"{storage_runtime_root}\""
-            " --storage-hard-capacity-bytes \"${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}\""
-            " --storage-device-pool-enabled"
-            " --storage-device-pool-low-watermark \"${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}\""
-            " --storage-device-pool-high-watermark \"${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}\""
-            " --storage-max-ublk-devices \"${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}\""
-            " --storage-max-concurrent-prepares \"${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}\""
-            f" --storage-compact-after-layers {DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_LAYERS}"
-            f" --storage-compact-after-bytes {DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_BYTES}"
-            " --storage-snapshot-backend \"${UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND}\""
-            " --storage-snapshot-max-concurrent-publications \"${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}\""
-            " --storage-snapshot-registry-url \"${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}\""
-            " --storage-snapshot-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
-            + (
-                " --storage-snapshot-s3-endpoint \"${UCLOUD_STORAGE_NATIVE_S3_ENDPOINT}\""
-                " --storage-snapshot-s3-bucket \"${UCLOUD_STORAGE_NATIVE_S3_BUCKET}\""
-                " --storage-snapshot-s3-region \"${UCLOUD_STORAGE_NATIVE_S3_REGION}\""
-                " --storage-snapshot-s3-prefix \"${UCLOUD_STORAGE_NATIVE_S3_PREFIX}\""
-                " --storage-snapshot-s3-credential-process \"${UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS}\""
-                if options.storage_native_snapshot_backend == "s3"
-                else ""
-            )
-        )
         host = options.node_agent_host
         listen = f"[{host}]:{options.node_agent_port}" if ":" in host else f"{host}:{options.node_agent_port}"
-        env_backend_socket = ENV_SOCKET if options.environment_registry_url else ""
-        env_trusted_keys = ENV_TRUST_FILE if options.environment_registry_url else ""
-        dedicated_flags = ""
         dedicated_host_cpus_setup = ""
         dedicated_allowed_cpus_line = ""
-        if options.dedicated_enabled:
-            dedicated_flags = (
-                " --dedicated-enabled"
-                + (" --dedicated-only" if options.dedicated_only else "")
-                + f" --dedicated-host-reserved-cores {options.dedicated_host_reserved_cores}"
-                + f" --dedicated-host-reserved-memory-mb {options.dedicated_host_reserved_memory_mb}"
-                + f" --dedicated-max-sandboxes-per-node {options.dedicated_max_sandboxes_per_node}"
-            )
-            if options.dedicated_host_reserved_cores > 0:
-                dedicated_host_cpus_setup = f"""UCLOUD_HOST_RESERVED_CPUS="$(python3 - {options.dedicated_host_reserved_cores} <<'PY'
+        if options.dedicated_enabled and options.dedicated_host_reserved_cores > 0:
+            dedicated_host_cpus_setup = f"""UCLOUD_HOST_RESERVED_CPUS="$(python3 - {options.dedicated_host_reserved_cores} <<'PY'
 import glob, os, sys
 
 def parse_cpulist(spec):
@@ -740,48 +687,103 @@ if [ -n "$UCLOUD_HOST_RESERVED_CPUS" ] && [ -e /etc/systemd/system/ucloud-enviro
     | $SUDO tee /etc/systemd/system/ucloud-environment-io.service.d/10-dedicated-cpus.conf >/dev/null
 fi
 """
-                dedicated_allowed_cpus_line = "AllowedCPUs=${UCLOUD_HOST_RESERVED_CPUS}\n"
+            dedicated_allowed_cpus_line = "AllowedCPUs=${UCLOUD_HOST_RESERVED_CPUS}\n"
+        def _esc_heredoc(value: str) -> str:
+            return value.replace("\\", "\\\\").replace("$", "\\$").replace("`", "\\`")
+
+        noded_spec: dict[str, object] = {
+            "job_id": "${UCLOUD_JOB_ID}",
+            "node_id": "${UCLOUD_NODE_ID}",
+            "node_url": "${UCLOUD_NODE_URL}",
+            "deployment_id": "${UCLOUD_DEPLOYMENT_ID}",
+            "agent_version": "${UCLOUD_AGENT_VERSION}",
+            "init_version": "${UCLOUD_INIT_VERSION}",
+            "state_root": "${UCLOUD_STATE_DIR}/direct-runtime",
+            "image_cache_root": "${UCLOUD_DIRECT_IMAGE_CACHE_ROOT}",
+            "volume_mount_root": "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}",
+            "storage_backend_socket": "${UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET}",
+            "storage_backend_global_config": "${UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG}",
+            "storage_journal_path": "${UCLOUD_STORAGE_NATIVE_ROOT}/journal.sqlite",
+            "storage_runtime_root": storage_runtime_root,
+            "storage_hard_capacity_bytes": "${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}",
+            "storage_device_pool_enabled": True,
+            "storage_device_pool_low_watermark": "${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}",
+            "storage_device_pool_high_watermark": "${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}",
+            "storage_max_ublk_devices": "${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}",
+            "storage_max_concurrent_prepares": "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}",
+            "storage_compact_after_layers": DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_LAYERS,
+            "storage_compact_after_bytes": DEFAULT_STORAGE_NATIVE_COMPACT_AFTER_BYTES,
+            "storage_snapshot_backend": "${UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND}",
+            "storage_snapshot_max_concurrent_publications": "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}",
+            "storage_snapshot_registry_url": "${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}",
+            "storage_snapshot_repository": "${UCLOUD_STORAGE_NATIVE_REPOSITORY}",
+            "runsc": "${UCLOUD_DIRECT_RUNSC}",
+            "runsc_commit": "${UCLOUD_DIRECT_RUNSC_COMMIT}",
+            "init_binary": "${UCLOUD_DIRECT_INIT_BINARY}",
+            "managed_init_binary": "${UCLOUD_MANAGED_INIT}",
+            "network": "${UCLOUD_DIRECT_NETWORK}",
+            "total_vcpu": "${UCLOUD_TOTAL_VCPU}",
+            "total_memory_mb": "${UCLOUD_TOTAL_MEMORY_MB}",
+            "total_disk_mb": "${UCLOUD_DIRECT_WRITABLE_DISK_MB}",
+            "memory_backing_hard_capacity_bytes": "${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}",
+            "max_concurrent_startups": "${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}",
+            "max_concurrent_restores": "${UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES}",
+            "max_concurrent_image_pulls": "${UCLOUD_MAX_CONCURRENT_IMAGE_PULLS}",
+            "idle_park_seconds": "${UCLOUD_DIRECT_IDLE_PARK_SECONDS}",
+            "checkpoint_registry_url": "${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}",
+            "checkpoint_registry_repository": "${UCLOUD_STORAGE_NATIVE_REPOSITORY}",
+            "heartbeat_url": "${UCLOUD_HEARTBEAT_URL}",
+            "heartbeat_bearer_token_file": "${UCLOUD_HEARTBEAT_BEARER_TOKEN_FILE}",
+            "heartbeat_interval_seconds": options.heartbeat_interval_seconds,
+            "labels": {
+                _esc_heredoc(k): _esc_heredoc(v)
+                for k, v in sorted((options.labels or {}).items())
+            },
+        }
+        if options.storage_native_snapshot_backend == "s3":
+            noded_spec.update({
+                "storage_snapshot_s3_endpoint": "${UCLOUD_STORAGE_NATIVE_S3_ENDPOINT}",
+                "storage_snapshot_s3_bucket": "${UCLOUD_STORAGE_NATIVE_S3_BUCKET}",
+                "storage_snapshot_s3_region": "${UCLOUD_STORAGE_NATIVE_S3_REGION}",
+                "storage_snapshot_s3_prefix": "${UCLOUD_STORAGE_NATIVE_S3_PREFIX}",
+                "storage_snapshot_s3_credential_process": "${UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS}",
+            })
+        if options.direct_ram_memory_backing:
+            noded_spec["application_memory_root"] = "${UCLOUD_APPLICATION_MEMORY_ROOT}"
+        if options.direct_workspace_initial_grant_mb:
+            noded_spec["workspace_initial_grant_mb"] = options.direct_workspace_initial_grant_mb
+        if options.direct_network_allow_tcp:
+            noded_spec["direct_network_allow_tcp"] = [
+                _esc_heredoc(ep) for ep in options.direct_network_allow_tcp
+            ]
+        if options.network_relays:
+            noded_spec["network_relays"] = {
+                _esc_heredoc(k): _esc_heredoc(v)
+                for k, v in sorted(options.network_relays.items())
+            }
+        if options.environment_registry_url:
+            noded_spec.update({
+                "environment_registry_url": _esc_heredoc(options.environment_registry_url),
+                "environment_registry_repository": _esc_heredoc(options.environment_repository),
+                "environment_backend_socket": ENV_SOCKET,
+                "trusted_keys_file": ENV_TRUST_FILE,
+            })
+        if options.environment_chunk_store_url:
+            noded_spec["environment_rafs"] = True
+        if options.dedicated_enabled:
+            noded_spec.update({
+                "dedicated_enabled": True,
+                "dedicated_only": bool(options.dedicated_only),
+                "dedicated_host_reserved_cores": options.dedicated_host_reserved_cores,
+                "dedicated_host_reserved_memory_mb": options.dedicated_host_reserved_memory_mb,
+                "dedicated_max_sandboxes_per_node": options.dedicated_max_sandboxes_per_node,
+            })
+        noded_spec_json = json.dumps(noded_spec, indent=2, sort_keys=True)
         standalone_cfg_cmd = (
             "env PYTHONPATH=\"$UCLOUD_AGENT_RUNTIME_DIR/site-packages\" /usr/bin/python3 -m sandboxes.standalone_noded_config"
-            f" --output {shlex.quote(DEFAULT_STANDALONE_NODED_CONFIG_PATH)}"
-            " --job-id \"${UCLOUD_JOB_ID}\""
-            " --node-id \"${UCLOUD_NODE_ID}\""
-            " --node-url \"${UCLOUD_NODE_URL}\""
-            " --deployment-id \"${UCLOUD_DEPLOYMENT_ID}\""
-            " --agent-version \"${UCLOUD_AGENT_VERSION}\""
-            " --init-version \"${UCLOUD_INIT_VERSION}\""
-            " --state-root \"${UCLOUD_STATE_DIR}/direct-runtime\""
-            " --image-cache-root \"${UCLOUD_DIRECT_IMAGE_CACHE_ROOT}\""
-            " --volume-mount-root \"${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}\""
-            f"{storage_cfg_flags}"
-            " --runsc \"${UCLOUD_DIRECT_RUNSC}\""
-            " --runsc-commit \"${UCLOUD_DIRECT_RUNSC_COMMIT}\""
-            " --init-binary \"${UCLOUD_DIRECT_INIT_BINARY}\""
-            " --managed-init-binary \"${UCLOUD_MANAGED_INIT}\""
-            " --network \"${UCLOUD_DIRECT_NETWORK}\""
-            " --total-vcpu \"${UCLOUD_TOTAL_VCPU}\""
-            " --total-memory-mb \"${UCLOUD_TOTAL_MEMORY_MB}\""
-            " --total-disk-mb \"${UCLOUD_DIRECT_WRITABLE_DISK_MB}\""
-            " --memory-backing-hard-capacity-bytes \"${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}\""
-            + (" --application-memory-root \"${UCLOUD_APPLICATION_MEMORY_ROOT}\"" if options.direct_ram_memory_backing else "")
-            + (f" --workspace-initial-grant-mb {options.direct_workspace_initial_grant_mb}" if options.direct_workspace_initial_grant_mb else "")
-            + " --max-concurrent-startups \"${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}\""
-            " --max-concurrent-restores \"${UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES}\""
-            " --max-concurrent-image-pulls \"${UCLOUD_MAX_CONCURRENT_IMAGE_PULLS}\""
-            " --idle-park-seconds \"${UCLOUD_DIRECT_IDLE_PARK_SECONDS}\""
-            + direct_network_allow_flags
-            + (
-                f" --environment-registry-url {shlex.quote(options.environment_registry_url)}"
-                f" --environment-registry-repository {shlex.quote(options.environment_repository)}"
-                f" --environment-backend-socket {shlex.quote(env_backend_socket)}"
-                f" --trusted-keys-file {shlex.quote(env_trusted_keys)}"
-                if options.environment_registry_url
-                else ""
-            )
-            + (" --environment-rafs" if options.environment_chunk_store_url else "")
-            + " --checkpoint-registry-url \"${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}\""
-            " --checkpoint-registry-repository \"${UCLOUD_STORAGE_NATIVE_REPOSITORY}\""
-            f"{heartbeat_flags}{dedicated_flags}"
+            f" --output {shlex.quote(DEFAULT_STANDALONE_NODED_CONFIG_PATH)} --input-json - <<NODED_SPEC\n"
+            f"{noded_spec_json}\n"
+            "NODED_SPEC"
         )
         noded_requires = "ucloud-storage-native-backend.service"
         noded_after = "network-online.target ucloud-storage-native-backend.service"
