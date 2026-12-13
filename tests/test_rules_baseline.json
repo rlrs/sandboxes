@@ -172,7 +172,7 @@
   "test_import": 1
  },
  "test_postgres_relay.py": {
-  "private": 16,
+  "private": 13,
   "sleep": 5
  },
  "test_postgres_routing_snapshot.py": {

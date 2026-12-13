@@ -356,10 +356,11 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             yield Connection()
 
         with patch.object(state.store, "transaction", consumes_cancellation):
-            state._notify_event.set()
+            state.notifier.publish("k")
             await asyncio.wait_for(entered.wait(), 2)
             await asyncio.wait_for(state.aclose(), 2)
         self.states.remove(state)
+        self.assertFalse(state.notifier.running)
         self.assertTrue(all(task.done() for task in state._tasks))
 
     async def test_poll_commits_worker_heartbeat_and_batch_leases_together(self):
@@ -728,7 +729,7 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         peer = await self.new_state()
         # Both listener and publisher can disappear without losing queue state.
         for state in (self.state, peer):
-            await cancel_until_done(state._tasks[0], state._tasks[-1])
+            await state.notifier.close()
         req = await self.enqueue()
         (leased,) = await self.poll(peer)
         waiting = asyncio.create_task(

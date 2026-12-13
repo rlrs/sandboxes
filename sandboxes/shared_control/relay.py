@@ -15,18 +15,20 @@ import hmac
 import json
 import logging
 import time
-from typing import NamedTuple
 from uuid import uuid4
-from weakref import WeakValueDictionary
 
 from opentelemetry import trace
-from psycopg import AsyncConnection, sql
 from psycopg.types.json import Jsonb
 
 from .. import model_relay as api
 from ..telemetry import Telemetry
 from .database import PostgresDatabase
 from .model import cancel_until_done
+from .pg_queue import (
+    PgNotifier,
+    lease_renewal as lifecycle_renewal,
+    wait_cancellable as _wait_cancellable,
+)
 from .relay_transitions import (
     RetryLifecycle,
     canonicalize_relay_request,
@@ -41,41 +43,6 @@ DEFAULT_STORAGE_BUDGET = 64 * 1024**3
 # A local wait's wake runs only if the guest has not acknowledged its answer
 # by then: longer than a thaw with its bounded prefetch (pause_tier, 2 s).
 LOCAL_WAKE_GRACE = 5.0
-
-
-class LifecycleRenewal(NamedTuple):
-    interval: float  # seconds between an owner's renewal passes
-    extension: float  # seconds each pass moves claim_until past its commit
-
-
-def lifecycle_renewal(lease_seconds):
-    """How an owner keeps the lifecycle claims it is dispatching live.
-
-    A claim is first renewed by the pass after it registers, about one
-    interval after it was taken; each pass grants a full lease again. Renewing
-    every third of a lease keeps a live claim through one failed pass with a
-    third of the lease to spare, so peers take over only claims whose owner
-    has really stopped renewing.
-    """
-    return LifecycleRenewal(interval=lease_seconds / 3, extension=lease_seconds)
-
-
-async def _wait_cancellable(awaitable, timeout):
-    """Bound a wait without losing cancellation when its result becomes ready.
-
-    Python 3.10's wait_for can consume task cancellation if the inner future
-    finishes at the same time. A dispatcher then survives shutdown indefinitely.
-    wait() keeps cancellation with this task; we always retire its child wait.
-    """
-    future = asyncio.ensure_future(awaitable)
-    try:
-        done, _ = await asyncio.wait({future}, timeout=timeout)
-        if not done:
-            raise asyncio.TimeoutError
-        return future.result()
-    finally:
-        future.cancel()
-        await asyncio.gather(future, return_exceptions=True)
 
 
 class PostgresRelayState:
@@ -123,7 +90,6 @@ class PostgresRelayState:
                 (store.schema + ":" + self.deployment).encode()
             ).hexdigest()[:48]
         )
-        self._waiters: dict[str, set[asyncio.Event]] = {}
         self._tasks: list[asyncio.Task] = []
         self._closing = False
         self._active: set[asyncio.Task] = set()
@@ -133,15 +99,29 @@ class PostgresRelayState:
         self._response_waiters: dict[str, set[asyncio.Future]] = {}
         self._delivery_event = asyncio.Event()
         self._dirty_deliveries: set[str] = set()
-        self._notify_event = asyncio.Event()
-        self._pending_notifications: set[str] = set()
-        # Pool return does not end a PostgreSQL backend's lifetime. Weak
-        # references identify our still-open publishers without remembering a
-        # closed backend PID that PostgreSQL could later give to another peer.
-        self._notification_publishers = WeakValueDictionary()
         self._poll_waiters: dict[asyncio.Event, tuple[str, str]] = {}
         # Process-local diagnostic counts: bounded operation names, no IDs.
         self._counters = Counter()
+        self.notifier = PgNotifier(
+            store,
+            channel=self.channel,
+            label="relay",
+            on_notification=self._signal,
+            on_reconnect=self._on_notifier_reconnect,
+            normalize_outbound=lambda batch: list(
+                {"l" if key in {"l:park", "l:wake"} else key for key in batch}
+            ),
+            deduplicate_self=True,
+            use_statement=False,
+            notify_operation="relay_notify",
+            on_batch_sent=self._record_notification_batch,
+            on_self_ignored=lambda: self._counters.__setitem__(
+                "notification_self_ignored", self._counters["notification_self_ignored"] + 1
+            ),
+            on_peer_received=lambda: self._counters.__setitem__(
+                "notification_peer_received", self._counters["notification_peer_received"] + 1
+            ),
+        )
 
     @property
     def _delivery_store(self):
@@ -191,14 +171,15 @@ class PostgresRelayState:
                 lifecycle_store.observe = observe
                 await lifecycle_store.open()
                 self._lifecycle_store = lifecycle_store
-            self._tasks = [asyncio.create_task(self._listen())]
+            self.notifier.start()
+            self._tasks = []
             if self.result_notifier is not None:
                 self._tasks.append(asyncio.create_task(self._dispatch_loop()))
                 self._tasks.append(asyncio.create_task(self._renew_lifecycle_loop()))
             self._tasks.append(asyncio.create_task(self._deliver_loop()))
             self._tasks.append(asyncio.create_task(self._reconcile_poll_waiters()))
-            self._tasks.append(asyncio.create_task(self._notify_loop()))
         except BaseException:
+            await self.notifier.close()
             if self._lifecycle_store is not None:
                 await self._lifecycle_store.close()
                 self._lifecycle_store = None
@@ -210,12 +191,21 @@ class PostgresRelayState:
         # may consume cancellation racing readiness on Python 3.10. In that
         # case the background loop must not enter another indefinite wait.
         self._closing = True
+        await self.notifier.close()
         await cancel_until_done(*self._tasks, *self._active)
         try:
             if self._lifecycle_store is not None:
                 await self._lifecycle_store.close()
         finally:
             await self.store.close()
+
+    def _record_notification_batch(self, key_count: int) -> None:
+        self._counters["notification_batches"] += 1
+        self._counters["notification_keys"] += key_count
+
+    def _on_notifier_reconnect(self) -> None:
+        for key in self.notifier.waiter_keys:
+            self._signal(key)
 
     def _signal(self, key):
         if key in {"l", "l:wake"}:
@@ -226,30 +216,12 @@ class PostgresRelayState:
         if key.startswith("r:") and key[2:] in self._response_waiters:
             self._dirty_deliveries.add(key[2:])
             self._delivery_event.set()
-        for event in tuple(self._waiters.get(key, ())):
-            event.set()
-
-    def _receive_notification(self, notification):
-        publisher = self._notification_publishers.get(notification.pid)
-        if (publisher is not None and not publisher.closed
-                and publisher.info.backend_pid == notification.pid):
-            # The data transaction's after_commit callback already signalled
-            # these waiters, including before the publisher returned to pool.
-            self._counters["notification_self_ignored"] += 1
-            return
-        self._counters["notification_peer_received"] += 1
-        self._signal(notification.payload)
+        self.notifier.signal(key)
 
     @asynccontextmanager
     async def _watch(self, key):
-        event = asyncio.Event()
-        self._waiters.setdefault(key, set()).add(event)
-        try:
+        async with self.notifier.watch(key) as event:
             yield event
-        finally:
-            self._waiters[key].discard(event)
-            if not self._waiters[key]:
-                del self._waiters[key]
 
     async def _notify(self, conn, *keys):
         # NOTIFY is a best-effort hint, never part of the durable write commit.
@@ -257,66 +229,11 @@ class PostgresRelayState:
         def committed():
             for key in keys:
                 self._signal(key)
-            self._pending_notifications.update(keys)
-            self._notify_event.set()
+            self.notifier.publish(*keys)
 
         lifecycle = self._lifecycle_store
         store = lifecycle if lifecycle is not None and lifecycle.in_transaction() else self.store
         store.after_commit(committed)
-
-    async def _notify_loop(self):
-        while not self._closing:
-            await self._notify_event.wait()
-            self._notify_event.clear()
-            await asyncio.sleep(0.002)
-            pending = set(self._pending_notifications)
-            self._pending_notifications.difference_update(pending)
-            # Keep the on-wire hint format understood by older relay processes.
-            # New local commits avoid scanning the unrelated action; peers use
-            # the global hint and retain exactly the existing reconciliation.
-            keys = list({"l" if key in {"l:park", "l:wake"} else key for key in pending})
-            try:
-                async with self.store.transaction("relay_notify") as conn:
-                    if keys:
-                        self._notification_publishers[conn.info.backend_pid] = conn
-                    await conn.execute(
-                        "SELECT pg_notify(%s,key) FROM unnest(%s::text[]) AS key",
-                        (self.channel, keys),
-                    )
-                self._counters["notification_batches"] += 1
-                self._counters["notification_keys"] += len(keys)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # Bounded periodic durable reads recover lost hints, including
-                # a process crash between the data commit and notification.
-                LOGGER.warning(
-                    "relay notification failed; durable readers will reconcile"
-                )
-
-    async def _listen(self):
-        while not self._closing:
-            try:
-                # Dedicated LISTEN connection, never consumes the transaction pool.
-                async with await AsyncConnection.connect(
-                    self.store.pool.conninfo, autocommit=True
-                ) as conn:
-                    await conn.execute(
-                        sql.SQL("LISTEN {}").format(sql.Identifier(self.channel))
-                    )
-                    for key in tuple(self._waiters):
-                        self._signal(key)
-                    async for notification in conn.notifies():
-                        if self._closing:
-                            return
-                        self._receive_notification(notification)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # Notifications are hints. Durable queries + bounded fallback
-                # recover missed events and reconnects, without resetting work.
-                LOGGER.warning("relay notification connection lost; reconnecting")
-                await asyncio.sleep(0.5)
 
     async def _reconcile_poll_waiters(self):
         """Recover lost queue hints with one read, not a transaction per socket.

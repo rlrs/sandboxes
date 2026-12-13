@@ -354,16 +354,13 @@ def artifact_signer_from_snapshot_store(
     )
 
 
+def _json_field(value: Any, default: Any) -> Any:
+    if isinstance(value, str):
+        return json.loads(value)
+    return default if value is None else value
+
+
 def _record_from_pg_row(row: Mapping[str, Any]) -> GpuJobRecord:
-    cmd = row["command_json"]
-    if isinstance(cmd, str):
-        cmd = json.loads(cmd)
-    env = row["env_json"]
-    if isinstance(env, str):
-        env = json.loads(env)
-    outputs = row["output_paths_json"]
-    if isinstance(outputs, str):
-        outputs = json.loads(outputs)
     return GpuJobRecord(
         job_id=str(row["job_id"]),
         deployment_id=str(row["deployment_id"]),
@@ -378,14 +375,14 @@ def _record_from_pg_row(row: Mapping[str, Any]) -> GpuJobRecord:
             min_vram_mb=int(row["min_vram_mb"] or 0),
         ),
         image=str(row["image"] or ""),
-        command=tuple(str(part) for part in cmd),
+        command=tuple(str(part) for part in _json_field(row["command_json"], ())),
         workdir=str(row["workdir"] or "/workspace"),
-        env={str(k): str(v) for k, v in dict(env or {}).items()},
+        env={str(k): str(v) for k, v in dict(_json_field(row["env_json"], {})).items()},
         allow_egress=bool(row["allow_egress"]),
         timeout_seconds=int(row["timeout_seconds"]),
         input_archive_ref=str(row["input_archive_ref"] or ""),
         output_archive_ref=str(row["output_archive_ref"] or ""),
-        output_paths=tuple(str(item) for item in (outputs or ())),
+        output_paths=tuple(str(item) for item in _json_field(row["output_paths_json"], ())),
         state=str(row["state"]),
         attempt=int(row["attempt"]),
         max_attempts=int(row["max_attempts"]),
@@ -414,43 +411,24 @@ class PostgresGpuJobStore:
         schema: str = "public",
         max_connections: int = 8,
     ) -> None:
-        from psycopg import sql
-        from psycopg.rows import dict_row
-        from psycopg_pool import ConnectionPool
+        from .shared_control.pg_queue import SyncSchemaPool
 
         self.deployment_id = deployment_id
         self.schema = schema
-        self._sql = sql
-        self._pool = ConnectionPool(
-            conninfo,
-            min_size=1,
-            max_size=max(2, int(max_connections)),
-            kwargs={"row_factory": dict_row},
-            open=True,
-        )
-        self._ensure_schema()
+        self._db = SyncSchemaPool(conninfo, schema=schema, max_connections=max_connections)
+        self._db.ensure_schema(GPU_JOBS_SCHEMA_PATH)
 
     def close(self) -> None:
-        self._pool.close()
+        self._db.close()
 
-    def _set_search_path(self, conn: Any) -> None:
-        conn.execute(
-            self._sql.SQL("SET search_path TO {}").format(
-                self._sql.Identifier(self.schema)
-            )
-        )
-
-    def _ensure_schema(self) -> None:
-        schema_sql = GPU_JOBS_SCHEMA_PATH.read_text(encoding="utf-8")
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                conn.execute(
-                    self._sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                        self._sql.Identifier(self.schema)
-                    )
-                )
-                self._set_search_path(conn)
-                conn.execute(schema_sql)
+    def _raise_missing_or_lease_error(self, conn: Any, job_id: str) -> None:
+        exists = conn.execute(
+            "SELECT 1 FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s",
+            (self.deployment_id, job_id),
+        ).fetchone()
+        if exists is None:
+            raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
+        raise GpuJobLeaseError("gpu job lease is no longer held by this worker")
 
     def submit(self, spec: GpuJobSpec, *, now: datetime) -> tuple[GpuJobRecord, bool]:
         digest = spec.digest()
@@ -461,72 +439,69 @@ class PostgresGpuJobStore:
             else ""
         )
         output_ref = f"gpu-jobs/{self.deployment_id}/{job_id}/output.tar.gz"
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                self._set_search_path(conn)
-                if spec.idempotency_key:
-                    existing = conn.execute(
-                        """
-                        SELECT * FROM gpu_jobs
-                        WHERE deployment_id = %s
-                          AND caller_sandbox_id = %s
-                          AND idempotency_key = %s
-                        """,
-                        (self.deployment_id, spec.caller_sandbox_id, spec.idempotency_key),
-                    ).fetchone()
-                    if existing is not None:
-                        rec = _record_from_pg_row(existing)
-                        if rec.request_digest != digest:
-                            raise GpuJobConflictError(
-                                f"idempotency_key {spec.idempotency_key!r} already used with a different spec"
-                            )
-                        return rec, False
-                row = conn.execute(
+        with self._db.transaction() as conn:
+            if spec.idempotency_key:
+                existing = conn.execute(
                     """
-                    INSERT INTO gpu_jobs (
-                        deployment_id, job_id, pool_name, caller_sandbox_id,
-                        caller_sandbox_generation, idempotency_key, request_digest,
-                        gpu_model, gpu_count, min_vram_mb, image, command_json,
-                        workdir, env_json, allow_egress, timeout_seconds,
-                        input_archive_ref, output_archive_ref, output_paths_json,
-                        state, attempt, max_attempts, created_at, updated_at
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
-                        %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb,
-                        'queued', 0, %s, %s, %s
-                    )
-                    RETURNING *
+                    SELECT * FROM gpu_jobs
+                    WHERE deployment_id = %s
+                      AND caller_sandbox_id = %s
+                      AND idempotency_key = %s
                     """,
-                    (
-                        self.deployment_id,
-                        job_id,
-                        spec.pool_name,
-                        spec.caller_sandbox_id,
-                        spec.caller_sandbox_generation,
-                        spec.idempotency_key or None,
-                        digest,
-                        spec.gpu.model,
-                        spec.gpu.count,
-                        spec.gpu.min_vram_mb,
-                        spec.image,
-                        json.dumps(list(spec.command)),
-                        spec.workdir,
-                        json.dumps(dict(spec.env)),
-                        spec.allow_egress,
-                        spec.timeout_seconds,
-                        input_ref,
-                        output_ref,
-                        json.dumps(list(spec.output_paths)),
-                        spec.max_attempts,
-                        now,
-                        now,
-                    ),
+                    (self.deployment_id, spec.caller_sandbox_id, spec.idempotency_key),
                 ).fetchone()
+                if existing is not None:
+                    rec = _record_from_pg_row(existing)
+                    if rec.request_digest != digest:
+                        raise GpuJobConflictError(
+                            f"idempotency_key {spec.idempotency_key!r} already used with a different spec"
+                        )
+                    return rec, False
+            row = conn.execute(
+                """
+                INSERT INTO gpu_jobs (
+                    deployment_id, job_id, pool_name, caller_sandbox_id,
+                    caller_sandbox_generation, idempotency_key, request_digest,
+                    gpu_model, gpu_count, min_vram_mb, image, command_json,
+                    workdir, env_json, allow_egress, timeout_seconds,
+                    input_archive_ref, output_archive_ref, output_paths_json,
+                    state, attempt, max_attempts, created_at, updated_at
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
+                    %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb,
+                    'queued', 0, %s, %s, %s
+                )
+                RETURNING *
+                """,
+                (
+                    self.deployment_id,
+                    job_id,
+                    spec.pool_name,
+                    spec.caller_sandbox_id,
+                    spec.caller_sandbox_generation,
+                    spec.idempotency_key or None,
+                    digest,
+                    spec.gpu.model,
+                    spec.gpu.count,
+                    spec.gpu.min_vram_mb,
+                    spec.image,
+                    json.dumps(list(spec.command)),
+                    spec.workdir,
+                    json.dumps(dict(spec.env)),
+                    spec.allow_egress,
+                    spec.timeout_seconds,
+                    input_ref,
+                    output_ref,
+                    json.dumps(list(spec.output_paths)),
+                    spec.max_attempts,
+                    now,
+                    now,
+                ),
+            ).fetchone()
         return _record_from_pg_row(row), True
 
     def get(self, job_id: str) -> GpuJobRecord | None:
-        with self._pool.connection() as conn:
-            self._set_search_path(conn)
+        with self._db.read() as conn:
             row = conn.execute(
                 "SELECT * FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s",
                 (self.deployment_id, job_id),
@@ -546,12 +521,11 @@ class PostgresGpuJobStore:
     ) -> GpuJobRecord | None:
         lease_token = uuid4().hex
         lease_until = now + timedelta(seconds=lease_seconds)
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                self._set_search_path(conn)
-                row = conn.execute(
-                    """
-                    SELECT * FROM gpu_jobs
+        with self._db.transaction() as conn:
+            updated = conn.execute(
+                """
+                WITH due AS (
+                    SELECT deployment_id, job_id FROM gpu_jobs
                     WHERE deployment_id = %s
                       AND state = 'queued'
                       AND (pool_name = '' OR pool_name = %s)
@@ -561,35 +535,33 @@ class PostgresGpuJobStore:
                     ORDER BY created_at ASC, job_id ASC
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
-                    """,
-                    (self.deployment_id, pool_name, gpu_model, gpu_count, gpu_vram_mb),
-                ).fetchone()
-                if row is None:
-                    return None
-                updated = conn.execute(
-                    """
-                    UPDATE gpu_jobs
-                    SET state = 'leased',
-                        attempt = attempt + 1,
-                        worker_id = %s,
-                        lease_token = %s,
-                        lease_expires_at = %s,
-                        started_at = COALESCE(started_at, %s),
-                        updated_at = %s
-                    WHERE deployment_id = %s AND job_id = %s
-                    RETURNING *
-                    """,
-                    (
-                        worker_id,
-                        lease_token,
-                        lease_until,
-                        now,
-                        now,
-                        self.deployment_id,
-                        row["job_id"],
-                    ),
-                ).fetchone()
-        return _record_from_pg_row(updated)
+                )
+                UPDATE gpu_jobs j
+                SET state = 'leased',
+                    attempt = j.attempt + 1,
+                    worker_id = %s,
+                    lease_token = %s,
+                    lease_expires_at = %s,
+                    started_at = COALESCE(j.started_at, %s),
+                    updated_at = %s
+                FROM due
+                WHERE (j.deployment_id, j.job_id) = (due.deployment_id, due.job_id)
+                RETURNING j.*
+                """,
+                (
+                    self.deployment_id,
+                    pool_name,
+                    gpu_model,
+                    gpu_count,
+                    gpu_vram_mb,
+                    worker_id,
+                    lease_token,
+                    lease_until,
+                    now,
+                    now,
+                ),
+            ).fetchone()
+        return _record_from_pg_row(updated) if updated is not None else None
 
     def heartbeat(
         self,
@@ -601,27 +573,19 @@ class PostgresGpuJobStore:
         now: datetime,
     ) -> GpuJobRecord:
         lease_until = now + timedelta(seconds=lease_seconds)
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                self._set_search_path(conn)
-                row = conn.execute(
-                    """
-                    UPDATE gpu_jobs
-                    SET lease_expires_at = %s, updated_at = %s
-                    WHERE deployment_id = %s AND job_id = %s
-                      AND state = 'leased' AND worker_id = %s AND lease_token = %s
-                    RETURNING *
-                    """,
-                    (lease_until, now, self.deployment_id, job_id, worker_id, lease_token),
-                ).fetchone()
-                if row is None:
-                    exists = conn.execute(
-                        "SELECT 1 FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s",
-                        (self.deployment_id, job_id),
-                    ).fetchone()
-                    if exists is None:
-                        raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
-                    raise GpuJobLeaseError("gpu job lease is no longer held by this worker")
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                """
+                UPDATE gpu_jobs
+                SET lease_expires_at = %s, updated_at = %s
+                WHERE deployment_id = %s AND job_id = %s
+                  AND state = 'leased' AND worker_id = %s AND lease_token = %s
+                RETURNING *
+                """,
+                (lease_until, now, self.deployment_id, job_id, worker_id, lease_token),
+            ).fetchone()
+            if row is None:
+                self._raise_missing_or_lease_error(conn, job_id)
         return _record_from_pg_row(row)
 
     def append_event(
@@ -636,50 +600,47 @@ class PostgresGpuJobStore:
     ) -> GpuJobEvent:
         if stream not in {"stdout", "stderr", "status"}:
             raise ValueError(f"invalid event stream {stream!r}")
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                self._set_search_path(conn)
-                row = conn.execute(
-                    """
-                    SELECT state, worker_id, lease_token FROM gpu_jobs
-                    WHERE deployment_id = %s AND job_id = %s
-                    FOR UPDATE
-                    """,
-                    (self.deployment_id, job_id),
-                ).fetchone()
-                if row is None:
-                    raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
-                if (
-                    row["state"] != "leased"
-                    or row["worker_id"] != worker_id
-                    or row["lease_token"] != lease_token
-                ):
-                    raise GpuJobLeaseError("gpu job lease is no longer held by this worker")
-                seq_row = conn.execute(
-                    """
-                    SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
-                    FROM gpu_job_events
-                    WHERE deployment_id = %s AND job_id = %s
-                    """,
-                    (self.deployment_id, job_id),
-                ).fetchone()
-                seq = int(seq_row["next_seq"])
-                conn.execute(
-                    """
-                    INSERT INTO gpu_job_events (deployment_id, job_id, seq, stream, data, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    """,
-                    (self.deployment_id, job_id, seq, stream, data, now),
-                )
-                conn.execute(
-                    "UPDATE gpu_jobs SET updated_at = %s WHERE deployment_id = %s AND job_id = %s",
-                    (now, self.deployment_id, job_id),
-                )
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT state, worker_id, lease_token FROM gpu_jobs
+                WHERE deployment_id = %s AND job_id = %s
+                FOR UPDATE
+                """,
+                (self.deployment_id, job_id),
+            ).fetchone()
+            if row is None:
+                raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
+            if (
+                row["state"] != "leased"
+                or row["worker_id"] != worker_id
+                or row["lease_token"] != lease_token
+            ):
+                raise GpuJobLeaseError("gpu job lease is no longer held by this worker")
+            seq_row = conn.execute(
+                """
+                SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
+                FROM gpu_job_events
+                WHERE deployment_id = %s AND job_id = %s
+                """,
+                (self.deployment_id, job_id),
+            ).fetchone()
+            seq = int(seq_row["next_seq"])
+            conn.execute(
+                """
+                INSERT INTO gpu_job_events (deployment_id, job_id, seq, stream, data, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (self.deployment_id, job_id, seq, stream, data, now),
+            )
+            conn.execute(
+                "UPDATE gpu_jobs SET updated_at = %s WHERE deployment_id = %s AND job_id = %s",
+                (now, self.deployment_id, job_id),
+            )
         return GpuJobEvent(seq=seq, stream=stream, data=data, created_at=now)
 
     def events(self, job_id: str, *, after: int = 0) -> list[GpuJobEvent]:
-        with self._pool.connection() as conn:
-            self._set_search_path(conn)
+        with self._db.read() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s",
                 (self.deployment_id, job_id),
@@ -720,124 +681,111 @@ class PostgresGpuJobStore:
     ) -> GpuJobRecord:
         if status not in {"succeeded", "failed", "timed_out"}:
             raise ValueError(f"invalid terminal gpu job status {status!r}")
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                self._set_search_path(conn)
-                row = conn.execute(
-                    """
-                    UPDATE gpu_jobs
-                    SET state = %s,
-                        exit_code = %s,
-                        stdout_tail = %s,
-                        error = %s,
-                        output_uploaded = %s,
-                        lease_token = '',
-                        lease_expires_at = NULL,
-                        updated_at = %s,
-                        completed_at = %s
-                    WHERE deployment_id = %s AND job_id = %s
-                      AND state = 'leased' AND worker_id = %s AND lease_token = %s
-                    RETURNING *
-                    """,
-                    (
-                        status,
-                        exit_code,
-                        stdout_tail[-65536:],
-                        error[:4096],
-                        bool(output_uploaded),
-                        now,
-                        now,
-                        self.deployment_id,
-                        job_id,
-                        worker_id,
-                        lease_token,
-                    ),
-                ).fetchone()
-                if row is None:
-                    exists = conn.execute(
-                        "SELECT 1 FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s",
-                        (self.deployment_id, job_id),
-                    ).fetchone()
-                    if exists is None:
-                        raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
-                    raise GpuJobLeaseError("gpu job lease is no longer held by this worker")
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                """
+                UPDATE gpu_jobs
+                SET state = %s,
+                    exit_code = %s,
+                    stdout_tail = %s,
+                    error = %s,
+                    output_uploaded = %s,
+                    lease_token = '',
+                    lease_expires_at = NULL,
+                    updated_at = %s,
+                    completed_at = %s
+                WHERE deployment_id = %s AND job_id = %s
+                  AND state = 'leased' AND worker_id = %s AND lease_token = %s
+                RETURNING *
+                """,
+                (
+                    status,
+                    exit_code,
+                    stdout_tail[-65536:],
+                    error[:4096],
+                    bool(output_uploaded),
+                    now,
+                    now,
+                    self.deployment_id,
+                    job_id,
+                    worker_id,
+                    lease_token,
+                ),
+            ).fetchone()
+            if row is None:
+                self._raise_missing_or_lease_error(conn, job_id)
         return _record_from_pg_row(row)
 
     def cancel(self, job_id: str, *, now: datetime) -> tuple[GpuJobRecord, bool]:
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                self._set_search_path(conn)
-                row = conn.execute(
-                    "SELECT * FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s FOR UPDATE",
-                    (self.deployment_id, job_id),
-                ).fetchone()
-                if row is None:
-                    raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
-                rec = _record_from_pg_row(row)
-                if rec.is_terminal:
-                    return rec, False
-                updated = conn.execute(
-                    """
-                    UPDATE gpu_jobs
-                    SET state = 'cancelled',
-                        lease_token = '',
-                        lease_expires_at = NULL,
-                        error = 'cancelled by caller',
-                        updated_at = %s,
-                        completed_at = %s
-                    WHERE deployment_id = %s AND job_id = %s
-                    RETURNING *
-                    """,
-                    (now, now, self.deployment_id, job_id),
-                ).fetchone()
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s FOR UPDATE",
+                (self.deployment_id, job_id),
+            ).fetchone()
+            if row is None:
+                raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
+            rec = _record_from_pg_row(row)
+            if rec.is_terminal:
+                return rec, False
+            updated = conn.execute(
+                """
+                UPDATE gpu_jobs
+                SET state = 'cancelled',
+                    lease_token = '',
+                    lease_expires_at = NULL,
+                    error = 'cancelled by caller',
+                    updated_at = %s,
+                    completed_at = %s
+                WHERE deployment_id = %s AND job_id = %s
+                RETURNING *
+                """,
+                (now, now, self.deployment_id, job_id),
+            ).fetchone()
         return _record_from_pg_row(updated), True
 
     def reap_expired_leases(self, *, now: datetime) -> tuple[list[GpuJobRecord], list[GpuJobRecord]]:
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                self._set_search_path(conn)
-                requeued_rows = conn.execute(
-                    """
-                    UPDATE gpu_jobs
-                    SET state = 'queued',
-                        worker_id = '',
-                        lease_token = '',
-                        lease_expires_at = NULL,
-                        updated_at = %s
-                    WHERE deployment_id = %s
-                      AND state = 'leased'
-                      AND lease_expires_at <= %s
-                      AND attempt < max_attempts
-                    RETURNING *
-                    """,
-                    (now, self.deployment_id, now),
-                ).fetchall()
-                timed_out_rows = conn.execute(
-                    """
-                    UPDATE gpu_jobs
-                    SET state = 'timed_out',
-                        worker_id = '',
-                        lease_token = '',
-                        lease_expires_at = NULL,
-                        error = 'worker lease expired after max attempts',
-                        updated_at = %s,
-                        completed_at = %s
-                    WHERE deployment_id = %s
-                      AND state = 'leased'
-                      AND lease_expires_at <= %s
-                      AND attempt >= max_attempts
-                    RETURNING *
-                    """,
-                    (now, now, self.deployment_id, now),
-                ).fetchall()
+        with self._db.transaction() as conn:
+            requeued_rows = conn.execute(
+                """
+                UPDATE gpu_jobs
+                SET state = 'queued',
+                    worker_id = '',
+                    lease_token = '',
+                    lease_expires_at = NULL,
+                    updated_at = %s
+                WHERE deployment_id = %s
+                  AND state = 'leased'
+                  AND lease_expires_at <= %s
+                  AND attempt < max_attempts
+                RETURNING *
+                """,
+                (now, self.deployment_id, now),
+            ).fetchall()
+            timed_out_rows = conn.execute(
+                """
+                UPDATE gpu_jobs
+                SET state = 'timed_out',
+                    worker_id = '',
+                    lease_token = '',
+                    lease_expires_at = NULL,
+                    error = 'worker lease expired after max attempts',
+                    updated_at = %s,
+                    completed_at = %s
+                WHERE deployment_id = %s
+                  AND state = 'leased'
+                  AND lease_expires_at <= %s
+                  AND attempt >= max_attempts
+                RETURNING *
+                """,
+                (now, now, self.deployment_id, now),
+            ).fetchall()
         return (
             [_record_from_pg_row(r) for r in requeued_rows],
             [_record_from_pg_row(r) for r in timed_out_rows],
         )
 
     def queued_job_snapshots(self) -> list[dict[str, Any]]:
-        with self._pool.connection() as conn:
-            self._set_search_path(conn)
+        with self._db.read() as conn:
             rows = conn.execute(
                 """
                 SELECT job_id, pool_name, gpu_model, gpu_count, min_vram_mb, created_at
@@ -862,8 +810,7 @@ class PostgresGpuJobStore:
         ]
 
     def pool_queue_depth(self, pool_name: str, *, now: datetime) -> tuple[int, int]:
-        with self._pool.connection() as conn:
-            self._set_search_path(conn)
+        with self._db.read() as conn:
             row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt, MIN(created_at) AS oldest

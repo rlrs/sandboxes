@@ -21,13 +21,14 @@ from uuid import UUID, uuid4
 from typing import NamedTuple
 
 import httpx
-from psycopg import AsyncConnection, sql
+from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
 from ..models import utc_now
 from ..sandbox import SandboxSpec, sandbox_spec_fingerprint
 from .database import PostgresDatabase
 from .model import cancel_until_done
+from .pg_queue import PgHintWaiter, lease_renewal, pg_prune_batches
 
 LOGGER = logging.getLogger(__name__)
 COMMAND_HEADER = "X-UCloud-Placement-Command"
@@ -41,91 +42,19 @@ _ENQUEUE_SQL = """INSERT INTO gateway_commands(command_id,kind,sandbox_id,path,h
     RETURNING command_id,deadline"""
 
 
-class PlacementHints:
-    """LISTEN/NOTIFY wakeups for queue and result readers; polling stays authoritative.
-
-    NOTIFY runs after commit on its own coalesced statement, as in the relay:
-    inside a transaction its queue lock serializes concurrent commits. A lost
-    hint costs one fallback interval, never a command or a result.
-    """
+class PlacementHints(PgHintWaiter):
+    """LISTEN/NOTIFY wakeups for queue and result readers; polling stays authoritative."""
 
     def __init__(self, store, *, wake_on, fallback_seconds):
-        self.store = store
-        self.channel = f"placement_{store.schema}"[:63]
-        self.wake_on = frozenset(wake_on)
-        self.fallback = fallback_seconds
-        self._wake = asyncio.Event()
-        self._send = asyncio.Event()
-        self._pending: set[str] = set()
-        self._tasks: tuple[asyncio.Task, ...] = ()
-
-    def start(self):
-        if not self._tasks:
-            self._tasks = (
-                asyncio.create_task(self._listen()),
-                asyncio.create_task(self._notify_loop()),
-            )
-
-    def notify(self, key):
-        self._pending.add(key)
-        self._send.set()
-
-    def poke(self):
-        """Wake this process's waiter, e.g. when local capacity frees up."""
-        self._wake.set()
-
-    async def wait(self):
-        """Return on a relevant hint or after the fallback interval."""
-        try:
-            await asyncio.wait_for(self._wake.wait(), self.fallback)
-        except asyncio.TimeoutError:
-            pass
-        # No await since the wait returned: a hint arriving during the
-        # caller's next read sets the event again instead of being lost.
-        self._wake.clear()
-
-    async def close(self):
-        tasks, self._tasks = self._tasks, ()
-        # Both loops are unbounded; one consumed cancel would never end them.
-        await cancel_until_done(*tasks)
-
-    async def _notify_loop(self):
-        while True:
-            await self._send.wait()
-            self._send.clear()
-            await asyncio.sleep(0.002)  # coalesce a burst into one statement
-            keys = sorted(self._pending)
-            self._pending.clear()
-            try:
-                async with self.store.statement("placement_notify") as conn:
-                    await conn.execute(
-                        "SELECT pg_notify(%s,key) FROM unnest(%s::text[]) AS key",
-                        (self.channel, keys),
-                    )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                LOGGER.warning("placement hint failed; fallback polling continues")
-
-    async def _listen(self):
-        while True:
-            try:
-                # A dedicated connection; LISTEN never holds a pooled one.
-                async with await AsyncConnection.connect(
-                    self.store.pool.conninfo, autocommit=True
-                ) as conn:
-                    await conn.execute(
-                        sql.SQL("LISTEN {}").format(sql.Identifier(self.channel))
-                    )
-                    self._wake.set()  # recover anything sent while disconnected
-                    async for notification in conn.notifies():
-                        if notification.payload in self.wake_on:
-                            self._wake.set()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                LOGGER.warning("placement hint connection lost; reconnecting")
-                await asyncio.sleep(0.5)
+        super().__init__(
+            store,
+            channel=f"placement_{store.schema}"[:63],
+            wake_on=wake_on,
+            fallback_seconds=fallback_seconds,
+            label="placement",
+            notify_operation="placement_notify",
+            connect=lambda *args, **kwargs: AsyncConnection.connect(*args, **kwargs),
+        )
 
 
 class PlacementSubmission(NamedTuple):
@@ -298,22 +227,15 @@ class PlacementQueue(PostgresDatabase):
             return True
 
     async def prune(self, *, batch=1000, max_batches=20):
-        """Delete expired results in short batches until caught up.
-
-        One batch a minute capped retention at ~17 commands/s; beyond that the
-        table (bodies up to 1 MiB, results up to 16 MiB) grew without bound.
-        """
-        deleted = 0
-        for _ in range(max_batches):
-            async with self.transaction("placement_prune_commands") as conn:
-                cursor = await conn.execute("""DELETE FROM gateway_commands WHERE command_id IN (
-                    SELECT command_id FROM gateway_commands WHERE state='done'
-                    AND completed_at<clock_timestamp()-interval '1 hour' LIMIT %s)""",
-                    (batch,))
-            deleted += cursor.rowcount
-            if cursor.rowcount < batch:
-                break
-        return deleted
+        """Delete expired results in short batches until caught up."""
+        return await pg_prune_batches(
+            lambda: self.transaction("placement_prune_commands"),
+            """DELETE FROM gateway_commands WHERE command_id IN (
+                SELECT command_id FROM gateway_commands WHERE state='done'
+                AND completed_at<clock_timestamp()-interval '1 hour' LIMIT %s)""",
+            batch=batch,
+            max_batches=max_batches,
+        )
 
 
 class PlacementQueueClient:
@@ -627,9 +549,10 @@ class PlacementQueueWorker:
 
     async def execute(self, session, command):
         async def renew():
+            interval, extension = lease_renewal(self.lease)
             while True:
-                await asyncio.sleep(self.lease / 3)
-                if not await self.store.renew(command, lease_seconds=self.lease):
+                await asyncio.sleep(interval)
+                if not await self.store.renew(command, lease_seconds=extension):
                     raise RuntimeError("placement command lease was replaced")
 
         if command["deadline"] <= utc_now() and command["generation"] is None:
