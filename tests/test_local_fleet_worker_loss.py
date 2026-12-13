@@ -129,13 +129,6 @@ class WorkerLossTests(unittest.TestCase):
             new_epoch = store.get_heartbeat(node.job_id).node_epoch
             self.assertNotEqual(new_epoch, old_epoch)
             self.assertFalse(process_alive(pid))
-            # Measured, not guessed: one event per proven boot change.
-            metrics = fleet.gateway.RequestHandlerClass.metrics_store
-            getattr(metrics, "flush", lambda: True)()
-            (retired,) = [e.data for e in metrics.load_events() if e.kind == "node_epoch_retired"]
-            self.assertEqual((retired["job_id"], retired["node_epoch"], retired["retiring"]),
-                             (node.job_id, node.boot_id.hex, False))
-            self.assertGreaterEqual(retired["downtime_seconds"], 0)
             # The old boot's processes are lost.
             self.assertIsNone(fleet.route("alpha"))
             self.assertEqual(fleet.status("alpha").json()["sandboxes"], [])

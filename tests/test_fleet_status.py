@@ -122,7 +122,7 @@ class StatusProjectionContracts:
         self.assertEqual(self.assert_projection()[0]["state"], "parked")
         self.assertFalse(self.read()["sandboxes"][0]["node"]["attached"])
         with self.routes._transaction() as db:
-            db.execute("UPDATE sandboxes SET storage_snapshot_json='{}' WHERE sandbox_id=?", ("agent",))
+            db.execute("UPDATE sandboxes SET storage_snapshot_json='{}' WHERE sandbox_id=%s", ("agent",))
         with self.assertRaises(RoutingUnavailable):
             self.read()
 
