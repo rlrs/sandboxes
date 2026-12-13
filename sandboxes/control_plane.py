@@ -40,11 +40,7 @@ from .worker_receipts import (
 )
 
 from .admission import FairCapacity
-from .build_context_store import (
-    BuildContextBlobStore,
-    build_context_digest_from_path,
-)
-from .deployment import service_health
+from .build_context_store import BuildContextBlobStore
 # Patch node transport via node_rpc; its pools, limits and opener are not imported here.
 from .gateway import node_rpc
 from .gateway.asgi import (
@@ -59,8 +55,7 @@ from .gateway.create import (
     SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, is_duplicate_sandbox_response, node_create_rejection_reason,
 )
 from .gateway.fleet import heartbeat_has_image, node_metadata
-from .gateway.groups import GROUP_PATH, group_id_from_path, parse_group_request
-from .gateway.operator import CREATES_CANCEL_PATH, CREATES_PATH, drain_job_id_from_path
+from .gateway.groups import GROUP_PATH, parse_group_request
 from .gateway.image_resolution import (
     TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES, image_record_available_to_sandboxes,
     image_reference_kind_from_headers,
@@ -73,11 +68,15 @@ from .gateway.registry_refs import (
     RegistryImageReferenceUnavailable, managed_registry_build_tag, registry_operation_lease_owner,
 )
 from .gateway.request_parsing import (
-    builder_prepare_id_from_path, exec_session_id_from_path, image_build_key_from_path,
+    PrepareBuilderPayload,
+    PrepareCapacityPayload,
+    exec_session_id_from_path,
     image_build_cancel_key_from_path,
-    prepare_id_from_path, prepared_resources_from_payload, sandbox_detach_id_from_path,
-    sandbox_id_from_path, sandbox_migration_id_from_path, strict_positive_integer,
-    truthy_query_param, validate_prepared_resources,
+    image_build_key_from_path,
+    prepared_resources_from_payload,
+    sandbox_id_from_path,
+    truthy_query_param,
+    validate_prepared_resources,
 )
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.services import GatewayServices, build_services
@@ -106,7 +105,6 @@ from .metrics import (
     build_metrics_snapshot,
     record_sandbox_scheduled,
 )
-from .metrics_prometheus import CONTENT_TYPE as PROMETHEUS_CONTENT_TYPE, render_snapshot
 from .telemetry import Telemetry
 from .models import (
     NodeHeartbeat,
@@ -123,9 +121,6 @@ from .wake_placement import (
 from .exec_routing import (ExecRoutingService, ExecRouteUnavailable,
     heartbeat_proves_route_absent as _heartbeat_proves_route_absent)
 from .exec_session_routes import ExecSessionRoutes
-from .registry import (
-    heartbeat_to_dict,
-)
 from .routing import (
     open_routing_store,
     ExecRoute,
@@ -281,121 +276,30 @@ class ControlPlaneHandler(GatewayExchange):
     gpu_jobs_service = None
 
     def dispatch(self) -> None:
-        handler = {
-            "GET": self.do_GET,
-            "POST": self.do_POST,
-            "PUT": self.do_PUT,
-            "DELETE": self.do_DELETE,
-        }.get(self.command)
-        if handler is None:
-            self._write_json({"error": "method not allowed"}, status=HTTPStatus.METHOD_NOT_ALLOWED)
-            return
-        handler()
+        """In-process placement command entry point (create, group, wake)."""
+        self._execute_guarded(self.dispatch_dynamic)
 
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        if self.path == "/healthz":
-            health = service_health("control-plane")
-            registry_usage_error = self.services.registry_refs.usage_health_error()
-            if registry_usage_error:
-                health["ok"] = False
-                health["registry_usage"] = {
-                    "ok": False,
-                    "error": registry_usage_error,
-                }
-                self._write_json(health, status=HTTPStatus.SERVICE_UNAVAILABLE)
-            else:
-                self._write_json(health)
-            return
-        if not self._check_authorized():
-            return
-        context_digest = build_context_digest_from_path(parsed.path)
-        if context_digest is not None:
-            try:
-                size = self.build_context_store.size_and_touch(context_digest)
-            except (FileNotFoundError, ValueError):
-                self._write_json(
-                    {"error": "build context not found"},
-                    status=HTTPStatus.NOT_FOUND,
-                )
-                return
+    def _execute_guarded(self, action: Callable[[], None]) -> None:
+        from .routing import PlacementCommandRejected
+        try:
+            action()
+        except PlacementCommandRejected as exc:
             self._write_json(
-                {"digest": context_digest, "size": size, "deduplicated": True}
+                {"error": str(exc), "error_code": "placement_command_rejected", "retryable": False},
+                status=409,
             )
-            return
-        if parsed.path == "/v1/nodes":
-            nodes = [
-                heartbeat_to_dict(heartbeat)
-                for heartbeat in self.services.fleet.store.load_heartbeats().values()
-            ]
-            self._write_json({"nodes": nodes})
-            return
-        if parsed.path == "/v1/demand":
-            try:
-                demand_payload = self._demand_payload()
-            except sqlite3.DatabaseError as exc:
-                self._write_routing_store_unavailable(exc)
-                return
-            self._write_json(demand_payload)
-            return
-        if parsed.path == "/v1/metrics/prometheus":
-            try:
-                body = self._metrics_response_bytes(full=False, refresh_registry=False)
-            except sqlite3.DatabaseError as exc:
-                self._write_routing_store_unavailable(exc)
-                return
-            self._write_bytes(
-                render_snapshot(json.loads(body)).encode("utf-8"),
-                PROMETHEUS_CONTENT_TYPE,
-                headers={"Cache-Control": "no-store"},
-            )
-            return
-        if parsed.path == "/v1/metrics":
-            try:
-                body = self._metrics_response_bytes(
-                    full=truthy_query_param(parsed, "full"),
-                    refresh_registry=truthy_query_param(parsed, "refresh_registry"),
-                )
-            except sqlite3.DatabaseError as exc:
-                self._write_routing_store_unavailable(exc)
-                return
-            self._write_bytes(
-                body,
-                "application/json",
-                headers={"Cache-Control": "no-store"},
-            )
-            return
-        if parsed.path == "/v1/registry":
-            self._write_json({"registry": self.services.images.registry_status()})
-            return
+        except sqlite3.DatabaseError as exc:
+            self._write_routing_store_unavailable(exc)
+        except RegistryImageReferenceUnavailable as exc:
+            self._write_registry_lease_unavailable(exc)
+
+    def dispatch_dynamic(self) -> None:
+        parsed = urlparse(self.path)
         if self._handle_gpu_jobs(parsed):
             return
         if self._route_to_nodes(parsed.path):
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-
-    def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path == "/v1/nodes/heartbeat":
-            if not self._check_heartbeat_authorized():
-                return
-        else:
-            if not self._check_authorized():
-                return
-            if self._handle_gpu_jobs(parsed):
-                return
-            if self._route_to_nodes(parsed.path):
-                return
-            self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-            return
-
-        try:
-            raw = self._read_json_body()
-        except ValueError as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        outcome = self.services.heartbeats.receive(raw)
-        self._write_json(outcome.payload, status=outcome.status, headers=outcome.headers)
 
     def _handle_gpu_jobs(self, parsed: Any) -> bool:
         service = self.gpu_jobs_service
@@ -419,172 +323,45 @@ class ControlPlaneHandler(GatewayExchange):
         self._write_json(payload, status=status)
         return True
 
-    def do_PUT(self) -> None:
-        parsed = urlparse(self.path)
-        if not self._check_authorized():
-            return
-        context_digest = build_context_digest_from_path(parsed.path)
-        if context_digest is not None:
-            self._store_build_context(context_digest)
-            return
-        if self._route_to_nodes(parsed.path):
-            return
-        self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-
-    def do_DELETE(self) -> None:
-        parsed = urlparse(self.path)
-        if not self._check_authorized():
-            return
-        if self._route_to_nodes(parsed.path):
-            return
-        self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-
-    def _defer_placement(self,kind,sandbox_id,path,body):
-        headers={key:self.headers[key] for key in
-            ('X-UCloud-Image-Reference-Kind','traceparent','tracestate') if key in self.headers}
-        client=self.placement_queue
-        self.close_connection=True
-        self.server.defer_proxy_response(self.request,
-            trace_headers=self.telemetry.current_trace_headers(),telemetry=self.telemetry,
-            response_provider=lambda:client.response(kind,sandbox_id,path,headers,body))
+    def _defer_placement(self, kind, sandbox_id, path, body):
+        headers = {
+            key: self.headers[key]
+            for key in ("X-UCloud-Image-Reference-Kind", "traceparent", "tracestate")
+            if key in self.headers
+        }
+        client = self.placement_queue
+        self.close_connection = True
+        self.server.defer_proxy_response(
+            self.request,
+            trace_headers=self.telemetry.current_trace_headers(),
+            telemetry=self.telemetry,
+            response_provider=lambda: client.response(kind, sandbox_id, path, headers, body),
+        )
 
     def _route_to_nodes(self, path: str) -> bool:
-        from .routing import PlacementCommandRejected
-        try:
-            if getattr(self,'placement_worker',False) and self.command=='POST':
-                action=match_sandbox_http_route(self.command,path)
-                if path in ('/v1/sandboxes',GROUP_PATH) or (action and action.action=='wake'):
-                    body=self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
-                    self._placement_request_body=body
-                    with self.routing_store.command_execution(
-                        self.headers.get("X-UCloud-Placement-Command"),self.headers.get("X-UCloud-Placement-Claim"),path,body):
-                        return self._route_to_nodes_unchecked(path)
-            return self._route_to_nodes_unchecked(path)
-        except PlacementCommandRejected as exc:
-            self._write_json({'error':str(exc),'error_code':'placement_command_rejected','retryable':False},status=409)
-            return True
-        except sqlite3.DatabaseError as exc:
-            self._write_routing_store_unavailable(exc)
-            return True
-        except RegistryImageReferenceUnavailable as exc:
-            self._write_registry_lease_unavailable(exc)
-            return True
+        if getattr(self, "placement_worker", False) and self.command == "POST":
+            action = match_sandbox_http_route(self.command, path)
+            if path in ("/v1/sandboxes", GROUP_PATH) or (action and action.action == "wake"):
+                body = self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
+                self._placement_request_body = body
+                with self.routing_store.command_execution(
+                    self.headers.get("X-UCloud-Placement-Command"),
+                    self.headers.get("X-UCloud-Placement-Claim"),
+                    path,
+                    body,
+                ):
+                    return self._route_dynamic_path(path)
+        return self._route_dynamic_path(path)
 
-    def _route_sandbox_collection_request(self, path: str) -> bool:
+    def _route_dynamic_path(self, path: str) -> bool:
         if path == "/v1/sandboxes" and self.command == "GET":
-            parsed = urlparse(self.path)
-            query = parse_qs(parsed.query, keep_blank_values=True)
-            view = query.get("view", ["full"])
-            if len(view) != 1 or view[0] not in {"full", "status"}:
-                self._write_json({"error": "view must be full or status"}, status=400)
-            elif view[0] == "status":
-                from .fleet_reader import status_ids
-
-                try:
-                    ids = status_ids(query.get("id", []))
-                    if truthy_query_param(parsed, "refresh"):
-                        raise ValueError("status view does not support refresh")
-                except ValueError as exc:
-                    self._write_json({"error": str(exc)}, status=400)
-                else:
-                    self._list_sandbox_statuses(ids)
-            elif "id" in query:
-                self._write_json(
-                    {"error": "id filters require view=status"}, status=400
-                )
-            elif truthy_query_param(parsed, "refresh"):
-                self._list_sandboxes_across_nodes()
-            else:
-                self._list_sandboxes_from_cache()
+            self._handle_list_sandboxes()
             return True
         if path == "/v1/sandboxes" and self.command == "POST":
             self._create_sandbox_on_node()
             return True
         if path == GROUP_PATH and self.command == "POST":
             self._create_sandbox_group()
-            return True
-        group_id = group_id_from_path(path)
-        if group_id is not None and self.command in {"GET", "DELETE"}:
-            if self.command == "GET":
-                status, payload, headers = (*self.services.groups.status(group_id), {})
-            else:
-                status, payload, headers = self.services.groups.delete(self, group_id)
-            self._write_json(payload, status=status, headers=headers)
-            return True
-        return False
-
-    def _route_operator_and_capacity_request(self, path: str) -> bool:
-        if path == CREATES_PATH and self.command == "GET":
-            self._write_json(self.services.queued_creates.list())
-            return True
-        if path == CREATES_CANCEL_PATH and self.command == "POST":
-            try:
-                raw = self._read_json_body()
-            except ValueError as exc:
-                self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return True
-            status, payload = self.services.queued_creates.cancel(raw)
-            self._write_json(payload, status=status)
-            return True
-        drain_job_id = drain_job_id_from_path(path)
-        if drain_job_id is not None and self.command in {"POST", "DELETE"}:
-            if self.command == "DELETE":
-                status, payload, headers = (
-                    *self.services.drains.undrain(drain_job_id),
-                    {},
-                )
-            else:
-                try:
-                    raw = self._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
-                    options = json.loads(raw) if raw.strip() else {}
-                    if (
-                        not isinstance(options, dict)
-                        or set(options) - {"evict"}
-                        or not isinstance(options.get("evict", False), bool)
-                    ):
-                        raise ValueError('the body is {"evict": <bool>} or empty')
-                except ValueError as exc:
-                    self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                    return True
-                status, payload, headers = self.services.drains.drain(
-                    self, drain_job_id, evict=options.get("evict", False)
-                )
-            self._write_json(payload, status=status, headers=headers)
-            return True
-        if path == "/v1/capacity/prepare" and self.command == "GET":
-            self._list_prepared_capacity()
-            return True
-        if path == "/v1/capacity/prepare" and self.command == "POST":
-            self._prepare_capacity()
-            return True
-        prepare_id = prepare_id_from_path(path)
-        if prepare_id is not None and self.command == "DELETE":
-            self._delete_prepared_capacity(prepare_id)
-            return True
-        if path == "/v1/builders/prepare" and self.command == "GET":
-            self._list_prepared_builders()
-            return True
-        if path == "/v1/builders/prepare" and self.command == "POST":
-            self._prepare_builder()
-            return True
-        builder_prepare_id = builder_prepare_id_from_path(path)
-        if builder_prepare_id is not None and self.command == "DELETE":
-            self._delete_prepared_builder(builder_prepare_id)
-            return True
-        return False
-
-    def _route_image_request(self, path: str) -> bool:
-        if path == "/v1/images" and self.command == "GET":
-            self._write_json(self.services.images.inventory(self))
-            return True
-        if path == "/v1/images/builds" and self.command == "GET":
-            self._write_json({"builds": self.services.builds.records_across_nodes(self)})
-            return True
-        if path == "/v1/image-recipes" and self.command == "POST":
-            self._register_image_recipes()
-            return True
-        if path == "/v1/images/ensure" and self.command == "POST":
-            self._ensure_images()
             return True
         if path.startswith("/v1/image-index") and self.command == "GET":
             self._read_image_index(path)
@@ -596,28 +373,6 @@ class ControlPlaneHandler(GatewayExchange):
         build_key = image_build_key_from_path(path)
         if build_key is not None and self.command == "GET":
             self.services.builds.get_build(self, build_key)
-            return True
-        if path == "/v1/images/build" and self.command == "POST":
-            self._route_image_build()
-            return True
-        if path == "/v1/images/pull" and self.command == "POST":
-            self.services.builds.route_image_pull(
-                self, warm_image=self._warm_image_on_ready_nodes,
-            )
-            return True
-        return False
-
-    def _route_sandbox_resource_request(self, path: str) -> bool:
-        migration_sandbox_id = sandbox_migration_id_from_path(path)
-        if migration_sandbox_id is not None and self.command == "POST":
-            self._migrate_sandbox_on_node(migration_sandbox_id)
-            return True
-        if migration_sandbox_id is not None and self.command == "DELETE":
-            self.services.migrations.cancel_migration(self, migration_sandbox_id)
-            return True
-        detach_sandbox_id = sandbox_detach_id_from_path(path)
-        if detach_sandbox_id is not None and self.command == "POST":
-            self._detach_sandbox_from_worker(detach_sandbox_id)
             return True
         sandbox_id = sandbox_id_from_path(path)
         if sandbox_id is not None:
@@ -631,13 +386,28 @@ class ControlPlaneHandler(GatewayExchange):
             return True
         return False
 
-    def _route_to_nodes_unchecked(self, path: str) -> bool:
-        return (
-            self._route_sandbox_collection_request(path)
-            or self._route_operator_and_capacity_request(path)
-            or self._route_image_request(path)
-            or self._route_sandbox_resource_request(path)
-        )
+    def _handle_list_sandboxes(self) -> None:
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        view = query.get("view", ["full"])
+        if len(view) != 1 or view[0] not in {"full", "status"}:
+            self._write_json({"error": "view must be full or status"}, status=400)
+        elif view[0] == "status":
+            from .fleet_reader import status_ids
+            try:
+                ids = status_ids(query.get("id", []))
+                if truthy_query_param(parsed, "refresh"):
+                    raise ValueError("status view does not support refresh")
+            except ValueError as exc:
+                self._write_json({"error": str(exc)}, status=400)
+            else:
+                self._list_sandbox_statuses(ids)
+        elif "id" in query:
+            self._write_json({"error": "id filters require view=status"}, status=400)
+        elif truthy_query_param(parsed, "refresh"):
+            self._list_sandboxes_across_nodes()
+        else:
+            self._list_sandboxes_from_cache()
 
     def _detach_sandbox_from_worker(self, sandbox_id: str) -> None:
         self.services.migrations.detach_sandbox(
@@ -810,152 +580,46 @@ class ControlPlaneHandler(GatewayExchange):
             compute=compute,
         )
 
-    def _list_prepared_capacity(self) -> None:
-        self._write_json(
-            {
-                "prepared": [
-                    item.to_dict() for item in self.routing_store.prepared_capacity()
-                ],
-                "demand": self._demand_payload(),
-            }
-        )
-
     def _prepare_capacity(self) -> None:
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
                 raise ValueError("prepare payload must be a JSON object")
-            unsupported = sorted(
-                set(raw)
-                - {
-                    "count",
-                    "cpus",
-                    "disk_mb",
-                    "id",
-                    "image",
-                    "memory_mb",
-                    "parkable",
-                    "ttl_seconds",
-                }
-            )
-            if unsupported:
-                raise ValueError(
-                    "unsupported prepare fields: " + ", ".join(unsupported)
-                )
-            prepare_id = str(raw.get("id") or f"prep-{uuid4().hex[:16]}").strip()
-            if not prepare_id or "/" in prepare_id:
-                raise ValueError("prepare id must be non-empty and cannot contain '/'.")
-            count = strict_positive_integer(raw.get("count", 1), "count")
-            if count > MAX_PREPARED_CAPACITY_COUNT:
+            parsed = PrepareCapacityPayload.model_validate(raw)
+            if parsed.count > MAX_PREPARED_CAPACITY_COUNT:
                 raise ValueError(f"count cannot exceed {MAX_PREPARED_CAPACITY_COUNT}.")
-            ttl_seconds = strict_positive_integer(
-                raw.get("ttl_seconds", 900),
-                "ttl_seconds",
-            )
+            prepare_id = parsed.id or f"prep-{uuid4().hex[:16]}"
             resources = prepared_resources_from_payload(raw)
-            image = str(raw.get("image") or "").strip()
-            if count <= 0:
-                raise ValueError("count must be positive.")
-            if ttl_seconds <= 0:
-                raise ValueError("ttl_seconds must be positive.")
             validate_prepared_resources(resources)
+            image = parsed.image.strip()
         except (TypeError, ValueError) as exc:
             self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
-
         if image:
             image, image_error = self._resolve_request_image_reference(image)
             if image_error is not None:
                 self._write_image_resolution_error(image_error)
                 return
-            # Start an import early; creates wait for it, preparation does not.
             image, _ = self._external_image_import(image, wait=False)
-
         item = self.routing_store.upsert_prepared_capacity(
-            prepare_id,
-            resources,
-            count=count,
-            ttl_seconds=ttl_seconds,
-            image=image,
+            prepare_id, resources, count=parsed.count, ttl_seconds=parsed.ttl_seconds, image=image,
         )
-        self._write_json(
-            {
-                "prepare": item.to_dict(),
-                "demand": self._demand_payload(),
-            },
-            status=HTTPStatus.CREATED,
-        )
-
-    def _delete_prepared_capacity(self, prepare_id: str) -> None:
-        deleted = self.routing_store.delete_prepared_capacity(prepare_id)
-        self._write_json(
-            {
-                "ok": True,
-                "deleted": deleted.to_dict() if deleted is not None else None,
-                "demand": self._demand_payload(),
-            }
-        )
-
-    def _list_prepared_builders(self) -> None:
-        self._write_json(
-            {
-                "prepared_builders": [
-                    item.to_dict() for item in self.routing_store.prepared_builders()
-                ],
-                "demand": self._demand_payload(),
-            }
-        )
+        self._write_json({"prepare": item.to_dict(), "demand": self._demand_payload()}, status=HTTPStatus.CREATED)
 
     def _prepare_builder(self) -> None:
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
                 raise ValueError("builder prepare payload must be a JSON object")
-            unsupported = sorted(set(raw) - {"count", "id", "ttl_seconds"})
-            if unsupported:
-                raise ValueError(
-                    "unsupported builder prepare fields: " + ", ".join(unsupported)
-                )
-            prepare_id = str(
-                raw.get("id") or f"builder-prep-{uuid4().hex[:16]}"
-            ).strip()
-            if not prepare_id or "/" in prepare_id:
-                raise ValueError("prepare id must be non-empty and cannot contain '/'.")
-            count = strict_positive_integer(raw.get("count", 1), "count")
-            ttl_seconds = strict_positive_integer(
-                raw.get("ttl_seconds", 900),
-                "ttl_seconds",
-            )
-            if count <= 0:
-                raise ValueError("count must be positive.")
-            if ttl_seconds <= 0:
-                raise ValueError("ttl_seconds must be positive.")
+            parsed = PrepareBuilderPayload.model_validate(raw)
+            prepare_id = parsed.id or f"builder-prep-{uuid4().hex[:16]}"
         except (TypeError, ValueError) as exc:
             self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
-
         item = self.routing_store.upsert_prepared_builder(
-            prepare_id,
-            count=count,
-            ttl_seconds=ttl_seconds,
+            prepare_id, count=parsed.count, ttl_seconds=parsed.ttl_seconds,
         )
-        self._write_json(
-            {
-                "prepare": item.to_dict(),
-                "demand": self._demand_payload(),
-            },
-            status=HTTPStatus.CREATED,
-        )
-
-    def _delete_prepared_builder(self, prepare_id: str) -> None:
-        deleted = self.routing_store.delete_prepared_builder(prepare_id)
-        self._write_json(
-            {
-                "ok": True,
-                "deleted": deleted.to_dict() if deleted is not None else None,
-                "demand": self._demand_payload(),
-            }
-        )
+        self._write_json({"prepare": item.to_dict(), "demand": self._demand_payload()}, status=HTTPStatus.CREATED)
 
     def _list_sandboxes_from_cache(self) -> None:
         # Concurrent public polls need the same observation. Share the scan

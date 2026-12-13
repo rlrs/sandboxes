@@ -6,11 +6,11 @@ from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, field_validator
 
 from ..hibernation import hibernation_disk_reservation_mb
 from ..models import ResourceQuantity
-from ..validation import NonNegFloat, NonNegInt
+from ..validation import NonNegFloat, NonNegInt, PosInt
 
 
 def _collection_id_from_path(path: str, prefix: str) -> str | None:
@@ -88,6 +88,53 @@ class _PreparedResourcesPayload(BaseModel):
     memory_mb: NonNegInt = 0
     disk_mb: NonNegInt = 0
     parkable: StrictBool = False
+
+
+class PrepareCapacityPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: StrictStr | None = None
+    count: PosInt = 1
+    ttl_seconds: PosInt = 900
+    cpus: NonNegFloat = 0.0
+    memory_mb: NonNegInt = 0
+    disk_mb: NonNegInt = 0
+    parkable: StrictBool = False
+    image: StrictStr = ""
+
+    @field_validator("id")
+    @classmethod
+    def _valid_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if cleaned and "/" in cleaned:
+            raise ValueError("prepare id must be non-empty and cannot contain '/'.")
+        return cleaned
+
+
+class PrepareBuilderPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: StrictStr | None = None
+    count: PosInt = 1
+    ttl_seconds: PosInt = 900
+
+    @field_validator("id")
+    @classmethod
+    def _valid_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if cleaned and "/" in cleaned:
+            raise ValueError("prepare id must be non-empty and cannot contain '/'.")
+        return cleaned
+
+
+class DrainNodePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evict: StrictBool = False
 
 
 def prepared_resources_from_payload(raw: dict[str, Any]) -> ResourceQuantity:

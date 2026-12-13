@@ -31,12 +31,18 @@ from opentelemetry.trace import SpanKind
 import uvicorn
 
 from ..build_context_store import ContentLengthReader
+from ..deployment import service_health
 from ..http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
     RequestBodyTooLargeError,
     _normalized_http_route,
 )
+from ..metrics_prometheus import CONTENT_TYPE as PROMETHEUS_CONTENT_TYPE, render_snapshot
+from ..registry import heartbeat_to_dict
 from ..telemetry import Telemetry, trace_id_hex
+from .groups import GROUP_PATH
+from .operator import CREATES_CANCEL_PATH, CREATES_PATH
+from .request_parsing import DrainNodePayload, truthy_query_param
 from .node_rpc import (
     DEFAULT_MAX_PROXY_ERROR_BYTES,
     DEFAULT_MAX_PROXY_RESPONSE_BYTES,
@@ -497,17 +503,16 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
 
     app = FastAPI(title="ucloud-sandbox-gateway", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
-    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
-    async def dispatch_all(request: Request, full_path: str = "") -> Response:
+    async def _run(request: Request, action: Callable[[Any], None], *, auth: str = "operator") -> Response:
         raw_path = request.scope.get("raw_path")
-        path_part = raw_path.decode("latin-1") if raw_path else ("/" + full_path)
+        path_part = raw_path.decode("latin-1") if raw_path else request.url.path
         query_bytes = request.scope.get("query_string", b"")
         target_path = f"{path_part}?{query_bytes.decode('latin-1')}" if query_bytes else path_part
         headers = CaseInsensitiveHeaders(request.headers.items())
         method = request.method.upper()
         telemetry = getattr(handler_cls, "telemetry", None)
 
-        def run_sync_handler() -> GatewayExchange:
+        def run_sync() -> GatewayExchange:
             ex = handler_cls(
                 method=method,
                 path=target_path,
@@ -515,11 +520,15 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
                 rfile=_AsgiBodyReader(request),
                 server=server,
             )
-            ex.dispatch()
+            if auth == "operator" and not ex._check_authorized():
+                return ex
+            if auth == "heartbeat" and not ex._check_heartbeat_authorized():
+                return ex
+            ex._execute_guarded(lambda: action(ex))
             return ex
 
         if telemetry is None or not telemetry.enabled:
-            ex = await anyio.to_thread.run_sync(run_sync_handler)
+            ex = await anyio.to_thread.run_sync(run_sync)
             return await _finish_exchange(ex, server=server, trace_id=None)
 
         route, object_attributes = _normalized_http_route(urlparse(target_path).path)
@@ -540,14 +549,246 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
             attributes=attributes,
         ) as span:
             trace_id = trace_id_hex()
-            ex = await anyio.to_thread.run_sync(run_sync_handler)
+            ex = await anyio.to_thread.run_sync(run_sync)
             response = await _finish_exchange(ex, server=server, trace_id=trace_id)
             span.set_attribute("http.response.status_code", response.status_code)
             if response.status_code >= 500:
                 span.status = "error"
             return response
 
+    _register_core_routes(app, _run)
+    _register_operator_routes(app, _run)
+    _register_resource_routes(app, _run)
     return app
+
+
+def _register_core_routes(app: FastAPI, run: Any) -> None:
+    @app.get("/healthz")
+    async def healthz(request: Request) -> Response:
+        def _handle(ex: Any) -> None:
+            health = service_health("control-plane")
+            err = ex.services.registry_refs.usage_health_error()
+            if err:
+                health["ok"] = False
+                health["registry_usage"] = {"ok": False, "error": err}
+                ex._write_json(health, status=HTTPStatus.SERVICE_UNAVAILABLE)
+            else:
+                ex._write_json(health)
+        return await run(request, _handle, auth="none")
+
+    @app.post("/v1/nodes/heartbeat")
+    async def node_heartbeat(request: Request) -> Response:
+        def _handle(ex: Any) -> None:
+            try:
+                raw = ex._read_json_body()
+            except ValueError as exc:
+                ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            outcome = ex.services.heartbeats.receive(raw)
+            ex._write_json(outcome.payload, status=outcome.status, headers=outcome.headers)
+        return await run(request, _handle, auth="heartbeat")
+
+    @app.get("/v1/nodes")
+    async def list_nodes(request: Request) -> Response:
+        return await run(
+            request,
+            lambda ex: ex._write_json({
+                "nodes": [heartbeat_to_dict(hb) for hb in ex.services.fleet.store.load_heartbeats().values()]
+            }),
+        )
+
+    @app.get("/v1/demand")
+    async def get_demand(request: Request) -> Response:
+        return await run(request, lambda ex: ex._write_json(ex._demand_payload()))
+
+    @app.get("/v1/metrics/prometheus")
+    async def get_metrics_prometheus(request: Request) -> Response:
+        def _handle(ex: Any) -> None:
+            body = ex._metrics_response_bytes(full=False, refresh_registry=False)
+            ex._write_bytes(
+                render_snapshot(json.loads(body)).encode("utf-8"),
+                PROMETHEUS_CONTENT_TYPE,
+                headers={"Cache-Control": "no-store"},
+            )
+        return await run(request, _handle)
+
+    @app.get("/v1/metrics")
+    async def get_metrics(request: Request) -> Response:
+        def _handle(ex: Any) -> None:
+            parsed = urlparse(ex.path)
+            body = ex._metrics_response_bytes(
+                full=truthy_query_param(parsed, "full"),
+                refresh_registry=truthy_query_param(parsed, "refresh_registry"),
+            )
+            ex._write_bytes(body, "application/json", headers={"Cache-Control": "no-store"})
+        return await run(request, _handle)
+
+    @app.get("/v1/registry")
+    async def get_registry(request: Request) -> Response:
+        return await run(request, lambda ex: ex._write_json({"registry": ex.services.images.registry_status()}))
+
+    @app.get("/v1/image-contexts/{digest}")
+    async def head_build_context(request: Request, digest: str) -> Response:
+        def _handle(ex: Any) -> None:
+            try:
+                size = ex.build_context_store.size_and_touch(digest)
+            except (FileNotFoundError, ValueError):
+                ex._write_json({"error": "build context not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            ex._write_json({"digest": digest, "size": size, "deduplicated": True})
+        return await run(request, _handle)
+
+    @app.put("/v1/image-contexts/{digest}")
+    async def put_build_context(request: Request, digest: str) -> Response:
+        return await run(request, lambda ex: ex._store_build_context(digest))
+
+
+def _register_operator_routes(app: FastAPI, run: Any) -> None:
+    @app.get(CREATES_PATH)
+    async def list_creates(request: Request) -> Response:
+        return await run(request, lambda ex: ex._write_json(ex.services.queued_creates.list()))
+
+    @app.post(CREATES_CANCEL_PATH)
+    async def cancel_creates(request: Request) -> Response:
+        def _handle(ex: Any) -> None:
+            try:
+                raw = ex._read_json_body()
+            except ValueError as exc:
+                ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            status, payload = ex.services.queued_creates.cancel(raw)
+            ex._write_json(payload, status=status)
+        return await run(request, _handle)
+
+    @app.post("/v1/nodes/{job_id}/drain")
+    async def drain_node(request: Request, job_id: str) -> Response:
+        def _handle(ex: Any) -> None:
+            try:
+                raw = ex._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
+                options = DrainNodePayload.model_validate(json.loads(raw) if raw.strip() else {})
+            except (ValueError, TypeError) as exc:
+                ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            status, payload, headers = ex.services.drains.drain(ex, job_id, evict=options.evict)
+            ex._write_json(payload, status=status, headers=headers)
+        return await run(request, _handle)
+
+    @app.delete("/v1/nodes/{job_id}/drain")
+    async def undrain_node(request: Request, job_id: str) -> Response:
+        def _handle(ex: Any) -> None:
+            status, payload = ex.services.drains.undrain(job_id)
+            ex._write_json(payload, status=status)
+        return await run(request, _handle)
+
+    @app.get("/v1/capacity/prepare")
+    async def list_prepared_capacity(request: Request) -> Response:
+        return await run(
+            request,
+            lambda ex: ex._write_json({
+                "prepared": [item.to_dict() for item in ex.routing_store.prepared_capacity()],
+                "demand": ex._demand_payload(),
+            }),
+        )
+
+    @app.post("/v1/capacity/prepare")
+    async def prepare_capacity(request: Request) -> Response:
+        return await run(request, lambda ex: ex._prepare_capacity())
+
+    @app.delete("/v1/capacity/prepare/{prepare_id}")
+    async def delete_prepared_capacity(request: Request, prepare_id: str) -> Response:
+        def _handle(ex: Any) -> None:
+            deleted = ex.routing_store.delete_prepared_capacity(prepare_id)
+            ex._write_json({
+                "ok": True,
+                "deleted": deleted.to_dict() if deleted is not None else None,
+                "demand": ex._demand_payload(),
+            })
+        return await run(request, _handle)
+
+    @app.get("/v1/builders/prepare")
+    async def list_prepared_builders(request: Request) -> Response:
+        return await run(
+            request,
+            lambda ex: ex._write_json({
+                "prepared_builders": [item.to_dict() for item in ex.routing_store.prepared_builders()],
+                "demand": ex._demand_payload(),
+            }),
+        )
+
+    @app.post("/v1/builders/prepare")
+    async def prepare_builder(request: Request) -> Response:
+        return await run(request, lambda ex: ex._prepare_builder())
+
+    @app.delete("/v1/builders/prepare/{prepare_id}")
+    async def delete_prepared_builder(request: Request, prepare_id: str) -> Response:
+        def _handle(ex: Any) -> None:
+            deleted = ex.routing_store.delete_prepared_builder(prepare_id)
+            ex._write_json({
+                "ok": True,
+                "deleted": deleted.to_dict() if deleted is not None else None,
+                "demand": ex._demand_payload(),
+            })
+        return await run(request, _handle)
+
+
+def _register_resource_routes(app: FastAPI, run: Any) -> None:
+    @app.get("/v1/images")
+    async def list_images(request: Request) -> Response:
+        return await run(request, lambda ex: ex._write_json(ex.services.images.inventory(ex)))
+
+    @app.get("/v1/images/builds")
+    async def list_image_builds(request: Request) -> Response:
+        return await run(request, lambda ex: ex._write_json({"builds": ex.services.builds.records_across_nodes(ex)}))
+
+    @app.post("/v1/images/build")
+    async def start_image_build(request: Request) -> Response:
+        return await run(request, lambda ex: ex._route_image_build())
+
+    @app.post("/v1/images/pull")
+    async def pull_image(request: Request) -> Response:
+        return await run(
+            request,
+            lambda ex: ex.services.builds.route_image_pull(ex, warm_image=ex._warm_image_on_ready_nodes),
+        )
+
+    @app.post("/v1/image-recipes")
+    async def register_image_recipes(request: Request) -> Response:
+        return await run(request, lambda ex: ex._register_image_recipes())
+
+    @app.post("/v1/images/ensure")
+    async def ensure_images(request: Request) -> Response:
+        return await run(request, lambda ex: ex._ensure_images())
+
+    @app.get(f"{GROUP_PATH}/{{group_id}}")
+    async def get_sandbox_group(request: Request, group_id: str) -> Response:
+        def _handle(ex: Any) -> None:
+            status, payload = ex.services.groups.status(group_id)
+            ex._write_json(payload, status=status)
+        return await run(request, _handle)
+
+    @app.delete(f"{GROUP_PATH}/{{group_id}}")
+    async def delete_sandbox_group(request: Request, group_id: str) -> Response:
+        def _handle(ex: Any) -> None:
+            status, payload, headers = ex.services.groups.delete(ex, group_id)
+            ex._write_json(payload, status=status, headers=headers)
+        return await run(request, _handle)
+
+    @app.post("/v1/sandboxes/{sandbox_id}/migration")
+    async def migrate_sandbox(request: Request, sandbox_id: str) -> Response:
+        return await run(request, lambda ex: ex._migrate_sandbox_on_node(sandbox_id))
+
+    @app.delete("/v1/sandboxes/{sandbox_id}/migration")
+    async def cancel_sandbox_migration(request: Request, sandbox_id: str) -> Response:
+        return await run(request, lambda ex: ex.services.migrations.cancel_migration(ex, sandbox_id))
+
+    @app.post("/v1/sandboxes/{sandbox_id}/detach")
+    async def detach_sandbox(request: Request, sandbox_id: str) -> Response:
+        return await run(request, lambda ex: ex._detach_sandbox_from_worker(sandbox_id))
+
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+    async def dispatch_dynamic(request: Request, full_path: str = "") -> Response:
+        del full_path
+        return await run(request, lambda ex: ex.dispatch_dynamic())
 
 
 async def _finish_exchange(
