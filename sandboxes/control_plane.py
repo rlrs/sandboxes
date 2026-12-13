@@ -2514,7 +2514,7 @@ def _build_gpu_jobs_service(
     base_url: Callable[[], str] | None = None,
     gateway_bearer_token: str = "",
 ) -> tuple[Any, Any]:
-    from .gpu_jobs import GpuJobService, InMemoryGpuJobStore, PostgresGpuJobStore
+    from .gpu_jobs import GpuJobService, PostgresGpuJobStore
 
     accepted_notifier = (
         _gpu_job_lifecycle_notifier(
@@ -2530,29 +2530,19 @@ def _build_gpu_jobs_service(
         if base_url is not None and gateway_bearer_token
         else None
     )
-    if hasattr(routing_store, "pool") and getattr(routing_store.pool, "conninfo", None):
-        pg_store = PostgresGpuJobStore(
-            routing_store.pool.conninfo,
-            deployment_id=deployment_id,
-            schema=getattr(routing_store, "schema", "public"),
-        )
-        return (
-            GpuJobService(
-                pg_store,
-                signer=signer,
-                accepted_notifier=accepted_notifier,
-                result_notifier=result_notifier,
-            ),
-            pg_store,
-        )
+    pg_store = PostgresGpuJobStore(
+        routing_store.pool.conninfo,
+        deployment_id=deployment_id,
+        schema=getattr(routing_store, "schema", "public"),
+    )
     return (
         GpuJobService(
-            InMemoryGpuJobStore(deployment_id),
+            pg_store,
             signer=signer,
             accepted_notifier=accepted_notifier,
             result_notifier=result_notifier,
         ),
-        None,
+        pg_store,
     )
 
 

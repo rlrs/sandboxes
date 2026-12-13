@@ -285,6 +285,20 @@ def reopen_routing_store(path: Path):
     return open_routing_store(path)
 
 
+def postgres_gpu_job_store(test: Any, deployment_id: str = "dep-test"):
+    """Open an isolated PostgreSQL-backed GPU job store dropped at test cleanup."""
+    if not POSTGRES_DSN:
+        raise unittest.SkipTest(POSTGRES_SKIP_REASON)
+    from sandboxes.gpu_jobs import PostgresGpuJobStore
+
+    schema = "ucloud_gpujob_test_" + uuid4().hex
+    store = PostgresGpuJobStore(POSTGRES_DSN, deployment_id=deployment_id, schema=schema)
+    cleanup = test.addClassCleanup if isinstance(test, type) else test.addCleanup
+    cleanup(drop_postgres_schema, schema)
+    cleanup(store.close)
+    return store
+
+
 class FakeKernel:
     """The kernel under a DirectNetworkManager (``install``).
 

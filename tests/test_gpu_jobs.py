@@ -17,9 +17,9 @@ from sandboxes.gpu_jobs import (
     GpuJobRecord,
     GpuJobService,
     GpuJobSpec,
-    InMemoryGpuJobStore,
     PrefixArtifactUrlSigner,
 )
+from tests.support import postgres_gpu_job_store, requires_postgres
 from sandboxes.gpu_run_cli import (
     extract_workspace_tar_gz,
     pack_workspace_tar_gz,
@@ -36,6 +36,7 @@ TEST_TIER = "unit"
 NOW = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
 
 
+@requires_postgres
 class ServerlessGpuJobsTests(unittest.TestCase):
     def _service(
         self,
@@ -44,7 +45,7 @@ class ServerlessGpuJobsTests(unittest.TestCase):
         results: list[GpuJobRecord] | None = None,
     ) -> GpuJobService:
         return GpuJobService(
-            InMemoryGpuJobStore(deployment_id="dep-test"),
+            postgres_gpu_job_store(self, deployment_id="dep-test"),
             signer=PrefixArtifactUrlSigner("https://artifacts.example.test"),
             lease_seconds=60,
             accepted_notifier=(accepted.append if accepted is not None else None),

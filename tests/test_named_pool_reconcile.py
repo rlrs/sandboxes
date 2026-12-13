@@ -22,7 +22,8 @@ from sandboxes.deployment import (
 )
 from sandboxes.gateway.auth import is_sdk_api_request
 from sandboxes.gateway.gpu_jobs_routes import dispatch_gpu_jobs_request
-from sandboxes.gpu_jobs import GpuJobService, InMemoryGpuJobStore, PrefixArtifactUrlSigner
+from sandboxes.gpu_jobs import GpuJobService, PrefixArtifactUrlSigner
+from tests.support import postgres_gpu_job_store, requires_postgres
 from sandboxes.models import (
     GpuCapacity,
     GpuSpec,
@@ -93,9 +94,10 @@ class GpuJobsGatewayRoutesAndAuthTests(unittest.TestCase):
         self.assertFalse(is_sdk_api_request("POST", "/v1/gpu-jobs/gpujob-1/commit"))
         self.assertFalse(is_sdk_api_request("GET", "/v1/gpu-jobs/queue"))
 
+    @requires_postgres
     def test_route_dispatcher_full_lifecycle(self) -> None:
         svc = GpuJobService(
-            InMemoryGpuJobStore("dep-1"),
+            postgres_gpu_job_store(self, deployment_id="dep-1"),
             signer=PrefixArtifactUrlSigner("https://artifacts.example.test"),
             clock=lambda: NOW,
         )
