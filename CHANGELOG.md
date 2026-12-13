@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.4 - 2026-12-13 (workers)
+
+- **Fix `runsc checkpoint --hibernate` read-only container load on gVisor `release-20261207.4`:**
+  - Load the container read-write (`container.LoadOpts{ReadOnly: !c.hibernate}`) in `runsc/cmd/checkpoint.go` (`runtime/gvisor/20261207/0001-ucloud-hibernation.patch`) so `--hibernate` can persist `Paused` status and `HibernatedMemoryFilePath` without panicking in `requireAllowWrite`.
+  - Allow `scripts/release/repack_node_bundle.py` to validate a source bundle with an older pinned gVisor commit/sidecar set when replacing `direct_runsc`.
+
 ## 0.12.3 - 2026-12-13 (gateway, workers)
 
 - **Upgrade pinned gVisor runtime to `release-20261207.4` (`45c1d7d9be43d6c6f93656c5abe3b507d6073f59`):**
