@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::admission::service::{AdmissionService, ServiceConfig, Sources};
 use crate::admission::sources::{CachedMetrics, NodeObservations};
-use crate::create::{Admitted, CreateError, Pipeline};
+use crate::create::{CreateError, CreateRequest};
 use crate::dedicated::{DedicatedError, DedicatedPool};
 use crate::pause_policy::PressureSampler;
 use crate::guest;
@@ -20,7 +20,7 @@ use crate::memory_backing::{ActiveMode, MemoryBackingConfig, MemoryBackingError,
 use crate::network::{NetworkError, NetworkManager, RelayPolicy, TcpEgress};
 use crate::oci::{self, NetworkMode, OciBuilder, OciError};
 use crate::pause::{PauseConfig, PauseTier};
-use crate::pipeline::{CreateConfig, spec_supported};
+use crate::pipeline::CreateConfig;
 use crate::registry::{self, DiskClaim, MIB, Phase, PlanRequest, Quota, Registration, Registry, RegistryError, Rootfs};
 use crate::rootfs::{OverlayManager, RootfsError};
 use crate::storage::{StorageClient, StorageError, VolumeOwner};
@@ -71,7 +71,7 @@ impl From<ImageError> for CreateError {
 impl From<OciError> for CreateError {
     fn from(error: OciError) -> Self {
         match error {
-            OciError::Config(message) | OciError::Unsupported(message) => CreateError::Invalid(message),
+            OciError::Config(message) => CreateError::Invalid(message),
             other => CreateError::Unavailable(other.to_string()),
         }
     }
@@ -703,67 +703,53 @@ impl NodePipeline {
     /// Replay an incomplete registration (`Planned`, `QuotaReady`, or `RootfsReady`)
     /// during boot/restart reconciliation.
     pub async fn replay_registration(&self, reg: &Registration) -> Result<bool, CreateError> {
-        let admitted = Admitted {
-            token: String::new(),
-            sandbox_id: reg.sandbox_id().to_string(),
+        let request = CreateRequest {
+            spec: reg.spec.clone(),
             generation: reg.sandbox_generation as u64,
             operation_id: reg.operation_id.clone(),
-            spec: reg.spec.to_dict().clone(),
-            spec_hash: reg.spec_sha256(),
-            requested_resources: Value::Null,
             split: !reg.memory_allocation_id.is_empty(),
             initial_claim: None,
-            config_sha256: self.config.config_sha256.clone(),
         };
         let mut timings = Timings::default();
-        self.run(&admitted, &mut timings).await
+        self.create(&request, &mut timings).await
     }
 
-    async fn run(&self, admitted: &Admitted, timings: &mut Timings) -> Result<bool, CreateError> {
-        // The agent validated this spec. If Rust reads it differently, or would
-        // store a row whose fingerprint Python does not reproduce, the agent
-        // creates it instead: a row Python cannot re-encode breaks its index.
-        let spec = registry::SandboxSpec::from_dict(&admitted.spec)
-            .map_err(|error| CreateError::Unsupported(format!("spec: {error}")))?;
-        if spec.sha256() != admitted.spec_hash {
-            return Err(CreateError::Unsupported("the daemon's spec fingerprint differs from the agent's".into()));
-        }
-        let oci_spec = oci::SandboxSpec::from_value(&admitted.spec)
-            .map_err(|error| CreateError::Unsupported(format!("spec: {error}")))?;
+    /// Run an admitted create from plan to `owned`; `Ok(true)` when it started
+    /// the runtime (a replay of an owned sandbox does not).
+    pub async fn create(&self, request: &CreateRequest, timings: &mut Timings) -> Result<bool, CreateError> {
+        let spec = request.spec.clone();
+        let sandbox_id = spec.id().to_string();
         // Validate network policy BEFORE allocating dedicated resources or
         // committing `Planned` so invalid relay requests fail fast with HTTP 400
         // and leave zero side effects on the worker.
-        if oci_spec.network_mode() != NetworkMode::None {
+        if spec.network() != "none" {
             if let Some(network) = &self.network {
-                let policy = RelayPolicy::from_parts(
-                    &oci_spec.network_policy.egress,
-                    oci_spec.network_policy.relay.as_deref(),
-                );
+                let policy = RelayPolicy::from_parts(spec.network_egress(), spec.network_relay());
                 network.validate_policy(&policy)?;
                 if policy.is_relay() {
                     let _ = network.hosts_for_policy(&policy)?;
                 }
             }
         }
-        let generation = admitted.generation;
+        let generation = request.generation;
         let is_dedicated = spec.resource_class() == "dedicated";
         if is_dedicated {
             let Some(pool) = &self.dedicated else {
                 return Err(CreateError::Capacity("node does not support dedicated sandboxes".into()));
             };
-            let req_vcpus = oci_spec.cpus.unwrap_or(0.0).round() as u32;
-            let req_mem = oci_spec.memory_mb.unwrap_or(0).max(0) as u64;
-            pool.allocate(&admitted.sandbox_id, generation, req_vcpus, req_mem)?;
+            let req_vcpus = spec.cpus().unwrap_or(0.0).round() as u32;
+            let req_mem = spec.memory_mb().unwrap_or(0).max(0) as u64;
+            pool.allocate(&sandbox_id, generation, req_vcpus, req_mem)?;
         } else if self.config.dedicated.dedicated_only {
             return Err(CreateError::Capacity("node is reserved for dedicated sandboxes".into()));
         }
         let started = timings.start();
-        let image = match self.lease_image(&oci_spec.image, oci_spec.environment_root.as_deref(), timings).await {
+        let image = match self.lease_image(spec.image(), spec.environment_root(), timings).await {
             Ok(lease) => lease,
             Err(err) => {
                 if is_dedicated {
                     if let Some(pool) = &self.dedicated {
-                        let _ = pool.release(&admitted.sandbox_id, generation);
+                        let _ = pool.release(&sandbox_id, generation);
                     }
                 }
                 return Err(err);
@@ -772,28 +758,28 @@ impl NodePipeline {
         timings.add("image_resolve", started);
 
         let started = timings.start();
-        let initial_claim = match &admitted.initial_claim {
+        let initial_claim = match &request.initial_claim {
             Some(claim) => Some(DiskClaim::new(
                 claim["workspace_mb"].as_i64().ok_or_else(|| unavailable("initial claim workspace_mb"))?,
                 claim["memory_mb"].as_i64().ok_or_else(|| unavailable("initial claim memory_mb"))?,
             )?),
             None => None,
         };
-        let request = PlanRequest {
+        let plan_request = PlanRequest {
             spec,
             sandbox_generation: generation as i64,
-            operation_id: admitted.operation_id.clone(),
+            operation_id: request.operation_id.clone(),
             runtime_compatibility_sha256: self.config.runtime_compatibility_sha256.clone(),
-            split_memory_backing: admitted.split,
+            split_memory_backing: request.split,
             initial_claim,
         };
         let registry = self.registry.clone();
-        let mut registration = match blocking(move || Ok(registry.plan(request)?)).await {
+        let mut registration = match blocking(move || Ok(registry.plan(plan_request)?)).await {
             Ok(reg) => reg,
             Err(err) => {
                 if is_dedicated {
                     if let Some(pool) = &self.dedicated {
-                        let _ = pool.release(&admitted.sandbox_id, generation);
+                        let _ = pool.release(&sandbox_id, generation);
                     }
                 }
                 return Err(err);
@@ -808,14 +794,15 @@ impl NodePipeline {
         let outcome: Result<bool, CreateError> = async {
             let mut networked = false;
             if matches!(registration.phase, Phase::Planned | Phase::QuotaReady) {
-                registration = self.root(&registration, &oci_spec, &image, timings).await?;
+                let spec = registration.spec.clone();
+                registration = self.root(&registration, &spec, &image, timings).await?;
                 networked = true;
             }
             if !networked {
-                self.ensure_network(&registration, &oci_spec, timings).await?;
+                self.ensure_network(&registration, &registration.spec, timings).await?;
             }
             match registration.phase {
-                Phase::RootfsReady => self.own(&registration, &oci_spec, timings).await,
+                Phase::RootfsReady => self.own(&registration, &registration.spec, timings).await,
                 Phase::Owned => {
                     let sandbox = self.sandbox(&registration);
                     let journal = self.warden.journal().load(&sandbox.sandbox_id, generation)?;
@@ -863,13 +850,13 @@ impl NodePipeline {
     async fn ensure_network(
         &self,
         registration: &Registration,
-        spec: &oci::SandboxSpec,
+        spec: &registry::SandboxSpec,
         timings: &mut Timings,
     ) -> Result<Option<PathBuf>, CreateError> {
         let Some(network) = self.network.clone() else { return Ok(None) };
         let started = timings.start();
         let (id, generation) = (registration.sandbox_id().to_string(), registration.sandbox_generation as u64);
-        let policy = RelayPolicy::from_parts(&spec.network_policy.egress, spec.network_policy.relay.as_deref());
+        let policy = RelayPolicy::from_parts(spec.network_egress(), spec.network_relay());
         let lease = blocking(move || Ok(network.ensure(&id, generation, &policy)?)).await?;
         timings.add("network_ensure", started);
         Ok(Some(lease.namespace_path))
@@ -879,7 +866,7 @@ impl NodePipeline {
     async fn root(
         &self,
         registration: &Registration,
-        spec: &oci::SandboxSpec,
+        spec: &registry::SandboxSpec,
         image: &ImageLease,
         timings: &mut Timings,
     ) -> Result<Arc<Registration>, CreateError> {
@@ -982,7 +969,7 @@ impl NodePipeline {
     }
 
     /// S5 and S9 to S13: guest files, the runtime, then `owned`.
-    async fn own(&self, registration: &Registration, spec: &oci::SandboxSpec, timings: &mut Timings) -> Result<bool, CreateError> {
+    async fn own(&self, registration: &Registration, spec: &registry::SandboxSpec, timings: &mut Timings) -> Result<bool, CreateError> {
         let sandbox = self.sandbox(registration);
         let generation = sandbox.generation;
         let journaled = self.warden.journal().load(&sandbox.sandbox_id, generation)?;
@@ -996,8 +983,8 @@ impl NodePipeline {
                 }
                 let started = timings.start();
                 let (guest_spec, guest_root, bundle) = (spec.clone(), rootfs.clone(), sandbox.bundle.clone());
-                let relay_policy = RelayPolicy::from_parts(&spec.network_policy.egress, spec.network_policy.relay.as_deref());
-                let relay_hosts = if guest_spec.network_mode() != NetworkMode::None {
+                let relay_policy = RelayPolicy::from_parts(spec.network_egress(), spec.network_relay());
+                let relay_hosts = if guest_spec.network() != "none" {
                     if let Some(network) = &self.network {
                         if !self.config.network_relays.is_empty() || relay_policy.is_relay() {
                             network.hosts_for_policy(&relay_policy)?
@@ -1017,7 +1004,7 @@ impl NodePipeline {
                     if let Some(cwd) = config.pointer("/process/cwd").and_then(Value::as_str) {
                         guest::prepare_working_directory(&guest_root, cwd)?;
                     }
-                    if guest_spec.network_mode() != NetworkMode::None {
+                    if guest_spec.network() != "none" {
                         guest::prepare_network_files(&guest_root, &guest_spec, &relay_hosts)?;
                     }
                     Ok(())
@@ -1027,9 +1014,9 @@ impl NodePipeline {
                 let started = timings.start();
                 let (init, managed) = (self.config.init_binary.clone(), self.config.managed_init_binary.clone());
                 let (init_enabled, managed_enabled, managed_state) = (
-                    spec.security.init && !spec.managed_process,
-                    spec.managed_process || spec.filesystem.management_helper == "static",
-                    spec.managed_process,
+                    spec.security_init() && !spec.managed_process(),
+                    spec.managed_process() || spec.management_helper() == "static",
+                    spec.managed_process(),
                 );
                 blocking(move || {
                     guest::install_init(&rootfs, Some(&init), init_enabled)?;
@@ -1126,24 +1113,6 @@ fn tmpfs_noswap(root: Option<&std::path::Path>) -> bool {
         })
         .last()
         .is_none_or(|options| options.split(',').any(|option| option == "noswap"))
-}
-
-impl Pipeline for NodePipeline {
-    fn create<'a>(
-        &'a self,
-        admitted: &'a Admitted,
-        timings: &'a mut Timings,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, CreateError>> + Send + 'a>> {
-        Box::pin(self.run(admitted, timings))
-    }
-
-    fn supports(&self, spec: &Map<String, Value>) -> bool {
-        spec_supported(spec)
-    }
-
-    fn admission(&self) -> Option<Arc<AdmissionService>> {
-        self.admission.clone()
-    }
 }
 
 #[cfg(test)]

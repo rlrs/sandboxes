@@ -38,7 +38,7 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 pub enum ListOutcome {
     Sandboxes(Vec<Value>),
     Single { sandboxes: Vec<Value>, node_epoch: String, activity_epoch: i64 },
-    Forward(&'static str),
+    Unavailable(&'static str),
 }
 
 #[derive(Debug)]
@@ -48,7 +48,6 @@ pub enum DeleteOutcome {
     Busy(String),
     Invalid(String),
     Failed(String),
-    Forward(&'static str),
 }
 
 pub trait ControlNode: Send + Sync {
@@ -107,7 +106,7 @@ impl ControlNode for NodeControl {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let Ok(snapshot) = node.registry().snapshot() else {
-                    return ListOutcome::Forward("registry unreadable");
+                    return ListOutcome::Unavailable("registry unreadable");
                 };
                 let now = now_utc_ns();
                 let mut active: Vec<_> = snapshot
@@ -148,7 +147,7 @@ impl ControlNode for NodeControl {
                 ListOutcome::Sandboxes(out)
             })
             .await
-            .unwrap_or(ListOutcome::Forward("list worker failed"))
+            .unwrap_or(ListOutcome::Unavailable("list worker failed"))
         })
     }
 
@@ -338,7 +337,7 @@ impl ControlFront {
                 }),
                 &[],
             ),
-            ListOutcome::Forward(_) => not_found(),
+            ListOutcome::Unavailable(msg) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
         }
     }
 
@@ -369,7 +368,6 @@ impl ControlFront {
             ),
             DeleteOutcome::Invalid(msg) => json_response(StatusCode::BAD_REQUEST, json!({"error": msg}), &[]),
             DeleteOutcome::Failed(msg) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
-            DeleteOutcome::Forward(_) => not_found(),
         }
     }
 }

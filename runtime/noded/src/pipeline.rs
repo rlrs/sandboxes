@@ -148,27 +148,6 @@ pub struct ExecConfig {
     pub admission_wait_seconds: f64,
 }
 
-/// Whether one request is within what the daemon creates:
-/// direct or relay egress, and a known top-level shape.
-pub fn spec_supported(spec: &Map<String, Value>) -> bool {
-    match spec.get("network_policy") {
-        None => {}
-        Some(Value::Object(policy)) => {
-            let direct = policy.iter().all(|(key, value)| key == "egress" && value == "direct");
-            let relay = policy.get("egress") == Some(&Value::String("relay".into()))
-                && policy.get("relay").and_then(Value::as_str).is_some_and(|r| !r.is_empty())
-                && policy.keys().all(|k| k == "egress" || k == "relay");
-            if !direct && !relay {
-                return false;
-            }
-        }
-        Some(_) => return false,
-    }
-    // A static management helper needs the `files ready` probe the agent runs.
-    let helper = spec.get("filesystem").and_then(|fs| fs.get("management_helper"));
-    helper.is_none_or(|helper| helper == "shell")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,24 +192,10 @@ mod tests {
     }
 
     #[test]
-    fn direct_and_relay_egress_and_the_shell_helper_are_supported() {
-        let spec = |value: Value| value.as_object().unwrap().clone();
-        assert!(spec_supported(&spec(json!({"id": "a"}))));
-        assert!(spec_supported(&spec(json!({"network_policy": {}}))));
-        assert!(spec_supported(&spec(json!({"network_policy": {"egress": "direct"}}))));
-        assert!(spec_supported(&spec(json!({"network_policy": {"egress": "relay", "relay": "default"}}))));
-        assert!(!spec_supported(&spec(json!({"network_policy": {"egress": "relay"}}))));
-        assert!(!spec_supported(&spec(json!({"network_policy": null}))));
-        assert!(spec_supported(&spec(json!({"filesystem": {"management_helper": "shell"}}))));
-        assert!(!spec_supported(&spec(json!({"filesystem": {"management_helper": "static"}}))));
-    }
-
-    #[test]
     fn advertised_relay_and_dedicated_capabilities_execute_without_unsupported() {
         use std::collections::BTreeMap;
         use crate::guest;
         use crate::network::{NetworkRelay, RelayPolicy, relay_hosts_for_policy};
-        use crate::oci;
 
         let relays = BTreeMap::from([
             (
@@ -266,12 +231,9 @@ mod tests {
             if let Some(name) = relay_name {
                 raw["network_policy"] = json!({"egress": "relay", "relay": name});
             }
-            assert!(spec_supported(raw.as_object().unwrap()), "spec_supported refused {raw}");
-            let oci_spec = oci::SandboxSpec::from_value(&raw).expect("oci spec must parse");
-            let policy = RelayPolicy::from_parts(
-                &oci_spec.network_policy.egress,
-                oci_spec.network_policy.relay.as_deref(),
-            );
+            let oci_spec = crate::registry::SandboxSpec::from_dict(&raw).expect("oci spec must parse");
+            oci_spec.validate().expect("spec must validate");
+            let policy = RelayPolicy::from_parts(oci_spec.network_egress(), oci_spec.network_relay());
             let hosts = relay_hosts_for_policy(&relays, &policy).expect("relay hosts must resolve");
             guest::prepare_network_files(&rootfs, &oci_spec, &hosts)
                 .expect("prepare_network_files must never return Unsupported for advertised capabilities");

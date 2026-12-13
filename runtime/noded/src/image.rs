@@ -44,7 +44,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::fsutil::ensure_private_dir;
-use crate::oci::is_digest;
+use crate::registry::is_prefixed_digest as is_digest;
 use crate::rootfs::json_canonical;
 
 pub const HOST_EROFS_ABI: &str = "ucloud-host-erofs-environment-v1";
@@ -748,7 +748,7 @@ impl ImageStore {
         if existing.manifest != resolution.manifest {
             return Err(invalid("environment components changed for an existing composition"));
         }
-        self.mount(&image_id, &resolution.manifest, &rootfs).await?;
+        self.ensure_mounted(&image_id, &resolution.manifest, &rootfs, false).await?;
         Ok(ImageLease {
             image: MaterializedRootfs {
                 image_ref: image_ref.to_string(),
@@ -761,48 +761,6 @@ impl ImageStore {
             },
             _lease: lease,
         })
-    }
-
-    /// `_mount` for a mounted composition: shared component flocks, then the
-    /// backend `ensure` of every component in order (a liveness and fencing
-    /// check after a frontend restart). On device exhaustion every component
-    /// is dropped under an exclusive flock before the error returns.
-    async fn mount(&self, image_id: &str, manifest: &EnvironmentManifest, rootfs: &Path) -> Result<(), ImageError> {
-        let components = manifest.components();
-        let unique: BTreeSet<&String> = components.iter().collect();
-        let result = async {
-            let mut leases = Vec::with_capacity(unique.len());
-            for digest in &unique {
-                leases.push(Flock::acquire(self.lock_path(digest), false).await?);
-            }
-            match std::fs::DirBuilder::new().mode(0o700).create(rootfs) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
-                _ => {}
-            }
-            if !mount_present(rootfs, &self.probe).await? {
-                // Composing (mounting) the components is the Python agent's.
-                return Err(ImageError::NotMaterialized(format!("{image_id} has no mounted composition")));
-            }
-            for digest in &components {
-                self.backend.ensure(digest).await?;
-            }
-            drop(leases);
-            Ok(())
-        }
-        .await;
-        if let Err(ImageError::DeviceCapacity(_)) = &result {
-            for digest in &unique {
-                let released = async {
-                    let _exclusive = Flock::acquire(self.lock_path(digest), true).await?;
-                    self.backend.drop_component(digest).await
-                }
-                .await;
-                if let Err(error) = released {
-                    eprintln!("ucloud-noded: could not release component after device exhaustion: {digest}: {error}");
-                }
-            }
-        }
-        result
     }
 
     /// Cold-path materialization in Rust: resolve and Ed25519-authenticate the
@@ -826,14 +784,24 @@ impl ImageStore {
         ensure_private_dir(&target)?;
         let receipt_bytes = json_canonical(&receipt);
         crate::fsutil::atomic_write(&target.join("environment.json"), receipt_bytes.as_bytes())?;
-        self.mount_or_compose(&resolution.manifest, &rootfs).await?;
+        self.ensure_mounted(&image_id, &resolution.manifest, &rootfs, true).await?;
         if Self::check_reference(image_ref, environment_root).is_ok() {
             self.remember(environment_root, resolution);
         }
         Ok(receipt)
     }
 
-    async fn mount_or_compose(&self, manifest: &EnvironmentManifest, rootfs: &Path) -> Result<(), ImageError> {
+    /// Ensure all components of `manifest` are attached and live, and when
+    /// `compose` is true mount `rootfs` if not already mounted. On device
+    /// exhaustion every component is dropped under an exclusive flock before
+    /// returning the error.
+    async fn ensure_mounted(
+        &self,
+        image_id: &str,
+        manifest: &EnvironmentManifest,
+        rootfs: &Path,
+        compose: bool,
+    ) -> Result<(), ImageError> {
         let components = manifest.components();
         let unique: BTreeSet<&String> = components.iter().collect();
         let result = async {
@@ -851,6 +819,9 @@ impl ImageStore {
                 }
                 drop(leases);
                 return Ok(());
+            }
+            if !compose {
+                return Err(ImageError::NotMaterialized(format!("{image_id} has no mounted composition")));
             }
             let mut lowers = Vec::with_capacity(components.len());
             for digest in &components {

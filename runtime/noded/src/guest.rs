@@ -15,7 +15,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use crate::oci::{MANAGED_STATE_NAME, OciError, SandboxSpec, parse_ipv4, py_repr, validate_guest_path, validate_init_binary, validate_init_metadata};
+use crate::oci::{MANAGED_STATE_NAME, OciError, parse_ipv4, py_repr, validate_init_binary, validate_init_metadata};
+use crate::registry::{SandboxSpec, validate_guest_path};
 
 pub const INIT_NAME: &str = ".ucloud-init";
 pub const MANAGED_INIT_NAME: &str = ".ucloud-job-init";
@@ -155,14 +156,14 @@ fn prepare_directory(rootfs: &Path, directory: &str, workspace: bool) -> Result<
 
 /// `prepare_workspace`: the SDK's workspace inside the quota-owned overlay.
 pub fn prepare_workspace(rootfs: &Path, spec: &SandboxSpec) -> Result<(), OciError> {
-    spec.filesystem.validate()?;
-    prepare_directory(rootfs, &spec.filesystem.workspace_path, true)
+    spec.validate_filesystem().map_err(OciError::Config)?;
+    prepare_directory(rootfs, spec.workspace_path(), true)
 }
 
 /// `prepare_working_directory`: create a missing OCI cwd; never rewrite
 /// existing image permissions.
 pub fn prepare_working_directory(rootfs: &Path, directory: &str) -> Result<(), OciError> {
-    validate_guest_path("working_dir", directory)?;
+    validate_guest_path("working_dir", directory).map_err(OciError::Config)?;
     if directory == "/" {
         return Ok(());
     }
@@ -171,10 +172,10 @@ pub fn prepare_working_directory(rootfs: &Path, directory: &str) -> Result<(), O
 
 /// The direct-egress `/etc/resolv.conf`.
 pub fn direct_resolv_conf(spec: &SandboxSpec) -> Result<String, OciError> {
-    let servers: Vec<&str> = if spec.dns_servers.is_empty() {
+    let servers: Vec<&str> = if spec.dns_servers().is_empty() {
         crate::oci::DEFAULT_DNS_SERVERS.to_vec()
     } else {
-        spec.dns_servers.iter().map(String::as_str).collect()
+        spec.dns_servers().iter().map(String::as_str).collect()
     };
     let mut content = String::new();
     for server in servers {
@@ -210,10 +211,10 @@ pub fn direct_hosts(relay_hosts: &BTreeMap<String, String>) -> Result<Option<Str
 /// and `/etc/hosts` is replaced only when `relay_hosts` is non-empty.
 /// Nothing is written for `network = "none"`.
 pub fn prepare_network_files(rootfs: &Path, spec: &SandboxSpec, relay_hosts: &BTreeMap<String, String>) -> Result<(), OciError> {
-    if spec.network == "none" {
+    if spec.network() == "none" {
         return Ok(());
     }
-    let contents = if spec.network_policy.egress == "relay" {
+    let contents = if spec.network_egress() == "relay" {
         let Some(hosts) = direct_hosts(relay_hosts)? else {
             return Err(OciError::Config("relay network requires host-provided name mappings".into()));
         };
@@ -379,7 +380,7 @@ mod tests {
     fn spec(extra: serde_json::Value) -> SandboxSpec {
         let mut raw = json!({"id": "s1", "image": "registry.example/x:1", "memory_mb": 512, "disk_mb": 512});
         raw.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        SandboxSpec::from_value(&raw).unwrap()
+        SandboxSpec::from_dict(&raw).unwrap()
     }
 
     /// A root-owned, executable host binary nobody else may write (not a symlink).

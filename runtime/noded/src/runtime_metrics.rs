@@ -2,10 +2,7 @@
 //! `sandboxes/resource_evidence.py`) for standalone `ucloud-noded` heartbeats.
 
 use std::ffi::CString;
-use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -154,82 +151,27 @@ pub fn physical_disk_usage_mb(path: &Path) -> (u64, u64) {
     (total, free)
 }
 
-/// Sample configured RAM backing mount (`resource_evidence.sample_memory_backing`).
-pub fn sample_memory_backing(root: Option<&Path>, proc_root: &Path) -> Option<Value> {
-    let root = root?;
-    let unknown = || json!({"total_bytes": null, "available_bytes": null, "identity": null});
-    if !root.is_absolute() {
-        return Some(unknown());
+/// `MemAvailable` in MiB (or `memory_available_mb` from `metrics_override_file` in test harnesses).
+pub fn available_mib(override_file: Option<&Path>) -> Option<u64> {
+    if let Some(path) = override_file {
+        let bytes = std::fs::read(path).ok()?;
+        let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+        return parsed.get("memory_available_mb").and_then(Value::as_u64);
     }
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root)
-    {
-        Ok(f) => f,
-        Err(_) => return Some(unknown()),
-    };
-    let Ok(meta) = file.metadata() else { return Some(unknown()) };
-    let fd = file.as_raw_fd();
-    let fdinfo = match std::fs::read_to_string(proc_root.join(format!("self/fdinfo/{fd}"))) {
-        Ok(s) => s,
-        Err(_) => return Some(unknown()),
-    };
-    let Some(mnt_id) = fdinfo
-        .lines()
-        .find_map(|l| l.strip_prefix("mnt_id:"))
-        .map(str::trim)
-    else {
-        return Some(unknown());
-    };
-    let dev = meta.dev();
-    let major = (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0x0000_0fff)) as u32;
-    let minor = (((dev >> 12) & 0xffff_ff00) | (dev & 0x0000_00ff)) as u32;
-    let device = format!("{major}:{minor}");
-    if !verify_tmpfs_mount(proc_root, root, mnt_id, &device) {
-        return Some(unknown());
-    }
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatvfs(fd, &mut stat) } != 0 {
-        return Some(unknown());
-    }
-    let Ok(current) = std::fs::metadata(root) else { return Some(unknown()) };
-    if (meta.dev(), meta.ino()) != (current.dev(), current.ino()) {
-        return Some(unknown());
-    }
-    let frsize = stat.f_frsize as u64;
-    let total = (stat.f_blocks as u64).saturating_mul(frsize);
-    let available = (stat.f_bavail as u64).saturating_mul(frsize).min(total);
-    if total == 0 {
-        return Some(unknown());
-    }
-    Some(json!({
-        "total_bytes": total,
-        "available_bytes": available,
-        "identity": format!("{mnt_id}:{device}:{}", meta.ino()),
-    }))
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|line| line.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib / 1024)
 }
 
-fn verify_tmpfs_mount(proc_root: &Path, root: &Path, mnt_id: &str, device: &str) -> bool {
-    let Ok(mountinfo) = std::fs::read_to_string(proc_root.join("self/mountinfo")) else {
-        return false;
-    };
-    let root_str = root.to_string_lossy();
-    for line in mountinfo.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.first().copied() != Some(mnt_id) {
-            continue;
-        }
-        let Some(sep) = parts.iter().position(|&p| p == "-") else { continue };
-        let Some(mount_path) = parts.get(4) else { continue };
-        let Some(fstype) = parts.get(sep + 1) else { continue };
-        let decoded = mount_path
-            .replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\134", "\\");
-        return decoded == root_str && *fstype == "tmpfs" && parts.get(2).copied() == Some(device);
-    }
-    false
+/// Sample configured RAM backing mount (`resource_evidence.sample_memory_backing`).
+pub fn sample_memory_backing(root: Option<&Path>, proc_root: &Path) -> Option<Value> {
+    let cap = crate::pause_policy::pressure::sample_memory_backing(root, proc_root, &Mutex::new(None))?;
+    Some(json!({
+        "total_bytes": cap.total_bytes,
+        "available_bytes": cap.available_bytes,
+        "identity": cap.identity,
+    }))
 }
 
 /// Build the `NodeRuntimeMetrics` JSON object matching `sandboxes/models.py`.

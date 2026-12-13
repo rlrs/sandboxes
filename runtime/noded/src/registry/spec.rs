@@ -781,6 +781,78 @@ impl SandboxSpec {
         self.filesystem.shm_mb
     }
 
+    pub fn cpus(&self) -> Option<f64> {
+        self.cpus
+    }
+
+    pub fn command(&self) -> &[String] {
+        &self.command
+    }
+
+    pub fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    pub fn cap_drop(&self) -> &[String] {
+        &self.security.cap_drop
+    }
+
+    pub fn cap_add(&self) -> &[String] {
+        &self.security.cap_add
+    }
+
+    pub fn no_new_privileges(&self) -> bool {
+        self.security.no_new_privileges
+    }
+
+    pub fn pids_limit(&self) -> Option<i64> {
+        self.security.pids_limit
+    }
+
+    pub fn read_only_rootfs(&self) -> bool {
+        self.security.read_only_rootfs
+    }
+
+    pub fn security_init(&self) -> bool {
+        self.security.init
+    }
+
+    pub fn ssh_enabled(&self) -> bool {
+        self.ssh.enabled
+    }
+
+    pub fn ssh_user(&self) -> &str {
+        &self.ssh.user
+    }
+
+    pub fn ssh_container_port(&self) -> i64 {
+        self.ssh.container_port
+    }
+
+    pub fn ssh_authorized_keys(&self) -> &[String] {
+        &self.ssh.authorized_keys
+    }
+
+    pub fn enable_cron(&self) -> bool {
+        self.linux_host.enable_cron
+    }
+
+    pub fn enable_sshd(&self) -> bool {
+        self.linux_host.enable_sshd
+    }
+
+    pub fn keep_alive(&self) -> bool {
+        self.linux_host.keep_alive
+    }
+
+    pub fn writable_paths(&self) -> &[String] {
+        &self.linux_host.writable_paths
+    }
+
+    pub fn validate_filesystem(&self) -> SpecResult<()> {
+        self.filesystem.validate()
+    }
+
     pub fn network(&self) -> &str {
         &self.network
     }
@@ -981,7 +1053,7 @@ pub(crate) fn is_sandbox_id(text: &str) -> bool {
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_env_key(text: &str) -> bool {
+pub(crate) fn is_env_key(text: &str) -> bool {
     let bytes = text.as_bytes();
     !bytes.is_empty()
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')

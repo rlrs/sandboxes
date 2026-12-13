@@ -39,16 +39,12 @@ pub enum CreateError {
     Invalid(String),
     /// 409 `sandbox_registration_conflict`, not retryable.
     RegistrationOwned(String),
-    /// Registry or storage capacity: the agent rolls the incarnation back and
-    /// answers `node_active_admission_deferred`.
+    /// Registry or storage capacity: `node_active_admission_deferred`.
     Capacity(String),
     /// 503 `memory_publication_draining`.
     MemoryDraining(String),
     /// 503 `{"error"}`: ambiguous, the gateway keeps the route.
     Unavailable(String),
-    /// Nothing durable was done and the daemon cannot do it: the agent
-    /// releases the admission and creates the sandbox itself.
-    Unsupported(String),
 }
 
 impl CreateError {
@@ -63,52 +59,21 @@ impl CreateError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": message, "error_code": "memory_publication_draining", "retryable": true}),
             ),
-            CreateError::Capacity(message) | CreateError::Unavailable(message) | CreateError::Unsupported(message) => {
+            CreateError::Capacity(message) | CreateError::Unavailable(message) => {
                 (StatusCode::SERVICE_UNAVAILABLE, json!({"error": message}))
             }
         }
     }
 }
 
-/// An admission the agent holds for this create, with Python's canonical view
-/// of the request.
+/// Validated create request handed from HTTP admission into `NodePipeline::create`.
 #[derive(Debug, Clone)]
-pub struct Admitted {
-    pub token: String,
-    pub sandbox_id: String,
+pub struct CreateRequest {
+    pub spec: crate::registry::SandboxSpec,
     pub generation: u64,
     pub operation_id: String,
-    pub spec_hash: String,
-    /// `SandboxSpec.to_dict()` as the agent parsed and validated it.
-    pub spec: Value,
-    pub requested_resources: Value,
     pub initial_claim: Option<Value>,
     pub split: bool,
-    /// The digest of the agent's create configuration at admission.
-    pub config_sha256: String,
-}
-
-/// Runs an admitted create from plan to `owned`; `Ok(true)` when it started
-/// the runtime (a replay of an owned sandbox does not).
-pub trait Pipeline: Send + Sync + 'static {
-    fn create<'a>(
-        &'a self,
-        admitted: &'a Admitted,
-        timings: &'a mut Timings,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, CreateError>> + Send + 'a>>;
-
-    /// Whether the daemon creates this spec itself (else the agent does).
-    fn supports(&self, spec: &Map<String, Value>) -> bool;
-
-    /// Whether the pipeline was built from this configuration digest.
-    fn accepts_config(&self, _config_sha256: &str) -> bool {
-        true
-    }
-
-    /// The node's own admission, where it runs one (`--rust-admission`).
-    fn admission(&self) -> Option<Arc<AdmissionService>> {
-        None
-    }
 }
 
 /// noded's own startup claim for one create, released when dropped: after
@@ -369,24 +334,15 @@ impl CreateFront {
         } else {
             None
         };
-        let admitted = Admitted {
-            token: String::new(),
-            sandbox_id: sandbox_id.clone(),
+        let request = CreateRequest {
+            spec,
             generation,
             operation_id,
-            spec_hash,
-            spec: spec.to_dict().clone(),
-            requested_resources: json!({
-                "vcpu": shape.0.vcpu,
-                "memory_mb": shape.0.memory_mb,
-                "disk_mb": requested_disk_mb,
-            }),
             initial_claim,
             split,
-            config_sha256: ctx.node.config().config_sha256.clone(),
         };
 
-        let runtime_started = match ctx.node.create(&admitted, &mut timings).await {
+        let runtime_started = match ctx.node.create(&request, &mut timings).await {
             Ok(started_flag) => started_flag,
             Err(CreateError::Capacity(message)) => {
                 let body = json!({

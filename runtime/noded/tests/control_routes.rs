@@ -64,7 +64,7 @@ impl ControlNode for FakeControlNode {
 
     fn list_sandboxes(&self) -> BoxFuture<ListOutcome> {
         if *self.force_forward_list.lock().unwrap() {
-            return Box::pin(async { ListOutcome::Forward("parked") });
+            return Box::pin(async { ListOutcome::Unavailable("registry unreadable") });
         }
         let mut items: Vec<(String, Value)> = self
             .sandboxes
@@ -79,7 +79,7 @@ impl ControlNode for FakeControlNode {
     }
 
     fn get_sandbox(&self, _sandbox_id: &str) -> BoxFuture<ListOutcome> {
-        Box::pin(async { ListOutcome::Forward("recovery confirmation") })
+        Box::pin(async { ListOutcome::Unavailable("registry unreadable") })
     }
 
     fn delete_sandbox(&self, sandbox_id: &str, generation: i64) -> BoxFuture<DeleteOutcome> {
@@ -169,9 +169,9 @@ async fn list_and_delete_routes_match_node_agent_contract() {
     let ids: Vec<&str> = body["sandboxes"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec!["a-box", "b-box"]);
 
-    // 2. GET /v1/sandboxes?sandbox_id=a-box returns 404 when not in standalone control front.
+    // 2. GET /v1/sandboxes?sandbox_id=a-box returns 503 when registry lookup is unavailable.
     let (status, _) = send(addr, Method::GET, "/v1/sandboxes?sandbox_id=a-box", &hdrs).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
     // 3. DELETE missing headers -> 400
     let (status, _) = send(addr, Method::DELETE, "/v1/sandboxes/a-box", &hdrs).await;

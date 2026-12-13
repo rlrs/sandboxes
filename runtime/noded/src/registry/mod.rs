@@ -23,7 +23,7 @@ pub use record::{
 };
 pub use schema::{APPLICATION_ID, SCHEMA, SCHEMA_VERSION};
 pub use spec::SandboxSpec;
-pub(crate) use spec::validate_guest_path;
+pub(crate) use spec::{is_env_key, is_prefixed_digest, python_repr, validate_guest_path};
 pub use store::ClaimsMb;
 
 use spec::is_digest;

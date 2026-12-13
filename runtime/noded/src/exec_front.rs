@@ -58,18 +58,7 @@ fn is_octet_stream(headers: &HeaderMap) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/octet-stream"))
 }
 
-/// `MemAvailable` in MiB (or `memory_available_mb` from `metrics_override_file` in test harnesses).
-fn available_mib(override_file: Option<&std::path::Path>) -> Option<u64> {
-    if let Some(path) = override_file {
-        let bytes = std::fs::read(path).ok()?;
-        let parsed: Value = serde_json::from_slice(&bytes).ok()?;
-        return parsed.get("memory_available_mb").and_then(Value::as_u64);
-    }
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|line| line.starts_with("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib / 1024)
-}
+use crate::runtime_metrics::available_mib;
 
 /// Why the daemon does not start this exec itself.
 enum Decline {

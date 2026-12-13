@@ -28,7 +28,7 @@ use axum::{Router, middleware};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
@@ -123,17 +123,7 @@ impl NodeFiles {
     }
 }
 
-fn available_mib(override_file: Option<&std::path::Path>) -> Option<u64> {
-    if let Some(path) = override_file {
-        let bytes = std::fs::read(path).ok()?;
-        let parsed: Value = serde_json::from_slice(&bytes).ok()?;
-        return parsed.get("memory_available_mb").and_then(Value::as_u64);
-    }
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|line| line.starts_with("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib / 1024)
-}
+use crate::runtime_metrics::available_mib;
 
 impl FileNode for NodeFiles {
     fn ready(&self) -> bool {
