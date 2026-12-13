@@ -18,7 +18,6 @@ from http import HTTPStatus
 import json
 import re
 from typing import Any, Callable
-from urllib.parse import unquote
 from uuid import uuid4
 
 from ..control_state import detached_heartbeat
@@ -54,11 +53,6 @@ def group_budget(target_creates_per_node: int) -> int:
     """Members packed onto one worker: twice its create concurrency keeps its
     admission queue short; past 32 one attach no longer pays for the wait."""
     return min(32, 2 * target_creates_per_node)
-
-
-def group_id_from_path(path: str) -> str | None:
-    group_id = unquote(path[len(GROUP_PATH) + 1:]) if path.startswith(GROUP_PATH + "/") else ""
-    return group_id if GROUP_ID_RE.match(group_id) else None
 
 
 @dataclass(frozen=True)

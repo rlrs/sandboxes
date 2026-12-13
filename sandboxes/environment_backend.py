@@ -40,10 +40,6 @@ def block_devices():
     return tuple(sorted(path for path in Path("/dev").glob("nbd[0-9]*") if re.fullmatch(r"nbd[0-9]+", path.name)))
 
 
-def block_device_count():
-    return len(block_devices())
-
-
 def _private_directory(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()

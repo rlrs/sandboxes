@@ -16,19 +16,10 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
-import re
 from typing import Any
-from urllib.parse import unquote
 
 from ..models import is_operator_drained, utc_now
 from .groups import MEMBER_DELETE_CONCURRENCY, in_context
-
-_DRAIN_PATH = re.compile(r"^/v1/nodes/([^/]+)/drain$")
-
-
-def drain_job_id_from_path(path: str) -> str | None:
-    match = _DRAIN_PATH.match(path)
-    return unquote(match.group(1)) if match else None
 
 
 class OperatorDrains:

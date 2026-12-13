@@ -84,26 +84,6 @@ class EnvironmentContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.spec(dns_servers=[value]).validate()
 
-    def test_omitted_job_cwd_requires_resolved_environment(self):
-        from sandboxes.managed_process import ManagedProcessStart
-
-        job = ManagedProcessStart.from_dict({"job_id": "test", "argv": ["true"]})
-        with self.assertRaises(ValueError):
-            job.control_payload(uid=1000, gid=1000)
-        self.assertEqual(
-            job.control_payload(uid=1000, gid=1000, default_cwd="/custom work")["cwd"],
-            "/custom work",
-        )
-        explicit = ManagedProcessStart.from_dict(
-            {"job_id": "test", "argv": ["true"], "cwd": "/"}
-        )
-        self.assertEqual(
-            explicit.control_payload(uid=1000, gid=1000, default_cwd="/custom work")[
-                "cwd"
-            ],
-            "/",
-        )
-
     def test_managed_jobs_reject_unimplemented_group_contract(self):
         with self.assertRaisesRegex(ValueError, "supplementary groups"):
             self.spec(

@@ -524,13 +524,6 @@ def publish_environment(registry, *, source_image, environment, image_config, si
     return content_digest(manifest)
 
 
-def environment_root_digest(environment):
-    config = canonical_bytes(environment.to_dict())
-    return content_digest(canonical_bytes({"schemaVersion": 2, "mediaType": OCI_IMAGE,
-        "config": {"mediaType": ENVIRONMENT_MEDIA_TYPE, "digest": content_digest(config), "size": len(config)},
-        "layers": []}))
-
-
 def load_environment(registry, digest):
     require_digest(digest)
     document, _ = registry.client.manifest_document(registry.repository, digest)
