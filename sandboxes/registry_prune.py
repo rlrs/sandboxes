@@ -15,7 +15,6 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .config import DeploymentConfig
-from .gateway.image_resolution import GatewayImageStore
 from .images import ImageRecord
 from .managed_registry import (
     RegistryClient,
@@ -110,6 +109,8 @@ def remove_image_records_for_registry_tags(
 ) -> list[ImageRecord]:
     if not registry_tags:
         return []
+    from .gateway.image_resolution import GatewayImageStore
+
     store = GatewayImageStore(routing_source)
     records = store.load()
     tags_to_remove = [
@@ -124,6 +125,7 @@ def remove_stale_private_build_image_records(
     routing_source: Path | Any,
     client: RegistryClient,
 ) -> list[ImageRecord]:
+    from .gateway.image_resolution import GatewayImageStore
     from .gateway.image_roots import released_lookup
 
     store = GatewayImageStore(routing_source)
