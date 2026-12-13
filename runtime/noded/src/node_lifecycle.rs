@@ -1,5 +1,5 @@
 //! Standalone Rust `LifecycleNode` implementation backed by `NodePipeline`,
-//! `CommitExports`, `HeartbeatFront`, and `RegistryHttpClient` (Wave B5).
+//! `HeartbeatFront`, and `RegistryHttpClient` (Wave B5).
 //!
 //! Also provides `InProcessEscalator` and `wake_hook` so `PauseRuntime`
 //! escalates paused sandboxes to RAM-only park and wakes parked sandboxes
@@ -15,7 +15,6 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::admission::growth::Step;
-use crate::commit_export::{CommitExports, CommitRefused};
 use crate::exec_fence::ExecFence;
 use crate::fsutil::{atomic_write, ensure_private_dir};
 use crate::heartbeat::HeartbeatFront;
@@ -76,7 +75,6 @@ fn parked_sandbox_record(reg: &Registration) -> Value {
 pub struct NodeLifecycle {
     node: Arc<NodePipeline>,
     heartbeat: Option<Arc<HeartbeatFront>>,
-    commits: Arc<CommitExports>,
     published_snapshots: Arc<Mutex<HashMap<(String, i64), Value>>>,
 }
 
@@ -84,12 +82,10 @@ impl NodeLifecycle {
     pub fn new(
         node: Arc<NodePipeline>,
         heartbeat: Option<Arc<HeartbeatFront>>,
-        commits: Arc<CommitExports>,
     ) -> Arc<Self> {
         Arc::new(NodeLifecycle {
             node,
             heartbeat,
-            commits,
             published_snapshots: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -750,100 +746,6 @@ impl LifecycleNode for NodeLifecycle {
                 .await
                 .map(|_| ())
                 .map_err(|e| unavailable(format!("{e:?}")))
-        })
-    }
-
-    fn commit_export(&self, sandbox_id: &str, raw: Value) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
-        let this = self.clone();
-        let sid = sandbox_id.to_string();
-        Box::pin(async move {
-            let node = this.require_node()?;
-            let commits = this.commits.clone();
-            let node_for_hook = node.clone();
-            let exporter: crate::commit_export::ExportHook = Arc::new(move |sb_id, generation, tar_path, resume| {
-                let reg = node_for_hook
-                    .registry()
-                    .get(sb_id)
-                    .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?
-                    .ok_or_else(|| CommitRefused::new("sandbox_not_found", "sandbox not found", StatusCode::NOT_FOUND, false))?;
-                if reg.sandbox_generation != generation {
-                    return Err(CommitRefused::new(
-                        "commit_generation_mismatch",
-                        "sandbox generation changed",
-                        StatusCode::CONFLICT,
-                        false,
-                    ));
-                }
-                if !reg.migration_id.is_empty() {
-                    return Err(CommitRefused::new(
-                        "commit_source_busy",
-                        "sandbox is migrating",
-                        StatusCode::CONFLICT,
-                        true,
-                    ));
-                }
-                let sandbox = Self::sandbox_of(&reg);
-                let journal_rec = node_for_hook
-                    .warden()
-                    .journal()
-                    .load(sb_id, generation as u64)
-                    .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?;
-                let state = journal_rec
-                    .as_ref()
-                    .and_then(|j| j.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if state != "running" {
-                    return Err(CommitRefused::new(
-                        "commit_source_not_running",
-                        format!("sandbox is in state {state}"),
-                        StatusCode::CONFLICT,
-                        true,
-                    ));
-                }
-                let journal_rec = journal_rec.expect("state checked above");
-                let handle = tokio::runtime::Handle::current();
-                let tar_dest = tar_path.to_path_buf();
-                let (was_paused, size) = handle.block_on(async {
-                    let Some(lock) = node_for_hook
-                        .warden()
-                        .try_lock(&sandbox)
-                        .await
-                        .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?
-                    else {
-                        return Err(CommitRefused::new(
-                            "commit_source_busy",
-                            "sandbox is busy with another lifecycle operation",
-                            StatusCode::CONFLICT,
-                            true,
-                        ));
-                    };
-                    let was_paused = node_for_hook
-                        .warden()
-                        .inspect_live_sentry(&sandbox)
-                        .await
-                        .is_some_and(|(_, status, _)| status == "paused");
-                    if !was_paused {
-                        node_for_hook
-                            .pause_tier()
-                            .pause_locked(&sandbox, &lock, &journal_rec)
-                            .await
-                            .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?;
-                    }
-                    let export_res = node_for_hook.warden().tar_rootfs_upper(&sandbox, &tar_dest).await;
-                    if resume && !was_paused {
-                        let _ = node_for_hook.pause_tier().thaw_locked(&sandbox, &lock, false).await;
-                    }
-                    let size = export_res
-                        .map_err(|e| CommitRefused::new("commit_export_failed", e.to_string(), StatusCode::SERVICE_UNAVAILABLE, true))?;
-                    Ok((was_paused, size))
-                })?;
-                Ok((was_paused, Vec::new(), size))
-            });
-            let result = tokio::task::spawn_blocking(move || commits.request(&sid, &raw, exporter))
-                .await
-                .map_err(|e| unavailable(format!("commit export worker failed: {e}")))?;
-            result.map_err(LifecycleError::CommitRefused)
         })
     }
 

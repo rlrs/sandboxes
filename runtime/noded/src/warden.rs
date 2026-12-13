@@ -236,20 +236,6 @@ impl Warden {
         Ok(())
     }
 
-    /// Export the container's rootfs upper layer via `runsc tar rootfs-upper --file=<dest> <cid>`.
-    pub async fn tar_rootfs_upper(&self, sandbox: &Sandbox, dest: &Path) -> Result<u64, WardenError> {
-        let mut argv = self.prefix();
-        argv.extend([
-            "tar".into(),
-            "rootfs-upper".into(),
-            format!("--file={}", dest.display()),
-            sandbox.container_id.clone(),
-        ]);
-        runsc::checked(&argv, Duration::from_secs(600)).await?;
-        let meta = std::fs::metadata(dest)?;
-        Ok(meta.len())
-    }
-
     fn prefix(&self) -> Vec<String> {
         vec![self.config.runsc.display().to_string(), format!("--root={}", self.config.runtime_root.display())]
     }

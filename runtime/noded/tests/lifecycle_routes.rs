@@ -1,7 +1,6 @@
-//! Wave B5 integration tests: lifecycle HTTP routes, CommitExports idempotency
-//! & registry upload, and the full HibernationJournal state machine.
+//! Wave B5 integration tests: lifecycle HTTP routes and the full
+//! HibernationJournal state machine.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -10,20 +9,15 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
-use hyper::header::{self, HeaderValue};
-use hyper::server::conn::http1 as server_http1;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::header;
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
-use ucloud_noded::commit_export::{CommitExports, ExportHook};
 use ucloud_noded::journal::JournalStore;
 use ucloud_noded::lifecycle_front::{BoxFuture, LifecycleError, LifecycleFront, LifecycleNode};
-use ucloud_noded::registry_client::RegistryHttpClient;
-use ucloud_noded::{Body, Config, Fronts, serve_with};
+use ucloud_noded::{Config, Fronts, serve_with};
 
 const TOKEN: &str = "lifecycle-secret";
 
@@ -40,7 +34,6 @@ fn temp_dir(name: &str) -> PathBuf {
 
 struct FakeLifecycle {
     calls: Mutex<Vec<String>>,
-    commits: Arc<CommitExports>,
 }
 
 impl LifecycleNode for FakeLifecycle {
@@ -75,68 +68,10 @@ impl LifecycleNode for FakeLifecycle {
         Box::pin(async { Ok(()) })
     }
 
-    fn commit_export(&self, sandbox_id: &str, raw: Value) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
-        let commits = self.commits.clone();
-        let sid = sandbox_id.to_string();
-        Box::pin(async move {
-            let exporter: ExportHook = Arc::new(|_sb, _gen, path, _resume| {
-                let data = b"fake-upper-tar-layer-bytes";
-                std::fs::write(path, data).unwrap();
-                Ok((false, vec!["img:v1".into()], data.len() as u64))
-            });
-            commits.request(&sid, &raw, exporter).map_err(LifecycleError::CommitRefused)
-        })
-    }
-
     fn import_migration(&self, raw: Value) -> BoxFuture<Result<Value, LifecycleError>> {
         self.calls.lock().unwrap().push("mig_import".into());
         Box::pin(async move { Ok(json!({"imported": raw["sandbox_id"]})) })
     }
-}
-
-async fn start_mock_registry() -> (SocketAddr, Arc<Mutex<HashMap<String, Vec<u8>>>>) {
-    let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let blobs_srv = blobs.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else { break };
-            let blobs = blobs_srv.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let blobs = blobs.clone();
-                    async move {
-                        let method = req.method().clone();
-                        let path = req.uri().path().to_string();
-                        let query = req.uri().query().unwrap_or("").to_string();
-                        if method == Method::POST && path.ends_with("/blobs/uploads/") {
-                            let mut resp = Response::new(Body::empty());
-                            *resp.status_mut() = StatusCode::ACCEPTED;
-                            resp.headers_mut().insert(
-                                header::LOCATION,
-                                HeaderValue::from_str(&format!("{path}upload-1")).unwrap(),
-                            );
-                            return Ok::<Response<Body>, hyper::Error>(resp);
-                        }
-                        if method == Method::PUT && path.contains("/blobs/uploads/") {
-                            let digest = query.strip_prefix("digest=").unwrap_or("").to_string();
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            blobs.lock().unwrap().insert(digest, body.to_vec());
-                            let mut resp = Response::new(Body::empty());
-                            *resp.status_mut() = StatusCode::CREATED;
-                            return Ok(resp);
-                        }
-                        let mut resp = Response::new(Body::empty());
-                        *resp.status_mut() = StatusCode::NOT_FOUND;
-                        Ok(resp)
-                    }
-                });
-                let _ = server_http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-            });
-        }
-    });
-    (addr, blobs)
 }
 
 async fn send(addr: SocketAddr, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -158,13 +93,8 @@ async fn send(addr: SocketAddr, method: Method, path: &str, body: Option<Value>)
 }
 
 #[tokio::test]
-async fn lifecycle_routes_and_commit_export_work_end_to_end() {
-    let root = temp_dir("routes");
-    let (reg_addr, uploaded_blobs) = start_mock_registry().await;
-    let registry_client = RegistryHttpClient::new(&format!("http://{reg_addr}")).unwrap();
-    let commits = CommitExports::open_with_min_free(&root, Some(registry_client), 0).unwrap();
-
-    let fake = Arc::new(FakeLifecycle { calls: Mutex::new(Vec::new()), commits });
+async fn lifecycle_routes_work_end_to_end() {
+    let fake = Arc::new(FakeLifecycle { calls: Mutex::new(Vec::new()) });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let fronts = Fronts {
@@ -215,53 +145,8 @@ async fn lifecycle_routes_and_commit_export_work_end_to_end() {
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(body["imported"], "sb-1");
 
-    // Commit export: returns 202 exporting, uploads to mock registry, then poll returns 200 staged
-    let req_payload = json!({
-        "operation_id": "op-commit-1",
-        "generation": 2,
-        "image_id": "img-commit-1",
-        "resume": true,
-        "max_bytes": 1048576,
-    });
-    let (st, body) = send(addr, Method::POST, "/v1/sandboxes/sb-1/commit-export", Some(req_payload.clone())).await;
-    assert_eq!(st, StatusCode::ACCEPTED);
-    assert_eq!(body["export"]["state"], "exporting");
-
-    // Poll until background upload finishes
-    let expected_hex: String = Sha256::digest(b"fake-upper-tar-layer-bytes").iter().map(|b| format!("{b:02x}")).collect();
-    let expected_digest = format!("sha256:{expected_hex}");
-    let mut staged = false;
-    for _ in 0..50 {
-        let (st, body) = send(addr, Method::POST, "/v1/sandboxes/sb-1/commit-export", Some(req_payload.clone())).await;
-        if st == StatusCode::OK && body["export"]["state"] == "staged" {
-            assert_eq!(body["export"]["blob_digest"], expected_digest);
-            assert_eq!(body["export"]["size"], 26);
-            staged = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(staged, "commit export never reached staged state");
-    assert_eq!(uploaded_blobs.lock().unwrap().get(&expected_digest).unwrap(), b"fake-upper-tar-layer-bytes");
-
-    // Reusing operation_id for a different image_id conflicts with 409
-    let (st, _) = send(
-        addr,
-        Method::POST,
-        "/v1/sandboxes/sb-1/commit-export",
-        Some(json!({
-            "operation_id": "op-commit-1",
-            "generation": 2,
-            "image_id": "img-different",
-            "resume": true,
-            "max_bytes": 1048576,
-        })),
-    ).await;
-    assert_eq!(st, StatusCode::CONFLICT);
-
     let _ = stop_tx.send(());
     let _ = srv.await;
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

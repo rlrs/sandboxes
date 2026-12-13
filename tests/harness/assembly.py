@@ -17,7 +17,6 @@ import uuid
 
 from sandboxes.capabilities import (
     ARCHIVE_UPLOAD_CAPABILITY,
-    COMMIT_EXPORT_CAPABILITY,
     DEDICATED_ONLY_CAPABILITY,
     DEDICATED_RESOURCES_CAPABILITY,
     DISK_QUOTA_CAPABILITY,
@@ -236,8 +235,6 @@ def write_standalone_config(
     ]
     if config.rafs_capable:
         capabilities.append(ENVIRONMENT_RAFS_CAPABILITY)
-    if config.checkpoint_registry_url and config.checkpoint_registry_repository:
-        capabilities.append(COMMIT_EXPORT_CAPABILITY)
     dedicated = dict(config.dedicated) if config.dedicated else None
     if dedicated and dedicated.get("enabled"):
         capabilities.append(DEDICATED_RESOURCES_CAPABILITY)

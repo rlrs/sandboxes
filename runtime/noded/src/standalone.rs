@@ -13,7 +13,6 @@ use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::admission::port::LocalAdmission;
-use crate::commit_export::CommitExports;
 use crate::control_front::ControlFront;
 use crate::create::CreateFront;
 use crate::ed25519::load_trusted_keys;
@@ -30,7 +29,6 @@ use crate::pause_policy::{BoxFuture, Escalated, Escalator};
 use crate::pause_runtime::WakeHook;
 use crate::pipeline::CreateConfig;
 use crate::registry::Phase;
-use crate::registry_client::RegistryHttpClient;
 use crate::sandbox_record::{is_expired_at, now_utc_ns};
 use crate::warden::Sandbox;
 use crate::Fronts;
@@ -193,18 +191,7 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
         token,
     );
 
-    let checkpoint_reg = match (&config.checkpoint_registry_url, &config.checkpoint_registry_repository) {
-        (Some(url), Some(repo)) if !url.is_empty() && !repo.is_empty() => {
-            let client = RegistryHttpClient::new(url)
-                .map_err(|e| format!("checkpoint registry client: {e}"))?;
-            Some((client, repo.clone()))
-        }
-        _ => None,
-    };
-    let commit_reg = checkpoint_reg.as_ref().map(|(c, _)| c.clone());
-    let commits = CommitExports::open(&config.create.state_root, commit_reg)
-        .map_err(|e| format!("commit exports: {e}"))?;
-    let lifecycle = NodeLifecycle::new(node.clone(), Some(heartbeat.clone()), commits);
+    let lifecycle = NodeLifecycle::new(node.clone(), Some(heartbeat.clone()));
     let _ = lifecycle_cell.set(lifecycle.clone());
 
     let admission = node

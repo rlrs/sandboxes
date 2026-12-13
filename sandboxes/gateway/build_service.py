@@ -200,14 +200,6 @@ class ImageBuilds:
         records_for_key: Callable[[str], list[dict[str, Any]]] | None = None,
         record_successful_image: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
-        sandbox_builds = getattr(ex, "sandbox_builds", None)
-        if sandbox_builds is not None and build_key.startswith("sandbox:"):
-            build = sandbox_builds.record(build_key)
-            if build is None:
-                ex._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-            else:
-                ex._write_json({"build": build})
-            return
         lookup = records_for_key or (lambda key: self.records_for_key(ex, key))
         record_success = record_successful_image or (
             lambda build: self.record_successful_image(ex, build)
@@ -260,19 +252,6 @@ class ImageBuilds:
             "stopping": HTTPStatus.ACCEPTED,
             "finished": HTTPStatus.CONFLICT,
         }
-        sandbox_builds = getattr(ex, "sandbox_builds", None)
-        if build_key.startswith("sandbox:"):
-            outcome, build = (
-                sandbox_builds.cancel(build_key) if sandbox_builds is not None else (None, None)
-            )
-            if outcome is None:
-                ex._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-                return
-            payload: dict[str, Any] = {"build": build}
-            if outcome == "finished":
-                payload["error"] = "image build already finished"
-            ex._write_json(payload, status=statuses[outcome])
-            return
         lookup = records_for_key or (lambda key: self.records_for_key(ex, key))
         record_success = record_successful_image or (
             lambda build: self.record_successful_image(ex, build)

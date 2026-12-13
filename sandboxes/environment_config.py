@@ -17,7 +17,6 @@ from .validation import (
     STRICT_ARBITRARY_CONFIG,
     STRICT_CONFIG,
     Sha256HexStr,
-    StrictFiniteFloat,
     validate_dict,
 )
 
@@ -243,29 +242,6 @@ class NydusdConfig:
 
 
 @dataclass(frozen=True, config=STRICT_CONFIG)
-class SandboxBuildsConfig:
-    """``immutable_environments.sandbox_builds`` (docs/images.md):
-    recipes on a chunk-store base build in sandboxes on the workers, run by
-    ``serve-sandbox-builds`` on the gateway host; ``slots`` builds at once,
-    each sandbox with these resources and ``timeout_seconds`` for its steps;
-    ``stack_slots`` of them filter and stack on the gateway host at once."""
-    enabled: StrictBool = False
-    slots: Annotated[StrictInt, Field(ge=1, le=64)] = 8
-    stack_slots: Annotated[StrictInt, Field(ge=1, le=16)] = 3
-    cpus: Annotated[StrictFiniteFloat, Field(ge=0.5, le=64.0)] = 4.0
-    memory_mb: Annotated[StrictInt, Field(ge=1024)] = 8192
-    disk_mb: Annotated[StrictInt, Field(ge=4096)] = 32768
-    timeout_seconds: Annotated[StrictInt, Field(ge=60, le=4 * 3600)] = 1800
-
-    @classmethod
-    def from_dict(cls, raw):
-        return validate_dict(cls, raw, label="immutable_environments.sandbox_builds")
-
-    def to_dict(self):
-        return asdict(self)
-
-
-@dataclass(frozen=True, config=STRICT_CONFIG)
 class ChunkStoreConfig:
     """``immutable_environments.chunk_store`` (docs/images.md).
 
@@ -438,8 +414,6 @@ class EnvironmentDeploymentConfig:
     regenerate_bases: StrictBool = False
     # Chunk-store (RAFS) images, off by default (C2.13, design §9 M1).
     chunk_store: ChunkStoreConfig | None = None
-    # Sandbox builds (docs/images.md); None: every recipe builds on builders.
-    sandbox_builds: SandboxBuildsConfig | None = None
 
     @field_validator("chunk_store", mode="before")
     @classmethod
@@ -447,13 +421,6 @@ class EnvironmentDeploymentConfig:
         if value is None or isinstance(value, ChunkStoreConfig):
             return value
         return ChunkStoreConfig.from_dict(value)
-
-    @field_validator("sandbox_builds", mode="before")
-    @classmethod
-    def _coerce_sandbox_builds(cls, value: object) -> SandboxBuildsConfig | None:
-        if value is None or isinstance(value, SandboxBuildsConfig):
-            return value
-        return SandboxBuildsConfig.from_dict(value)
 
     @model_validator(mode="after")
     def _validate_environment_deployment(self) -> "EnvironmentDeploymentConfig":
@@ -469,11 +436,6 @@ class EnvironmentDeploymentConfig:
             raise ValueError("immutable environment regenerate_bases reads roots through chunk_store.store_node")
         if self.builder_enabled and (self.chunk_store is None or self.chunk_store.nydus_image_sha256 is None):
             raise ValueError("immutable environment builder needs a chunk_store with nydus_image_sha256")
-        if self.sandbox_builds is not None and self.sandbox_builds.enabled and (
-                not self.signing_key_file or not self.dispatch_roots or self.chunk_store is None
-                or self.chunk_store.nydus_image_sha256 is None or self.chunk_store.store_node is None):
-            raise ValueError("sandbox_builds needs signing_key_file, dispatch_roots and a chunk_store with "
-                             "nydus_image_sha256 and a store_node")
         return self
 
     @classmethod
@@ -504,6 +466,10 @@ class EnvironmentDeploymentConfig:
         if values.pop("worker_enabled", True) is not True:
             raise ValueError("immutable_environments.worker_enabled must be true: sandbox workers only run "
                              "immutable environments; delete the key")
+        # Legacy off-by-default sandbox_builds block: ignore when disabled, reject if enabled.
+        legacy_sb = values.pop("sandbox_builds", None)
+        if isinstance(legacy_sb, dict) and legacy_sb.get("enabled"):
+            raise ValueError("immutable_environments.sandbox_builds is no longer supported; build on builder nodes")
         return validate_dict(cls, values, label="immutable_environments")
 
     def to_dict(self):
@@ -518,10 +484,6 @@ class EnvironmentDeploymentConfig:
             del raw["chunk_store"]
         else:
             raw["chunk_store"] = self.chunk_store.to_dict()
-        if self.sandbox_builds is None:
-            del raw["sandbox_builds"]
-        else:
-            raw["sandbox_builds"] = self.sandbox_builds.to_dict()
         return raw
 
 

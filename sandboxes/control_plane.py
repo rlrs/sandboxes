@@ -64,7 +64,7 @@ from .gateway.node_rpc import (
     node_request_headers, node_transport_error_response,
 )
 from .gateway.registry_refs import (
-    RegistryImageReferenceUnavailable, managed_registry_build_tag, registry_operation_lease_owner,
+    RegistryImageReferenceUnavailable, registry_operation_lease_owner,
 )
 from .gateway.request_parsing import (
     PrepareBuilderPayload,
@@ -264,7 +264,6 @@ class ControlPlaneHandler(GatewayExchange):
     async_proxy_enabled = True
     # Toolkit layers (docs/images.md); None without a signing key.
     toolkit_composer = None
-    sandbox_builds = None
     image_recipes = None
     image_recipe_contexts = None
     gpu_jobs_service = None
@@ -1490,8 +1489,6 @@ class ControlPlaneHandler(GatewayExchange):
             return None if error is not None or reference == image_id else reference
 
         def build_status(build_id: str) -> tuple[str | None, dict[str, Any] | None]:
-            if self.sandbox_builds is not None and build_id.startswith("sandbox:"):
-                return self.sandbox_builds.status(build_id)
             try:
                 records = self.services.builds.records_for_key(self, build_id)
             except Exception:  # noqa: BLE001 - builders unreachable: unknown for now, not lost.
@@ -1504,8 +1501,6 @@ class ControlPlaneHandler(GatewayExchange):
 
         def adopt(build: dict[str, Any]) -> None:
             image = build.get("image")
-            if build.get("sandbox_build") and self.sandbox_builds is not None:
-                image = self.sandbox_builds.adopt(build)
             if isinstance(image, dict) and image_record_available_to_sandboxes(image):
                 image = self.services.images.record_with_digest(image)
                 try:
@@ -1517,10 +1512,6 @@ class ControlPlaneHandler(GatewayExchange):
         def submit(payload: dict[str, Any]) -> Any:
             restore_context(self.image_recipe_contexts, self.build_context_store,
                             payload["context_archive_digest"], payload["context_archive_size"])
-            if self.sandbox_builds is not None:
-                build_id = self.sandbox_builds.submit(payload)
-                if build_id is not None:
-                    return Submission("building", build_id=build_id)
             result = self.services.builds.dispatch_build(self, payload)
             body = result.response.json() if result.response is not None else (result.payload or {})
             if 200 <= int(result.status) < 300 and isinstance(body.get("build"), dict):
@@ -1978,7 +1969,6 @@ def build_server(
     environment_registry: object | None = None,
     dispatch_environment_roots: bool = False,
     environment_signing_key_file: str = "",
-    sandbox_builds: dict[str, Any] | None = None,
     import_external_images: bool = False,
     registry_disk_monitor: RegistryDiskMonitor | None = None,
     max_concurrent_sandbox_creates: int = DEFAULT_MAX_CONCURRENT_SANDBOX_CREATES,
@@ -2118,16 +2108,6 @@ def build_server(
         dependency_resolver = EnvironmentDependencyResolver(
             environment_registry, image_roots=ImageRootsStore(roots_path(image_file)))
     BoundHandler.dispatch_environment_roots = bool(dispatch_environment_roots and dependency_resolver is not None)
-    BoundHandler.sandbox_builds = None
-    if sandbox_builds is not None and dependency_resolver is not None:
-        # Recipes on a chunk-store base build in sandboxes (docs/images.md).
-        from .gateway.sandbox_builds import SandboxBuilds
-        from .sandbox_build import Spool
-        BoundHandler.sandbox_builds = SandboxBuilds(
-            Spool(sandbox_builds["spool"]), catalog=BoundHandler.prepared_image_catalog,
-            contexts=build_context_store, roots=dependency_resolver.image_roots, environments=environment_registry,
-            tag_for=lambda image_id: managed_registry_build_tag(image_id, registry_worker_url or ""),
-            apt_proxy=sandbox_builds.get("apt_proxy"))
     from .gateway.image_recipes import ImageRecipeStore, recipes_path
     BoundHandler.image_recipes = ImageRecipeStore(recipes_path(image_file))
     BoundHandler.image_recipe_contexts = BuildContextBlobStore(

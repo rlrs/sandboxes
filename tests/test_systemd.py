@@ -211,8 +211,7 @@ class SystemdHelperTests(unittest.TestCase):
         )
         self.assertEqual(calls[3][0][0], "systemctl")
 
-    def test_gateway_reconcile_disables_the_s3_snapshot_gc_timer(self) -> None:
-        # Sandbox workers publish split checkpoints to the registry only.
+    def test_gateway_reconcile_starts_core_services_and_checks_health(self) -> None:
         commands: list[list[str]] = []
         health: list[str] = []
 
@@ -223,7 +222,7 @@ class SystemdHelperTests(unittest.TestCase):
 
         reconcile_gateway_services(config=DeploymentConfig.default("project"), runner=runner,
                                    wait_for=lambda name, _url: health.append(name))
-        self.assertIn(["systemctl", "disable", "--now", "ucloud-sandbox-snapshot-gc.timer"], commands)
+        self.assertIn(["systemctl", "enable", "ucloud-sandbox-gateway.service"], commands)
         self.assertEqual(health, ["registry", "gateway", "relay"])
 
     def test_gateway_reconcile_manages_gatewayd_when_installed(self) -> None:

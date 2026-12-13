@@ -19,7 +19,6 @@ from uuid import UUID, uuid4
 
 from .capabilities import (
     ARCHIVE_UPLOAD_CAPABILITY,
-    COMMIT_EXPORT_CAPABILITY,
     DEDICATED_ONLY_CAPABILITY,
     DEDICATED_RESOURCES_CAPABILITY,
     DISK_QUOTA_CAPABILITY,
@@ -288,8 +287,6 @@ def build_standalone_noded_config(
         capabilities.extend((HOST_EROFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY))
         if environment_rafs:
             capabilities.append(ENVIRONMENT_RAFS_CAPABILITY)
-    if checkpoint_registry_url:
-        capabilities.append(COMMIT_EXPORT_CAPABILITY)
     if dedicated_enabled:
         capabilities.append(DEDICATED_RESOURCES_CAPABILITY)
         if dedicated_only:

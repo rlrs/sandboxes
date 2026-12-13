@@ -20,7 +20,6 @@ RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX = "runtime-compatibility-sha256:"
 RUNTIME_CPU_CAPABILITY_PREFIX = "runtime-cpu-features-sha256:"
 STORAGE_NATIVE_MIGRATION_CAPABILITY = "sandbox-migrate-storage-native-v1"
 STORAGE_NATIVE_DETACH_CAPABILITY = "sandbox-detach-published-v1"
-COMMIT_EXPORT_CAPABILITY = "sandbox-commit-export-v1"
 # PUT /v1/sandboxes/{id}/archive.
 ARCHIVE_UPLOAD_CAPABILITY = "sandbox-archive-upload-v1"
 # Worker pins whole physical CPU cores (cpuset) and hard RAM (no swap) for dedicated sandboxes.

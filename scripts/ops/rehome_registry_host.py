@@ -29,7 +29,7 @@ import sqlite3
 import subprocess
 
 SERVICES = ("ucloud-sandbox-gateway", "ucloud-sandbox-placement", "ucloud-sandbox-autoscaler",
-            "ucloud-sandbox-relay", "ucloud-sandbox-registry-prune", "ucloud-sandbox-builds")
+            "ucloud-sandbox-relay", "ucloud-sandbox-registry-prune")
 TEXT_TYPES = {"text", "json", "jsonb", "character varying"}
 
 
@@ -136,9 +136,6 @@ def main() -> int:
         counts = sqlite_rewrite(path, old, new, args.execute)
         if counts:
             report[path.name] = counts
-    jobs = json_rewrite(root / "sandbox-builds", old, new, args.execute)
-    if jobs:
-        report["sandbox-builds"] = jobs
     if config.relay_postgres is not None:
         dsn = Path(config.relay_postgres.dsn_file).read_text(encoding="utf-8").strip()
         import psycopg

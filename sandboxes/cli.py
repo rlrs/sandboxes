@@ -247,8 +247,6 @@ def build_parser() -> argparse.ArgumentParser:
     add_chunk_store_commands(subparsers)
     from .chunk_migrate import add_commands as add_chunk_migrate_commands
     add_chunk_migrate_commands(subparsers)
-    from .sandbox_build import add_commands as add_sandbox_build_commands
-    add_sandbox_build_commands(subparsers)
     from .image_index_cli import add_commands as add_image_index_commands
     add_image_index_commands(subparsers)
 
@@ -750,15 +748,6 @@ def cmd_serve_environment_io(args: argparse.Namespace) -> int:
     return 0
 
 
-def _sandbox_builds(config: DeploymentConfig) -> dict | None:
-    """The gateway's side of sandbox builds: their spool, and the apt cache steps use."""
-    from .gateway.sandbox_builds import apt_proxy, spool_root
-    selected = config.immutable_environments
-    if selected is None or selected.sandbox_builds is None or not selected.sandbox_builds.enabled:
-        return None
-    return {"spool": spool_root(config), "apt_proxy": apt_proxy(config)}
-
-
 def cmd_serve_control_plane(args: argparse.Namespace) -> int:
     from .environment_config import environment_registry_from_args, environment_registry_from_deployment
     config = load_config(args)
@@ -819,7 +808,6 @@ def cmd_serve_control_plane(args: argparse.Namespace) -> int:
                                         and config.immutable_environments.dispatch_roots),
         environment_signing_key_file=(config.immutable_environments.signing_key_file
                                       if config.immutable_environments is not None else ""),
-        sandbox_builds=_sandbox_builds(config),
         import_external_images=config.immutable_environments is not None,
         registry_disk_monitor=RegistryDiskMonitor.from_config(config),
         max_concurrent_sandbox_creates=(config.gateway_max_concurrent_sandbox_creates),

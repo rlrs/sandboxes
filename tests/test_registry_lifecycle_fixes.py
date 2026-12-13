@@ -447,7 +447,6 @@ class IdleSafeRegistryGcTests(unittest.TestCase):
             sweeps: list[str] = []
             with patch("sandboxes.systemd.DeploymentConfig.from_file", return_value=cfg), \
                  patch("sandboxes.systemd.require_registry_mount"), \
-                 patch("sandboxes.systemd.run_staged_commit_collection", return_value=None), \
                  patch("sandboxes.systemd.registry_disk_usage", return_value=healthy_disk), \
                  patch("sandboxes.systemd.cluster_is_idle_for_registry_gc", return_value=(True, "idle")), \
                  patch("sandboxes.systemd.run_registry_sweep", side_effect=lambda **_kw: sweeps.append("swept") or None), \

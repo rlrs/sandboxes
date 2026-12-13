@@ -60,11 +60,8 @@ SYSTEMD_UNIT_NAMES = (
     "ucloud-sandbox-registry-gc.timer",
     "ucloud-sandbox-registry-pressure.service",
     "ucloud-sandbox-registry-pressure.timer",
-    "ucloud-sandbox-snapshot-gc.service",
-    "ucloud-sandbox-snapshot-gc.timer",
     "ucloud-sandbox-chunk-index.service",
     "ucloud-sandbox-autoscaler.service",
-    "ucloud-sandbox-builds.service",
     "ucloud-sandbox-upstream-mirror@.service",
     "ucloud-sandbox-upstream-mirror-trim.service",
     "ucloud-sandbox-upstream-mirror-trim.timer",
@@ -213,32 +210,6 @@ def run_registry_sweep_locked(
             deleted_bytes=result.deleted_bytes,
         )
     return result
-
-
-def run_staged_commit_collection(
-    config: DeploymentConfig,
-    *,
-    lock_file: Path = REGISTRY_MAINTENANCE_LOCK,
-) -> dict[str, Any] | None:
-    """Online: staged commit uppers past the blob grace (registry_staging).
-
-    Skipped while prune or a quiescent sweep holds the maintenance lock; the
-    every-minute pressure timer comes back soon after.
-    """
-
-    if config.registry_store.kind != "filesystem":
-        return None
-    from .managed_registry import RegistryClient, RegistryMaintenanceBusy
-    from .registry_staging import collect_staged_commits
-
-    try:
-        with registry_maintenance_lock(lock_file, blocking=False):
-            return collect_staged_commits(
-                config.registry_data_dir(), RegistryClient(config.registry_url).delete_blob,
-                grace_seconds=config.registry_blob_grace_seconds,
-            ).to_dict()
-    except RegistryMaintenanceBusy:
-        return {"skipped": "registry maintenance is active"}
 
 
 def run_registry_sweep(
@@ -461,7 +432,6 @@ def reconcile_gateway_services(
         *((GATEWAYD_SERVICE,) if gatewayd_present else ()),
         "ucloud-sandbox-relay.service",
         "ucloud-sandbox-autoscaler.service",
-        "ucloud-sandbox-builds.service",  # Exits 78 while sandbox_builds is off.
     )
 
     systemctl("daemon-reload")
@@ -469,20 +439,6 @@ def reconcile_gateway_services(
     systemctl("enable", "--now", "ucloud-sandbox-registry-prune.timer")
     systemctl("enable", "--now", "ucloud-sandbox-registry-gc.timer")
     systemctl("enable", "--now", "ucloud-sandbox-registry-pressure.timer")
-    if config.snapshot_store.kind == "s3":
-        systemctl("enable", "--now", "ucloud-sandbox-snapshot-gc.timer")
-    else:
-        systemctl(
-            "disable",
-            "--now",
-            "ucloud-sandbox-snapshot-gc.timer",
-            check=False,
-        )
-        systemctl(
-            "reset-failed",
-            "ucloud-sandbox-snapshot-gc.service",
-            check=False,
-        )
     for service in core_services:
         systemctl("enable", service)
     # ucloud-chunk-index (decision 5: on the gateway until C2.6), only once
@@ -816,9 +772,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = DeploymentConfig.from_file(args.config)
     if args.command in {"registry-gc", "registry-pressure"}:
         require_registry_mount(config)
-        staged = run_staged_commit_collection(config)
-        if staged is not None:
-            print(json.dumps({"staged_commits": staged}, sort_keys=True))
         # A timer is not a maintenance window. Even a read-only mark phase
         # fences Distribution and interrupts reads/uploads for the full scan.
         # Keep online age/reference pruning in its separate prune unit; don't

@@ -6,7 +6,6 @@
 //! - `POST /v1/sandboxes/{id}/snapshot/publish`
 //! - `POST /v1/sandboxes/{id}/publish-parked`
 //! - `POST /v1/sandboxes/{id}/evict-published`
-//! - `POST /v1/sandboxes/{id}/commit-export`
 //! - `POST /v1/migrations/import`
 
 use std::future::Future;
@@ -22,7 +21,6 @@ use http_body_util::{BodyExt, Limited};
 use serde_json::{Value, json};
 
 use crate::Body;
-use crate::commit_export::CommitRefused;
 use crate::http_util::{json_response, not_found, require_bearer};
 use crate::registry::is_operation_id;
 
@@ -40,7 +38,6 @@ pub enum LifecycleError {
     ParkDeferred { message: String, retry_after_secs: u64 },
     SnapshotPublicationPending(String),
     RestoreBusy { message: String, sandbox: Option<Value> },
-    CommitRefused(CommitRefused),
     Unavailable { message: String, lifecycle_state: Option<String>, sandbox: Option<Value> },
 }
 
@@ -54,7 +51,6 @@ pub trait LifecycleNode: Send + Sync {
     fn request_snapshot_publication(&self, sandbox_id: &str, generation: i64) -> BoxFuture<Result<Value, LifecycleError>>;
     fn publish_parked(&self, sandbox_id: &str, generation: i64, create_operation_id: &str, spec_hash: &str) -> BoxFuture<Result<Value, LifecycleError>>;
     fn evict_published(&self, sandbox_id: &str, generation: i64, digest: &str) -> BoxFuture<Result<(), LifecycleError>>;
-    fn commit_export(&self, sandbox_id: &str, raw: Value) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>>;
     fn import_migration(&self, raw: Value) -> BoxFuture<Result<Value, LifecycleError>>;
 }
 
@@ -132,16 +128,6 @@ impl LifecycleFront {
                 "/v1/sandboxes/{sandbox_id}/evict-published",
                 post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
                     f.finish(headers, Some((&uri, &sid)), f.handle_evict_published(&sid, body)).await
-                }),
-            )
-            .route(
-                "/v1/sandboxes/{sandbox_id}/commit-export",
-                post(|State(f): State<Arc<Self>>, uri: Uri, Path(sid): Path<String>, headers: HeaderMap, body: Body| async move {
-                    f.finish(headers, Some((&uri, &sid)), async {
-                        let raw = read_json(body).await?;
-                        f.node.commit_export(&sid, raw).await
-                    })
-                    .await
                 }),
             )
             .route_layer(middleware::from_fn_with_state(token, require_bearer))
@@ -307,10 +293,6 @@ fn error_response(err: LifecycleError) -> Response<Body> {
                 &[("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
             )
         }
-        LifecycleError::CommitRefused(refused) => {
-            let hdrs: &[(&str, &str)] = if refused.retryable { &[("Retry-After", "1")] } else { &[] };
-            json_response(refused.status, refused.payload(), hdrs)
-        }
         LifecycleError::Unavailable { message, lifecycle_state, sandbox } => {
             let mut body = json!({"error": message});
             if let Some(state) = lifecycle_state {
@@ -354,9 +336,6 @@ mod tests {
         }
         fn evict_published(&self, _: &str, _: i64, _: &str) -> BoxFuture<Result<(), LifecycleError>> {
             Box::pin(async { Ok(()) })
-        }
-        fn commit_export(&self, _: &str, _: Value) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
-            Box::pin(async { Ok((StatusCode::OK, json!({"ok": true}))) })
         }
         fn import_migration(&self, _: Value) -> BoxFuture<Result<Value, LifecycleError>> {
             Box::pin(async { Ok(json!({"ok": true})) })
