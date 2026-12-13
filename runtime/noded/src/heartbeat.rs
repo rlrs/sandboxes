@@ -53,6 +53,8 @@ pub struct HeartbeatConfig {
     pub push_url: Option<String>,
     #[serde(default)]
     pub push_bearer_token: Option<String>,
+    #[serde(default)]
+    pub push_bearer_token_file: Option<PathBuf>,
     #[serde(default = "default_push_interval_secs")]
     pub push_interval_secs: f64,
 }

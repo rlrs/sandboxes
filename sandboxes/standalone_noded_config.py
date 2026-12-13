@@ -176,11 +176,13 @@ def build_standalone_noded_config(
     checkpoint_registry_repository: str | None = None,
     heartbeat_url: str | None = None,
     heartbeat_bearer_token: str | None = None,
+    heartbeat_bearer_token_file: str | None = None,
     heartbeat_interval_seconds: float = 20.0,
     labels: dict[str, str] | None = None,
     node_epoch: str | None = None,
     runtime_compatibility_sha256: str = "",
     cpu_features_sha256: str = "",
+    defer_host_fingerprint: bool = False,
     dedicated_enabled: bool = False,
     dedicated_only: bool = False,
     dedicated_host_reserved_cores: int = 1,
@@ -191,33 +193,36 @@ def build_standalone_noded_config(
     runtime_root = str(state_path / "runsc-root")
     bundle_root = str(state_path / "bundles")
     journal_root = str(state_path / "journals")
-    resolved_epoch = (node_epoch or "").strip() or _host_boot_epoch()
+    resolved_epoch = (node_epoch or "").strip()
+    if not resolved_epoch and not defer_host_fingerprint:
+        resolved_epoch = _host_boot_epoch()
 
     resolved_compat = runtime_compatibility_sha256
     resolved_cpu = cpu_features_sha256
-    if not resolved_compat and runsc_commit and Path(runsc).is_file():
-        from .hibernation import HibernationRuntimeFingerprint
+    if not defer_host_fingerprint:
+        if not resolved_compat and runsc_commit and Path(runsc).is_file():
+            from .hibernation import HibernationRuntimeFingerprint
 
-        runsc_path = Path(runsc)
-        fp = HibernationRuntimeFingerprint(
-            runsc_sha256=_sha256_file(runsc_path),
-            runsc_commit=runsc_commit,
-            platform="systrap",
-            architecture=os.uname().machine,
-            page_size=os.sysconf("SC_PAGE_SIZE"),
-            cpu_features_sha256=_cpu_features_sha256(),
-            boot_config_sha256=boot_config_sha256(
-                runsc_path,
-                runsc_commit,
-                network=network,
-                ram_backing=bool(application_memory_root),
-            ),
-            rootfs_sha256="0" * 64,
-        )
-        resolved_compat = fp.node_compatibility_sha256
-        resolved_cpu = resolved_cpu or fp.cpu_features_sha256
-    if not resolved_compat:
-        resolved_compat = hashlib.sha256(f"{runsc}:{agent_version}".encode("utf-8")).hexdigest()
+            runsc_path = Path(runsc)
+            fp = HibernationRuntimeFingerprint(
+                runsc_sha256=_sha256_file(runsc_path),
+                runsc_commit=runsc_commit,
+                platform="systrap",
+                architecture=os.uname().machine,
+                page_size=os.sysconf("SC_PAGE_SIZE"),
+                cpu_features_sha256=_cpu_features_sha256(),
+                boot_config_sha256=boot_config_sha256(
+                    runsc_path,
+                    runsc_commit,
+                    network=network,
+                    ram_backing=bool(application_memory_root),
+                ),
+                rootfs_sha256="0" * 64,
+            )
+            resolved_compat = fp.node_compatibility_sha256
+            resolved_cpu = resolved_cpu or fp.cpu_features_sha256
+        if not resolved_compat:
+            resolved_compat = hashlib.sha256(f"{runsc}:{agent_version}".encode("utf-8")).hexdigest()
 
     allow_tcp_entries = []
     for raw_ep in direct_network_allow_tcp:
@@ -434,6 +439,7 @@ def build_standalone_noded_config(
         "labels": heartbeat_labels,
         "push_url": heartbeat_url or None,
         "push_bearer_token": heartbeat_bearer_token or None,
+        "push_bearer_token_file": heartbeat_bearer_token_file or None,
         "push_interval_secs": float(heartbeat_interval_seconds),
     }
 
@@ -446,6 +452,7 @@ def build_standalone_noded_config(
         "checkpoint_registry_url": checkpoint_registry_url or None,
         "checkpoint_registry_repository": checkpoint_registry_repository or None,
         "reconcile_interval_secs": 15.0,
+        "runsc_commit": runsc_commit or None,
     }
 
 

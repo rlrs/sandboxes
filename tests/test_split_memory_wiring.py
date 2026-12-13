@@ -36,7 +36,7 @@ class SplitMemoryWiringTests(unittest.TestCase):
         raw["sandbox"]["direct_ram_memory_backing"] = True
         self.assertTrue(DeploymentConfig.from_dict(raw).sandbox.direct_ram_memory_backing)
         script = render_vm_init_script(vm_fixtures.VmInitTests._options(direct_ram_memory_backing=True))
-        self.assertIn('"application_memory_root": "${UCLOUD_APPLICATION_MEMORY_ROOT}"', script)
+        self.assertIn('"application_memory_root": "/run/ucloud-sandboxes/application-memory"', script)
         self.assertIn("--ram-capacity-bytes", script)
         self.assertIn("UCLOUD_DIRECT_RAM_MEMORY_BACKING=1", script)
         syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
@@ -46,12 +46,16 @@ class SplitMemoryWiringTests(unittest.TestCase):
         options = vm_fixtures.VmInitTests._options
         split = render_vm_init_script(options())
         builder = render_vm_init_script(options(role="builder"))
-        self.assertIn('"memory_backing_hard_capacity_bytes": "${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}"', split)
-        self.assertIn('"checkpoint_registry_url": "${UCLOUD_STORAGE_NATIVE_REGISTRY_URL}"', split)
-        self.assertIn("${UCLOUD_STORAGE_NATIVE_REPOSITORY}", split)
-        self.assertIn("-m sandboxes.memory_filesystem", split)
-        self.assertIn("ExecStartPre=/usr/bin/env PYTHONPATH=", split)
-        self.assertIn('"storage_runtime_root": "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"', split)
+        cfg = json.loads(split.split("<<'NODED_CONFIG'\n", 1)[1].split("\nNODED_CONFIG", 1)[0])
+        self.assertGreater(cfg["create"]["memory_backing_hard_capacity_bytes"], 0)
+        self.assertEqual(cfg["checkpoint_registry_url"], options().storage_native_registry_url)
+        self.assertEqual(cfg["checkpoint_registry_repository"], options().storage_native_repository)
+        self.assertIn("/usr/local/libexec/ucloud-noded prepare-memory-fs", split)
+        self.assertIn("ExecStartPre=/usr/local/libexec/ucloud-noded prepare-memory-fs", split)
+        self.assertEqual(
+            cfg["create"]["storage"]["runtime_root"],
+            "/var/lib/ucloud-sandboxes/storage-native/mounts/.runtime",
+        )
         # Formatting is restricted to a newly-created owned image by the
         # dedicated provisioner, never inline shell device commands.
         self.assertEqual(split.count("mkfs"), builder.count("mkfs"))

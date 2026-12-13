@@ -133,9 +133,7 @@ class StartupScalingTests(unittest.TestCase):
         self.assertEqual(options.direct_max_concurrent_startups, 3)
         script = render_vm_init_script(options)
         self.assertIn("UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS=3", script)
-        self.assertIn(
-            '"max_concurrent_startups": "${UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS}"', script
-        )
+        self.assertIn('"max_concurrent_startups": 3', script)
         self.assertIn(
             "UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS=$UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS",
             script,
@@ -143,10 +141,7 @@ class StartupScalingTests(unittest.TestCase):
         # The storage daemon admits as many new-workspace prepares as the
         # node starts sandboxes, unless the deployment sets its own bound.
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES=3", script)
-        self.assertIn(
-            '"storage_max_concurrent_prepares": "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}"',
-            script,
-        )
+        self.assertIn('"max_concurrent_prepares": 3', script)
         config = replace(
             config, sandbox=replace(config.sandbox, storage_native_max_concurrent_prepares=48)
         )

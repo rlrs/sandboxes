@@ -4,12 +4,17 @@
 //! in-process Rust admission ledger, and boot-time/periodic orphan & TTL
 //! reconciler with zero Python node agent dependency.
 
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::admission::port::LocalAdmission;
@@ -57,12 +62,233 @@ pub struct StandaloneConfig {
     pub checkpoint_registry_repository: Option<String>,
     #[serde(default = "default_reconcile_interval_secs")]
     pub reconcile_interval_secs: f64,
+    /// Optional pinned gVisor commit; when `create.runtime_compatibility_sha256`
+    /// is omitted, `StandaloneConfig::load` computes host-local runsc/sidecar
+    /// and `/proc/cpuinfo` fingerprints on startup.
+    #[serde(default)]
+    pub runsc_commit: Option<String>,
+}
+
+const GVISOR_COMMIT: &str = "50e1502a95d36ad2faf2c7ef33b8bf21fe975293";
+const GVISOR_SIDECARS: &[&str] = &[
+    "checkpointgofer",
+    "gvisor-sentry-prewarmer",
+    "gvisor_sentry",
+    "runsc-metric-server",
+];
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn cpu_features_sha256_from(cpuinfo_path: &Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(cpuinfo_path)
+        .map_err(|_| "direct runtime requires a stable /proc/cpuinfo feature set".to_string())?;
+    let line = raw
+        .lines()
+        .find(|line| line.starts_with("flags") || line.starts_with("Features"))
+        .ok_or_else(|| "direct runtime requires a stable /proc/cpuinfo feature set".to_string())?;
+    Ok(crate::pyjson::sha256_hex(line))
+}
+
+fn installed_sidecar_fingerprints(runsc: &Path, commit: &str) -> Result<Map<String, Value>, String> {
+    if commit != GVISOR_COMMIT {
+        return Err(format!(
+            "gVisor runtime commit {commit} is not the pinned {GVISOR_COMMIT}"
+        ));
+    }
+    let directory = runsc
+        .parent()
+        .ok_or_else(|| "runsc path has no parent directory".to_string())?
+        .join("gvisor-bin");
+    let meta = std::fs::symlink_metadata(&directory)
+        .map_err(|_| "installed gVisor companion directory is missing or linked".to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("installed gVisor companion directory is missing or linked".into());
+    }
+    let actual: BTreeSet<String> = std::fs::read_dir(&directory)
+        .map_err(|e| format!("read {}: {e}", directory.display()))?
+        .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+        .collect();
+    let expected: BTreeSet<String> = GVISOR_SIDECARS.iter().map(|s| (*s).to_string()).collect();
+    if actual != expected {
+        return Err("installed gVisor companion executable set mismatch".into());
+    }
+    let mut out = Map::new();
+    for name in GVISOR_SIDECARS {
+        let path = directory.join(name);
+        let info = std::fs::symlink_metadata(&path)
+            .map_err(|_| format!("invalid installed gVisor companion: {name}"))?;
+        if !info.file_type().is_file() || (info.permissions().mode() & 0o111) == 0 {
+            return Err(format!("invalid installed gVisor companion: {name}"));
+        }
+        out.insert((*name).to_string(), Value::String(sha256_file(&path)?));
+    }
+    Ok(out)
+}
+
+pub fn boot_config_sha256(
+    runsc: &Path,
+    runsc_commit: &str,
+    network: &str,
+    ram_backing: bool,
+) -> Result<String, String> {
+    let companions = installed_sidecar_fingerprints(runsc, runsc_commit)?;
+    let mut settings = Map::new();
+    settings.insert("network".into(), Value::String(network.into()));
+    settings.insert("platform".into(), Value::String("systrap".into()));
+    settings.insert(
+        "rootfs_format".into(),
+        Value::String("ucloud-host-erofs-environment-v1".into()),
+    );
+    settings.insert("quota_layout".into(), Value::String("split-memory-v3".into()));
+    if ram_backing {
+        settings.insert(
+            "application_memory_backend".into(),
+            Value::String("ram-sparse-capture-v1".into()),
+        );
+    }
+    settings.insert("gvisor_companions".into(), Value::Object(companions));
+    Ok(crate::pyjson::sha256_hex(&crate::pyjson::dumps(
+        &Value::Object(settings),
+    )))
+}
+
+fn host_boot_epoch(boot_id_path: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(boot_id_path) {
+        let trimmed = raw.trim();
+        let hex: String = trimmed
+            .bytes()
+            .filter(|b| *b != b'-')
+            .map(|b| (b as char).to_ascii_lowercase())
+            .collect();
+        if hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return hex;
+        }
+    }
+    crate::memory_fs::random_uuid_v4()
+        .map(|u| u.replace('-', ""))
+        .unwrap_or_else(|_| "0".repeat(32))
 }
 
 impl StandaloneConfig {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid standalone config {}: {e}", path.display()))
+        let mut cfg: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid standalone config {}: {e}", path.display()))?;
+        cfg.resolve_host_defaults(
+            Path::new("/proc/sys/kernel/random/boot_id"),
+            Path::new("/proc/cpuinfo"),
+        )?;
+        Ok(cfg)
+    }
+
+    pub fn resolve_host_defaults(
+        &mut self,
+        boot_id_path: &Path,
+        cpuinfo_path: &Path,
+    ) -> Result<(), String> {
+        if self.heartbeat.push_bearer_token.is_none() {
+            if let Some(token_path) = &self.heartbeat.push_bearer_token_file {
+                let raw = std::fs::read_to_string(token_path).map_err(|e| {
+                    format!("cannot read heartbeat bearer token {}: {e}", token_path.display())
+                })?;
+                let trimmed = raw.trim().to_string();
+                if !trimmed.is_empty() {
+                    self.heartbeat.push_bearer_token = Some(trimmed);
+                }
+            }
+        }
+
+        let existing_epoch = if !self.create.node_epoch.trim().is_empty() {
+            Some(self.create.node_epoch.trim().to_string())
+        } else if !self.heartbeat.node_epoch.trim().is_empty() {
+            Some(self.heartbeat.node_epoch.trim().to_string())
+        } else {
+            None
+        };
+        let resolved_epoch = existing_epoch.unwrap_or_else(|| host_boot_epoch(boot_id_path));
+        if self.create.node_epoch.trim().is_empty() {
+            self.create.node_epoch = resolved_epoch.clone();
+        }
+        if self.heartbeat.node_epoch.trim().is_empty() {
+            self.heartbeat.node_epoch = resolved_epoch;
+        }
+
+        if !self.create.init_binary.is_file() {
+            for candidate in ["/usr/libexec/docker/docker-init", "/usr/bin/docker-init"] {
+                let p = Path::new(candidate);
+                if p.is_file() {
+                    self.create.init_binary = p.to_path_buf();
+                    break;
+                }
+            }
+        }
+
+        if self.create.runtime_compatibility_sha256.trim().is_empty() {
+            let commit = self.runsc_commit.as_deref().unwrap_or("").trim();
+            let (compat, cpu) = if !commit.is_empty() && self.create.runsc.is_file() {
+                let runsc_sha = sha256_file(&self.create.runsc)?;
+                let cpu_sha = cpu_features_sha256_from(cpuinfo_path)?;
+                let boot_sha = boot_config_sha256(
+                    &self.create.runsc,
+                    commit,
+                    &self.create.network,
+                    self.create.application_memory_root.is_some(),
+                )?;
+                let compat_val = json!({
+                    "boot_config_sha256": boot_sha,
+                    "runsc_commit": commit,
+                    "runsc_sha256": runsc_sha,
+                });
+                let compat_sha = crate::pyjson::sha256_hex(&crate::pyjson::dumps(&compat_val));
+                (compat_sha, Some(cpu_sha))
+            } else {
+                let fallback = crate::pyjson::sha256_hex(&format!(
+                    "{}:{}",
+                    self.create.runsc.display(),
+                    self.heartbeat.agent_version
+                ));
+                (fallback, None)
+            };
+            self.create.runtime_compatibility_sha256 = compat.clone();
+            if !self
+                .heartbeat
+                .capabilities
+                .iter()
+                .any(|c| c.starts_with("runtime-compat:"))
+            {
+                self.heartbeat
+                    .capabilities
+                    .push(format!("runtime-compat:{compat}"));
+            }
+            if let Some(cpu_sha) = cpu {
+                if !self
+                    .heartbeat
+                    .capabilities
+                    .iter()
+                    .any(|c| c.starts_with("runtime-cpu:"))
+                {
+                    self.heartbeat
+                        .capabilities
+                        .push(format!("runtime-cpu:{cpu_sha}"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -586,5 +812,150 @@ pub async fn reconcile_once(node: &Arc<NodePipeline>, heartbeat: &Arc<HeartbeatF
                 eprintln!("ucloud-noded: reconciler could not delete {sandbox_id} (gen {generation}): {err:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    #[test]
+    fn resolve_host_defaults_reads_boot_id_token_file_and_runsc_fingerprints() {
+        let dir = std::env::temp_dir().join(format!(
+            "ucloud-standalone-defaults-{}",
+            crate::memory_fs::random_uuid_v4().unwrap()
+        ));
+        let bin_dir = dir.join("bin");
+        let sidecar_dir = bin_dir.join("gvisor-bin");
+        fs::create_dir_all(&sidecar_dir).unwrap();
+        let runsc = bin_dir.join("runsc");
+        fs::write(&runsc, b"fake-runsc").unwrap();
+        for name in GVISOR_SIDECARS {
+            let p = sidecar_dir.join(name);
+            fs::write(&p, format!("sidecar-{name}")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let boot_id = dir.join("boot_id");
+        fs::write(&boot_id, "12345678-9abc-def0-1234-56789abcdef0\n").unwrap();
+        let cpuinfo = dir.join("cpuinfo");
+        fs::write(&cpuinfo, "processor\t: 0\nflags\t\t: fpu vme avx2\n").unwrap();
+        let token_file = dir.join("hb.token");
+        fs::write(&token_file, "  secret-hb-token \n").unwrap();
+
+        let create_json = json!({
+            "state_root": dir.join("state"),
+            "image_cache_root": dir.join("images"),
+            "volume_mount_root": dir.join("mounts"),
+            "storage": {
+                "mode": "real",
+                "backend_socket": dir.join("b.sock"),
+                "global_config_path": dir.join("b.json"),
+                "journal_path": dir.join("j.sqlite"),
+                "runtime_root": dir.join("r"),
+                "mount_root": dir.join("mounts"),
+                "hard_capacity_bytes": 1024
+            },
+            "runsc": runsc,
+            "runtime_root": dir.join("runsc-root"),
+            "bundle_root": dir.join("bundles"),
+            "journal_root": dir.join("journals"),
+            "network": "bridge",
+            "network_mtu": 1420,
+            "network_pool_size": 16,
+            "direct_network_allow_tcp": [],
+            "dns_named_egress": false,
+            "relays_configured": false,
+            "network_relays": {},
+            "relay_hosts": {},
+            "split_memory_backing": true,
+            "memory_backing_hard_capacity_bytes": 1024,
+            "application_memory_root": "/run/ucloud-sandboxes/application-memory",
+            "workspace_initial_grant_mb": 512,
+            "demonstrated_memory": true,
+            "init_binary": "/usr/libexec/docker-init",
+            "managed_init_binary": "/usr/local/libexec/ucloud-sandbox-init",
+            "runtime_compatibility_sha256": "",
+            "node_epoch": "",
+            "exec": {
+                "runsc": runsc,
+                "runtime_root": dir.join("runsc-root"),
+                "warden_locks_dir": dir.join("locks"),
+                "warden_paused_dir": dir.join("paused"),
+                "active_capacity_configured": true,
+                "memory_floor_mib": 512,
+                "sessions": {
+                    "max_sessions": 64,
+                    "max_events_per_session": 64,
+                    "completed_retention_seconds": 30.0,
+                    "delivered_grace_seconds": 2.0,
+                    "output_idle_timeout_seconds": 300.0
+                },
+                "admission_wait_seconds": 30.0
+            },
+            "pause": {
+                "idle_park_seconds": 0.0,
+                "local_waits": {"enabled": false, "endpoints": []}
+            },
+            "admission": {
+                "rust_admission_enabled": true,
+                "max_concurrent_startups": 8,
+                "max_concurrent_restores": 8,
+                "admission_wait_seconds": 30.0,
+                "physical_memory_floor_mb": 512,
+                "growth_observation_max_age_seconds": 30.0,
+                "prefetch_max_bytes": 1073741824,
+                "publication_lanes": 16,
+                "retry_seconds": 0.21
+            },
+            "max_file_body_bytes": 268435456,
+            "config_sha256": ""
+        });
+        let create: CreateConfig = serde_json::from_value(create_json).unwrap();
+        let mut cfg = StandaloneConfig {
+            create,
+            heartbeat: HeartbeatConfig {
+                job_id: "job-1".into(),
+                node_id: "node-1".into(),
+                node_url: "http://127.0.0.1:8090".into(),
+                agent_version: "0.11.11".into(),
+                deployment_id: "dep-1".into(),
+                init_version: "init-1".into(),
+                node_epoch: String::new(),
+                capabilities: vec!["sandbox".into()],
+                total_vcpu: 4.0,
+                total_memory_mb: 8192,
+                total_disk_mb: 32768,
+                physical_disk_path: dir.join("mounts"),
+                labels: BTreeMap::new(),
+                push_url: Some("http://127.0.0.1:8080/v1/heartbeats".into()),
+                push_bearer_token: None,
+                push_bearer_token_file: Some(token_file),
+                push_interval_secs: 20.0,
+            },
+            trusted_keys_file: None,
+            image_catalog_path: None,
+            max_concurrent_image_pulls: 8,
+            checkpoint_registry_url: None,
+            checkpoint_registry_repository: None,
+            reconcile_interval_secs: 15.0,
+            runsc_commit: Some(GVISOR_COMMIT.into()),
+        };
+        cfg.resolve_host_defaults(&boot_id, &cpuinfo).unwrap();
+        assert_eq!(cfg.create.node_epoch, "123456789abcdef0123456789abcdef0");
+        assert_eq!(cfg.heartbeat.node_epoch, "123456789abcdef0123456789abcdef0");
+        assert_eq!(cfg.heartbeat.push_bearer_token.as_deref(), Some("secret-hb-token"));
+        assert_eq!(cfg.create.runtime_compatibility_sha256.len(), 64);
+        assert!(cfg
+            .heartbeat
+            .capabilities
+            .contains(&format!("runtime-compat:{}", cfg.create.runtime_compatibility_sha256)));
+        let expected_cpu = crate::pyjson::sha256_hex("flags\t\t: fpu vme avx2");
+        assert!(cfg
+            .heartbeat
+            .capabilities
+            .contains(&format!("runtime-cpu:{expected_cpu}")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

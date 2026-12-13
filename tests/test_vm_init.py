@@ -533,29 +533,17 @@ else:
         self.assertIn("UCLOUD_STATE_DIR=/var/lib/ucloud-sandboxes/node-state", script)
         self.assertNotIn("UCLOUD_STATE_DIR=/work/ucloud-sandboxes/state", script)
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES=64", script)
-        self.assertIn(
-            '"storage_max_ublk_devices": "${UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES}"',
-            script,
-        )
+        self.assertIn('"max_ublk_devices": 64', script)
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS=4", script)
-        self.assertIn(
-            '"storage_snapshot_max_concurrent_publications": "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PUBLICATIONS}"',
-            script,
-        )
+        self.assertIn('"max_concurrent_publications": 4', script)
         self.assertIn("UCLOUD_DIRECT_IDLE_PARK_SECONDS=60.0", script)
-        self.assertIn(
-            '"idle_park_seconds": "${UCLOUD_DIRECT_IDLE_PARK_SECONDS}"',
-            script,
-        )
+        self.assertIn('"idle_park_seconds": 60.0', script)
 
     def test_storage_prepare_bound_and_device_pool_are_unit_flags(self) -> None:
         script = render_vm_init_script(self._options(direct_max_concurrent_startups=32))
         # Unset, the prepare bound follows the node's create target.
         self.assertIn("UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES=32", script)
-        self.assertIn(
-            '"storage_max_concurrent_prepares": "${UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES}"',
-            script,
-        )
+        self.assertIn('"max_concurrent_prepares": 32', script)
         # The backend prewarms, and the daemon reports, the same pool bounds.
         self.assertIn("UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK=64", script)
         self.assertIn("UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK=64", script)
@@ -564,14 +552,8 @@ else:
             "--pool-high-watermark ${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}",
             script,
         )
-        self.assertIn(
-            '"storage_device_pool_low_watermark": "${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}"',
-            script,
-        )
-        self.assertIn(
-            '"storage_device_pool_high_watermark": "${UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}"',
-            script,
-        )
+        self.assertIn('"device_pool_low_watermark": 64', script)
+        self.assertIn('"device_pool_high_watermark": 64', script)
         script = render_vm_init_script(self._options(
             direct_max_concurrent_startups=32,
             storage_native_max_concurrent_prepares=48,
@@ -777,7 +759,10 @@ else:
 
     def test_node_front_door_owns_the_port_and_the_agent_serves_its_socket(self) -> None:
         sandbox = render_vm_init_script(self._options())
-        self.assertIn("sandboxes.standalone_noded_config", sandbox)
+        self.assertIn("<<'NODED_CONFIG'", sandbox)
+        self.assertNotIn("sandboxes.standalone_noded_config", sandbox)
+        self.assertNotIn("sandboxes.memory_filesystem", sandbox)
+        self.assertIn("/usr/local/libexec/ucloud-noded prepare-memory-fs", sandbox)
         self.assertNotIn("--unix-socket /run/ucloud-sandboxes/node-agent/agent.sock", sandbox)
         self.assertNotIn("--host ${UCLOUD_NODE_AGENT_HOST} --port", sandbox)
         self.assertIn(

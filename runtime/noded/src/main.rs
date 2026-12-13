@@ -15,6 +15,10 @@ fn usage(message: &str) -> ExitCode {
     eprintln!(
         "   or: ucloud-noded serve-environment-io --root DIR --socket PATH --environment-registry-url URL --environment-registry-repository REPO --environment-trusted-keys PATH --chunk-index-url URL --chunk-index-token-file PATH --chunk-store-url URL --nydusd PATH --nydusd-sha256 HEX [--cache-bytes N] [--attach-concurrency N]"
     );
+    eprintln!(
+        "   or: ucloud-noded prepare-memory-fs --mount-root DIR --hard-capacity-bytes N [--ram-root DIR --ram-capacity-bytes N [--ram-swappable]]"
+    );
+    eprintln!("   or: ucloud-noded host-reserved-cpus CORES");
     ExitCode::from(2)
 }
 
@@ -30,9 +34,20 @@ fn runtime() -> Option<tokio::runtime::Runtime> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
-    if args.peek().map(String::as_str) == Some("serve-environment-io") {
-        args.next();
-        return main_serve_environment_io(args);
+    match args.peek().map(String::as_str) {
+        Some("serve-environment-io") => {
+            args.next();
+            return main_serve_environment_io(args);
+        }
+        Some("prepare-memory-fs") => {
+            args.next();
+            return main_prepare_memory_fs(args);
+        }
+        Some("host-reserved-cpus") => {
+            args.next();
+            return main_host_reserved_cpus(args);
+        }
+        _ => {}
     }
     let mut listen: Option<SocketAddr> = None;
     let mut standalone_config: Option<PathBuf> = None;
@@ -232,4 +247,86 @@ fn main_serve_environment_io(mut args: impl Iterator<Item = String>) -> ExitCode
             }
         }
     })
+}
+
+fn main_prepare_memory_fs(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let mut mount_root: Option<PathBuf> = None;
+    let mut hard_capacity_bytes: Option<u64> = None;
+    let mut ram_root: Option<PathBuf> = None;
+    let mut ram_capacity_bytes: Option<u64> = None;
+    let mut ram_swappable = false;
+
+    while let Some(flag) = args.next() {
+        if flag == "--ram-swappable" {
+            ram_swappable = true;
+            continue;
+        }
+        let Some(value) = args.next() else {
+            return usage(&format!("{flag} needs a value"));
+        };
+        match flag.as_str() {
+            "--mount-root" => mount_root = Some(PathBuf::from(value)),
+            "--hard-capacity-bytes" => match value.parse::<u64>() {
+                Ok(v) if v > 0 => hard_capacity_bytes = Some(v),
+                _ => return usage(&format!("invalid --hard-capacity-bytes {value}")),
+            },
+            "--ram-root" => ram_root = Some(PathBuf::from(value)),
+            "--ram-capacity-bytes" => match value.parse::<u64>() {
+                Ok(v) if v > 0 => ram_capacity_bytes = Some(v),
+                _ => return usage(&format!("invalid --ram-capacity-bytes {value}")),
+            },
+            _ => return usage(&format!("unknown argument {flag}")),
+        }
+    }
+    let Some(mount_root) = mount_root else {
+        return usage("--mount-root is required");
+    };
+    let Some(hard_capacity_bytes) = hard_capacity_bytes else {
+        return usage("--hard-capacity-bytes is required");
+    };
+    if ram_root.is_some() != ram_capacity_bytes.is_some() {
+        return usage("--ram-root and --ram-capacity-bytes must be supplied together");
+    }
+    if let Err(err) =
+        ucloud_noded::memory_fs::provision_memory_filesystem(&mount_root, hard_capacity_bytes)
+    {
+        eprintln!("ucloud-noded: prepare-memory-fs failed: {err}");
+        return ExitCode::FAILURE;
+    }
+    if let (Some(root), Some(cap)) = (ram_root, ram_capacity_bytes) {
+        if let Err(err) =
+            ucloud_noded::memory_fs::provision_ram_filesystem(&root, cap, ram_swappable)
+        {
+            eprintln!("ucloud-noded: prepare-memory-fs RAM backing failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn main_host_reserved_cpus(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let Some(raw) = args.next() else {
+        return usage("host-reserved-cpus requires a physical core count");
+    };
+    let Ok(reserved) = raw.parse::<usize>() else {
+        return usage(&format!("invalid core count {raw}"));
+    };
+    let cores = ucloud_noded::dedicated::discover_physical_cores(
+        std::path::Path::new("/sys/devices/system/cpu"),
+        1,
+    );
+    let mut picked: Vec<u32> = cores
+        .into_iter()
+        .take(reserved)
+        .flatten()
+        .collect();
+    picked.sort_unstable();
+    picked.dedup();
+    if picked.is_empty() {
+        println!("0");
+    } else {
+        let joined: Vec<String> = picked.into_iter().map(|c| c.to_string()).collect();
+        println!("{}", joined.join(","));
+    }
+    ExitCode::SUCCESS
 }

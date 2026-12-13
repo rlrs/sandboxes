@@ -132,9 +132,6 @@
   "clock": 2,
   "sleep": 1
  },
- "test_memory_filesystem.py": {
-  "private_patch": 6
- },
  "test_memory_forecast_policy.py": {
   "test_import": 1
  },

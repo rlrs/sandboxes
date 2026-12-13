@@ -208,6 +208,7 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
         labels: BTreeMap::new(),
         push_url: Some(format!("http://{gw_addr}/v1/heartbeats")),
         push_bearer_token: Some("gw-secret".into()),
+        push_bearer_token_file: None,
         push_interval_secs: 0.05,
     };
 
@@ -220,6 +221,7 @@ async fn standalone_noded_serves_all_worker_routes_without_python() {
         checkpoint_registry_url: None,
         checkpoint_registry_repository: None,
         reconcile_interval_secs: 1.0,
+        runsc_commit: None,
     };
 
     let rt = start_standalone(standalone_cfg, TOKEN).await.expect("standalone startup");

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import random
 import unittest
 
@@ -449,9 +450,12 @@ class DedicatedConfigAndScalingTests(unittest.TestCase):
                 dedicated_max_sandboxes_per_node=1,
             )
         )
-        self.assertIn('"dedicated_enabled": true', script)
-        self.assertIn('"dedicated_only": true', script)
-        self.assertIn('"dedicated_max_sandboxes_per_node": 1', script)
+        cfg_block = script.split("<<'NODED_CONFIG'\n", 1)[1].split("\nNODED_CONFIG", 1)[0]
+        emitted = json.loads(cfg_block)
+        self.assertTrue(emitted["create"]["dedicated"]["enabled"])
+        self.assertTrue(emitted["create"]["dedicated"]["dedicated_only"])
+        self.assertEqual(emitted["create"]["dedicated"]["max_sandboxes_per_node"], 1)
+        self.assertIn("/usr/local/libexec/ucloud-noded host-reserved-cpus 1", script)
         self.assertIn("AllowedCPUs=${UCLOUD_HOST_RESERVED_CPUS}", script)
 
     def test_demand_partition_and_dedicated_create_intent_product_override(self) -> None:

@@ -104,6 +104,7 @@ async fn healthz_heartbeat_drain_and_background_pusher_match_contract() {
         labels: BTreeMap::from([("role".into(), "sandbox".into())]),
         push_url: Some(format!("http://{gw_addr}/v1/nodes/heartbeat")),
         push_bearer_token: Some("push-secret".into()),
+        push_bearer_token_file: None,
         push_interval_secs: 0.2,
     };
 

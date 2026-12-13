@@ -22,6 +22,7 @@ pub mod journal;
 pub mod lifecycle_front;
 pub mod local_wait;
 pub mod memory_backing;
+pub mod memory_fs;
 pub mod network;
 pub mod node_lifecycle;
 pub mod node_pipeline;

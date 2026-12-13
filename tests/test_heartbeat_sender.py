@@ -420,20 +420,11 @@ class NodeHeartbeatDeploymentTests(unittest.TestCase):
                           "UCLOUD_HEARTBEAT_BEARER_TOKEN_FILE": str(token),
                           "UCLOUD_DIRECT_NETWORK": "sandbox"}
                 if role == "sandbox":
-                    from sandboxes import standalone_noded_config
-                    spec_block = script.split("<<NODED_SPEC\n", 1)[1].split("\nNODED_SPEC", 1)[0]
-                    expanded = re.sub(r"\$\{(\w+)\}", lambda m: values.get(m.group(1), "1"), spec_block)
-                    in_path = Path(raw) / "noded-input.json"
-                    in_path.write_text(expanded, encoding="utf-8")
-                    out_path = Path(raw) / "noded-standalone.json"
+                    cfg_block = script.split("<<'NODED_CONFIG'\n", 1)[1].split("\nNODED_CONFIG", 1)[0]
+                    hb = json.loads(cfg_block)["heartbeat"]
                     self.assertEqual(
-                        standalone_noded_config.main(["--output", str(out_path), "--input-json", str(in_path)]),
-                        0,
-                    )
-                    hb = json.loads(out_path.read_text(encoding="utf-8"))["heartbeat"]
-                    self.assertEqual(
-                        (hb["push_url"], hb["push_bearer_token"], hb["push_interval_secs"], hb["labels"]),
-                        (values["UCLOUD_HEARTBEAT_URL"], TOKEN, 7.0, labels),
+                        (hb["push_url"], hb["push_bearer_token_file"], hb["push_interval_secs"], hb["labels"]),
+                        ("https://gateway.example/v1/nodes/heartbeat", "/run/ucloud/heartbeat-token", 7.0, labels),
                     )
                 else:
                     unit = script.split("<<NODE_SERVICE\n", 1)[1].split("\nNODE_SERVICE", 1)[0]
