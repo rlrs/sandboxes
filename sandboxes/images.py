@@ -23,6 +23,8 @@ from threading import BoundedSemaphore, Condition, RLock, Thread
 from typing import Any, Callable, Generic, Iterable, Iterator, TypeVar
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError
+
 from .build_context_store import BuildContextBlobStore
 from .build_deadline import (
     BUILD_CANCELLED_ERROR,
@@ -189,6 +191,20 @@ def image_build_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
+class _ImageRecordPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: StrictStr = ""
+    tag: StrictStr = ""
+    source: StrictStr = ""
+    state: StrictStr = ""
+    created_at: Any = None
+    updated_at: Any = None
+    labels: dict[StrictStr, StrictStr] = Field(default_factory=dict)
+    pushed: StrictBool = False
+    manifest_digest: StrictStr = ""
+
+
 @dataclass(frozen=True)
 class ImageRecord:
     id: str
@@ -207,45 +223,25 @@ class ImageRecord:
             set(raw) - set(cls.__dataclass_fields__) - {"available_to_sandboxes"}
         )
         if unsupported:
-            raise ValueError(
-                "unsupported image record fields: " + ", ".join(unsupported)
-            )
-        created_at = parse_iso_datetime(raw.get("created_at"))
-        updated_at = parse_iso_datetime(raw.get("updated_at"))
+            raise ValueError("unsupported image record fields: " + ", ".join(unsupported))
+        p = _ImageRecordPayload.model_validate(
+            {k: v for k, v in raw.items() if k in cls.__dataclass_fields__ and v is not None}
+        )
+        created_at = parse_iso_datetime(p.created_at)
+        updated_at = parse_iso_datetime(p.updated_at)
         if created_at is None or updated_at is None:
             raise ValueError("image record has invalid timestamps.")
-        image_id = str(raw.get("id") or "")
-        tag = str(raw.get("tag") or "")
-        source = str(raw.get("source") or "")
-        state = str(raw.get("state") or "")
-        if not IMAGE_ID_RE.fullmatch(image_id):
+        if not IMAGE_ID_RE.fullmatch(p.id):
             raise ValueError("image record has an invalid image id.")
-        if not tag or not source or not state:
+        if not p.tag or not p.source or not p.state:
             raise ValueError("image record is missing tag, source, or state.")
-        labels = raw.get("labels") or {}
-        if not isinstance(labels, dict):
-            raise ValueError("image record labels must be a JSON object.")
-        if not isinstance(raw.get("pushed", False), bool):
-            raise ValueError("image record pushed must be a boolean.")
-        if any(
-            not isinstance(key, str) or not isinstance(value, str)
-            for key, value in labels.items()
-        ):
-            raise ValueError("image record labels must contain strings.")
-        raw_manifest_digest = str(raw.get("manifest_digest") or "")
-        manifest_digest = normalize_manifest_digest(raw_manifest_digest)
-        if raw_manifest_digest and not manifest_digest:
+        manifest_digest = normalize_manifest_digest(p.manifest_digest)
+        if p.manifest_digest and not manifest_digest:
             raise ValueError("image record has an invalid manifest digest.")
         return cls(
-            id=image_id,
-            tag=tag,
-            source=source,
-            state=state,
-            created_at=created_at,
-            updated_at=updated_at,
-            labels=dict(labels),
-            pushed=raw.get("pushed", False),
-            manifest_digest=manifest_digest,
+            id=p.id, tag=p.tag, source=p.source, state=p.state,
+            created_at=created_at, updated_at=updated_at,
+            labels=dict(p.labels), pushed=p.pushed, manifest_digest=manifest_digest,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -260,6 +256,35 @@ class ImageRecord:
     @property
     def digest_ref(self) -> str:
         return canonical_image_digest_ref(self.tag, self.manifest_digest)
+
+
+class _ImageBuildRecordPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    build_id: StrictStr = Field(min_length=1)
+    image_id: StrictStr = Field(min_length=1)
+    tag: StrictStr
+    status: StrictStr = Field(min_length=1)
+    created_at: StrictStr = Field(min_length=1)
+    updated_at: StrictStr = Field(min_length=1)
+    context_path: StrictStr
+    dockerfile: StrictStr
+    push: StrictBool
+    command: list[StrictStr]
+    push_command: list[StrictStr]
+    exit_code: StrictInt | None
+    push_exit_code: StrictInt | None
+    error: StrictStr
+    log_tail: StrictStr
+    started_at: StrictStr
+    finished_at: StrictStr
+    image: dict[StrictStr, Any]
+    timings: dict[StrictStr, Any]
+    owner_pid: StrictInt = Field(ge=0)
+    request_fingerprint: StrictStr
+    queued_at: StrictStr = ""
+    execution_started_at: StrictStr = ""
+    admission_phase: StrictStr = ""
 
 
 @dataclass(frozen=True)
@@ -291,46 +316,15 @@ class ImageBuildRecord:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ImageBuildRecord | None":
-        # Older persisted records predate the additive queue timestamps.
-        raw = {"queued_at": "", "execution_started_at": "", "admission_phase": "", **raw}
-        fields = set(cls.__dataclass_fields__)
-        structured = set(
-            "command exit_code image owner_pid push push_command push_exit_code timings".split()
-        )
-        if set(raw) != fields or any(
-            type(raw[name]) is not str for name in fields - structured
-        ):
-            return None
-        required = "build_id image_id status created_at updated_at".split()
-        if not all(raw[name] for name in required):
-            return None
-        if raw["admission_phase"] not in {"", "preparing_solving", "finishing", "released"}:
-            return None
-        if any(
-            type(raw[name]) is not list
-            or any(type(item) is not str for item in raw[name])
-            for name in ("command", "push_command")
-        ):
-            return None
-        if (
-            type(raw["push"]) is not bool
-            or type(raw["owner_pid"]) is not int
-            or raw["owner_pid"] < 0
-            or any(
-                value is not None and type(value) is not int
-                for value in (raw["exit_code"], raw["push_exit_code"])
+        try:
+            p = _ImageBuildRecordPayload.model_validate(
+                {"queued_at": "", "execution_started_at": "", "admission_phase": "", **raw}
             )
-            or any(
-                type(raw[name]) is not dict
-                or any(type(key) is not str for key in raw[name])
-                for name in ("image", "timings")
-            )
-        ):
+        except ValidationError:
             return None
-        values = raw | {
-            "command": tuple(raw["command"]),
-            "push_command": tuple(raw["push_command"]),
-        }
+        if p.admission_phase not in {"", "preparing_solving", "finishing", "released"}:
+            return None
+        values = p.model_dump() | {"command": tuple(p.command), "push_command": tuple(p.push_command)}
         return cls(**values)
 
     def to_dict(self) -> dict[str, Any]:

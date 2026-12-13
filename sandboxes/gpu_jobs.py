@@ -17,8 +17,11 @@ import hashlib
 import json
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, Mapping, Protocol
+from typing import Annotated, Any, Callable, Mapping, Protocol
 from uuid import uuid4
+
+from pydantic import AfterValidator, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from .models import GpuSpec, utc_now
 
@@ -49,80 +52,49 @@ class GpuJobLeaseError(GpuJobError):
     """Raised when a worker attempts a transition with a stale or invalid lease."""
 
 
-@dataclass(frozen=True)
+_StrTuple = Annotated[list[StrictStr] | tuple[StrictStr, ...], AfterValidator(tuple)]
+_CleanStr = Annotated[StrictStr, AfterValidator(str.strip)]
+
+
+@pydantic_dataclass(frozen=True, config=ConfigDict(extra="ignore", arbitrary_types_allowed=True))
 class GpuJobSpec:
     """Client submission specification for one serverless GPU job."""
 
-    command: tuple[str, ...]
+    command: _StrTuple
     gpu: GpuSpec = field(default_factory=GpuSpec)
-    pool_name: str = ""
-    image: str = ""
-    workdir: str = "/workspace"
-    env: Mapping[str, str] = field(default_factory=dict)
-    allow_egress: bool = False
-    timeout_seconds: int = DEFAULT_GPU_JOB_TIMEOUT_SECONDS
-    output_paths: tuple[str, ...] = ()
-    has_input_archive: bool = False
-    max_attempts: int = DEFAULT_GPU_JOB_MAX_ATTEMPTS
-    caller_sandbox_id: str = ""
-    caller_sandbox_generation: int = 0
-    idempotency_key: str = ""
+    pool_name: _CleanStr = ""
+    image: _CleanStr = ""
+    workdir: _CleanStr = "/workspace"
+    env: dict[StrictStr, StrictStr] = field(default_factory=dict)
+    allow_egress: StrictBool = False
+    timeout_seconds: StrictInt = Field(default=DEFAULT_GPU_JOB_TIMEOUT_SECONDS, ge=1, le=MAX_GPU_JOB_TIMEOUT_SECONDS)
+    output_paths: _StrTuple = ()
+    has_input_archive: StrictBool = False
+    max_attempts: StrictInt = Field(default=DEFAULT_GPU_JOB_MAX_ATTEMPTS, ge=1, le=10)
+    caller_sandbox_id: _CleanStr = ""
+    caller_sandbox_generation: StrictInt = 0
+    idempotency_key: _CleanStr = ""
 
     def __post_init__(self) -> None:
-        if not self.command or any(
-            not isinstance(part, str) or not part for part in self.command
-        ):
+        if not self.command or any(not part for part in self.command):
             raise ValueError("gpu job command must be a non-empty list of strings")
-        if (
-            isinstance(self.timeout_seconds, bool)
-            or not isinstance(self.timeout_seconds, int)
-            or not 1 <= self.timeout_seconds <= MAX_GPU_JOB_TIMEOUT_SECONDS
-        ):
-            raise ValueError(
-                f"timeout_seconds must be in [1, {MAX_GPU_JOB_TIMEOUT_SECONDS}]"
-            )
-        if (
-            isinstance(self.max_attempts, bool)
-            or not isinstance(self.max_attempts, int)
-            or not 1 <= self.max_attempts <= 10
-        ):
-            raise ValueError("max_attempts must be in [1, 10]")
+        if any(not item.strip() for item in self.output_paths):
+            raise ValueError("output_paths must be a list of non-empty strings")
         if not self.workdir or not self.workdir.startswith("/"):
             raise ValueError("workdir must be an absolute path")
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "GpuJobSpec":
-        raw_cmd = raw.get("command")
-        if not isinstance(raw_cmd, list) or not raw_cmd:
-            raise ValueError("command must be a non-empty list of strings")
-        raw_gpu = raw.get("gpu")
-        gpu = GpuSpec.from_dict(raw_gpu) if isinstance(raw_gpu, Mapping) else GpuSpec()
-        raw_env = raw.get("env") or {}
-        if not isinstance(raw_env, Mapping):
-            raise ValueError("env must be a JSON object")
-        raw_outputs = raw.get("output_paths") or []
-        if not isinstance(raw_outputs, list) or any(
-            not isinstance(item, str) or not item.strip() for item in raw_outputs
-        ):
-            raise ValueError("output_paths must be a list of non-empty strings")
-        return cls(
-            command=tuple(str(part) for part in raw_cmd),
-            gpu=gpu,
-            pool_name=str(raw.get("pool") or raw.get("pool_name") or "").strip(),
-            image=str(raw.get("image") or "").strip(),
-            workdir=str(raw.get("workdir") or "/workspace").strip(),
-            env={str(k): str(v) for k, v in raw_env.items()},
-            allow_egress=bool(raw.get("allow_egress", False)),
-            timeout_seconds=int(
-                raw.get("timeout_seconds", DEFAULT_GPU_JOB_TIMEOUT_SECONDS)
-            ),
-            output_paths=tuple(item.strip() for item in raw_outputs),
-            has_input_archive=bool(raw.get("has_input_archive", False)),
-            max_attempts=int(raw.get("max_attempts", DEFAULT_GPU_JOB_MAX_ATTEMPTS)),
-            caller_sandbox_id=str(raw.get("caller_sandbox_id") or "").strip(),
-            caller_sandbox_generation=int(raw.get("caller_sandbox_generation") or 0),
-            idempotency_key=str(raw.get("idempotency_key") or "").strip(),
-        )
+        if not isinstance(raw, Mapping):
+            raise ValueError("gpu job payload must be a JSON object")
+        cleaned = {k: v for k, v in raw.items() if v is not None}
+        if "pool" in cleaned and "pool_name" not in cleaned:
+            cleaned["pool_name"] = cleaned.pop("pool")
+        if "gpu" in cleaned:
+            cleaned["gpu"] = GpuSpec.from_dict(cleaned["gpu"]) if isinstance(cleaned["gpu"], Mapping) else GpuSpec()
+        if "output_paths" in cleaned and isinstance(cleaned["output_paths"], list):
+            cleaned["output_paths"] = [s.strip() if isinstance(s, str) else s for s in cleaned["output_paths"]]
+        return cls(**cleaned)
 
     def digest(self) -> str:
         canonical = json.dumps(
