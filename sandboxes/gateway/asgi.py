@@ -28,6 +28,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 import httpx
 from opentelemetry.trace import SpanKind
+from starlette.datastructures import Headers
 import uvicorn
 
 from ..build_context_store import ContentLengthReader
@@ -64,38 +65,6 @@ _HOP_BY_HOP_RESPONSE_HEADERS = frozenset({
     "content-length",
     "keep-alive",
 })
-
-
-class CaseInsensitiveHeaders:
-    """Minimal case-insensitive header mapping matching HTTPMessage's surface."""
-
-    def __init__(self, pairs: Any) -> None:
-        if hasattr(pairs, "items"):
-            raw = list(pairs.items())
-        else:
-            raw = list(pairs)
-        self._pairs: list[tuple[str, str]] = [(str(k), str(v)) for k, v in raw]
-        self._by_lower: dict[str, str] = {}
-        for k, v in self._pairs:
-            self._by_lower[k.lower()] = v
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return self._by_lower.get(key.lower(), default)
-
-    def __getitem__(self, key: str) -> str:
-        return self._by_lower[key.lower()]
-
-    def __contains__(self, key: object) -> bool:
-        return isinstance(key, str) and key.lower() in self._by_lower
-
-    def items(self) -> list[tuple[str, str]]:
-        return list(self._pairs)
-
-    def keys(self) -> list[str]:
-        return [k for k, _ in self._pairs]
-
-    def __iter__(self):
-        return iter(self.keys())
 
 
 class _AsgiBodyReader:
@@ -181,7 +150,7 @@ class GatewayExchange:
         *,
         method: str,
         path: str,
-        headers: CaseInsensitiveHeaders,
+        headers: Headers,
         rfile: Any,
         server: Any = None,
     ) -> None:
@@ -508,7 +477,7 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
         path_part = raw_path.decode("latin-1") if raw_path else request.url.path
         query_bytes = request.scope.get("query_string", b"")
         target_path = f"{path_part}?{query_bytes.decode('latin-1')}" if query_bytes else path_part
-        headers = CaseInsensitiveHeaders(request.headers.items())
+        headers = request.headers
         method = request.method.upper()
         telemetry = getattr(handler_cls, "telemetry", None)
 
@@ -558,6 +527,7 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
 
     _register_core_routes(app, _run)
     _register_operator_routes(app, _run)
+    _register_gpu_job_routes(app, _run)
     _register_resource_routes(app, _run)
     return app
 
@@ -746,10 +716,20 @@ def _register_resource_routes(app: FastAPI, run: Any) -> None:
 
     @app.post("/v1/images/pull")
     async def pull_image(request: Request) -> Response:
-        return await run(
-            request,
-            lambda ex: ex.services.builds.route_image_pull(ex, warm_image=ex._warm_image_on_ready_nodes),
-        )
+        return await run(request, lambda ex: ex.services.builds.route_image_pull(ex))
+
+    @app.get("/v1/images/builds/{build_key}")
+    async def get_image_build(request: Request, build_key: str) -> Response:
+        return await run(request, lambda ex: ex.services.builds.get_build(ex, build_key))
+
+    @app.post("/v1/images/builds/{build_key}")
+    async def cancel_image_build(request: Request, build_key: str) -> Response:
+        def _handle(ex: Any) -> None:
+            if build_key.endswith(":cancel") and len(build_key) > len(":cancel"):
+                ex.services.builds.cancel_build(ex, build_key[: -len(":cancel")])
+            else:
+                ex._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+        return await run(request, _handle)
 
     @app.post("/v1/image-recipes")
     async def register_image_recipes(request: Request) -> Response:
@@ -758,6 +738,16 @@ def _register_resource_routes(app: FastAPI, run: Any) -> None:
     @app.post("/v1/images/ensure")
     async def ensure_images(request: Request) -> Response:
         return await run(request, lambda ex: ex._ensure_images())
+
+    @app.get("/v1/image-index")
+    @app.get("/v1/image-index/{subpath:path}")
+    async def read_image_index(request: Request, subpath: str = "") -> Response:
+        target = f"/v1/image-index/{subpath}" if subpath else "/v1/image-index"
+        return await run(request, lambda ex: ex._read_image_index(target))
+
+    @app.get("/v1/sandboxes")
+    async def list_sandboxes(request: Request) -> Response:
+        return await run(request, lambda ex: ex._handle_list_sandboxes())
 
     @app.get(f"{GROUP_PATH}/{{group_id}}")
     async def get_sandbox_group(request: Request, group_id: str) -> Response:
@@ -775,7 +765,7 @@ def _register_resource_routes(app: FastAPI, run: Any) -> None:
 
     @app.post("/v1/sandboxes/{sandbox_id}/migration")
     async def migrate_sandbox(request: Request, sandbox_id: str) -> Response:
-        return await run(request, lambda ex: ex._migrate_sandbox_on_node(sandbox_id))
+        return await run(request, lambda ex: ex.services.migrations.migrate_sandbox(ex, sandbox_id))
 
     @app.delete("/v1/sandboxes/{sandbox_id}/migration")
     async def cancel_sandbox_migration(request: Request, sandbox_id: str) -> Response:
@@ -783,12 +773,143 @@ def _register_resource_routes(app: FastAPI, run: Any) -> None:
 
     @app.post("/v1/sandboxes/{sandbox_id}/detach")
     async def detach_sandbox(request: Request, sandbox_id: str) -> Response:
-        return await run(request, lambda ex: ex._detach_sandbox_from_worker(sandbox_id))
+        return await run(request, lambda ex: ex.services.migrations.detach_sandbox(ex, sandbox_id))
 
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
     async def dispatch_dynamic(request: Request, full_path: str = "") -> Response:
         del full_path
         return await run(request, lambda ex: ex.dispatch_dynamic())
+
+
+def _gpu_job_int(raw: object, default: int = 0) -> int:
+    if raw in (None, ""):
+        return default
+    if isinstance(raw, bool):
+        raise ValueError("expected integer, got boolean")
+    return int(raw)  # type: ignore[arg-type]
+
+
+def _gpu_job_handle(ex: Any, action: Callable[[Any], tuple[HTTPStatus, dict[str, Any] | None]]) -> None:
+    from ..gpu_jobs import GpuJobConflictError, GpuJobError, GpuJobLeaseError, GpuJobNotFoundError
+
+    service = ex.gpu_jobs_service
+    if service is None:
+        ex._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+        return
+    try:
+        status, payload = action(service)
+    except (ValueError, json.JSONDecodeError) as exc:
+        ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        return
+    except GpuJobNotFoundError as exc:
+        ex._write_json({"error": str(exc), "error_code": "gpu_job_not_found"}, status=HTTPStatus.NOT_FOUND)
+        return
+    except GpuJobConflictError as exc:
+        ex._write_json({"error": str(exc), "error_code": "gpu_job_conflict"}, status=HTTPStatus.CONFLICT)
+        return
+    except GpuJobLeaseError as exc:
+        ex._write_json({"error": str(exc), "error_code": "gpu_job_lease_mismatch"}, status=HTTPStatus.CONFLICT)
+        return
+    except GpuJobError as exc:
+        ex._write_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+        return
+    if payload is None:
+        ex._write_empty(int(status))
+    else:
+        ex._write_json(payload, status=status)
+
+
+def _register_gpu_job_routes(app: FastAPI, run: Any) -> None:
+    from ..gpu_jobs import GpuJobSpec
+
+    @app.post("/v1/gpu-jobs")
+    async def submit_gpu_job(request: Request) -> Response:
+        return await run(request, lambda ex: _gpu_job_handle(
+            ex, lambda svc: (HTTPStatus.CREATED, svc.submit(GpuJobSpec.from_dict(ex._read_json_body()))),
+        ))
+
+    @app.post("/v1/gpu-jobs:claim")
+    async def claim_gpu_job(request: Request) -> Response:
+        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any] | None]:
+            body = ex._read_json_body()
+            worker_id = str(body.get("worker_id") or "").strip()
+            if not worker_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "worker_id is required"}
+            claimed = svc.claim(
+                worker_id,
+                pool_name=str(body.get("pool") or body.get("pool_name") or "").strip(),
+                gpu_model=str(body.get("gpu_model") or "").strip(),
+                gpu_count=_gpu_job_int(body.get("gpu_count"), 1),
+                gpu_vram_mb=_gpu_job_int(body.get("gpu_vram_mb"), 0),
+            )
+            return (HTTPStatus.NO_CONTENT, None) if claimed is None else (HTTPStatus.OK, {"job": claimed})
+        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
+
+    @app.get("/v1/gpu-jobs/queue")
+    async def gpu_job_queue(request: Request) -> Response:
+        return await run(request, lambda ex: _gpu_job_handle(
+            ex,
+            lambda svc: (HTTPStatus.OK, {"queued_jobs": [
+                {**row, "gpu": row["gpu"].to_dict() if hasattr(row.get("gpu"), "to_dict") else row.get("gpu")}
+                for row in svc.queued_job_snapshots()
+            ]}),
+        ))
+
+    @app.get("/v1/gpu-jobs/{job_id}")
+    async def get_gpu_job(request: Request, job_id: str) -> Response:
+        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: (HTTPStatus.OK, svc.get(job_id))))
+
+    @app.get("/v1/gpu-jobs/{job_id}/events")
+    async def get_gpu_job_events(request: Request, job_id: str, after: str = "0") -> Response:
+        return await run(request, lambda ex: _gpu_job_handle(
+            ex, lambda svc: (HTTPStatus.OK, {"job_id": job_id, "events": svc.events(job_id, after=_gpu_job_int(after, 0))}),
+        ))
+
+    @app.post("/v1/gpu-jobs/{job_id}/cancel")
+    async def cancel_gpu_job(request: Request, job_id: str) -> Response:
+        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: (HTTPStatus.OK, svc.cancel(job_id))))
+
+    @app.post("/v1/gpu-jobs/{job_id}/heartbeat")
+    async def heartbeat_gpu_job(request: Request, job_id: str) -> Response:
+        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
+            body = ex._read_json_body()
+            return HTTPStatus.OK, svc.heartbeat(
+                job_id,
+                worker_id=str(body.get("worker_id") or "").strip(),
+                lease_token=str(body.get("lease_token") or "").strip(),
+            )
+        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
+
+    @app.post("/v1/gpu-jobs/{job_id}/events")
+    async def append_gpu_job_event(request: Request, job_id: str) -> Response:
+        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
+            body = ex._read_json_body()
+            ev = svc.append_event(
+                job_id,
+                worker_id=str(body.get("worker_id") or "").strip(),
+                lease_token=str(body.get("lease_token") or "").strip(),
+                stream=str(body.get("stream") or "stdout").strip(),
+                data=str(body.get("data") or ""),
+            )
+            return HTTPStatus.OK, {"ok": True, "event": ev}
+        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
+
+    @app.post("/v1/gpu-jobs/{job_id}/commit")
+    async def commit_gpu_job(request: Request, job_id: str) -> Response:
+        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
+            body = ex._read_json_body()
+            raw_exit = body.get("exit_code")
+            return HTTPStatus.OK, svc.commit(
+                job_id,
+                worker_id=str(body.get("worker_id") or "").strip(),
+                lease_token=str(body.get("lease_token") or "").strip(),
+                status=str(body.get("status") or "").strip(),
+                exit_code=None if raw_exit is None else _gpu_job_int(raw_exit),
+                stdout_tail=str(body.get("stdout_tail") or ""),
+                error=str(body.get("error") or ""),
+                output_uploaded=bool(body.get("output_uploaded", False)),
+            )
+        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
 
 
 async def _finish_exchange(
@@ -987,7 +1108,7 @@ def dispatch_in_process_command(
         async_proxy_enabled = False
 
     body = bytes(command["body"])
-    headers = CaseInsensitiveHeaders({
+    headers = Headers({
         **command["headers"],
         "Host": "placement",
         "Authorization": "Bearer " + handler_cls.gateway_bearer_token,

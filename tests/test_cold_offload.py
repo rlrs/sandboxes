@@ -147,12 +147,12 @@ class ColdOffloadTests(unittest.TestCase):
             handler.services = gateway_services()
             handler.services.registry_refs.ensure_route_reference = lambda *_, **__: store.upsert_program_request_transition_with_change(
                 route, request_id='arrived-after-selection', rollout_id='rollout', state='model_wait')
-            handler._finish_sandbox_detach = Mock()
+            handler.services.migrations.finish_sandbox_detach = Mock()
             responses = []
             handler._write_json = lambda payload, **kwargs: responses.append((payload, kwargs))
-            handler._detach_sandbox_from_worker(route.sandbox_id)
+            handler.services.migrations.detach_sandbox(handler, route.sandbox_id)
             self.assertEqual(responses[0][1]['status'], 409)
-            handler._finish_sandbox_detach.assert_not_called()
+            handler.services.migrations.finish_sandbox_detach.assert_not_called()
             self.assertEqual(store.get_sandbox_readonly(route.sandbox_id).worker_state, 'attached')
 
     def test_admission_offload_requires_enough_cold_claims_within_expense_budget(self):

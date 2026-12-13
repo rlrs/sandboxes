@@ -20,8 +20,8 @@ from sandboxes.deployment import (
     GPU_VRAM_MB_LABEL,
     POOL_LABEL,
 )
+from sandboxes.gateway.asgi import GatewayExchange, _finish_exchange, _register_gpu_job_routes
 from sandboxes.gateway.auth import is_sdk_api_request
-from sandboxes.gateway.gpu_jobs_routes import dispatch_gpu_jobs_request
 from sandboxes.gpu_jobs import GpuJobService, PrefixArtifactUrlSigner
 from tests.support import postgres_gpu_job_store, requires_postgres
 from sandboxes.models import (
@@ -96,106 +96,100 @@ class GpuJobsGatewayRoutesAndAuthTests(unittest.TestCase):
 
     @requires_postgres
     def test_route_dispatcher_full_lifecycle(self) -> None:
+        import io
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
         svc = GpuJobService(
             postgres_gpu_job_store(self, deployment_id="dep-1"),
             signer=PrefixArtifactUrlSigner("https://artifacts.example.test"),
             clock=lambda: NOW,
         )
-        # Non-matching route returns None.
-        self.assertIsNone(dispatch_gpu_jobs_request(svc, "GET", "/v1/sandboxes", "", lambda: {}))
+        app = FastAPI()
+
+        async def _run(request, action, **_kwargs):
+            body = await request.body()
+            ex = GatewayExchange(
+                method=request.method,
+                path=str(request.url.path) + (f"?{request.url.query}" if request.url.query else ""),
+                headers=request.headers,
+                rfile=io.BytesIO(body),
+            )
+            ex.gpu_jobs_service = svc  # type: ignore[attr-defined]
+            action(ex)
+            return await _finish_exchange(ex, server=None, trace_id=None)  # type: ignore[arg-type]
+
+        _register_gpu_job_routes(app, _run)
+        client = TestClient(app)
+
+        # Non-matching route returns 404.
+        self.assertEqual(client.get("/v1/sandboxes").status_code, HTTPStatus.NOT_FOUND)
 
         # Empty claim returns 204 No Content.
-        status, payload = dispatch_gpu_jobs_request(
-            svc, "POST", "/v1/gpu-jobs:claim", "", lambda: {"worker_id": "w-1"}
-        ) or (HTTPStatus.INTERNAL_SERVER_ERROR, {})
-        self.assertEqual(status, HTTPStatus.NO_CONTENT)
-        self.assertIsNone(payload)
+        resp = client.post("/v1/gpu-jobs:claim", json={"worker_id": "w-1"})
+        self.assertEqual(resp.status_code, HTTPStatus.NO_CONTENT)
+        self.assertEqual(resp.content, b"")
 
         # Submit -> claim -> append event -> read events -> commit -> get.
-        status, created = dispatch_gpu_jobs_request(
-            svc,
-            "POST",
+        resp = client.post(
             "/v1/gpu-jobs",
-            "",
-            lambda: {
+            json={
                 "command": ["python", "run.py"],
                 "gpu": {"model": "nvidia-b200-mig-1g", "count": 1},
                 "pool": "ucloud-mig",
                 "has_input_archive": True,
             },
-        ) or (HTTPStatus.INTERNAL_SERVER_ERROR, {})
-        self.assertEqual(status, HTTPStatus.CREATED)
-        assert created is not None
-        job_id = created["job_id"]
-
-        status, queue_resp = dispatch_gpu_jobs_request(svc, "GET", "/v1/gpu-jobs/queue", "", lambda: {}) or (
-            HTTPStatus.INTERNAL_SERVER_ERROR,
-            {},
         )
-        self.assertEqual(status, HTTPStatus.OK)
-        assert queue_resp is not None
-        self.assertEqual(len(queue_resp["queued_jobs"]), 1)
+        self.assertEqual(resp.status_code, HTTPStatus.CREATED)
+        job_id = resp.json()["job_id"]
 
-        status, claim_resp = dispatch_gpu_jobs_request(
-            svc,
-            "POST",
+        resp = client.get("/v1/gpu-jobs/queue")
+        self.assertEqual(resp.status_code, HTTPStatus.OK)
+        self.assertEqual(len(resp.json()["queued_jobs"]), 1)
+
+        resp = client.post(
             "/v1/gpu-jobs:claim",
-            "",
-            lambda: {
+            json={
                 "worker_id": "w-1",
                 "pool": "ucloud-mig",
                 "gpu_model": "nvidia-b200-mig-1g",
                 "gpu_count": 1,
                 "gpu_vram_mb": 20992,
             },
-        ) or (HTTPStatus.INTERNAL_SERVER_ERROR, {})
-        self.assertEqual(status, HTTPStatus.OK)
-        assert claim_resp is not None
-        lease = claim_resp["job"]["lease_token"]
+        )
+        self.assertEqual(resp.status_code, HTTPStatus.OK)
+        lease = resp.json()["job"]["lease_token"]
 
-        status, _ = dispatch_gpu_jobs_request(
-            svc,
-            "POST",
+        resp = client.post(
             f"/v1/gpu-jobs/{job_id}/events",
-            "",
-            lambda: {"worker_id": "w-1", "lease_token": lease, "stream": "stdout", "data": "ok\n"},
-        ) or (HTTPStatus.INTERNAL_SERVER_ERROR, {})
-        self.assertEqual(status, HTTPStatus.OK)
+            json={"worker_id": "w-1", "lease_token": lease, "stream": "stdout", "data": "ok\n"},
+        )
+        self.assertEqual(resp.status_code, HTTPStatus.OK)
 
-        status, evs = dispatch_gpu_jobs_request(
-            svc, "GET", f"/v1/gpu-jobs/{job_id}/events", "after=0", lambda: {}
-        ) or (HTTPStatus.INTERNAL_SERVER_ERROR, {})
-        self.assertEqual(status, HTTPStatus.OK)
-        assert evs is not None
-        self.assertEqual([e["data"] for e in evs["events"]], ["ok\n"])
+        resp = client.get(f"/v1/gpu-jobs/{job_id}/events?after=0")
+        self.assertEqual(resp.status_code, HTTPStatus.OK)
+        self.assertEqual([e["data"] for e in resp.json()["events"]], ["ok\n"])
 
         # Wrong lease returns 409 conflict.
-        status, err = dispatch_gpu_jobs_request(
-            svc,
-            "POST",
+        resp = client.post(
             f"/v1/gpu-jobs/{job_id}/commit",
-            "",
-            lambda: {"worker_id": "w-1", "lease_token": "stale", "status": "succeeded", "exit_code": 0},
-        ) or (HTTPStatus.INTERNAL_SERVER_ERROR, {})
-        self.assertEqual(status, HTTPStatus.CONFLICT)
-        assert err is not None
-        self.assertEqual(err["error_code"], "gpu_job_lease_mismatch")
+            json={"worker_id": "w-1", "lease_token": "stale", "status": "succeeded", "exit_code": 0},
+        )
+        self.assertEqual(resp.status_code, HTTPStatus.CONFLICT)
+        self.assertEqual(resp.json()["error_code"], "gpu_job_lease_mismatch")
 
-        status, done = dispatch_gpu_jobs_request(
-            svc,
-            "POST",
+        resp = client.post(
             f"/v1/gpu-jobs/{job_id}/commit",
-            "",
-            lambda: {
+            json={
                 "worker_id": "w-1",
                 "lease_token": lease,
                 "status": "succeeded",
                 "exit_code": 0,
                 "output_uploaded": True,
             },
-        ) or (HTTPStatus.INTERNAL_SERVER_ERROR, {})
-        self.assertEqual(status, HTTPStatus.OK)
-        assert done is not None
+        )
+        self.assertEqual(resp.status_code, HTTPStatus.OK)
+        done = resp.json()
         self.assertEqual(done["state"], "succeeded")
         self.assertIn("output.tar.gz?op=get", done["output_download_url"])
 

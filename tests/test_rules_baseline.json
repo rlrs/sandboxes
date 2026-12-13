@@ -10,7 +10,7 @@
  },
  "test_builder_selection.py": {
   "new": 1,
-  "private": 13
+  "private": 8
  },
  "test_chunk_convert.py": {
   "clock": 1,
@@ -33,12 +33,12 @@
  },
  "test_cold_offload.py": {
   "new": 1,
-  "private": 5,
+  "private": 2,
   "test_import": 1
  },
  "test_control_plane.py": {
   "new": 1,
-  "private": 9
+  "private": 7
  },
  "test_control_transport.py": {
   "private": 4,
@@ -47,7 +47,7 @@
  "test_create_image_wait.py": {
   "clock": 2,
   "new": 1,
-  "private": 9,
+  "private": 6,
   "sleep": 1,
   "test_import": 2
  },
@@ -99,7 +99,7 @@
  },
  "test_gateway_job_reads.py": {
   "private": 2,
-  "private_patch": 2
+  "private_patch": 1
  },
  "test_gateway_processes.py": {
   "clock": 3,
@@ -227,7 +227,6 @@
  },
  "test_placement_queue_http.py": {
   "clock": 8,
-  "private_patch": 1,
   "sleep": 3,
   "test_import": 1
  },
@@ -281,7 +280,7 @@
  },
  "test_soft_drain.py": {
   "new": 1,
-  "private": 12,
+  "private": 4,
   "private_patch": 2,
   "test_import": 3
  },
@@ -327,7 +326,7 @@
  },
  "test_wake_batch.py": {
   "new": 1,
-  "private": 4,
+  "private": 3,
   "test_import": 1
  },
  "test_wake_placement.py": {

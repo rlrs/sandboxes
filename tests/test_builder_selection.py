@@ -55,7 +55,7 @@ class BuilderSelectionTests(unittest.TestCase):
             with self.subTest(response=response.status):
                 self.handler._proxy_request.return_value = response
                 self.assertIsNone(
-                    self.handler._select_builder_node(image_id="existing")
+                    self.handler.services.builds.select_builder_node(self.handler, image_id="existing")
                 )
 
     def test_terminal_build_keeps_its_owner_until_cleanup_releases_admission(self):
@@ -67,18 +67,18 @@ class BuilderSelectionTests(unittest.TestCase):
                     self.handler._proxy_request.return_value = self.response(
                         200, {"build": {"status": status, "admission_phase": phase}})
                     self.assertEqual(
-                        self.handler._select_builder_node(image_id="existing"), self.busy)
+                        self.handler.services.builds.select_builder_node(self.handler, image_id="existing"), self.busy)
                     self.assertEqual(self.handler._proxy_request.call_count, 1)
 
     def test_live_capacity_can_reopen_or_close_a_periodically_full_builder(self):
         stale = replace(self.busy, labels={BUILD_ADMISSION_CAPACITY_LABEL: "4"})
         self.handler.services.fleet.ready_heartbeats.return_value = [stale]
         self.busy = replace(self.busy, labels={BUILD_ADMISSION_CAPACITY_LABEL: "6"})
-        self.assertEqual(self.handler._select_builder_node(image_id="new"), self.busy)
+        self.assertEqual(self.handler.services.builds.select_builder_node(self.handler, image_id="new"), self.busy)
         for capacity in ("4", "0", "bad"):
             with self.subTest(capacity=capacity):
                 self.busy = replace(self.busy, labels={BUILD_ADMISSION_CAPACITY_LABEL: capacity})
-                self.assertIsNone(self.handler._select_builder_node(image_id="new"))
+                self.assertIsNone(self.handler.services.builds.select_builder_node(self.handler, image_id="new"))
 
     def test_capacity_hint_must_be_present_and_canonical(self):
         for value, capacity in (("6", 6), ("0", 0), (None, 0), ("06", 0), ("bad", 0), ("4294967296", 0)):
@@ -98,4 +98,4 @@ class BuilderSelectionTests(unittest.TestCase):
                     self.probe(self.busy.node_url, "/v1/heartbeat"),
                     self.response(200, {"heartbeat": heartbeat_to_dict(changed)}),
                 ]
-                self.assertIsNone(self.handler._select_builder_node(image_id="new"))
+                self.assertIsNone(self.handler.services.builds.select_builder_node(self.handler, image_id="new"))

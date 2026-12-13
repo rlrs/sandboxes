@@ -54,7 +54,7 @@ class WakeBatchTests(unittest.TestCase):
     def test_batch_respects_device_capacity_and_deduplicates_wake(self):
         with TemporaryDirectory() as temp:
             handler, routes = self.fixture(Path(temp), 3, device_bound=True)
-            results = handler.services.placement.atomic(lambda: handler._reserve_local_wake_batch([
+            results = handler.services.placement.atomic(lambda: handler.services.sandbox_proxy.reserve_local_wake_batch(handler, [
                 (handler, r, None) for r in [routes[0], routes[0], *routes[1:]]
             ]), worker_id="job")
             self.assertEqual([r.state if r else None for r in results],

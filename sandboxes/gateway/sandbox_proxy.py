@@ -381,7 +381,7 @@ class LocalWakeBatcher:
                 with self.lock:
                     batch, self.pending = self.pending, []
                 results = leader.services.placement.atomic(
-                    lambda: leader._reserve_local_wake_batch(batch),
+                    lambda: leader.services.sandbox_proxy.reserve_local_wake_batch(leader, batch),
                     worker_id=batch[0][1].job_id,
                 )
                 for (_, _, future), result in zip(batch, results, strict=True):
@@ -441,22 +441,8 @@ class SandboxProxy:
     def _metrics(self, ex: Any) -> MetricsStore:
         return self.metrics_store if self.metrics_store is not None else ex.metrics_store
 
-    def route_sandbox_request(
-        self,
-        ex: Any,
-        sandbox_id: str,
-        path: str,
-        *,
-        warm_wake_route: Callable[[str, int], bool] | None = None,
-        route_admitted: Callable[[str, str], None] | None = None,
-    ) -> None:
+    def route_sandbox_request(self, ex: Any, sandbox_id: str, path: str) -> None:
         routing = self._routing(ex)
-        check_warm = warm_wake_route or (
-            lambda sid, gen: self.warm_wake_route(ex, sid, gen)
-        )
-        run_admitted = route_admitted or (
-            lambda sid, p: self.route_sandbox_request_admitted(ex, sid, p)
-        )
         action = match_sandbox_http_route(ex.command, path)
         if action and action.action == "delete":
             routing.cancel_create_commands(sandbox_id)
@@ -473,7 +459,7 @@ class SandboxProxy:
             except (ValueError, TypeError) as exc:
                 ex._write_json({"error": str(exc)}, status=400)
                 return
-            if not check_warm(sandbox_id, int(raw["generation"])):
+            if not self.warm_wake_route(ex, sandbox_id, int(raw["generation"])):
                 ex._prefetched_route = None
                 ex._defer_placement("wake", sandbox_id, path, body)
                 return
@@ -490,9 +476,9 @@ class SandboxProxy:
         if classify_buffered_bulk_request(ex.command, weight, action):
             with ex._startup_request_admission(weight=weight) as admitted:
                 if admitted:
-                    run_admitted(sandbox_id, path)
+                    self.route_sandbox_request_admitted(ex, sandbox_id, path)
         else:
-            run_admitted(sandbox_id, path)
+            self.route_sandbox_request_admitted(ex, sandbox_id, path)
 
     def warm_wake_route(self, ex: Any, sandbox_id: str, generation: int) -> bool:
         try:
@@ -611,9 +597,6 @@ class SandboxProxy:
         lifecycle_action: str,
         lifecycle_payload: dict[str, Any],
     ) -> tuple[SandboxRoute, bool] | None:
-        place_wake = getattr(ex, "_prepare_wake_placement", None) or (
-            lambda r: self.prepare_wake_placement(ex, r)
-        )
         record_transition = lambda r, p, **kw: self.record_program_request_transition(ex, r, p, **kw)  # noqa: E731
         prep_delete = lambda r: self.prepare_delete_route(ex, r)  # noqa: E731
         implicit_wake_fn = lambda r: self.perform_implicit_wake(ex, r)  # noqa: E731
@@ -627,7 +610,7 @@ class SandboxProxy:
             and (route.state or "unknown").lower() in {"parked", "waking"}
         )
         if (route.state or "unknown").lower() == "parked" and request_wakes:
-            placed = place_wake(route)
+            placed = self.prepare_wake_placement(ex, route)
             if placed is None:
                 return None
             route, transport_reset = placed
@@ -916,22 +899,11 @@ class SandboxProxy:
         )
         ex._program_wake_started = warm_wake and program is not None
 
-    def prepare_wake_placement(
-        self,
-        ex: Any,
-        route: SandboxRoute,
-        *,
-        wake_placement: Callable[[], WakePlacement] | None = None,
-        write_wake_unavailable: Callable[[WakeUnavailable], None] | None = None,
-    ) -> tuple[SandboxRoute, bool] | None:
-        wp = (wake_placement or (lambda: self.wake_placement(ex)))()
-        write_unavail = write_wake_unavailable or (
-            lambda out: self.write_wake_unavailable(ex, out)
-        )
-        outcome = wp.place(route)
+    def prepare_wake_placement(self, ex: Any, route: SandboxRoute) -> tuple[SandboxRoute, bool] | None:
+        outcome = self.wake_placement(ex).place(route)
         if isinstance(outcome, WakePlaced):
             return outcome.route, outcome.owner_changed
-        write_unavail(outcome)
+        self.write_wake_unavailable(ex, outcome)
         return None
 
     def lifecycle_proxy_body(
@@ -977,18 +949,9 @@ class SandboxProxy:
                 return None
         return payload
 
-    def prepare_delete_route(
-        self,
-        ex: Any,
-        route: SandboxRoute,
-        *,
-        finish_detach: Callable[[SandboxRoute], tuple[SandboxRoute | None, str]] | None = None,
-    ) -> SandboxRoute | None:
+    def prepare_delete_route(self, ex: Any, route: SandboxRoute) -> SandboxRoute | None:
         """Resolve worker detach state before proxying a durable delete."""
         routing = self._routing(ex)
-        finish = finish_detach or (
-            lambda r: self.migrations.finish_sandbox_detach(ex, r)
-        )
         sandbox_id = route.sandbox_id
         route = routing.prepare_sandbox_delete(sandbox_id) or route
         current = routing.get_sandbox_readonly(sandbox_id)
@@ -997,7 +960,7 @@ class SandboxProxy:
             return None
         route = current
         if route.worker_state == "detaching":
-            detached, error_message = finish(route)
+            detached, error_message = self.migrations.finish_sandbox_detach(ex, route)
             if detached is None:
                 ex._write_json(
                     {
@@ -1571,44 +1534,22 @@ class SandboxProxy:
         )
         return [decision.route for decision in decisions]
 
-    def wake_placement(
-        self,
-        ex: Any,
-        *,
-        select_destination: Callable[..., NodeHeartbeat | None] | None = None,
-        finish_detach: Callable[[SandboxRoute], tuple[SandboxRoute | None, str]] | None = None,
-        relocate: Callable[..., SandboxRoute] | None = None,
-        refresh_capacity: Callable[[SandboxRoute], None] | None = None,
-        reserve_local: Callable[[SandboxRoute], Any] | None = None,
-    ) -> WakePlacement:
-        choose_dest = select_destination or (
-            lambda route: self.migrations.select_destination(
-                ex, route, requested_node_id="", require_active_resources=True
-            )
-        )
-        finish = finish_detach or (
-            lambda route: self.migrations.finish_sandbox_detach(ex, route)
-        )
-        run_relocate = relocate or (
-            lambda route, destination, **kw: self.migrations.relocate_sandbox(
-                ex, route, destination, **kw
-            )
-        )
-        refresh_cap = refresh_capacity or (
-            lambda route: self.refresh_wake_capacity(ex, route)
-        )
-        reserve = reserve_local or (lambda route: self.reserve_local_wake(ex, route))
+    def wake_placement(self, ex: Any) -> WakePlacement:
         return WakePlacement(
             self._routing(ex),
             self.wake_admission(ex),
             WakePlacementPorts(
                 owner=lambda job_id: ex._heartbeat_for_route(job_id=job_id),
                 occupants=self.placement.routes_for_node,
-                destination=choose_dest,
-                reserve_local=reserve,
-                finish_detach=finish,
-                relocate=run_relocate,
-                refresh_capacity=refresh_cap,
+                destination=lambda route: self.migrations.select_destination(
+                    ex, route, requested_node_id="", require_active_resources=True
+                ),
+                reserve_local=lambda route: self.reserve_local_wake(ex, route),
+                finish_detach=lambda route: self.migrations.finish_sandbox_detach(ex, route),
+                relocate=lambda route, destination, **kw: self.migrations.relocate_sandbox(
+                    ex, route, destination, **kw
+                ),
+                refresh_capacity=lambda route: self.refresh_wake_capacity(ex, route),
                 publish=lambda route: self.request_wake_publication(ex, route),
                 decode_publication=lambda route, payload: self.decode_wake_publication(
                     ex, route, payload

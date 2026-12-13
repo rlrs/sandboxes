@@ -167,7 +167,7 @@ class GatewayJobReadTests(unittest.TestCase):
             handler._write_json({"error": "wake attempted"}, status=503)
             return None
 
-        with patch.object(self.handler, "_prepare_wake_placement", prepare_wake):
+        with patch.object(self.handler.services.sandbox_proxy, "prepare_wake_placement", prepare_wake):
             yield wakes
 
 

@@ -26,52 +26,8 @@ def sandbox_id_from_path(path: str) -> str | None:
     return _collection_id_from_path(path, "/v1/sandboxes/")
 
 
-def sandbox_migration_id_from_path(path: str) -> str | None:
-    prefix = "/v1/sandboxes/"
-    suffix = "/migration"
-    if not path.startswith(prefix) or not path.endswith(suffix):
-        return None
-    encoded = path[len(prefix) : -len(suffix)]
-    sandbox_id = unquote(encoded)
-    if not sandbox_id or "/" in sandbox_id:
-        return None
-    return sandbox_id
-
-
-def sandbox_detach_id_from_path(path: str) -> str | None:
-    prefix = "/v1/sandboxes/"
-    suffix = "/detach"
-    if not path.startswith(prefix) or not path.endswith(suffix):
-        return None
-    encoded = path[len(prefix) : -len(suffix)]
-    sandbox_id = unquote(encoded)
-    if not sandbox_id or "/" in sandbox_id:
-        return None
-    return sandbox_id
-
-
-def image_build_key_from_path(path: str) -> str | None:
-    return _collection_id_from_path(path, "/v1/images/builds/")
-
-
-def image_build_cancel_key_from_path(path: str) -> str | None:
-    """The build id of POST /v1/images/builds/<id>:cancel, else None."""
-    key = image_build_key_from_path(path)
-    if key is None or not key.endswith(":cancel") or "/" in path[len("/v1/images/builds/"):]:
-        return None
-    return key[: -len(":cancel")] or None
-
-
 def exec_session_id_from_path(path: str) -> str | None:
     return _collection_id_from_path(path, "/v1/exec/")
-
-
-def prepare_id_from_path(path: str) -> str | None:
-    return _collection_id_from_path(path, "/v1/capacity/prepare/")
-
-
-def builder_prepare_id_from_path(path: str) -> str | None:
-    return _collection_id_from_path(path, "/v1/builders/prepare/")
 
 
 def truthy_query_param(parsed: Any, name: str) -> bool:

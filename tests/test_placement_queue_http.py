@@ -392,13 +392,13 @@ class PlacementQueueHTTPTests(TestCase):
             )
 
     def test_route_parked_after_warm_check_returns_to_durable_queue(self):
-        from sandboxes.control_plane import ControlPlaneHandler
+        from sandboxes.gateway.sandbox_proxy import SandboxProxy
 
         with self.pipeline() as public:
             route = self.running_route(public, "racing-one")
             parked = self.routing.upsert_sandbox(replace(route, state="parked"))
             # The warm read observed "running"; admission then sees "parked".
-            with patch.object(ControlPlaneHandler, "_warm_wake_route", return_value=True):
+            with patch.object(SandboxProxy, "warm_wake_route", return_value=True):
                 status, _body = self.request(
                     public + "/v1/sandboxes/racing-one/wake",
                     {"generation": parked.generation, "operation_id": "wake-race-1"},

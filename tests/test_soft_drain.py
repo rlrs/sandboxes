@@ -458,8 +458,8 @@ class SoftDrainGatewayTests(unittest.TestCase):
             outcomes = []
             handler._read_json_body = lambda: {"migration_id": "m-1", "soft_drain": True}
             handler.services.placement.atomic = lambda operation, **_kwargs: operation()
-            handler._write_wake_unavailable = outcomes.append
-            handler._migrate_sandbox_on_node(route.sandbox_id)
+            handler.services.sandbox_proxy.write_wake_unavailable = lambda _ex, out: outcomes.append(out)
+            handler.services.migrations.migrate_sandbox(handler, route.sandbox_id)
             self.assertEqual(outcomes[0].error_code, "migration_destination_unavailable")
             self.assertEqual(handler.routing_store.pending_sandboxes(), [])
 
@@ -472,15 +472,15 @@ class SoftDrainGatewayTests(unittest.TestCase):
             ))
             outcomes, asked = [], []
 
-            def publish(route):
+            def publish(_ex, route):
                 asked.append(route.sandbox_id)
                 return None, "sandbox woke before publication"
 
-            handler._publish_route_for_detach = publish
+            handler.services.migrations.publish_route_for_detach = publish
             handler._read_json_body = lambda: {"migration_id": "m-2", "soft_drain": True}
             handler.services.placement.atomic = lambda operation, **_kwargs: operation()
-            handler._write_wake_unavailable = outcomes.append
-            handler._migrate_sandbox_on_node(unseen.sandbox_id)
+            handler.services.sandbox_proxy.write_wake_unavailable = lambda _ex, out: outcomes.append(out)
+            handler.services.migrations.migrate_sandbox(handler, unseen.sandbox_id)
             self.assertEqual(asked, ["unseen"])
             self.assertEqual(outcomes[0].error_code, "migration_source_not_parked")
 
@@ -498,9 +498,9 @@ class SoftDrainGatewayTests(unittest.TestCase):
                     WakeUnavailable("storage-native snapshot does not match the required runtime")
                 )
 
-            handler._relocate_sandbox = fail_relocate
-            handler._write_wake_unavailable = outcomes.append
-            handler._migrate_sandbox_on_node(route.sandbox_id)
+            handler.services.migrations.relocate_sandbox = fail_relocate
+            handler.services.sandbox_proxy.write_wake_unavailable = lambda _ex, out: outcomes.append(out)
+            handler.services.migrations.migrate_sandbox(handler, route.sandbox_id)
             self.assertEqual(len(outcomes), 1)
             self.assertIn("does not match the required runtime", outcomes[0].message)
             self.assertEqual(

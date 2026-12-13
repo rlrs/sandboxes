@@ -340,7 +340,7 @@ def _store_build_context(server, archive: bytes) -> dict[str, object]:
 
 def _prepare_wake_route(handler, route):
     """Exercise the HTTP adapter's canonical preparation and return its route."""
-    prepared = handler._prepare_wake_placement(route)
+    prepared = handler.services.sandbox_proxy.prepare_wake_placement(handler, route)
     return prepared[0] if prepared is not None else None
 
 
@@ -1174,8 +1174,8 @@ class ControlPlaneTests(unittest.TestCase):
                 raw_path,
                 routing_file=route_file,
             )
-            gateway.RequestHandlerClass._ensure_image_on_node = (  # type: ignore[attr-defined]
-                lambda _self, _heartbeat, _image, _root=None: control_plane.ProxiedResponse(
+            gateway.RequestHandlerClass.services.builds.ensure_image_on_node = (  # type: ignore[method-assign]
+                lambda _ex, _heartbeat, _image, _root=None: control_plane.ProxiedResponse(
                     502,
                     {"Content-Type": "application/json"},
                     b'{"error":"registry unavailable"}',

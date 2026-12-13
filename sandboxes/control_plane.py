@@ -50,7 +50,6 @@ from .gateway.asgi import (
     dispatch_in_process_command,
 )
 from .gateway.auth import is_sdk_api_request, token_matches
-from .gateway.build_service import BuildDispatch
 from .gateway.create import (
     SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, is_duplicate_sandbox_response, node_create_rejection_reason,
 )
@@ -71,8 +70,6 @@ from .gateway.request_parsing import (
     PrepareBuilderPayload,
     PrepareCapacityPayload,
     exec_session_id_from_path,
-    image_build_cancel_key_from_path,
-    image_build_key_from_path,
     prepared_resources_from_payload,
     sandbox_id_from_path,
     truthy_query_param,
@@ -115,9 +112,6 @@ from .models import (
     utc_now,
 )
 from .control_state import ControlStateStore
-from .wake_placement import (
-    WakePlacement, WakeUnavailable,
-)
 from .exec_routing import (ExecRoutingService, ExecRouteUnavailable,
     heartbeat_proves_route_absent as _heartbeat_proves_route_absent)
 from .exec_session_routes import ExecSessionRoutes
@@ -295,33 +289,9 @@ class ControlPlaneHandler(GatewayExchange):
 
     def dispatch_dynamic(self) -> None:
         parsed = urlparse(self.path)
-        if self._handle_gpu_jobs(parsed):
-            return
         if self._route_to_nodes(parsed.path):
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-
-    def _handle_gpu_jobs(self, parsed: Any) -> bool:
-        service = self.gpu_jobs_service
-        if service is None:
-            return False
-        from .gateway.gpu_jobs_routes import dispatch_gpu_jobs_request
-
-        result = dispatch_gpu_jobs_request(
-            service,
-            self.command,
-            parsed.path,
-            parsed.query,
-            self._read_json_body,
-        )
-        if result is None:
-            return False
-        status, payload = result
-        if payload is None:
-            self._write_empty(int(status))
-            return True
-        self._write_json(payload, status=status)
-        return True
 
     def _defer_placement(self, kind, sandbox_id, path, body):
         headers = {
@@ -354,31 +324,15 @@ class ControlPlaneHandler(GatewayExchange):
         return self._route_dynamic_path(path)
 
     def _route_dynamic_path(self, path: str) -> bool:
-        if path == "/v1/sandboxes" and self.command == "GET":
-            self._handle_list_sandboxes()
-            return True
         if path == "/v1/sandboxes" and self.command == "POST":
             self._create_sandbox_on_node()
             return True
         if path == GROUP_PATH and self.command == "POST":
             self._create_sandbox_group()
             return True
-        if path.startswith("/v1/image-index") and self.command == "GET":
-            self._read_image_index(path)
-            return True
-        cancel_build_key = image_build_cancel_key_from_path(path)
-        if cancel_build_key is not None and self.command == "POST":
-            self.services.builds.cancel_build(self, cancel_build_key)
-            return True
-        build_key = image_build_key_from_path(path)
-        if build_key is not None and self.command == "GET":
-            self.services.builds.get_build(self, build_key)
-            return True
         sandbox_id = sandbox_id_from_path(path)
         if sandbox_id is not None:
-            self.services.sandbox_proxy.route_sandbox_request(
-                self, sandbox_id, path, warm_wake_route=self._warm_wake_route,
-            )
+            self.services.sandbox_proxy.route_sandbox_request(self, sandbox_id, path)
             return True
         session_id = exec_session_id_from_path(path)
         if session_id is not None:
@@ -408,54 +362,6 @@ class ControlPlaneHandler(GatewayExchange):
             self._list_sandboxes_across_nodes()
         else:
             self._list_sandboxes_from_cache()
-
-    def _detach_sandbox_from_worker(self, sandbox_id: str) -> None:
-        self.services.migrations.detach_sandbox(
-            self,
-            sandbox_id,
-            publish_for_detach=self._publish_route_for_detach,
-            finish_detach=self._finish_sandbox_detach,
-        )
-
-    def _publish_route_for_detach(
-        self,
-        route: SandboxRoute,
-    ) -> tuple[SandboxRoute | None, str]:
-        return self.services.migrations.publish_route_for_detach(self, route)
-
-    def _finish_sandbox_detach(
-        self,
-        route: SandboxRoute,
-    ) -> tuple[SandboxRoute | None, str]:
-        return self.services.migrations.finish_sandbox_detach(self, route)
-
-    def _migrate_sandbox_on_node(self, sandbox_id: str) -> None:
-        self.services.migrations.migrate_sandbox(
-            self,
-            sandbox_id,
-            publish_for_detach=self._publish_route_for_detach,
-            relocate=self._relocate_sandbox,
-        )
-
-    def _relocate_sandbox(
-        self,
-        source: SandboxRoute,
-        destination: NodeHeartbeat,
-        *,
-        migration_id: str = "",
-        timings_ms: dict[str, float] | None = None,
-        wake_on_complete: bool = False,
-    ) -> SandboxRoute:
-        return self.services.migrations.relocate_sandbox(
-            self,
-            source,
-            destination,
-            migration_id=migration_id,
-            timings_ms=timings_ms,
-            wake_on_complete=wake_on_complete,
-            publish_for_detach=self._publish_route_for_detach,
-            finish_detach=self._finish_sandbox_detach,
-        )
 
     def _write_routing_store_unavailable(self, _exc: sqlite3.DatabaseError) -> None:
         self._write_json(
@@ -1615,7 +1521,7 @@ class ControlPlaneHandler(GatewayExchange):
                 build_id = self.sandbox_builds.submit(payload)
                 if build_id is not None:
                     return Submission("building", build_id=build_id)
-            result = self._dispatch_image_build(payload)
+            result = self.services.builds.dispatch_build(self, payload)
             body = result.response.json() if result.response is not None else (result.payload or {})
             if 200 <= int(result.status) < 300 and isinstance(body.get("build"), dict):
                 build = body["build"]
@@ -1695,43 +1601,11 @@ class ControlPlaneHandler(GatewayExchange):
         except (json.JSONDecodeError, ValueError) as exc:
             self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
-        result = self._dispatch_image_build(raw)
+        result = self.services.builds.dispatch_build(self, raw)
         if result.response is not None:
             self._send_proxied_response(result.response)
         else:
             self._write_json(result.payload, status=result.status, headers=result.headers)
-
-    def _dispatch_image_build(self, raw: dict[str, Any]) -> BuildDispatch:
-        return self.services.builds.dispatch_build(
-            self, raw, select_builder=self._select_builder_node,
-        )
-
-    def _warm_wake_route(self, sandbox_id: str, generation: int) -> bool:
-        return self.services.sandbox_proxy.warm_wake_route(self, sandbox_id, generation)
-
-    def _write_missing_sandbox_route(self, sandbox_id: str) -> None:
-        self.services.sandbox_proxy.write_missing_sandbox_route(self, sandbox_id)
-
-    def _prepare_wake_placement(self, route: SandboxRoute) -> tuple[SandboxRoute, bool] | None:
-        return self.services.sandbox_proxy.prepare_wake_placement(
-            self,
-            route,
-            wake_placement=self._wake_placement,
-            write_wake_unavailable=self._write_wake_unavailable,
-        )
-
-    def _wake_placement(self) -> WakePlacement:
-        return self.services.sandbox_proxy.wake_placement(
-            self,
-            finish_detach=self._finish_sandbox_detach,
-            relocate=self._relocate_sandbox,
-        )
-
-    def _write_wake_unavailable(self, outcome: WakeUnavailable) -> None:
-        self.services.sandbox_proxy.write_wake_unavailable(self, outcome)
-
-    def _reserve_local_wake_batch(self, batch):
-        return self.services.sandbox_proxy.reserve_local_wake_batch(self, batch)
 
     def _route_exec_request(self, session_id: str) -> None:
         try:
@@ -1956,48 +1830,6 @@ class ControlPlaneHandler(GatewayExchange):
             }
         return self.services.images.resolve(self, image, reference_kind=reference_kind)
 
-    def _select_builder_node(
-        self, *, image_id: str = "", reserve: bool = False,
-    ) -> NodeHeartbeat | None:
-        return self.services.builds.select_builder_node(
-            self, image_id=image_id, reserve=reserve
-        )
-
-    def _nodes_with_image(
-        self,
-        image: str,
-        heartbeats: list[NodeHeartbeat],
-        *,
-        image_id: str = "",
-        use_heartbeat_cache: bool = True,
-        probe_uncached: bool = True,
-    ) -> set[str]:
-        return self.services.builds.nodes_with_image(
-            self,
-            image,
-            heartbeats,
-            image_id=image_id,
-            use_heartbeat_cache=use_heartbeat_cache,
-            probe_uncached=probe_uncached,
-        )
-
-    def _node_has_image(
-        self,
-        heartbeat: NodeHeartbeat,
-        image: str,
-        *,
-        image_id: str = "",
-        use_heartbeat_cache: bool = True,
-    ) -> bool:
-        return self.services.builds.node_has_image(
-            self,
-            heartbeat,
-            image,
-            image_id=image_id,
-            use_heartbeat_cache=use_heartbeat_cache,
-            nodes_with_image=self._nodes_with_image,
-        )
-
     def _ensure_image_for_create(
         self, heartbeat: NodeHeartbeat, image: str, environment_root: str | None = None,
     ) -> ProxiedResponse | None:
@@ -2020,7 +1852,7 @@ class ControlPlaneHandler(GatewayExchange):
                 registry_operation_lease_owner("create-image-pull", key),
                 touch=True,
             )
-            return self._ensure_image_on_node(heartbeat, image, environment_root)
+            return self.services.builds.ensure_image_on_node(self, heartbeat, image, environment_root)
 
         key = (
             heartbeat.job_id,
@@ -2030,58 +1862,6 @@ class ControlPlaneHandler(GatewayExchange):
             environment_root,
         )
         return self.create_image_pull_tasks.run(key, pull)
-
-    def _ensure_image_on_node(
-        self,
-        heartbeat: NodeHeartbeat,
-        image: str,
-        environment_root: str | None = None,
-    ) -> ProxiedResponse | None:
-        return self.services.builds.ensure_image_on_node(
-            self,
-            heartbeat,
-            image,
-            environment_root,
-            node_has_image=self._node_has_image,
-            pull_image=self._pull_image_on_node,
-        )
-
-    def _warm_image_on_ready_nodes(
-        self,
-        image: str,
-        *,
-        count: int,
-        resources: ResourceQuantity,
-        sandbox_nodes_only: bool,
-        image_id: str = "",
-    ) -> dict[str, Any]:
-        return self.services.builds.warm_image_on_ready_nodes(
-            self,
-            image,
-            count=count,
-            resources=resources,
-            sandbox_nodes_only=sandbox_nodes_only,
-            image_id=image_id,
-            node_has_image=self._node_has_image,
-            pull_image=self._pull_image_on_node,
-        )
-
-    def _pull_image_on_node(
-        self,
-        heartbeat: NodeHeartbeat,
-        image: str,
-        *,
-        image_id: str = "",
-        environment_root: str | None = None,
-    ) -> ProxiedResponse:
-        return self.services.builds.pull_image_on_node(
-            self,
-            heartbeat,
-            image,
-            image_id=image_id,
-            environment_root=environment_root,
-            dispatched_root=self._dispatched_root,
-        )
 
     def _dispatched_root(self, image: str) -> str | None:
         if not self.dispatch_environment_roots:

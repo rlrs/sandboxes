@@ -516,7 +516,6 @@ class ImageBuilds:
         *,
         spec: Any,
         prepared_resolution: Any,
-        record_terminal_metrics: Callable[[dict[str, Any]], None],
     ) -> dict[str, Any]:
         response_payload = response.json()
         if prepared_resolution and 200 <= response.status < 300:
@@ -531,7 +530,7 @@ class ImageBuilds:
                 raw_build["image"] = raw_image
             response.body = json.dumps(response_payload).encode("utf-8")
         if isinstance(response_payload.get("build"), dict):
-            record_terminal_metrics(response_payload["build"])
+            self.record_terminal_metrics(ex, response_payload["build"])
         if image_build_response_is_terminal(response.status, response_payload):
             self._routing(ex).clear_pending_image_build(spec.id)
         if 200 <= response.status < 300:
@@ -553,9 +552,6 @@ class ImageBuilds:
         push: bool,
         context_reference: tuple[str, int] | None,
         prepared_resolution: Any,
-        select_builder: Callable[..., NodeHeartbeat | None],
-        ensure_context: Callable[[str, tuple[str, int]], ProxiedResponse],
-        record_terminal_metrics: Callable[[dict[str, Any]], None],
     ) -> tuple[BuildDispatch, str]:
         telemetry = self._telemetry(ex)
         routing = self._routing(ex)
@@ -570,7 +566,7 @@ class ImageBuilds:
                 },
             ) as root:
                 with telemetry.span("gateway.image_build_select_builder") as span:
-                    heartbeat = select_builder(image_id=spec.id, reserve=True)
+                    heartbeat = self.select_builder_node(ex, image_id=spec.id, reserve=True)
                     reserved_job_id = heartbeat.job_id if heartbeat else ""
                     span.set_attribute("selected_node_id", heartbeat.node_id if heartbeat else "")
                     span.set_attribute("selected_job_id", heartbeat.job_id if heartbeat else "")
@@ -603,7 +599,7 @@ class ImageBuilds:
                     attributes={"node.id": heartbeat.node_id},
                 ) as span:
                     assert context_reference is not None
-                    context_response = ensure_context(heartbeat.node_url or "", context_reference)
+                    context_response = self.ensure_node_build_context(ex, heartbeat.node_url or "", context_reference)
                     span.set_attribute("status_code", int(context_response.status))
                     context_payload = context_response.json()
                     if "deduplicated" in context_payload:
@@ -631,7 +627,6 @@ class ImageBuilds:
                         response,
                         spec=spec,
                         prepared_resolution=prepared_resolution,
-                        record_terminal_metrics=record_terminal_metrics,
                     )
                     node_timings = response_payload.get("timings")
                     if isinstance(node_timings, dict):
@@ -645,29 +640,10 @@ class ImageBuilds:
                     root.set_attribute("status_code", int(response.status))
                 return BuildDispatch(response.status, response=response), reserved_job_id
 
-    def dispatch_build(
-        self,
-        ex: Any,
-        raw: dict[str, Any],
-        *,
-        select_builder: Callable[..., NodeHeartbeat | None] | None = None,
-        ensure_context: Callable[[str, tuple[str, int]], ProxiedResponse] | None = None,
-        record_terminal_metrics: Callable[[dict[str, Any]], None] | None = None,
-    ) -> BuildDispatch:
+    def dispatch_build(self, ex: Any, raw: dict[str, Any]) -> BuildDispatch:
         """Submit one build through the gateway's path (prepared foundations,
         regenerated bases, builder selection): /v1/images/build and image recipes."""
         reserved_job_id = ""
-        choose_builder = select_builder or (
-            lambda *, image_id="", reserve=False: self.select_builder_node(
-                ex, image_id=image_id, reserve=reserve
-            )
-        )
-        sync_context = ensure_context or (
-            lambda node_url, reference: self.ensure_node_build_context(ex, node_url, reference)
-        )
-        record_metrics = record_terminal_metrics or (
-            lambda item: self.record_terminal_metrics(ex, item)
-        )
         try:
             pressure = self.images.disk_refusal()
             if pressure is not None:
@@ -689,9 +665,6 @@ class ImageBuilds:
                 push=push,
                 context_reference=context_reference,
                 prepared_resolution=prepared_resolution,
-                select_builder=choose_builder,
-                ensure_context=sync_context,
-                record_terminal_metrics=record_metrics,
             )
             return result
         except (json.JSONDecodeError, ValueError) as exc:
@@ -746,12 +719,7 @@ class ImageBuilds:
                 ).encode("utf-8"),
             )
 
-    def route_image_pull(
-        self,
-        ex: Any,
-        *,
-        warm_image: Callable[..., dict[str, Any]] | None = None,
-    ) -> None:
+    def route_image_pull(self, ex: Any) -> None:
         try:
             body = ex._read_raw_body(max_bytes=ex.max_json_body_bytes)
             raw = json.loads(body.decode("utf-8")) if body else None
@@ -779,19 +747,8 @@ class ImageBuilds:
             ),
             touch=True,
         )
-        warm = warm_image or (
-            lambda img, *, count, resources, sandbox_nodes_only, image_id="": (
-                self.warm_image_on_ready_nodes(
-                    ex,
-                    img,
-                    count=count,
-                    resources=resources,
-                    sandbox_nodes_only=sandbox_nodes_only,
-                    image_id=image_id,
-                )
-            )
-        )
-        result = warm(
+        result = self.warm_image_on_ready_nodes(
+            ex,
             image,
             count=count,
             resources=resources,
@@ -946,7 +903,6 @@ class ImageBuilds:
         *,
         image_id: str = "",
         use_heartbeat_cache: bool = True,
-        nodes_with_image: Callable[..., set[str]] | None = None,
     ) -> bool:
         if not image.strip() and not image_id.strip():
             return False
@@ -957,12 +913,8 @@ class ImageBuilds:
         )
         if use_heartbeat_cache and heartbeat.cached_images_known:
             return bool(image_keys.intersection(heartbeat.cached_images))
-        lookup_nodes = nodes_with_image or (
-            lambda img, hbs, *, image_id="", use_heartbeat_cache=True: self.nodes_with_image(
-                ex, img, hbs, image_id=image_id, use_heartbeat_cache=use_heartbeat_cache
-            )
-        )
-        return heartbeat.node_id in lookup_nodes(
+        return heartbeat.node_id in self.nodes_with_image(
+            ex,
             image,
             [heartbeat],
             image_id=image_id,
@@ -975,27 +927,14 @@ class ImageBuilds:
         heartbeat: NodeHeartbeat,
         image: str,
         environment_root: str | None = None,
-        *,
-        node_has_image: Callable[..., bool] | None = None,
-        pull_image: Callable[..., ProxiedResponse] | None = None,
     ) -> ProxiedResponse | None:
         node_url = heartbeat.node_url or ""
-        has_image = node_has_image or (
-            lambda hb, img, *, use_heartbeat_cache=True: self.node_has_image(
-                ex, hb, img, use_heartbeat_cache=use_heartbeat_cache
-            )
-        )
-        pull = pull_image or (
-            lambda hb, img, *, environment_root=None: self.pull_image_on_node(
-                ex, hb, img, environment_root=environment_root
-            )
-        )
-        if not image.strip() or has_image(heartbeat, image):
+        if not image.strip() or self.node_has_image(ex, heartbeat, image):
             return None
         with self.pull_locks.for_node_image(node_url, image):
-            if has_image(heartbeat, image, use_heartbeat_cache=False):
+            if self.node_has_image(ex, heartbeat, image, use_heartbeat_cache=False):
                 return None
-            return pull(heartbeat, image, environment_root=environment_root)
+            return self.pull_image_on_node(ex, heartbeat, image, environment_root=environment_root)
 
     def warm_image_on_ready_nodes(
         self,
@@ -1006,8 +945,6 @@ class ImageBuilds:
         resources: ResourceQuantity,
         sandbox_nodes_only: bool,
         image_id: str = "",
-        node_has_image: Callable[..., bool] | None = None,
-        pull_image: Callable[..., ProxiedResponse] | None = None,
     ) -> dict[str, Any]:
         image = image.strip()
         image_id = image_id.strip()
@@ -1017,12 +954,6 @@ class ImageBuilds:
             resources=resources,
             sandbox_nodes_only=sandbox_nodes_only,
         )
-        has_image = node_has_image or (
-            lambda hb, img, *, image_id="": self.node_has_image(ex, hb, img, image_id=image_id)
-        )
-        pull = pull_image or (
-            lambda hb, img, *, image_id="": self.pull_image_on_node(ex, hb, img, image_id=image_id)
-        )
         cache_hits: list[dict[str, Any]] = []
         pulled: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
@@ -1030,7 +961,7 @@ class ImageBuilds:
         for heartbeat in candidates:
             if len(cache_hits) + len(pulled) >= requested:
                 break
-            if has_image(heartbeat, image, image_id=image_id):
+            if self.node_has_image(ex, heartbeat, image, image_id=image_id):
                 hit = {
                     "node": node_metadata(heartbeat),
                     "image": {
@@ -1041,7 +972,7 @@ class ImageBuilds:
                 cache_hits.append(hit)
                 selected_image = selected_image or hit["image"]
                 continue
-            response = pull(heartbeat, image, image_id=image_id)
+            response = self.pull_image_on_node(ex, heartbeat, image, image_id=image_id)
             payload = response.json()
             raw_image = payload.get("image")
             image_record = (
@@ -1080,13 +1011,11 @@ class ImageBuilds:
         *,
         image_id: str = "",
         environment_root: str | None = None,
-        dispatched_root: Callable[[str], str | None] | None = None,
     ) -> ProxiedResponse:
         payload: dict[str, Any] = {"image": image}
         if image_id:
             payload["id"] = image_id
-        resolve_root = dispatched_root or ex._dispatched_root
-        environment_root = environment_root or resolve_root(image)
+        environment_root = environment_root or ex._dispatched_root(image)
         if environment_root:
             payload["environment_root"] = environment_root
         response: ProxiedResponse | None = None

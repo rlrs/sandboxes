@@ -84,12 +84,12 @@ class CreateImageWaitTests(unittest.TestCase):
         handler._proxy_request = Mock(return_value=cp.ProxiedResponse(
             200, {}, b'{"images": [{"tag": "image:v1"}]}'))
         nodes = [unknown, known, absent]
-        self.assertEqual(handler._nodes_with_image("image:v1", nodes), {"known", "unknown"})
+        self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes), {"known", "unknown"})
         handler._proxy_request.assert_called_once_with("http://unknown", "/v1/images", method="GET")
-        self.assertEqual(handler._nodes_with_image("image:v1", nodes, probe_uncached=False), {"known"})
+        self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes, probe_uncached=False), {"known"})
         handler._proxy_request.reset_mock()
         # Without the heartbeat cache every worker is probed, in order.
-        self.assertEqual(handler._nodes_with_image("image:v1", nodes, use_heartbeat_cache=False),
+        self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes, use_heartbeat_cache=False),
                          {"known", "unknown", "absent"})
         self.assertEqual([call.args[0] for call in handler._proxy_request.call_args_list],
                          ["http://unknown", "http://known", "http://absent"])
