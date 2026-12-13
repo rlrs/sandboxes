@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import fields, replace
 from http import HTTPStatus
 import hashlib
 import json
@@ -47,6 +47,7 @@ from .gateway.asgi import (
     UvicornGatewayServer,
     _DeferredStreamDownload,
     dispatch_in_process_command,
+    invoke_in_process,
 )
 from .gateway.auth import is_sdk_api_request, token_matches
 from .gateway.create import (
@@ -77,7 +78,7 @@ from .gateway.request_parsing import (
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.image_resolution import GatewayImageStore
 from .gateway.services import GatewayServices, build_services
-from .gateway.state import GatewayRuntimeState
+from .gateway.state import GatewayError, GatewayRuntimeState, GatewayState
 from .http_server import DEFAULT_MAX_JSON_BODY_BYTES
 from .http_contract import (
     SANDBOX_GENERATION_HEADER,
@@ -260,6 +261,8 @@ class ControlPlaneHandler(GatewayExchange):
         from .routing import PlacementCommandRejected
         try:
             action()
+        except GatewayError as exc:
+            self._write_json(exc.payload, status=exc.status, headers=exc.headers)
         except PlacementCommandRejected as exc:
             self._write_json(
                 {"error": str(exc), "error_code": "placement_command_rejected", "retryable": False},
@@ -828,16 +831,18 @@ class ControlPlaneHandler(GatewayExchange):
             self._write_json(payload, status=status, headers=headers)
 
     def _loopback_delete(self, sandbox_id: str) -> tuple[int, dict[str, Any]]:
-        """A group member's delete through this gateway's own public path."""
+        """Run a member sandbox delete through this gateway's own route in-process."""
+        path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}"
         try:
-            status, raw = _loopback_request(
-                self.loopback_origin() + f"/v1/sandboxes/{quote(sandbox_id, safe='')}",
+            status, _headers, raw = invoke_in_process(
+                type(self),
+                self.server,
                 method="DELETE",
-                bearer_token=self.gateway_bearer_token,
-                timeout=DEFAULT_PROXY_TIMEOUT_SECONDS,
+                path=path,
+                action=lambda ex: ex.services.sandbox_proxy.route_sandbox_request(ex, sandbox_id, path),
             )
         except OSError as exc:
-            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"loopback delete failed: {exc}"}
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"in-process delete failed: {exc}"}
         try:
             payload = json.loads(raw) if raw else {}
         except ValueError:
@@ -1958,55 +1963,37 @@ def build_server(
     class BoundHandler(ControlPlaneHandler):
         pass
 
-    BoundHandler.wake_consolidation_policy = wake_consolidation_policy or ScalePolicy()
-    BoundHandler.exec_routing = ExecRoutingService(
+    resolved_wake_policy = wake_consolidation_policy or ScalePolicy()
+    exec_routing = ExecRoutingService(
         store,
         routing_store,
         heartbeat_ttl_seconds,
         session_routes=ExecSessionRoutes(gateway_bearer_token),
     )
-    # UCloud ingress owns public client connection reuse. Do not let its idle
-    # upstream HTTP/1.1 pool consume gateway request threads between requests.
-    # Private gateway-to-worker clients retain pooled keep-alives.
-    BoundHandler.allow_http_keep_alive = False
-    BoundHandler.routing_store = routing_store
-    BoundHandler.placement_worker = placement_worker
-    placement_queue=None
+    placement_queue = None
     if queue_placement:
         if placement_worker:
             raise ValueError('placement_worker cannot also enqueue placements')
         from .shared_control.placement_queue import (
             IsolatedPlacementResponses, PlacementQueue, PlacementQueueClient)
         from .shared_control.database import postgres_transaction_observer, process_pool_share
-        placement_queue=IsolatedPlacementResponses(
+        placement_queue = IsolatedPlacementResponses(
             PlacementQueueClient(PlacementQueue(routing_store.pool.conninfo,
-                deployment_id,schema=routing_store.schema,
+                deployment_id, schema=routing_store.schema,
                 max_connections=process_pool_share(16),
                 observe=postgres_transaction_observer(resolved_telemetry))),
             on_loop_started=(
                 (lambda loop: resolved_telemetry.observe_event_loop_lag(loop, "placement-queue-io"))
                 if resolved_telemetry.enabled else None))
-    BoundHandler.placement_queue=placement_queue
-    BoundHandler.placement_claims=None
-    BoundHandler.gateway_bearer_token = gateway_bearer_token
-    BoundHandler.sandbox_api_token = sandbox_api_token
-    BoundHandler.heartbeat_bearer_token = heartbeat_bearer_token
-    BoundHandler.node_control_bearer_token = node_control_bearer_token
-    BoundHandler.image_manager = image_manager
-    BoundHandler.runtime_state = GatewayRuntimeState()
-    BoundHandler.build_context_store = build_context_store
-    BoundHandler.metrics_store = metrics_store
     from .fleet_reader import FleetSnapshotReader
     fleet_reader = (FleetSnapshotReader(routing_file, heartbeat_ttl_seconds)
                     if isolate_fleet_reads else None)
-    BoundHandler.fleet_snapshot_reader = fleet_reader
-    loopback = ["127.0.0.1" if host in {"", "0.0.0.0", "::"} else host, port]
-    BoundHandler.loopback_origin = staticmethod(lambda: f"http://{loopback[0]}:{loopback[1]}")
-    BoundHandler.image_import_submitter = (
-        ImageImportSubmitter(_loopback_image_import(
-            BoundHandler.build_context_store,
-            gateway_bearer_token,
-            lambda: f"http://{loopback[0]}:{loopback[1]}",
+    server_holder: list[Any] = [None]
+    image_import_submitter = (
+        ImageImportSubmitter(_in_process_image_import(
+            build_context_store,
+            BoundHandler,
+            lambda: server_holder[0],
         ))
         if import_external_images else None
     )
@@ -2016,24 +2003,23 @@ def build_server(
         from .gateway.image_roots import ImageRootsStore
         dependency_resolver = EnvironmentDependencyResolver(
             environment_registry, image_roots=ImageRootsStore(routing_store))
-    BoundHandler.dispatch_environment_roots = bool(dispatch_environment_roots and dependency_resolver is not None)
     from .gateway.image_recipes import ImageRecipeStore
-    BoundHandler.image_recipes = ImageRecipeStore(routing_store)
-    BoundHandler.image_recipe_contexts = BuildContextBlobStore(
+    image_recipes = ImageRecipeStore(routing_store)
+    image_recipe_contexts = BuildContextBlobStore(
         image_file.parent / f"{image_file.stem}-recipe-contexts", max_blob_bytes=DEFAULT_MAX_PROXY_BODY_BYTES)
-    BoundHandler.toolkit_composer = None
+    toolkit_composer = None
     if dependency_resolver is not None and environment_signing_key_file:
         from .environment_config import load_signing_key
         from .gateway.toolkits import ToolkitComposer, ToolkitStore
         try:
-            BoundHandler.toolkit_composer = ToolkitComposer(
+            toolkit_composer = ToolkitComposer(
                 environment_registry, ToolkitStore(routing_store),
                 load_signing_key(environment_signing_key_file))
         except (OSError, ValueError) as exc:
             # Toolkit requests are refused; the gateway serves everything else.
             import logging
             logging.getLogger(__name__).warning("toolkit layers are unavailable: %s", exc)
-    BoundHandler.services = build_services(
+    services = build_services(
         store=store, routing_store=routing_store, metrics_store=metrics_store,
         telemetry=resolved_telemetry, heartbeat_ttl_seconds=heartbeat_ttl_seconds,
         registry_url=registry_url, registry_worker_url=registry_worker_url,
@@ -2044,42 +2030,67 @@ def build_server(
         delete_on_worker=_worker_delete(node_control_bearer_token, resolved_telemetry),
         api_processes=max(1, int(process_count)),
     )
-    BoundHandler.gpu_jobs_service, gpu_jobs_pg_store = _build_gpu_jobs_service(
+    gpu_jobs_service, gpu_jobs_pg_store = _build_gpu_jobs_service(
         routing_store,
         deployment_id,
         signer=gpu_jobs_signer,
-        base_url=lambda: f"http://{loopback[0]}:{loopback[1]}",
-        gateway_bearer_token=gateway_bearer_token,
+        handler_cls=BoundHandler,
+        get_server=lambda: server_holder[0],
     )
     gpu_jobs_reaper_stop, gpu_jobs_reaper_thread = _start_gpu_jobs_reaper_thread(
-        BoundHandler.gpu_jobs_service,
+        gpu_jobs_service,
         interval_seconds=gpu_jobs_reap_interval_seconds,
     )
     pull_stop_event, pull_thread = _start_pull_heartbeat_thread(
         pull_targets_manifest,
-        ingest_heartbeat=BoundHandler.services.heartbeats.receive,
+        ingest_heartbeat=services.heartbeats.receive,
         node_control_token=node_control_bearer_token,
         interval_seconds=pull_heartbeat_interval_seconds,
     )
-    BoundHandler.max_concurrent_sandbox_creates = max(
-        0,
-        int(max_concurrent_sandbox_creates),
+    resolved_max_creates = max(0, int(max_concurrent_sandbox_creates))
+    # UCloud ingress owns public client connection reuse. Do not let its idle
+    # upstream HTTP/1.1 pool consume gateway request threads between requests.
+    # Private gateway-to-worker clients retain pooled keep-alives.
+    state = GatewayState(
+        routing_store=routing_store,
+        services=services,
+        exec_routing=exec_routing,
+        image_manager=image_manager,
+        build_context_store=build_context_store,
+        metrics_store=metrics_store,
+        runtime_state=GatewayRuntimeState(),
+        telemetry=resolved_telemetry,
+        gateway_bearer_token=gateway_bearer_token,
+        sandbox_api_token=sandbox_api_token,
+        heartbeat_bearer_token=heartbeat_bearer_token,
+        node_control_bearer_token=node_control_bearer_token,
+        wake_consolidation_policy=resolved_wake_policy,
+        max_concurrent_sandbox_creates=resolved_max_creates,
+        max_sandbox_resources=max_sandbox_resources or ScalePolicy().default_node_resources,
+        sandbox_create_limiter=(
+            FairCapacity(resolved_max_creates) if resolved_max_creates > 0 else None
+        ),
+        # Replicas divide the host's buffered-upload memory budget.
+        upload_memory_limiter=FairCapacity(
+            max(1, DEFAULT_MAX_PROXY_BODY_BYTES // max(1, process_count))
+        ),
+        sandbox_create_busy_sampler=GatewayBusySampler(metrics_store),
+        create_image_pull_tasks=CreateImagePullTasks(ENVIRONMENT_ATTACH_WAIT_SECONDS),
+        fleet_snapshot_reader=fleet_reader,
+        image_import_submitter=image_import_submitter,
+        dispatch_environment_roots=bool(dispatch_environment_roots and dependency_resolver is not None),
+        image_recipes=image_recipes,
+        image_recipe_contexts=image_recipe_contexts,
+        toolkit_composer=toolkit_composer,
+        gpu_jobs_service=gpu_jobs_service,
+        placement_worker=placement_worker,
+        placement_queue=placement_queue,
+        placement_claims=None,
+        allow_http_keep_alive=False,
     )
-    BoundHandler.max_sandbox_resources = (
-        max_sandbox_resources or ScalePolicy().default_node_resources
-    )
-    BoundHandler.sandbox_create_limiter = (
-        FairCapacity(BoundHandler.max_concurrent_sandbox_creates)
-        if BoundHandler.max_concurrent_sandbox_creates > 0
-        else None
-    )
-    # Replicas divide the host's buffered-upload memory budget.
-    BoundHandler.upload_memory_limiter = FairCapacity(
-        max(1, DEFAULT_MAX_PROXY_BODY_BYTES // max(1, process_count))
-    )
-    BoundHandler.sandbox_create_busy_sampler = GatewayBusySampler(metrics_store)
-    BoundHandler.create_image_pull_tasks = CreateImagePullTasks(ENVIRONMENT_ATTACH_WAIT_SECONDS)
-    BoundHandler.telemetry = resolved_telemetry
+    BoundHandler.state = state
+    for field_info in fields(state):
+        setattr(BoundHandler, field_info.name, getattr(state, field_info.name))
 
     def _cleanup_resources() -> None:
         if pull_stop_event is not None:
@@ -2092,8 +2103,8 @@ def build_server(
             gpu_jobs_reaper_thread.join(timeout=2.0)
         if gpu_jobs_pg_store is not None:
             gpu_jobs_pg_store.close()
-        if BoundHandler.services.heartbeats.reaper is not None:
-            BoundHandler.services.heartbeats.reaper.close()
+        if services.heartbeats.reaper is not None:
+            services.heartbeats.reaper.close()
         if fleet_reader is not None:
             fleet_reader.close()
         if placement_queue is not None:
@@ -2105,47 +2116,27 @@ def build_server(
             host,
             port,
             BoundHandler,
+            state=state,
             reuse_port=bool(reuse_port),
             max_request_threads=max_http_request_threads,
             on_close=_cleanup_resources,
         )
-        loopback[1] = server.server_address[1]
+        server_holder[0] = server
         if placement_queue is not None:
             from .shared_control.placement_queue import InProcessPlacementWorker, create_concurrency
-            BoundHandler.placement_claims = InProcessPlacementWorker(
+            claims = InProcessPlacementWorker(
                 PlacementQueue(routing_store.pool.conninfo, deployment_id, schema=routing_store.schema,
                                max_connections=process_pool_share(16)),
                 dispatch=lambda command: dispatch_in_process_command(BoundHandler, server, command),
-                create_concurrency=create_concurrency(BoundHandler.wake_consolidation_policy, max(1, process_count))
+                create_concurrency=create_concurrency(state.wake_consolidation_policy, max(1, process_count))
                 if create_claim_budget is None else create_claim_budget)
-            placement_queue.start(BoundHandler.placement_claims.run(asyncio.Event()))
+            state.placement_claims = claims
+            BoundHandler.placement_claims = claims
+            placement_queue.start(claims.run(asyncio.Event()))
         return server
     except BaseException:
         _cleanup_resources()
         raise
-
-
-def _loopback_request(
-    url: str,
-    *,
-    method: str,
-    bearer_token: str,
-    payload: dict[str, Any] | None = None,
-    timeout: float,
-) -> tuple[int, bytes]:
-    headers = {"Authorization": f"Bearer {bearer_token}", "Accept": "application/json"}
-    data = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(payload).encode("utf-8")
-    req = request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with request.urlopen(req, timeout=timeout) as response:
-            return response.status, response.read()
-    except error.HTTPError as exc:
-        body = exc.read()
-        exc.close()
-        return exc.code, body
 
 
 def _start_periodic_thread(
@@ -2179,8 +2170,8 @@ def _start_periodic_thread(
 def _gpu_job_lifecycle_notifier(
     action: str,
     *,
-    base_url: Callable[[], str],
-    gateway_bearer_token: str,
+    handler_cls: type[GatewayExchange],
+    get_server: Callable[[], Any],
 ) -> Callable[[Any], None]:
     from threading import Thread
 
@@ -2195,11 +2186,21 @@ def _gpu_job_lifecycle_notifier(
             "request_id": str(record.job_id),
             "durable_lifecycle": True,
         }
-        target = f"{base_url().rstrip('/')}/v1/sandboxes/{quote(sandbox_id, safe='')}/{action}"
+        path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}/{action}"
 
         def _send() -> None:
+            server = get_server()
+            if server is None:
+                return
             try:
-                _loopback_request(target, method="POST", bearer_token=gateway_bearer_token, payload=payload, timeout=30.0)
+                invoke_in_process(
+                    handler_cls,
+                    server,
+                    method="POST",
+                    path=path,
+                    payload=payload,
+                    action=lambda ex: ex.dispatch_dynamic(),
+                )
             except Exception:
                 pass
 
@@ -2213,16 +2214,16 @@ def _build_gpu_jobs_service(
     deployment_id: str,
     *,
     signer: Any | None = None,
-    base_url: Callable[[], str] | None = None,
-    gateway_bearer_token: str = "",
+    handler_cls: type[GatewayExchange] | None = None,
+    get_server: Callable[[], Any] | None = None,
 ) -> tuple[Any, Any]:
     from .gpu_jobs import GpuJobService, PostgresGpuJobStore
 
     def notifier(action: str):
-        if base_url is None or not gateway_bearer_token:
+        if handler_cls is None or get_server is None:
             return None
         return _gpu_job_lifecycle_notifier(
-            action, base_url=base_url, gateway_bearer_token=gateway_bearer_token
+            action, handler_cls=handler_cls, get_server=get_server,
         )
     pg_store = PostgresGpuJobStore(
         routing_store.pool.conninfo,
@@ -2275,8 +2276,8 @@ def _start_pull_heartbeat_thread(
     )
 
 
-def _loopback_image_import(build_context_store, gateway_bearer_token, base_url):
-    """Submit an image import as an ordinary managed build through this gateway."""
+def _in_process_image_import(build_context_store, handler_cls, get_server):
+    """Submit an image import as an ordinary managed build in-process."""
 
     def submit(import_id: str, image: str) -> None:
         from io import BytesIO
@@ -2284,10 +2285,11 @@ def _loopback_image_import(build_context_store, gateway_bearer_token, base_url):
         archive = import_build_context(image)
         digest = "sha256:" + hashlib.sha256(archive).hexdigest()
         build_context_store.put_with_status(digest, BytesIO(archive), content_length=len(archive))
-        status, body = _loopback_request(
-            base_url() + "/v1/images/build",
+        status, _headers, body = invoke_in_process(
+            handler_cls,
+            get_server(),
             method="POST",
-            bearer_token=gateway_bearer_token,
+            path="/v1/images/build",
             payload={
                 "id": import_id,
                 "context_path": ".",
@@ -2297,7 +2299,7 @@ def _loopback_image_import(build_context_store, gateway_bearer_token, base_url):
                 "context_archive_size": len(archive),
                 "labels": {"org.ucloud.import-source": image[:512]},
             },
-            timeout=300,
+            action=lambda ex: ex._route_image_build(),
         )
         # No builder yet: the build is queued and the autoscaler boots one;
         # the next create retry resubmits.

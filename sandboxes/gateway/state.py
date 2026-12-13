@@ -9,14 +9,50 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from threading import RLock
 import time
-from typing import Callable, Generic, TypeVar
+from typing import Any, Callable, Generic, TypeVar
+
+from ..http_server import DEFAULT_MAX_JSON_BODY_BYTES
 
 K = TypeVar("K")
 V = TypeVar("V")
 
 DEFAULT_BUILD_OWNER_CACHE_LIMIT = 4096
+
+
+class GatewayError(Exception):
+    """Structured HTTP error raised by gateway routes and services."""
+
+    def __init__(
+        self,
+        status: int,
+        error: str | None = None,
+        *,
+        payload: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        retryable: bool | None = None,
+        retry_after: int | None = None,
+        retryable_header: bool = True,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        if error is not None:
+            body.setdefault("error", error)
+        if error_code is not None:
+            body.setdefault("error_code", error_code)
+        if retryable is not None:
+            body.setdefault("retryable", retryable)
+        hdrs: dict[str, str] = dict(headers) if headers else {}
+        if retry_after is not None:
+            hdrs.setdefault("Retry-After", str(retry_after))
+            if retryable_header:
+                hdrs.setdefault("X-UCloud-Sandbox-Retryable", "true")
+        self.status = int(status)
+        self.payload = body
+        self.headers = hdrs or None
+        super().__init__(str(body.get("error") or HTTPStatus(self.status).phrase))
 
 
 class SingleflightCoalescer(Generic[K, V]):
@@ -151,3 +187,41 @@ class GatewayRuntimeState:
     fleet_status: SingleflightCoalescer[tuple[str, ...], bytes] = field(
         default_factory=SingleflightCoalescer
     )
+
+
+@dataclass
+class GatewayState:
+    """Explicit per-server gateway dependencies, credentials, and runtime state."""
+
+    routing_store: Any
+    services: Any
+    exec_routing: Any
+    image_manager: Any
+    build_context_store: Any
+    metrics_store: Any
+    runtime_state: GatewayRuntimeState
+    telemetry: Any
+    gateway_bearer_token: str
+    sandbox_api_token: str
+    heartbeat_bearer_token: str
+    node_control_bearer_token: str
+    wake_consolidation_policy: Any
+    max_concurrent_sandbox_creates: int
+    max_sandbox_resources: Any
+    sandbox_create_limiter: Any
+    upload_memory_limiter: Any
+    sandbox_create_busy_sampler: Any
+    create_image_pull_tasks: Any
+    fleet_snapshot_reader: Any = None
+    image_import_submitter: Any = None
+    dispatch_environment_roots: bool = False
+    image_recipes: Any = None
+    image_recipe_contexts: Any = None
+    toolkit_composer: Any = None
+    gpu_jobs_service: Any = None
+    placement_worker: bool = False
+    placement_queue: Any = None
+    placement_claims: Any = None
+    admission_wait_seconds: float = 30.0
+    allow_http_keep_alive: bool = False
+    max_json_body_bytes: int = DEFAULT_MAX_JSON_BODY_BYTES

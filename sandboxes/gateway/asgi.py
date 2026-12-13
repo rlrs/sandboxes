@@ -44,6 +44,7 @@ from ..telemetry import Telemetry, trace_id_hex
 from .groups import GROUP_PATH
 from .operator import CREATES_CANCEL_PATH, CREATES_PATH
 from .request_parsing import DrainNodePayload, truthy_query_param
+from .state import GatewayError, GatewayState
 from .node_rpc import (
     DEFAULT_MAX_PROXY_ERROR_BYTES,
     DEFAULT_MAX_PROXY_RESPONSE_BYTES,
@@ -432,6 +433,17 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
                 await client.aclose()
 
     app = FastAPI(title="ucloud-sandbox-gateway", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.exception_handler(GatewayError)
+    async def _handle_gateway_error(_request: Request, exc: GatewayError) -> Response:
+        encoded = json.dumps(exc.payload, sort_keys=True).encode("utf-8")
+        hdrs = [("Content-Type", "application/json")]
+        if exc.headers:
+            hdrs.extend((str(k), str(v)) for k, v in exc.headers.items())
+        close_conn = not getattr(handler_cls, "allow_http_keep_alive", False)
+        return _build_gateway_response(
+            exc.status, hdrs, encoded, close_connection=close_conn, trace_id=None,
+        )
 
     async def _run(request: Request, action: Callable[[Any], None], *, auth: str = "operator") -> Response:
         raw_path = request.scope.get("raw_path")
@@ -925,11 +937,13 @@ class UvicornGatewayServer:
         port: int,
         handler_cls: type[GatewayExchange],
         *,
+        state: GatewayState | None = None,
         reuse_port: bool = False,
         max_request_threads: int = 512,
         on_close: Callable[[], None] | None = None,
     ) -> None:
         self.RequestHandlerClass = handler_cls
+        self.state = state
         self._sock = _bind_tcp_socket(host, port, reuse_port=reuse_port)
         addr = self._sock.getsockname()
         self.server_address: tuple[str, int] = (str(addr[0]), int(addr[1]))
@@ -1036,6 +1050,57 @@ class UvicornGatewayServer:
             pass
         if self._on_close is not None:
             self._on_close()
+
+
+def invoke_in_process(
+    handler_cls: type[GatewayExchange],
+    server: Any,
+    *,
+    method: str,
+    path: str,
+    action: Callable[[Any], None],
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    """Execute an internal gateway operation in-process without loopback TCP."""
+    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    req_headers: dict[str, str] = {
+        "Host": "internal",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {handler_cls.gateway_bearer_token}",
+        "Content-Length": str(len(body)),
+    }
+    if payload is not None:
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    ex = handler_cls(
+        method=method.upper(),
+        path=path,
+        headers=Headers(req_headers),
+        rfile=io.BytesIO(body),
+        server=server,
+    )
+    ex._execute_guarded(lambda: action(ex))
+    deferred = ex._deferred
+    if deferred is not None:
+        async def _resolve() -> tuple[int, dict[str, str], bytes]:
+            if isinstance(deferred, _DeferredProvider):
+                release = deferred.release
+                try:
+                    status, raw_headers, resp_body = await deferred.provider()
+                    hdrs = dict(raw_headers.items()) if hasattr(raw_headers, "items") else dict(raw_headers)
+                    return int(status), hdrs, resp_body
+                finally:
+                    if release is not None:
+                        release()
+            async with make_async_node_client() as client:
+                resp = await _execute_deferred(
+                    deferred, client=client, close_connection=True, trace_id=None,
+                )
+                return resp.status_code, dict(resp.headers), bytes(resp.body)
+        return asyncio.run(_resolve())
+    return ex._as_tuple()
 
 
 def dispatch_in_process_command(
