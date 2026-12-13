@@ -405,12 +405,6 @@ class ImageBuilds:
         """Retain observed terminal timings after an ephemeral builder exits."""
         if build.get("status") not in {"succeeded", "failed"} or not build.get("build_id"):
             return
-        history = getattr(ex, "build_history", None)
-        if history is not None:
-            try:
-                history.record(build)
-            except (OSError, sqlite3.Error, ValueError):
-                pass
         store = self._metrics_store(ex)
         if store is None:
             return

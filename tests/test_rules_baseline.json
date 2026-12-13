@@ -118,11 +118,6 @@
   "sleep": 7,
   "test_import": 1
  },
- "test_http_server.py": {
-  "clock": 2,
-  "private": 10,
-  "sleep": 4
- },
  "test_image_build_admission.py": {
   "clock": 4,
   "private": 22,

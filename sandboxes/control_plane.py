@@ -2023,8 +2023,6 @@ def build_server(
     routing_store = open_routing_store(routing_file)
     routing_store.telemetry = resolved_telemetry
     metrics_store = MetricsStore(metrics_file)
-    from .build_history import BuildHistoryStore
-    build_history = BuildHistoryStore(metrics_file.with_name("build-history.sqlite"))
     registry_usage_store = (
         RegistryUsageStore(registry_usage_file)
         if registry_usage_file is not None
@@ -2086,7 +2084,6 @@ def build_server(
     from .prepared_images import PreparedImageCatalog, catalog_path
     BoundHandler.prepared_image_catalog = PreparedImageCatalog(catalog_path(image_file))
     BoundHandler.metrics_store = metrics_store
-    BoundHandler.build_history = build_history
     from .fleet_reader import FleetSnapshotReader
     fleet_reader = (FleetSnapshotReader(control_state_file, routing_file, heartbeat_ttl_seconds)
                     if isolate_fleet_reads else None)

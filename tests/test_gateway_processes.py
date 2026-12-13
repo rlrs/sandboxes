@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from sandboxes.config import DeploymentConfig
+from sandboxes.gateway.asgi import _bind_tcp_socket
 from sandboxes.host_locks import HostKeyedLocks
-from sandboxes.http_server import HighBacklogThreadingHTTPServer, JsonHttpHandler
 from sandboxes.shared_control.database import (
     GATEWAY_PROCESS_COUNT_ENV,
     process_pool_share,
@@ -83,23 +83,18 @@ class SharedPortTests(unittest.TestCase):
         if not hasattr(socket, "SO_REUSEPORT"):
             self.skipTest("SO_REUSEPORT unavailable")
 
-        class Shared(HighBacklogThreadingHTTPServer):
-            reuse_port = True
-
-        first = Shared(("127.0.0.1", 0), JsonHttpHandler)
+        first = _bind_tcp_socket("127.0.0.1", 0, reuse_port=True)
         try:
-            second = Shared(("127.0.0.1", first.server_address[1]), JsonHttpHandler)
-            second.server_close()
+            second = _bind_tcp_socket("127.0.0.1", first.getsockname()[1], reuse_port=True)
+            second.close()
         finally:
-            first.server_close()
-        exclusive = HighBacklogThreadingHTTPServer(("127.0.0.1", 0), JsonHttpHandler)
+            first.close()
+        exclusive = _bind_tcp_socket("127.0.0.1", 0, reuse_port=False)
         try:
             with self.assertRaises(OSError):
-                HighBacklogThreadingHTTPServer(
-                    ("127.0.0.1", exclusive.server_address[1]), JsonHttpHandler
-                )
+                _bind_tcp_socket("127.0.0.1", exclusive.getsockname()[1], reuse_port=False)
         finally:
-            exclusive.server_close()
+            exclusive.close()
 
 
 class BudgetTests(unittest.TestCase):
