@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.0 - 2026-12-13 (gateway, workers, builders)
+
+- **Zero-Python sandbox workers & `.sh` init templates:**
+  - Port `memory_filesystem` (`ucloud-noded prepare-memory-fs`, `host-reserved-cpus`), host-default resolution (`StandaloneConfig::resolve_host_defaults()` for boot ID, heartbeat bearer token file, `docker-init`, and `runsc`/gVisor/CPU fingerprints), and `ucloud-environment-io.service` (`ucloud-noded serve-environment-io`) into `runtime/noded`.
+  - Sandbox worker bootstrap (`sandboxes/vm_init.py`, `standalone_noded_config.py`) now writes `/etc/ucloud-sandboxes/noded-standalone.json` directly, skips unpacking `node-agent-runtime.tar`, and no longer runs Python on sandbox workers; static init shell logic moved into `bash -n`-verified templates under `sandboxes/vm_init_templates/`.
+- **Native FastAPI gateway & consolidated PostgreSQL control plane:**
+  - Eliminate `ControlPlaneHandler`, `GatewayExchange`, and all loopback TCP self-calls in favor of native FastAPI routes + typed `GatewayState` / `GatewayError` (`sandboxes/gateway/state.py`), shrinking `sandboxes/control_plane.py` from 2,436 to 418 lines.
+  - Migrate the remaining five gateway SQLite catalogs (`images`, `image-recipes`, `image-roots`, `registry-usage`, `toolkits`) into PostgreSQL (`control_state_schema.sql`), and add an idempotent migration script (`scripts/ops/migrate_gateway_sqlite_to_pg.py`) to copy legacy SQLite rows during upgrade.
+  - Unify PostgreSQL routing (`sandboxes/shared_control/routing_{tx,demand,groups,store}.py`) onto a single concrete `RoutingStore` with explicit `@transactional` decorators and declarative `TableSpec` encoding, and extract shared PostgreSQL queue/notifier/lease/schema-pool primitives (`sandboxes/shared_control/pg_queue.py`) across placement, model relay, and GPU jobs.
+- **Builder-agent & runtime cleanup:**
+  - Replace dynamic builder handler class mutation with typed `BuilderState` / `BuilderAgentHandler`, delete single-caller `sandboxes/node_runtime.py`, split pure image models into `sandboxes/image_models.py`, deduplicate `runtime/noded` publisher/storage/spec code, and remove dead worker resource samplers, unreachable S3 storage-native init paths, and 28 test-rule baseline violations.
+
 ## 0.11.11 - 2026-12-13 (gateway, workers, builders)
 
 - **Gateway HTTP, model relay, and schema modernization:**
