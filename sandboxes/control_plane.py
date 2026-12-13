@@ -130,12 +130,6 @@ DEFAULT_MAX_CONCURRENT_SANDBOX_CREATES = 0
 DEFAULT_MAX_GATEWAY_HTTP_REQUEST_THREADS = 2048
 SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS = 2
 SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS = 5
-# Build execution is asynchronous. This timeout only covers proxying the build
-# context and enqueueing the build on a builder node.
-IMAGE_BUILD_PROXY_TIMEOUT_SECONDS = 30 * 60
-IMAGE_PULL_PROXY_TIMEOUT_SECONDS = 30 * 60
-IMAGE_PULL_RETRY_ATTEMPTS = 3
-IMAGE_PULL_RETRY_BASE_DELAY_SECONDS = 0.25
 # A create's "pull" is the image's attach on an immutable-environment worker
 # (resolve and mount its components): seconds, not an OCI pull's minutes. A
 # create waits for it, up to the admission wait, instead of polling the
@@ -143,18 +137,12 @@ IMAGE_PULL_RETRY_BASE_DELAY_SECONDS = 0.25
 ENVIRONMENT_ATTACH_WAIT_SECONDS = 30.0
 DEFAULT_MAX_PROXY_BODY_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_BUILD_CONTEXT_STORE_BYTES = 2 * 1024 * 1024 * 1024
-_BUILD_CONTEXT_PROBE_MIN_BYTES = 1024 * 1024
 # Contexts are usually tiny (a Dockerfile); a harness with hundreds of task
 # images must not evict the one it was just told exists. Bytes still bound it.
 DEFAULT_MAX_BUILD_CONTEXT_ENTRIES = 8192
 DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS = 24 * 60 * 60
 NODE_RECONCILE_PROXY_TIMEOUT_SECONDS = 5
-# Above the builder's own wait for a cancelled build to stop
-# (images.BUILD_CANCEL_WAIT_SECONDS), which then answers 202.
-IMAGE_BUILD_CANCEL_PROXY_TIMEOUT_SECONDS = 15
 NODE_RECOVERY_PROXY_TIMEOUT_SECONDS = 5
-SANDBOX_TRANSPORT_RESET_HEADER = "X-UCloud-Sandbox-Transport-Reset"
-SANDBOX_TRANSPORT_EPOCH_HEADER = "X-UCloud-Sandbox-Transport-Epoch"
 DEFAULT_METRICS_EVENT_LIMIT = 500
 FULL_METRICS_EVENT_LIMIT = 10000
 METRICS_RESPONSE_CACHE_TTL_SECONDS = 1.0
@@ -257,7 +245,6 @@ class ControlPlaneHandler(GatewayExchange):
     max_sandbox_resources: ResourceQuantity
     services: GatewayServices
     wake_consolidation_policy: ScalePolicy = ScalePolicy()
-    server_version = "ucloud-sandboxes-control-plane/0.1"
     dispatch_environment_roots = False
     # Toolkit layers (docs/images.md); None without a signing key.
     toolkit_composer = None
@@ -359,14 +346,23 @@ class ControlPlaneHandler(GatewayExchange):
         else:
             self._list_sandboxes_from_cache()
 
+    def _write_retryable_json(
+        self,
+        payload: dict[str, Any],
+        *,
+        status: int = HTTPStatus.SERVICE_UNAVAILABLE,
+        retry_after: int | None = None,
+        retryable_header: bool = True,
+    ) -> None:
+        headers: dict[str, str] | None = None
+        if retry_after is not None:
+            headers = {"Retry-After": str(retry_after)}
+            if retryable_header:
+                headers["X-UCloud-Sandbox-Retryable"] = "true"
+        self._write_json(payload, status=status, headers=headers)
+
     def _write_routing_store_unavailable(self, _exc: RoutingUnavailable) -> None:
-        self._write_json(
-            {
-                "error": "routing state unavailable",
-                "retryable": True,
-            },
-            status=HTTPStatus.SERVICE_UNAVAILABLE,
-        )
+        self._write_retryable_json({"error": "routing state unavailable", "retryable": True})
 
     def _demand_payload(self) -> dict[str, Any]:
         demand = self.routing_store.pending_demand()
@@ -833,16 +829,13 @@ class ControlPlaneHandler(GatewayExchange):
 
     def _loopback_delete(self, sandbox_id: str) -> tuple[int, dict[str, Any]]:
         """A group member's delete through this gateway's own public path."""
-        deletion = request.Request(
-            self.loopback_origin() + f"/v1/sandboxes/{quote(sandbox_id, safe='')}", method="DELETE",
-            headers={"Authorization": f"Bearer {self.gateway_bearer_token}"},
-        )
         try:
-            with request.urlopen(deletion, timeout=DEFAULT_PROXY_TIMEOUT_SECONDS) as response:
-                status, raw = response.status, response.read()
-        except error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-            exc.close()
+            status, raw = _loopback_request(
+                self.loopback_origin() + f"/v1/sandboxes/{quote(sandbox_id, safe='')}",
+                method="DELETE",
+                bearer_token=self.gateway_bearer_token,
+                timeout=DEFAULT_PROXY_TIMEOUT_SECONDS,
+            )
         except OSError as exc:
             return HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"loopback delete failed: {exc}"}
         try:
@@ -935,15 +928,6 @@ class ControlPlaneHandler(GatewayExchange):
                     root.set_attribute("outcome", "route_pending")
                     self._write_create_in_progress_response(spec.id)
                     return
-
-            if existing is not None:
-                root.status = "error"
-                root.set_attribute("outcome", "duplicate")
-                self._write_json(
-                    {"error": f"sandbox already exists: {spec.id}"},
-                    status=HTTPStatus.CONFLICT,
-                )
-                return
 
             self.services.creates.create(
                 self, spec, root, excluded_job_ids=excluded_job_ids,
@@ -1057,7 +1041,7 @@ class ControlPlaneHandler(GatewayExchange):
         return replace(spec, toolkits=pinned, environment_root=composed)
 
     def _write_no_ready_node(self, demand: Any, error_code: str) -> None:
-        self._write_json(
+        self._write_retryable_json(
             {
                 "error": "no ready node has resources for sandbox request",
                 "error_code": error_code,
@@ -1065,11 +1049,7 @@ class ControlPlaneHandler(GatewayExchange):
                 "pending_resources": demand.pending_resources.to_dict(),
                 "oldest_pending_seconds": demand.oldest_pending_seconds,
             },
-            status=HTTPStatus.SERVICE_UNAVAILABLE,
-            headers={
-                "Retry-After": str(SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS),
-                "X-UCloud-Sandbox-Retryable": "true",
-            },
+            retry_after=SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS,
         )
 
     def _persist_failed_sandbox_demand(
@@ -1256,27 +1236,20 @@ class ControlPlaneHandler(GatewayExchange):
         self,
         _exc: RegistryImageReferenceUnavailable,
     ) -> None:
-        self._write_json(
-            {
-                "error": "registry image-use state is unavailable",
-                "retryable": True,
-            },
-            status=HTTPStatus.SERVICE_UNAVAILABLE,
-            headers={"Retry-After": "2"},
+        self._write_retryable_json(
+            {"error": "registry image-use state is unavailable", "retryable": True},
+            retry_after=2,
+            retryable_header=False,
         )
 
     def _write_create_in_progress_response(self, sandbox_id: str) -> None:
-        self._write_json(
+        self._write_retryable_json(
             {
                 "error": "sandbox creation is already in progress",
                 "retryable": True,
                 "sandbox_id": sandbox_id,
             },
-            status=HTTPStatus.SERVICE_UNAVAILABLE,
-            headers={
-                "Retry-After": str(SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS),
-                "X-UCloud-Sandbox-Retryable": "true",
-            },
+            retry_after=SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS,
         )
 
     def _sandbox_record_on_node(
@@ -1659,7 +1632,7 @@ class ControlPlaneHandler(GatewayExchange):
         )
 
     def _write_route_worker_unreachable(self, route: SandboxRoute | ExecRoute) -> None:
-        self._write_json(
+        self._write_retryable_json(
             {
                 "error": "sandbox worker heartbeat is stale or unavailable",
                 "error_code": "sandbox_worker_unreachable",
@@ -1667,11 +1640,7 @@ class ControlPlaneHandler(GatewayExchange):
                 "node_id": route.node_id,
                 "job_id": route.job_id,
             },
-            status=HTTPStatus.SERVICE_UNAVAILABLE,
-            headers={
-                "Retry-After": "1",
-                "X-UCloud-Sandbox-Retryable": "true",
-            },
+            retry_after=1,
         )
 
     def _external_image_import(
@@ -1747,27 +1716,18 @@ class ControlPlaneHandler(GatewayExchange):
             if payload.get("error_code") == REGISTRY_DISK_PRESSURE_ERROR_CODE
             else IMPORT_RETRY_AFTER_SECONDS
         )
-        self._write_json(
+        self._write_retryable_json(
             payload,
             status=HTTPStatus.SERVICE_UNAVAILABLE if retryable else HTTPStatus.BAD_REQUEST,
-            headers=(
-                {"Retry-After": str(retry_after), "X-UCloud-Sandbox-Retryable": "true"}
-                if retryable else None
-            ),
+            retry_after=retry_after if retryable else None,
         )
 
     def _write_image_resolution_error(self, payload: dict[str, Any]) -> None:
         transient = payload.get("error_code") in TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES
-        self._write_json(
+        self._write_retryable_json(
             payload,
-            status=HTTPStatus.SERVICE_UNAVAILABLE
-            if transient
-            else HTTPStatus.BAD_REQUEST,
-            headers=(
-                {"Retry-After": "1", "X-UCloud-Sandbox-Retryable": "true"}
-                if transient
-                else None
-            ),
+            status=HTTPStatus.SERVICE_UNAVAILABLE if transient else HTTPStatus.BAD_REQUEST,
+            retry_after=1 if transient else None,
         )
 
     def _resolve_request_image_reference(self, image: str) -> tuple[str, dict[str, Any] | None]:
@@ -2165,6 +2125,57 @@ def build_server(
         raise
 
 
+def _loopback_request(
+    url: str,
+    *,
+    method: str,
+    bearer_token: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float,
+) -> tuple[int, bytes]:
+    headers = {"Authorization": f"Bearer {bearer_token}", "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with request.urlopen(req, timeout=timeout) as response:
+            return response.status, response.read()
+    except error.HTTPError as exc:
+        body = exc.read()
+        exc.close()
+        return exc.code, body
+
+
+def _start_periodic_thread(
+    name: str,
+    interval_seconds: float,
+    tick: Callable[[], None],
+    *,
+    immediate: bool = False,
+) -> tuple[Any, Any]:
+    from threading import Event, Thread
+
+    stop_event = Event()
+    interval = max(1.0, float(interval_seconds))
+
+    def _loop() -> None:
+        while not stop_event.is_set():
+            if not immediate and stop_event.wait(interval):
+                break
+            try:
+                tick()
+            except Exception:
+                pass
+            if immediate and stop_event.wait(interval):
+                break
+
+    thread = Thread(target=_loop, name=name, daemon=True)
+    thread.start()
+    return stop_event, thread
+
+
 def _gpu_job_lifecycle_notifier(
     action: str,
     *,
@@ -2178,38 +2189,21 @@ def _gpu_job_lifecycle_notifier(
         generation = int(getattr(record, "caller_sandbox_generation", 0) or 0)
         if not sandbox_id or generation <= 0:
             return
-        payload = json.dumps(
-            {
-                "generation": generation,
-                "operation_id": f"gpu-job-{action}:{record.job_id}",
-                "request_id": str(record.job_id),
-                "durable_lifecycle": True,
-            }
-        ).encode("utf-8")
+        payload = {
+            "generation": generation,
+            "operation_id": f"gpu-job-{action}:{record.job_id}",
+            "request_id": str(record.job_id),
+            "durable_lifecycle": True,
+        }
         target = f"{base_url().rstrip('/')}/v1/sandboxes/{quote(sandbox_id, safe='')}/{action}"
 
         def _send() -> None:
-            req = request.Request(
-                target,
-                data=payload,
-                method="POST",
-                headers={
-                    "Authorization": f"Bearer {gateway_bearer_token}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
-            )
             try:
-                with request.urlopen(req, timeout=30.0) as response:
-                    response.read()
+                _loopback_request(target, method="POST", bearer_token=gateway_bearer_token, payload=payload, timeout=30.0)
             except Exception:
                 pass
 
-        Thread(
-            target=_send,
-            name=f"gpu-job-{action}-{sandbox_id[:16]}",
-            daemon=True,
-        ).start()
+        Thread(target=_send, name=f"gpu-job-{action}-{sandbox_id[:16]}", daemon=True).start()
 
     return _notify
 
@@ -2224,20 +2218,12 @@ def _build_gpu_jobs_service(
 ) -> tuple[Any, Any]:
     from .gpu_jobs import GpuJobService, PostgresGpuJobStore
 
-    accepted_notifier = (
-        _gpu_job_lifecycle_notifier(
-            "park", base_url=base_url, gateway_bearer_token=gateway_bearer_token
+    def notifier(action: str):
+        if base_url is None or not gateway_bearer_token:
+            return None
+        return _gpu_job_lifecycle_notifier(
+            action, base_url=base_url, gateway_bearer_token=gateway_bearer_token
         )
-        if base_url is not None and gateway_bearer_token
-        else None
-    )
-    result_notifier = (
-        _gpu_job_lifecycle_notifier(
-            "wake", base_url=base_url, gateway_bearer_token=gateway_bearer_token
-        )
-        if base_url is not None and gateway_bearer_token
-        else None
-    )
     pg_store = PostgresGpuJobStore(
         routing_store.pool.conninfo,
         deployment_id=deployment_id,
@@ -2247,35 +2233,17 @@ def _build_gpu_jobs_service(
         GpuJobService(
             pg_store,
             signer=signer,
-            accepted_notifier=accepted_notifier,
-            result_notifier=result_notifier,
+            accepted_notifier=notifier("park"),
+            result_notifier=notifier("wake"),
         ),
         pg_store,
     )
 
 
-def _start_gpu_jobs_reaper_thread(
-    service: Any,
-    *,
-    interval_seconds: float,
-) -> tuple[Any, Any]:
-    from threading import Event, Thread
-
+def _start_gpu_jobs_reaper_thread(service: Any, *, interval_seconds: float) -> tuple[Any, Any]:
     if service is None or interval_seconds <= 0:
         return None, None
-    stop_event = Event()
-
-    def _reap_loop() -> None:
-        interval = max(1.0, float(interval_seconds))
-        while not stop_event.wait(interval):
-            try:
-                service.reap_expired_leases()
-            except Exception:
-                pass
-
-    thread = Thread(target=_reap_loop, name="gpu-jobs-reaper", daemon=True)
-    thread.start()
-    return stop_event, thread
+    return _start_periodic_thread("gpu-jobs-reaper", interval_seconds, service.reap_expired_leases)
 
 
 def _start_pull_heartbeat_thread(
@@ -2286,71 +2254,55 @@ def _start_pull_heartbeat_thread(
     interval_seconds: float,
 ) -> tuple[Any, Any]:
     import os
-    from threading import Event, Thread
     from .pull_heartbeats import PullHeartbeatPoller
 
-    resolved = manifest
-    if resolved is None and os.environ.get("UCLOUD_PULL_TARGETS_MANIFEST"):
-        resolved = Path(os.environ["UCLOUD_PULL_TARGETS_MANIFEST"])
+    resolved = manifest or (
+        Path(os.environ["UCLOUD_PULL_TARGETS_MANIFEST"])
+        if os.environ.get("UCLOUD_PULL_TARGETS_MANIFEST")
+        else None
+    )
     if resolved is None:
         return None, None
-    stop_event = Event()
     poller = PullHeartbeatPoller(
         ingest_heartbeat=ingest_heartbeat,
         node_control_token=node_control_token,
     )
-
-    def _pull_loop() -> None:
-        interval = max(1.0, float(interval_seconds))
-        while not stop_event.is_set():
-            try:
-                poller.sync_from_manifest(resolved)
-                poller.poll_once()
-            except Exception:
-                pass
-            stop_event.wait(interval)
-
-    thread = Thread(target=_pull_loop, name="pull-heartbeats", daemon=True)
-    thread.start()
-    return stop_event, thread
+    return _start_periodic_thread(
+        "pull-heartbeats",
+        interval_seconds,
+        lambda: (poller.sync_from_manifest(resolved), poller.poll_once()),
+        immediate=True,
+    )
 
 
 def _loopback_image_import(build_context_store, gateway_bearer_token, base_url):
     """Submit an image import as an ordinary managed build through this gateway."""
 
     def submit(import_id: str, image: str) -> None:
+        from io import BytesIO
+
         archive = import_build_context(image)
         digest = "sha256:" + hashlib.sha256(archive).hexdigest()
-        from io import BytesIO
         build_context_store.put_with_status(digest, BytesIO(archive), content_length=len(archive))
-        payload = {
-            "id": import_id,
-            "context_path": ".",
-            "dockerfile": "Dockerfile",
-            "context_archive_digest": digest,
-            "context_archive_format": "tar.gz",
-            "context_archive_size": len(archive),
-            "labels": {"org.ucloud.import-source": image[:512]},
-        }
-        submission = request.Request(
+        status, body = _loopback_request(
             base_url() + "/v1/images/build",
-            data=json.dumps(payload).encode("utf-8"),
             method="POST",
-            headers={
-                "Authorization": f"Bearer {gateway_bearer_token}",
-                "Content-Type": "application/json",
+            bearer_token=gateway_bearer_token,
+            payload={
+                "id": import_id,
+                "context_path": ".",
+                "dockerfile": "Dockerfile",
+                "context_archive_digest": digest,
+                "context_archive_format": "tar.gz",
+                "context_archive_size": len(archive),
+                "labels": {"org.ucloud.import-source": image[:512]},
             },
+            timeout=300,
         )
-        try:
-            with request.urlopen(submission, timeout=300) as response:
-                response.read()
-        except error.HTTPError as exc:
-            body = exc.read()[:500]
-            exc.close()
-            # No builder yet: the build is queued and the autoscaler boots one;
-            # the next create retry resubmits.
-            if exc.code != HTTPStatus.SERVICE_UNAVAILABLE:
-                raise RuntimeError(f"import build rejected ({exc.code}): {body!r}") from exc
+        # No builder yet: the build is queued and the autoscaler boots one;
+        # the next create retry resubmits.
+        if status >= 400 and status != HTTPStatus.SERVICE_UNAVAILABLE:
+            raise RuntimeError(f"import build rejected ({status}): {body[:500]!r}")
 
     return submit
 
