@@ -115,7 +115,6 @@ from .providers.base import (
 from .providers.loader import load_external_provider
 from .providers.ucloud import (
     UCloudSettings,
-    instance_from_payload,
 )
 from .providers.ucloud.composition import (
     provider_from_configuration as ucloud_provider_from_configuration,
@@ -162,10 +161,6 @@ from .providers.ucloud.payloads import (
     VmProductRef,
     VmSubmissionOptions,
     VmTimeAllocation,
-    PrivateNetworkAttachment,
-    PublicLinkAttachment,
-    apply_private_network_attachment,
-    apply_public_link_attachment,
 )
 
 
@@ -221,17 +216,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     sample = subparsers.add_parser("sample-config", help="Print a sample JSON config.")
     sample.set_defaults(func=cmd_sample_config)
-
-    inspect_job = subparsers.add_parser(
-        "inspect-job", help="Inspect one UCloud VM job."
-    )
-    add_config_args(inspect_job)
-    add_session_arg(inspect_job)
-    inspect_job.add_argument("job_id")
-    inspect_job.add_argument(
-        "--output", choices=("text", "json"), default="text", help="Output format."
-    )
-    inspect_job.set_defaults(func=cmd_inspect_job)
 
     from .environment_config import add_environment_registry_args
 
@@ -370,76 +354,6 @@ def build_parser() -> argparse.ArgumentParser:
     init_vm.add_argument("--ssh-private-key-file")
     init_vm.add_argument("--output", choices=("text", "json"), default="text")
     init_vm.set_defaults(func=cmd_init_vm)
-
-    ensure_ssh_key = subparsers.add_parser(
-        "ensure-ucloud-ssh-key",
-        help="Create a UCloud account SSH key if the public key is not already registered.",
-    )
-    add_config_args(ensure_ssh_key)
-    add_session_arg(ensure_ssh_key)
-    ensure_ssh_key.add_argument(
-        "--title",
-        default="ucloud-sandboxes gateway init",
-        help="Title used when creating the UCloud SSH key.",
-    )
-    ensure_ssh_key.add_argument(
-        "--public-key-file",
-        required=True,
-        type=Path,
-        help="OpenSSH public key file to register with UCloud.",
-    )
-    ensure_ssh_key.add_argument(
-        "--output", choices=("text", "json"), default="text", help="Output format."
-    )
-    ensure_ssh_key.set_defaults(func=cmd_ensure_ucloud_ssh_key)
-
-    network_attachment = subparsers.add_parser(
-        "vm-network-attachment",
-        help="Render the UCloud job fragment for private-network VM membership.",
-    )
-    add_config_args(network_attachment)
-    network_attachment.add_argument(
-        "--private-network-id",
-        help="UCloud private network resource id.",
-    )
-    network_attachment.add_argument(
-        "--hostname",
-        help="Hostname used by this VM inside the private network.",
-    )
-    network_attachment.add_argument(
-        "--hostname-seed",
-        help="Seed for generating a stable hostname when --hostname is omitted.",
-    )
-    network_attachment.add_argument(
-        "--hostname-prefix",
-        help="Prefix used with --hostname-seed. Defaults to sandbox-node.",
-    )
-    network_attachment.add_argument(
-        "--output", choices=("text", "json"), default="json", help="Output format."
-    )
-    network_attachment.set_defaults(func=cmd_vm_network_attachment)
-
-    public_link_attachment = subparsers.add_parser(
-        "vm-public-link-attachment",
-        help="Render the UCloud job fragment for binding a public link to a VM port.",
-    )
-    add_config_args(public_link_attachment)
-    public_link_attachment.add_argument(
-        "--public-link-id",
-        help="UCloud public link resource id. Defaults to provider.gateway_public_link_id.",
-    )
-    public_link_attachment.add_argument(
-        "--port",
-        type=int,
-        help=(
-            "VM-local port exposed through the public link. Defaults to "
-            f"provider.gateway_public_link_port or {DEFAULT_PUBLIC_LINK_PORT}."
-        ),
-    )
-    public_link_attachment.add_argument(
-        "--output", choices=("text", "json"), default="json", help="Output format."
-    )
-    public_link_attachment.set_defaults(func=cmd_vm_public_link_attachment)
 
     registry_prune = subparsers.add_parser(
         "registry-prune",
@@ -622,40 +536,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     submit_vm.set_defaults(func=cmd_submit_vm)
 
-    open_vm_web = subparsers.add_parser(
-        "open-vm-web",
-        help="Open/configure a UCloud VM web session for a public-link target port.",
-    )
-    add_config_args(open_vm_web)
-    add_session_arg(open_vm_web)
-    open_vm_web.add_argument("job_id", help="UCloud VM job id.")
-    open_vm_web.add_argument(
-        "--port",
-        type=int,
-        default=DEFAULT_PUBLIC_LINK_PORT,
-        help=f"VM-local web target port. Defaults to {DEFAULT_PUBLIC_LINK_PORT}.",
-    )
-    open_vm_web.add_argument(
-        "--rank",
-        type=int,
-        default=0,
-        help="Replica rank for the VM job. Defaults to 0.",
-    )
-    open_vm_web.add_argument(
-        "--output", choices=("text", "json"), default="text", help="Output format."
-    )
-    open_vm_web.set_defaults(func=cmd_open_vm_web)
-
-    heartbeats = subparsers.add_parser(
-        "heartbeats",
-        help="List stored node heartbeats.",
-    )
-    add_config_args(heartbeats)
-    heartbeats.add_argument(
-        "--output", choices=("text", "json"), default="text", help="Output format."
-    )
-    heartbeats.set_defaults(func=cmd_heartbeats)
-
     loop = subparsers.add_parser(
         "autoscaler",
         help="Plan or execute the deployment autoscaler.",
@@ -812,20 +692,6 @@ def telemetry_from_args(
 
 def cmd_sample_config(_args: argparse.Namespace) -> int:
     print(json.dumps(DeploymentConfig.default().to_dict(), indent=2, sort_keys=True))
-    return 0
-
-
-def cmd_inspect_job(args: argparse.Namespace) -> int:
-    config = load_config(args)
-    if not ucloud_settings(config).project_id:
-        raise ValueError("provider.scope_id is required")
-    client = UCloudClient(SessionStore(Path(ucloud_settings(config).session_file)))
-    payload = client.retrieve_job(ucloud_settings(config).project_id, args.job_id)
-    job = instance_from_payload(payload)
-    if args.output == "json":
-        print_json(vm_job_to_dict(job))
-    else:
-        print_vm_job(job)
     return 0
 
 
@@ -1399,122 +1265,6 @@ def cmd_init_vm(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_ensure_ucloud_ssh_key(args: argparse.Namespace) -> int:
-    config = load_config(args)
-    public_key = read_public_ssh_key_file(args.public_key_file)
-    client = UCloudClient(SessionStore(Path(ucloud_settings(config).session_file)))
-
-    existing = find_ucloud_ssh_key(client.browse_ssh_keys(), public_key)
-    response: dict[str, Any] | None = None
-    create_timeout = False
-    if existing is None:
-        try:
-            response = client.create_ssh_key(title=args.title, key=public_key)
-        except TimeoutError:
-            create_timeout = True
-        existing = find_ucloud_ssh_key(client.browse_ssh_keys(), public_key)
-        if existing is None and create_timeout:
-            raise UCloudError(
-                "Timed out while creating the UCloud SSH key, and a follow-up browse "
-                "did not find it."
-            )
-
-    result = {
-        "present": existing is not None,
-        "created": response is not None or create_timeout,
-        "timedOutAfterCreate": create_timeout,
-        "id": existing.get("id") if isinstance(existing, dict) else None,
-        "title": (
-            existing.get("specification", {}).get("title")
-            if isinstance(existing.get("specification"), dict)
-            else None
-        )
-        if isinstance(existing, dict)
-        else None,
-        "response": response or {},
-    }
-    if args.output == "json":
-        print_json(result)
-    else:
-        status = "created" if result["created"] else "already present"
-        print(
-            f"UCloud SSH key {status}: {result['id'] or ''} {result['title'] or ''}".rstrip()
-        )
-        if create_timeout:
-            print("Create request timed out, but follow-up browse found the key.")
-    return 0
-
-
-def cmd_vm_network_attachment(args: argparse.Namespace) -> int:
-    config = load_config(args)
-    private_network_id = (
-        args.private_network_id or ucloud_settings(config).private_network_id
-    )
-    if not private_network_id:
-        raise ValueError(
-            "private network id is required via --private-network-id or config."
-        )
-    hostname_prefix = args.hostname_prefix or "sandbox-node"
-    hostname = args.hostname
-    if not hostname:
-        seed = args.hostname_seed or private_network_id
-        hostname = stable_hostname(seed, prefix=hostname_prefix)
-    attachment = PrivateNetworkAttachment(
-        network_id=private_network_id,
-        hostname=hostname,
-    )
-    fragment = apply_private_network_attachment({}, attachment)
-    result = {
-        "privateNetworkId": attachment.network_id,
-        "hostname": attachment.hostname,
-        "resource": attachment.to_resource(),
-        "jobFragment": fragment,
-    }
-    if args.output == "json":
-        print_json(result)
-    else:
-        print(f"Private network: {attachment.network_id}")
-        print(f"Hostname: {attachment.hostname}")
-        print_json(fragment)
-    return 0
-
-
-def cmd_vm_public_link_attachment(args: argparse.Namespace) -> int:
-    config = load_config(args)
-    public_link_id = (
-        args.public_link_id or ucloud_settings(config).gateway_public_link_id
-    )
-    if not public_link_id:
-        raise ValueError(
-            "public link id is required via --public-link-id or "
-            "provider.gateway_public_link_id."
-        )
-    port = (
-        args.port
-        if args.port is not None
-        else ucloud_settings(config).gateway_public_link_port
-        or DEFAULT_PUBLIC_LINK_PORT
-    )
-    attachment = PublicLinkAttachment(
-        link_id=public_link_id,
-        port=port,
-    )
-    fragment = apply_public_link_attachment({}, attachment)
-    result = {
-        "publicLinkId": attachment.link_id,
-        "port": attachment.port,
-        "resource": attachment.to_resource(),
-        "jobFragment": fragment,
-    }
-    if args.output == "json":
-        print_json(result)
-    else:
-        print(f"Public link: {attachment.link_id}")
-        print(f"Port: {attachment.port}")
-        print_json(fragment)
-    return 0
-
-
 def cmd_registry_prune(args: argparse.Namespace) -> int:
     config = load_config(args)
     plan = run_registry_prune(
@@ -1627,62 +1377,6 @@ def cmd_submit_vm(args: argparse.Namespace) -> int:
         else:
             print_json(payload)
             print("Dry-run only. Re-run with --execute to submit the VM job.")
-    return 0
-
-
-def cmd_open_vm_web(args: argparse.Namespace) -> int:
-    config = load_config(args)
-    if not ucloud_settings(config).project_id:
-        raise ValueError("provider.scope_id is required")
-    if args.port < 1 or args.port > 65535:
-        raise ValueError("port must be in [1, 65535].")
-    if args.rank < 0:
-        raise ValueError("rank cannot be negative.")
-
-    client = UCloudClient(SessionStore(Path(ucloud_settings(config).session_file)))
-    response = client.open_interactive_session(
-        ucloud_settings(config).project_id,
-        args.job_id,
-        session_type="WEB",
-        rank=args.rank,
-        port=args.port,
-    )
-    if args.output == "json":
-        print_json(response)
-    else:
-        print(
-            f"Opened VM web session for job {args.job_id} rank {args.rank} port {args.port}."
-        )
-        for item in response.get("responses", []):
-            session = item.get("session") if isinstance(item, dict) else None
-            if isinstance(session, dict) and session.get("redirectClientTo"):
-                print(f"URL: {session['redirectClientTo']}")
-    return 0
-
-
-def cmd_heartbeats(args: argparse.Namespace) -> int:
-    config = load_config(args)
-    control_state_file = config.control_state_file()
-    heartbeats = ControlStateStore(control_state_file).load_heartbeats()
-    nodes = [heartbeat_to_dict(heartbeats[job_id]) for job_id in sorted(heartbeats)]
-    if args.output == "json":
-        print_json({"controlStateFile": str(control_state_file), "nodes": nodes})
-    else:
-        print(f"Control state: {control_state_file}")
-        if not nodes:
-            print("No heartbeats found.")
-        for node in nodes:
-            total = node.get("total_resources", {})
-            used = node.get("used_resources", {})
-            print(
-                f"- node={node['node_id']} job={node['job_id']} "
-                f"active={node['active_sandboxes']} "
-                f"url={node.get('node_url') or ''} "
-                f"capabilities={','.join(node.get('capabilities', []))} "
-                f"used={resource_summary(used)} "
-                f"total={resource_summary(total)} "
-                f"updated={node['updated_at']}"
-            )
     return 0
 
 
@@ -2923,80 +2617,6 @@ def resources_from_vm_job(
     )
 
 
-def print_vm_job(job: ProviderInstance) -> None:
-    print(f"Job: {job.id}")
-    print(f"State: {job.state}")
-    print(f"Application: {job.application_name}:{job.application_version}")
-    print(f"Product: {job.product_id} ({job.product_category})")
-    print(f"Machine: {job.cpu or '?'} vCPU, {job.memory_gb or '?'} GB RAM")
-    print(f"Disk: {job.disk_gb or '?'} GB")
-    print(f"Hostname: {job.hostname or ''}")
-    print(f"SSH enabled: {job.ssh_enabled}")
-    print(f"Private networks: {', '.join(job.private_network_ids)}")
-    print(f"Queue status: {job.queue_status or ''}")
-    if job.latest_note:
-        print(f"Latest note: {job.latest_note}")
-
-
-def print_plan(
-    nodes: list[Any],
-    decision: Any,
-    control_state_file: Path,
-    *,
-    provider_kind: str,
-    provider_scope_id: str,
-    footer: str | None = "Dry-run only. Mutation commands are not implemented yet.",
-) -> None:
-    unreachable = getattr(decision, "unreachable_nodes", 0)
-    unreachable_suffix = f", {unreachable} unreachable" if unreachable else ""
-    print(f"Provider: {provider_kind} ({provider_scope_id})")
-    print(f"Control state: {control_state_file}")
-    print(
-        "Nodes: "
-        f"{decision.ready_nodes} ready, "
-        f"{decision.provisioning_nodes} provisioning"
-        f"{unreachable_suffix}, "
-        f"{decision.total_nodes} total"
-    )
-    print(
-        "Resources: "
-        f"pending={resource_summary(decision.pending_resources.to_dict())}, "
-        f"prepared={resource_summary(decision.prepared_resources.to_dict())}, "
-        f"desired={resource_summary(decision.desired_resources.to_dict())}, "
-        f"projected_free={resource_summary(decision.projected_free_resources.to_dict())}, "
-        f"deficit={resource_summary(decision.resource_deficit.to_dict())}"
-    )
-    visible_nodes = [node for node in nodes if not node.job.is_final]
-    if not visible_nodes:
-        print("No pool nodes matched the configured selection.")
-    for node in visible_nodes:
-        heartbeat = "fresh" if node.heartbeat_fresh else "missing/stale"
-        resource_suffix = ""
-        if node.heartbeat is not None:
-            resource_suffix = (
-                f" used={resource_summary(node.heartbeat.used_resources.to_dict())}"
-                f" free={resource_summary(node.heartbeat.free_resources.to_dict())}"
-                f" total={resource_summary(node.heartbeat.total_resources.to_dict())}"
-            )
-        print(
-            f"- job={node.job_id} state={node.state} "
-            f"active_sandboxes={node.active_sandboxes} "
-            f"heartbeat={heartbeat}{resource_suffix}"
-        )
-    print("Decision:")
-    for action in decision.actions:
-        if action.kind == "create":
-            print(f"- create {action.count}: {action.reason}")
-        elif action.kind == "stop":
-            print(f"- stop {', '.join(action.job_ids)}: {action.reason}")
-        else:
-            print(f"- {action.kind}: {action.reason}")
-    for reason in decision.reasons:
-        print(f"Reason: {reason}")
-    if footer:
-        print(footer)
-
-
 def print_reconcile(
     nodes: list[Any],
     decision: Any,
@@ -3006,139 +2626,35 @@ def print_reconcile(
     result: dict[str, Any],
 ) -> None:
     provider = result["provider"]
-    print_plan(
-        nodes,
-        decision,
-        control_state_file,
-        provider_kind=str(provider["kind"]),
-        provider_scope_id=str(provider["scopeId"]),
-        footer=None,
+    unreachable = getattr(decision, "unreachable_nodes", 0)
+    print(
+        f"Provider: {provider['kind']} ({provider['scopeId']}) | "
+        f"state={control_state_file} | "
+        f"nodes={decision.ready_nodes} ready, {decision.provisioning_nodes} prov"
+        f"{f', {unreachable} unreachable' if unreachable else ''}, {decision.total_nodes} total"
     )
-    builder_decision = result.get("rawBuilderDecision")
-    if builder_decision is not None:
-        print("Builder decision:")
-        for action in builder_decision.actions:
-            if action.kind == "create":
-                print(f"- create {action.count}: {action.reason}")
-            elif action.kind == "stop":
-                print(f"- stop {', '.join(action.job_ids)}: {action.reason}")
-            else:
-                print(f"- {action.kind}: {action.reason}")
-        for reason in builder_decision.reasons:
-            print(f"Builder reason: {reason}")
-    print("Create intents:")
-    if not create_intents:
-        print("- none")
-    for intent in create_intents:
-        print(
-            f"- {intent.name} ({intent.role}): host={intent.node_id} "
-            f"url={intent.node_url}"
-        )
-    print("Stop intents:")
-    requested_stop_job_ids = tuple(result.get("requestedStopJobIds", []))
-    blocked_stop_job_ids = tuple(result.get("blockedStopJobIds", []))
-    blocked_detach_job_ids = set(
-        result.get("blocked_storage_native_detach_stop_job_ids", [])
+    print(
+        "Resources: "
+        f"pending={resource_summary(decision.pending_resources.to_dict())} "
+        f"desired={resource_summary(decision.desired_resources.to_dict())} "
+        f"free={resource_summary(decision.projected_free_resources.to_dict())} "
+        f"deficit={resource_summary(decision.resource_deficit.to_dict())}"
     )
-    if not requested_stop_job_ids:
-        print("- none")
-    for job_id in stop_job_ids:
-        print(f"- {job_id}")
-    for job_id in blocked_stop_job_ids:
-        if job_id in blocked_detach_job_ids:
-            print(f"- {job_id} (blocked: worker storage cannot detach safely)")
-        else:
-            print(f"- {job_id} (blocked: missing matching deployment label)")
-    soft_drain = result.get("softDrain") or {}
-    if soft_drain.get("jobId") or soft_drain.get("clearedJobIds"):
-        print("Soft-drain:")
-        if soft_drain.get("jobId"):
-            state = "selected" if soft_drain.get("selected") else "draining"
-            print(f"- {soft_drain['jobId']} ({state})")
-        for job_id in soft_drain.get("clearedJobIds", []):
-            print(f"- {job_id} (cleared)")
-        for move in result.get("softDrainMoveResults", []):
-            outcome = (
-                f"moved to {move['destinationJobId']}"
-                if move.get("requestSucceeded")
-                else "skipped" if move.get("skipped")
-                else f"failed: {move.get('error')}"
-            )
-            print(f"- move {move['sandboxId']}: {outcome}")
-    for item in result.get("stuck_start_results", []):
-        outcome = "deleted" if item.get("deleted") else f"failed: {item.get('error')}"
-        print(
-            f"Stuck start {item['sandbox_id']} (generation {item['generation']}) "
-            f"on {item['job_id']}: {outcome}"
-        )
-    print("Bootstrap intents:")
-    bootstrap_intents = result.get("rawBootstrapIntents", [])
-    if not bootstrap_intents:
-        print("- none")
-    for intent in bootstrap_intents:
-        status = "runnable" if intent.runnable else "blocked"
-        print(
-            f"- {intent.job_id} ({intent.role}, {status}): "
-            f"node={intent.node_id} reason={intent.reason}"
-        )
-    bootstrap_results = result.get("bootstrapResults", [])
-    for item in bootstrap_results:
-        if item.get("skipped"):
-            print(f"Skipped init for {item.get('jobId')}: {item.get('reason')}")
-        else:
-            print(
-                f"Init {item.get('status')} for {item.get('jobId')}: "
-                f"returncode={item.get('returncode')}"
-            )
-    submitted_operations = [
-        item
-        for item in result.get("providerOperationResults", [])
-        if item.get("source") == "planned"
-    ]
-    if any(item.get("kind") == "create" for item in submitted_operations):
-        created = result.get("createdJobIds", [])
-        created_label = ", ".join(created) if created else "(none returned)"
-        print(f"Submitted create jobs: {created_label}")
-        for error in dict.fromkeys(
-            item["error"] for item in submitted_operations
-            if item.get("kind") == "create" and item.get("state") == "failed" and item.get("error")
-        ):
-            print(f"Create failed: {error}")
-    elif create_intents:
-        print("Create dry-run only. Re-run with --execute to submit planned VMs.")
-    if any(item.get("kind") == "stop" for item in submitted_operations):
-        print(f"Executed stop requests: {', '.join(stop_job_ids)}")
-        if blocked_stop_job_ids:
-            print(f"Skipped blocked stop requests: {', '.join(blocked_stop_job_ids)}")
-    elif requested_stop_job_ids:
-        if blocked_stop_job_ids:
-            if result.get("execute"):
-                if set(blocked_stop_job_ids) == blocked_detach_job_ids:
-                    print(
-                        "No stop requests executed. Parked storage-native state "
-                        "cannot detach from its worker safely."
-                    )
-                else:
-                    print(
-                        "No stop requests executed. Some jobs lack a matching "
-                        "deployment label or detachable published storage."
-                    )
-            else:
-                print(
-                    "Stop blocked: jobs require matching deployment and ownership "
-                    "labels."
-                )
-        else:
-            if result.get("execute"):
-                print(
-                    "Stop request is waiting for drain proof; no provider stop "
-                    "was submitted this cycle."
-                )
-            else:
-                print(
-                    "Stop dry-run only. Re-run with --execute to terminate "
-                    "planned jobs."
-                )
+    for node in (n for n in nodes if not n.job.is_final):
+        hb = "fresh" if node.heartbeat_fresh else "stale"
+        print(f"- job={node.job_id} state={node.state} sandboxes={node.active_sandboxes} hb={hb}")
+    for label, dec in (("Decision", decision), ("Builder", result.get("rawBuilderDecision"))):
+        if dec is not None:
+            actions = [f"{a.kind}({a.count or ','.join(a.job_ids)}): {a.reason}" for a in dec.actions]
+            print(f"{label}: {'; '.join(actions) or 'none'}")
+    if create_intents:
+        print("Creates:", ", ".join(f"{i.name}({i.role})" for i in create_intents))
+    if stop_job_ids:
+        print("Stops:", ", ".join(stop_job_ids))
+    if result.get("createdJobIds"):
+        print("Submitted create jobs:", ", ".join(result["createdJobIds"]))
+    for item in result.get("bootstrapResults", []):
+        print(f"Init {item.get('status') or 'skipped'} {item.get('jobId')}: {item.get('reason') or item.get('returncode')}")
 
 
 def vm_job_to_dict(job: ProviderInstance) -> dict[str, Any]:
@@ -3410,16 +2926,6 @@ def read_public_ssh_key_file(path: Path) -> str:
     ):
         raise ValueError("public key file does not look like an OpenSSH public key.")
     return public_key
-
-
-def find_ucloud_ssh_key(
-    items: list[dict[str, Any]], public_key: str
-) -> dict[str, Any] | None:
-    for item in items:
-        specification = item.get("specification")
-        if isinstance(specification, dict) and specification.get("key") == public_key:
-            return item
-    return None
 
 
 def vm_init_options_for_job(

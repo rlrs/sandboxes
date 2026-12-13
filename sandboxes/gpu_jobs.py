@@ -354,31 +354,6 @@ def artifact_signer_from_snapshot_store(
     )
 
 
-def worker_matches_gpu_job(
-    job: GpuJobRecord,
-    *,
-    pool_name: str = "",
-    gpu_model: str = "",
-    gpu_count: int = 1,
-    gpu_vram_mb: int = 0,
-) -> bool:
-    """Pure decision: whether a worker with given GPU shape can claim ``job``."""
-
-    if job.pool_name and pool_name and job.pool_name != pool_name:
-        return False
-    if job.pool_name and not pool_name:
-        return False
-    if gpu_count < job.gpu.count:
-        return False
-    if job.gpu.model and gpu_model and job.gpu.model.lower() != gpu_model.lower():
-        return False
-    if job.gpu.model and not gpu_model:
-        return False
-    if job.gpu.min_vram_mb > 0 and gpu_vram_mb < job.gpu.min_vram_mb:
-        return False
-    return True
-
-
 def _record_from_pg_row(row: Mapping[str, Any]) -> GpuJobRecord:
     cmd = row["command_json"]
     if isinstance(cmd, str):

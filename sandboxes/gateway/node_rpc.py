@@ -383,23 +383,6 @@ def proxy_content_length(headers: Any) -> int | None:
     return length
 
 
-def read_bounded_proxy_body(response: Any, *, max_bytes: int) -> bytes:
-    content_length = proxy_content_length(response.headers)
-    if content_length is not None and content_length > max_bytes:
-        raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = response.read(min(PROXY_STREAM_CHUNK_BYTES, max_bytes + 1 - total))
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise ProxyResponseTooLargeError(f"upstream response exceeds the {max_bytes} byte limit")
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
 def structured_proxy_error(response: ProxiedResponse) -> dict[str, Any] | None:
     if response.status < 400 or _response_looks_json(response):
         return None

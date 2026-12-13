@@ -7,7 +7,7 @@ import math
 import re
 from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, field_validator, model_validator
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from .resource_evidence import MemoryBackingCapacity, ResourceEvidence
@@ -112,11 +112,7 @@ class ResourceQuantity:
         )
 
     def to_dict(self) -> dict[str, float | int]:
-        return {
-            "vcpu": self.vcpu,
-            "memory_mb": self.memory_mb,
-            "disk_mb": self.disk_mb,
-        }
+        return asdict(self)
 
     def scaled(self, *, cpu: float, memory: float, disk: float) -> "ResourceQuantity":
         return ResourceQuantity(
@@ -251,6 +247,36 @@ class SandboxMemoryObservation:
             return None
 
 
+_OPERATION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_SPEC_HASH_RE = re.compile(r"[0-9a-f]{64}")
+_SNAPSHOT_KEYS = frozenset({
+    "storage_schema",
+    "snapshot_manifest_digest",
+    "snapshot_repository",
+    "snapshot_tag",
+    "storage_snapshot",
+})
+
+
+class _SandboxInventoryPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sandbox_id: Any
+    generation: Any
+    operation_id: StrictStr
+    spec_hash: StrictStr
+    state: StrictStr = Field(min_length=1)
+    resources: Any
+    storage_schema: StrictStr = ""
+    snapshot_manifest_digest: StrictStr = ""
+    snapshot_repository: StrictStr = ""
+    snapshot_tag: StrictStr = ""
+    storage_snapshot: dict[str, Any] = Field(default_factory=dict)
+    storage_dependency: dict[str, Any] | None = None
+    memory_observation: Any = None
+    managed_process: Any = None
+
+
 @dataclass(frozen=True)
 class SandboxInventoryEntry:
     """A versioned node-side observation of one sandbox.
@@ -277,30 +303,23 @@ class SandboxInventoryEntry:
     managed_process: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
-        if self.storage_dependency is not None and not isinstance(
-            self.storage_dependency, dict
-        ):
+        if self.storage_dependency is not None and not isinstance(self.storage_dependency, dict):
             raise ValueError("sandbox storage dependency must be an object")
         if not self.sandbox_id:
             raise ValueError("sandbox inventory id is required")
         if self.generation < 1:
             raise ValueError("sandbox inventory generation must be positive")
-        if (
-            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", self.operation_id)
-            is None
-        ):
+        if _OPERATION_ID_RE.fullmatch(self.operation_id) is None:
             raise ValueError("sandbox inventory operation_id is invalid")
-        if re.fullmatch(r"[0-9a-f]{64}", self.spec_hash) is None:
+        if _SPEC_HASH_RE.fullmatch(self.spec_hash) is None:
             raise ValueError("sandbox inventory spec_hash is invalid")
         if not self.state:
             raise ValueError("sandbox inventory state is required")
         if not self.resources.is_valid:
             raise ValueError("sandbox inventory resources are invalid")
         snapshot_values = (
-            self.storage_schema,
-            self.snapshot_manifest_digest,
-            self.snapshot_repository,
-            self.snapshot_tag,
+            self.storage_schema, self.snapshot_manifest_digest,
+            self.snapshot_repository, self.snapshot_tag,
         )
         if any(snapshot_values) != all(snapshot_values):
             raise ValueError("sandbox inventory snapshot identity is incomplete")
@@ -317,106 +336,36 @@ class SandboxInventoryEntry:
     def from_dict(cls, raw: object) -> "SandboxInventoryEntry | None":
         if not isinstance(raw, dict):
             return None
-        sandbox_id = str(raw.get("sandbox_id") or "").strip()
-        if not sandbox_id:
-            return None
-        required_keys = {
-            "sandbox_id",
-            "generation",
-            "operation_id",
-            "spec_hash",
-            "state",
-            "resources",
-        }
-        snapshot_keys = {
-            "storage_schema",
-            "snapshot_manifest_digest",
-            "snapshot_repository",
-            "snapshot_tag",
-            "storage_snapshot",
-        }
-        supplied_snapshot_keys = set(raw) & snapshot_keys
-        allowed_keys = required_keys | snapshot_keys | {
-            "storage_dependency", "memory_observation", "managed_process",
-        }
-        if not required_keys.issubset(raw) or set(raw) - allowed_keys:
-            return None
-        if supplied_snapshot_keys and supplied_snapshot_keys != snapshot_keys:
-            return None
-        generation_raw = raw.get("generation")
-        if isinstance(generation_raw, bool):
+        supplied_snapshot = set(raw) & _SNAPSHOT_KEYS
+        if supplied_snapshot and supplied_snapshot != _SNAPSHOT_KEYS:
             return None
         try:
-            generation = int(generation_raw)
-        except (TypeError, ValueError):
+            p = _SandboxInventoryPayload.model_validate(raw)
+            if isinstance(p.generation, bool):
+                return None
+            generation = int(p.generation)
+            sandbox_id = str(p.sandbox_id or "").strip()
+            resources = ResourceQuantity.from_dict(p.resources)
+            return cls(
+                sandbox_id=sandbox_id,
+                generation=generation,
+                operation_id=p.operation_id,
+                spec_hash=p.spec_hash,
+                state=p.state,
+                resources=resources,
+                storage_schema=p.storage_schema,
+                snapshot_manifest_digest=p.snapshot_manifest_digest,
+                snapshot_repository=p.snapshot_repository,
+                snapshot_tag=p.snapshot_tag,
+                storage_snapshot=dict(p.storage_snapshot),
+                storage_dependency=dict(p.storage_dependency) if p.storage_dependency is not None else None,
+                memory_observation=SandboxMemoryObservation.from_dict(p.memory_observation),
+                # Evidence for the gateway's job cache only: a malformed record
+                # never costs the sandbox its inventory entry.
+                managed_process=dict(p.managed_process) if isinstance(p.managed_process, dict) else None,
+            )
+        except (ValidationError, TypeError, ValueError):
             return None
-        if generation < 1:
-            return None
-        operation_id = raw.get("operation_id")
-        spec_hash = raw.get("spec_hash")
-        state = raw.get("state")
-        if (
-            not isinstance(operation_id, str)
-            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", operation_id) is None
-            or not isinstance(spec_hash, str)
-            or re.fullmatch(r"[0-9a-f]{64}", spec_hash) is None
-            or not isinstance(state, str)
-            or not state
-        ):
-            return None
-        try:
-            resources = ResourceQuantity.from_dict(raw["resources"])
-        except ValueError:
-            return None
-        storage_schema = raw.get("storage_schema", "")
-        snapshot_manifest_digest = raw.get("snapshot_manifest_digest", "")
-        snapshot_repository = raw.get("snapshot_repository", "")
-        snapshot_tag = raw.get("snapshot_tag", "")
-        storage_snapshot = raw.get("storage_snapshot", {})
-        storage_dependency = raw.get("storage_dependency")
-        if storage_dependency is not None and not isinstance(storage_dependency, dict):
-            return None
-        if (
-            not isinstance(storage_schema, str)
-            or not isinstance(snapshot_manifest_digest, str)
-            or not isinstance(snapshot_repository, str)
-            or not isinstance(snapshot_tag, str)
-            or not isinstance(storage_snapshot, dict)
-        ):
-            return None
-        snapshot_values = (
-            storage_schema,
-            snapshot_manifest_digest,
-            snapshot_repository,
-            snapshot_tag,
-        )
-        if any(snapshot_values) != all(snapshot_values):
-            return None
-        if bool(storage_snapshot) != all(snapshot_values):
-            return None
-        return cls(
-            sandbox_id=sandbox_id,
-            generation=generation,
-            operation_id=operation_id,
-            spec_hash=spec_hash,
-            state=state,
-            resources=resources,
-            storage_schema=storage_schema,
-            snapshot_manifest_digest=snapshot_manifest_digest,
-            snapshot_repository=snapshot_repository,
-            snapshot_tag=snapshot_tag,
-            storage_snapshot=dict(storage_snapshot),
-            storage_dependency=(
-                dict(storage_dependency) if storage_dependency is not None else None
-            ),
-            memory_observation=SandboxMemoryObservation.from_dict(raw.get("memory_observation")),
-            # Evidence for the gateway's job cache only: a malformed record
-            # never costs the sandbox its inventory entry.
-            managed_process=(
-                dict(raw["managed_process"])
-                if isinstance(raw.get("managed_process"), dict) else None
-            ),
-        )
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -641,81 +590,42 @@ class NodeRuntimeMetrics:
         field_names = {item.name for item in fields(cls)}
         if not isinstance(raw, dict):
             return None
-        raw = dict(raw)
-        for name, default in NODE_RUNTIME_METRIC_DEFAULTS.items():
-            raw.setdefault(name, default)
-        if set(raw) != field_names:
+        raw = {**NODE_RUNTIME_METRIC_DEFAULTS, **raw}
+        if set(raw) != field_names or (collected_at := parse_iso_datetime(raw["collected_at"])) is None:
             return None
-        collected_at = parse_iso_datetime(raw["collected_at"])
-        if collected_at is None:
-            return None
+        nested_parsers = (
+            ("resource_evidence", ResourceEvidence.from_dict),
+            ("resident_wait", ResidentWaitMetrics.from_dict),
+            ("memory_backing", MemoryBackingCapacity.from_dict),
+            ("environment_io", environment_io_metrics),
+        )
+        values: dict[str, object] = {"collected_at": collected_at}
+        for name, parser in nested_parsers:
+            val = raw[name]
+            if val is not None:
+                val = parser(val)
+                if val is None:
+                    return None
+            values[name] = val
         float_fields = {
-            "cpu_percent",
-            "cpu_steal_percent",
-            "cpu_vcpu",
-            "memory_percent",
-            "memory_psi_some_avg10",
-            "memory_psi_full_avg10",
-            "io_psi_some_avg10",
-            "io_psi_full_avg10",
-            "load_average_1m",
-            "load_average_5m",
-            "load_average_15m",
-        }
-        evidence = raw["resource_evidence"]
-        if evidence is not None:
-            evidence = ResourceEvidence.from_dict(evidence)
-            if evidence is None:
-                return None
-        resident_wait = raw["resident_wait"]
-        if resident_wait is not None:
-            resident_wait = ResidentWaitMetrics.from_dict(resident_wait)
-            if resident_wait is None:
-                return None
-        memory_backing = raw["memory_backing"]
-        if memory_backing is not None:
-            memory_backing = MemoryBackingCapacity.from_dict(memory_backing)
-            if memory_backing is None:
-                return None
-        environment_io = raw["environment_io"]
-        if environment_io is not None:
-            environment_io = environment_io_metrics(environment_io)
-            if environment_io is None:
-                return None
-        values: dict[str, object] = {
-            "collected_at": collected_at,
-            "resource_evidence": evidence,
-            "resident_wait": resident_wait,
-            "memory_backing": memory_backing,
-            "environment_io": environment_io,
+            "cpu_percent", "cpu_steal_percent", "cpu_vcpu", "memory_percent",
+            "memory_psi_some_avg10", "memory_psi_full_avg10",
+            "io_psi_some_avg10", "io_psi_full_avg10",
+            "load_average_1m", "load_average_5m", "load_average_15m",
         }
         for name in float_fields:
-            value = raw[name]
-            if value is not None and (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-            ):
+            val = raw[name]
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val)):
                 return None
-            values[name] = None if value is None else float(value)
-        device_pool_enabled = raw["storage_device_pool_enabled"]
-        if not isinstance(device_pool_enabled, bool):
+            values[name] = None if val is None else float(val)
+        if not isinstance(raw["storage_device_pool_enabled"], bool):
             return None
-        values["storage_device_pool_enabled"] = device_pool_enabled
-        integer_fields = field_names - float_fields
-        integer_fields -= {
-            "collected_at",
-            "storage_device_pool_enabled",
-            "resource_evidence",
-            "resident_wait",
-            "memory_backing",
-            "environment_io",
-        }
-        for name in integer_fields:
-            value = raw[name]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        values["storage_device_pool_enabled"] = raw["storage_device_pool_enabled"]
+        for name in field_names - float_fields - set(values):
+            val = raw[name]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                 return None
-            values[name] = value
+            values[name] = val
         return cls(**values)
 
     def to_dict(self) -> dict[str, object]:
@@ -1073,32 +983,7 @@ class LiveScaleSignals:
     latest_schedule_age_seconds: int | None = None
 
     def to_dict(self) -> dict[str, float | int | None]:
-        return {
-            "window_seconds": self.window_seconds,
-            "observation_samples": self.observation_samples,
-            "latest_observation_age_seconds": (self.latest_observation_age_seconds),
-            "pressure_samples": self.pressure_samples,
-            "latest_pressure_age_seconds": self.latest_pressure_age_seconds,
-            "cpu_utilization": self.cpu_utilization,
-            "memory_utilization": self.memory_utilization,
-            "memory_psi_full_avg10": self.memory_psi_full_avg10,
-            "io_psi_full_avg10": self.io_psi_full_avg10,
-            "storage_queue_utilization": self.storage_queue_utilization,
-            "image_materialization_queue_utilization": (
-                self.image_materialization_queue_utilization
-            ),
-            "create_pressure_samples": self.create_pressure_samples,
-            "latest_create_pressure_age_seconds": (
-                self.latest_create_pressure_age_seconds
-            ),
-            "sandbox_create_rejections": self.sandbox_create_rejections,
-            "sandbox_create_limit": self.sandbox_create_limit,
-            "provisioning_samples": self.provisioning_samples,
-            "provisioning_p95_seconds": self.provisioning_p95_seconds,
-            "scale_up_wait_samples": self.scale_up_wait_samples,
-            "scale_up_wait_p95_seconds": self.scale_up_wait_p95_seconds,
-            "latest_schedule_age_seconds": self.latest_schedule_age_seconds,
-        }
+        return asdict(self)
 
 
 @pydantic_dataclass(frozen=True, config=STRICT_ARBITRARY_CONFIG)

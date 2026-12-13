@@ -916,84 +916,29 @@ class DeploymentConfig:
             provider.pop("session_file", None)
         # A rollback to 0.10.0 reads a missing flag as false.
         sandbox = {**asdict(self.sandbox), **dict.fromkeys(RETIRED_NODED_FLAGS, True)}
-        sandbox["direct_network_allow_tcp"] = list(
-            self.sandbox.direct_network_allow_tcp
-        )
-        return {
-            "schema": self.schema,
-            "deployment_id": self.deployment_id,
-            **({"relay_postgres": asdict(self.relay_postgres)} if self.relay_postgres is not None else {}),
-            **({"immutable_environments": self.immutable_environments.to_dict()} if self.immutable_environments is not None else {}),
-            **({"upstream_mirror": self.upstream_mirror.to_dict()} if self.upstream_mirror is not None else {}),
-            "provider": provider,
-            "data_root": self.data_root,
-            **(
-                {"node_package_root": self.node_package_root}
-                if self.node_package_root != DEFAULT_INSTALL_ROOT + "/release"
-                else {}
-            ),
-            "registry_store": asdict(self.registry_store),
-            "gateway_private_host": self.gateway_private_host,
-            "registry_private_ip": self.registry_private_ip,
-            "gateway_port": self.gateway_port,
-            "gateway_heartbeat_ttl_seconds": self.gateway_heartbeat_ttl_seconds,
-            "gateway_max_concurrent_sandbox_creates": (
-                self.gateway_max_concurrent_sandbox_creates
-            ),
-            "gateway_max_http_request_threads": self.gateway_max_http_request_threads,
-            "gateway_processes": self.gateway_processes,
-            "relay_port": self.relay_port,
-            "relay_request_timeout_seconds": self.relay_request_timeout_seconds,
-            "relay_worker_lease_seconds": self.relay_worker_lease_seconds,
-            "relay_completed_request_retention_seconds": (
-                self.relay_completed_request_retention_seconds
-            ),
-            "registry_port": self.registry_port,
-            "registry_retention_days": self.registry_retention_days,
-            "registry_keep_per_repository": self.registry_keep_per_repository,
-            **({"registry_disk_guard_enabled": False} if not self.registry_disk_guard_enabled else {}),
-            "registry_disk_cleanup_percent": self.registry_disk_cleanup_percent,
-            "registry_disk_target_percent": self.registry_disk_target_percent,
-            "registry_disk_refuse_percent": self.registry_disk_refuse_percent,
-            "registry_disk_gc_interval_seconds": self.registry_disk_gc_interval_seconds,
-            "registry_reference_grace_seconds": self.registry_reference_grace_seconds,
-            "registry_blob_grace_seconds": self.registry_blob_grace_seconds,
-            "autoscaler_interval_seconds": self.autoscaler_interval_seconds,
-            "autoscaler_max_init_per_cycle": self.autoscaler_max_init_per_cycle,
-            "autoscaler_init_retry_seconds": self.autoscaler_init_retry_seconds,
-            "autoscaler_init_timeout_seconds": self.autoscaler_init_timeout_seconds,
-            "autoscaler_max_pending_delete_retries_per_cycle": (
-                self.autoscaler_max_pending_delete_retries_per_cycle
-            ),
-            "autoscaler_max_stuck_start_deletes_per_cycle": (
-                self.autoscaler_max_stuck_start_deletes_per_cycle
-            ),
-            "autoscaler_max_unrouted_sandbox_deletes_per_cycle": (
-                self.autoscaler_max_unrouted_sandbox_deletes_per_cycle
-            ),
-            "autoscaler_max_orphaned_migration_reconciles_per_cycle": (
-                self.autoscaler_max_orphaned_migration_reconciles_per_cycle
-            ),
-            "autoscaler_max_storage_native_detaches_per_cycle": (
-                self.autoscaler_max_storage_native_detaches_per_cycle
-            ),
-            "heartbeat_interval_seconds": self.heartbeat_interval_seconds,
-            "telemetry": asdict(self.telemetry),
-            "snapshot_store": asdict(self.snapshot_store),
-            "policy": policy,
-            "sandbox": sandbox,
-            "builder": asdict(self.builder),
-            **(
-                {"dedicated_sandbox": asdict(self.dedicated_sandbox)}
-                if self.dedicated_sandbox is not None
-                else {}
-            ),
-            **(
-                {"pools": {name: pool.to_dict() for name, pool in self.pools.items()}}
-                if self.pools
-                else {}
-            ),
-        }
+        sandbox["direct_network_allow_tcp"] = list(self.sandbox.direct_network_allow_tcp)
+        out: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if f.name in {"provider", "policy", "sandbox", "pools", "relay_postgres", "immutable_environments", "upstream_mirror", "dedicated_sandbox", "node_package_root", "registry_disk_guard_enabled"}:
+                continue
+            out[f.name] = asdict(val) if hasattr(val, "__dataclass_fields__") else val
+        out.update(provider=provider, policy=policy, sandbox=sandbox)
+        if self.node_package_root != DEFAULT_INSTALL_ROOT + "/release":
+            out["node_package_root"] = self.node_package_root
+        if not self.registry_disk_guard_enabled:
+            out["registry_disk_guard_enabled"] = False
+        if self.relay_postgres is not None:
+            out["relay_postgres"] = asdict(self.relay_postgres)
+        if self.immutable_environments is not None:
+            out["immutable_environments"] = self.immutable_environments.to_dict()
+        if self.upstream_mirror is not None:
+            out["upstream_mirror"] = self.upstream_mirror.to_dict()
+        if self.dedicated_sandbox is not None:
+            out["dedicated_sandbox"] = asdict(self.dedicated_sandbox)
+        if self.pools:
+            out["pools"] = {name: pool.to_dict() for name, pool in self.pools.items()}
+        return out
 
     def _state_file(self, relative: str) -> Path:
         return Path(self.data_root) / relative

@@ -151,42 +151,6 @@ class UCloudClientTests(unittest.TestCase):
             with self.assertRaisesRegex(UCloudTransportError, "exceeded"):
                 client._open_json(object())
 
-    def test_open_interactive_session_includes_vm_web_port(self) -> None:
-        client = FakeUCloudClient()
-
-        response = client.open_interactive_session(
-            "project-1",
-            "job-1",
-            session_type="WEB",
-            rank=0,
-            port=8090,
-        )
-
-        self.assertEqual(
-            response["responses"][0]["session"]["redirectClientTo"],
-            "https://example.org",
-        )
-        self.assertEqual(
-            client.calls[0],
-            {
-                "method": "POST",
-                "path": "/api/jobs/interactiveSession",
-                "project_id": "project-1",
-                "params": None,
-                "json_body": {
-                    "type": "bulk",
-                    "items": [
-                        {
-                            "id": "job-1",
-                            "rank": 0,
-                            "sessionType": "WEB",
-                            "port": 8090,
-                        }
-                    ],
-                },
-            },
-        )
-
     def test_provider_uses_narrow_active_inventory_between_full_censuses(self) -> None:
         deployment_id = "deployment-1"
 

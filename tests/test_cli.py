@@ -18,10 +18,7 @@ from sandboxes.agent import build_heartbeat
 from sandboxes.autoscaler_state import (
     AutoscalerStateStore,
 )
-from sandboxes.cli import (
-    find_ucloud_ssh_key,
-    read_public_ssh_key_file,
-)
+from sandboxes.cli import read_public_ssh_key_file
 from sandboxes.config import DeploymentConfig
 from sandboxes.control_state import ControlStateStore
 from sandboxes.deployment import package_version
@@ -613,27 +610,6 @@ class CliTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 read_public_ssh_key_file(key_file)
-
-    def test_find_ucloud_ssh_key_matches_key_material(self) -> None:
-        items = [
-            {
-                "id": "1",
-                "specification": {"title": "other", "key": "ssh-ed25519 AAAA other"},
-            },
-            {
-                "id": "2",
-                "specification": {
-                    "title": "gateway",
-                    "key": "ssh-ed25519 BBBB gateway",
-                },
-            },
-        ]
-
-        self.assertEqual(
-            find_ucloud_ssh_key(items, "ssh-ed25519 BBBB gateway"),
-            items[1],
-        )
-        self.assertIsNone(find_ucloud_ssh_key(items, "ssh-ed25519 CCCC missing"))
 
     @allow_fixture_mutations
     def test_one_shot_autoscaler_refuses_competing_process_lock(self) -> None:
