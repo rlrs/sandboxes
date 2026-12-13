@@ -11,7 +11,8 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 from ..host_locks import HOST_LOCKS
-from ..images import ImageRecord, image_id_from_tag, uploaded_build_context_reference
+from ..build_context_store import uploaded_build_context_reference
+from ..image_models import ImageRecord, image_id_from_tag
 from ..metrics import MetricsStore
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..registry import heartbeat_from_dict

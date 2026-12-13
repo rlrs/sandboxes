@@ -20,7 +20,7 @@ from .deployment import (
     DEFAULT_INIT_VERSION,
     package_version,
 )
-from .images import DEFAULT_MAX_ACTIVE_IMAGE_BUILDS
+from .image_models import DEFAULT_MAX_ACTIVE_IMAGE_BUILDS
 from .networking import stable_hostname
 from .models import (
     ResourceQuantity,

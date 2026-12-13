@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..control_state import ControlStateStore
-from ..images import image_id_from_tag
+from ..image_models import image_id_from_tag
 from ..managed_registry import canonical_image_digest_ref, registry_host_from_image_ref
 from ..models import NodeHeartbeat, utc_now
 from .registry_refs import RegistryReferences

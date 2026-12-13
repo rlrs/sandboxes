@@ -125,7 +125,7 @@ def build_builder_node_agent_server(*args, **kwargs):
     kwargs.setdefault("deployment_id", "test-deployment")
     kwargs.setdefault("image_runtime", DockerImageRuntime(dry_run=True))
     server = _build_builder_node_agent_server(*args, **kwargs)
-    server.RequestHandlerClass._check_node_control_authorized = lambda _self: True
+    server.state.require_auth = False
     return server
 
 

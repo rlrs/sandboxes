@@ -15,7 +15,7 @@ import time
 from typing import Any, BinaryIO, Collection, Iterator
 from urllib.parse import unquote
 
-from .http_server import JsonHttpHandler, RequestBodyTooLargeError
+from .http_server import RequestBodyTooLargeError
 
 
 _DIGEST_RE = re.compile(r"sha256:([0-9a-f]{64})")
@@ -303,7 +303,13 @@ class BuildContextBlobStore:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def store_build_context_exchange(ex: Any, digest: str) -> None:
+def store_build_context_exchange(
+    ex: Any,
+    digest: str,
+    *,
+    store: BuildContextBlobStore | None = None,
+) -> None:
+    blob_store = store if store is not None else ex.build_context_store
     content_type = (ex.headers.get("Content-Type") or "").split(";", 1)[0]
     if content_type.strip().lower() != "application/gzip":
         ex.close_connection = True
@@ -313,13 +319,13 @@ def store_build_context_exchange(ex: Any, digest: str) -> None:
         )
         return
     try:
-        length = ex._request_content_length(max_bytes=ex.build_context_store.max_blob_bytes)
-        result = ex.build_context_store.put_with_status(
+        length = ex._request_content_length(max_bytes=blob_store.max_blob_bytes)
+        result = blob_store.put_with_status(
             digest,
             ContentLengthReader(ex.rfile, length),
             content_length=length,
         )
-        ex.build_context_store.gc(protected=(digest,))
+        blob_store.gc(protected=(digest,))
     except RequestBodyTooLargeError as exc:
         ex.close_connection = True
         ex._write_json({"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
@@ -334,11 +340,33 @@ def store_build_context_exchange(ex: Any, digest: str) -> None:
     )
 
 
-class BuildContextHttpHandler(JsonHttpHandler):
-    build_context_store: BuildContextBlobStore
-
-    def _store_build_context(self, digest: str) -> None:
-        store_build_context_exchange(self, digest)
+def uploaded_build_context_reference(
+    raw: dict[str, Any],
+    context_store: BuildContextBlobStore,
+) -> tuple[str, int]:
+    digest = raw.get("context_archive_digest")
+    if digest is None:
+        raise ValueError("context_archive_digest is required.")
+    if not isinstance(digest, str):
+        raise ValueError("context_archive_digest must be a string.")
+    if raw.get("context_archive_format") != "tar.gz":
+        raise ValueError("unsupported context_archive_format; expected tar.gz.")
+    if raw.get("context_path") != ".":
+        raise ValueError("context_path must be '.' for an uploaded build context.")
+    archive_size = raw.get("context_archive_size")
+    if isinstance(archive_size, bool) or not isinstance(archive_size, int):
+        raise ValueError("context_archive_size must be a non-negative integer.")
+    if archive_size < 0:
+        raise ValueError("context_archive_size must be a non-negative integer.")
+    try:
+        stored_size = context_store.size(digest)
+    except (FileNotFoundError, ValueError) as exc:
+        raise ValueError(f"build context {digest!r} has not been uploaded.") from exc
+    if stored_size != archive_size:
+        raise ValueError(
+            f"build context size mismatch: expected {archive_size}, stored {stored_size}."
+        )
+    return digest, stored_size
 
 
 def build_context_digest_from_path(path: str) -> str | None:

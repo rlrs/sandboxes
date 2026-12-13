@@ -57,7 +57,7 @@ class ImageRecipeGatewayTests(unittest.TestCase):
                 post_heartbeat_with_headers(
                     f"{base}/v1/nodes/heartbeat",
                     build_heartbeat(job_id="job-builder", node_id="builder-1",
-                                    node_epoch=builder.RequestHandlerClass.node_epoch, node_url=builder_url,
+                                    node_epoch=builder.state.node_epoch, node_url=builder_url,
                                     capabilities=("image-cache", "image-build", "snapshot"),
                                     total_resources=ResourceQuantity(vcpu=16, memory_mb=49152, disk_mb=200000)),
                     {"Authorization": "Bearer test-heartbeat-secret"})

@@ -604,7 +604,7 @@ class RecipeEnsurer:
 def register_image_recipes(state: Any, raw: Any) -> dict[str, Any]:
     """POST /v1/image-recipes implementation operating on ``GatewayState``."""
     from http import HTTPStatus
-    from ..images import uploaded_build_context_reference
+    from ..build_context_store import uploaded_build_context_reference
     from .state import GatewayError
 
     if state.image_recipes is None:

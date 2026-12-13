@@ -8,7 +8,7 @@ from typing import Any, Callable, Iterable
 
 from ..build_admission import BUILD_ADMISSION_CAPACITY_LABEL, build_admission_capacity
 from ..consolidation import consolidation_rank
-from ..images import ImageBuildSpec
+from ..image_models import ImageBuildSpec
 from ..managed_registry import canonical_image_digest_ref, normalize_manifest_digest
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..placement_accounting import PlacementRecord

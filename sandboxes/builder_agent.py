@@ -1,4 +1,4 @@
-"""Builder-only HTTP node agent server (split out of sandboxes/node_agent.py).
+"""Builder-only HTTP node agent server.
 
 Builders run Docker/BuildKit image builds, build-context uploads, and
 environment publishing. They do not run direct-runsc sandboxes or import any
@@ -8,13 +8,16 @@ etc.).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 import hmac
+from http import HTTPStatus
+import json
+from pathlib import Path
 import shutil
 import sys
+from threading import Lock, RLock
 import time
-from dataclasses import replace
-from http import HTTPStatus
-from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 from uuid import UUID, uuid4
@@ -23,8 +26,8 @@ from .agent import build_heartbeat
 from .build_admission import BUILD_ADMISSION_CAPACITY_LABEL
 from .build_context_store import (
     BuildContextBlobStore,
-    BuildContextHttpHandler,
     build_context_digest_from_path,
+    store_build_context_exchange,
 )
 from .capabilities import REQUEST_BODY_KEEPALIVE_CAPABILITY
 from .deployment import service_health
@@ -32,6 +35,7 @@ from .heartbeat_sender import HeartbeatSenderConfig, NodeHeartbeatSender
 from .http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
     HighBacklogThreadingHTTPServer,
+    JsonHttpHandler,
     RequestBodyTooLargeError,
     traced_http_request,
 )
@@ -47,7 +51,6 @@ from .images import (
     uploaded_build_context_reference,
 )
 from .models import NodeHeartbeat, NodeRuntimeMetrics, ResourceQuantity, utc_now
-from .node_runtime import BuilderNodeRuntime, NodeStateStore
 from .registry import heartbeat_to_dict
 from .runtime_metrics import (
     SingleFlightRuntimeMetricsSampler,
@@ -55,9 +58,14 @@ from .runtime_metrics import (
     sample_node_runtime_metrics,
 )
 from .sandbox import (
+    OPERATION_ID_RE,
+    NodeDrainSnapshot,
+    NodeDrainState,
+    SandboxActivitySnapshot,
     SandboxAdmissionClosedError,
     SandboxConflictError,
     SandboxFileTooLargeError,
+    _atomic_write_json,
 )
 from .telemetry import Telemetry
 
@@ -68,6 +76,103 @@ DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS = 24 * 60 * 60
 
 _HOST_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _PROCESS_NODE_EPOCH = uuid4().hex
+_EMPTY_ACTIVITY = SandboxActivitySnapshot(
+    records=(),
+    active_sandboxes=0,
+    used_resources=ResourceQuantity(),
+    reserved_resources=ResourceQuantity(),
+    activity_revision=0,
+)
+
+
+class NodeStateStore:
+    """Crash-durable drain state persisted atomically for a builder node."""
+
+    VERSION = 1
+
+    def __init__(self, path: Path) -> None:
+        if not path.is_absolute():
+            raise ValueError("node state path must be absolute")
+        self.path = path
+        self._lock = Lock()
+
+    def load_drain(self) -> NodeDrainState:
+        with self._lock:
+            if not self.path.exists():
+                return NodeDrainState()
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or set(raw) != {"version", "drain"}:
+                raise ValueError("node state has an invalid schema")
+            if raw["version"] != self.VERSION:
+                raise ValueError("node state has an unsupported version")
+            return NodeDrainState.from_dict(raw["drain"])
+
+    def save_drain(self, drain: NodeDrainState) -> None:
+        with self._lock:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _atomic_write_json(
+                self.path,
+                {"drain": drain.to_dict(), "version": self.VERSION},
+            )
+
+
+class BuilderNodeRuntime:
+    """Durable drain and admission state for an image-builder node."""
+
+    def __init__(self, state_store: NodeStateStore) -> None:
+        self._state_store = state_store
+        self._drain_guard = RLock()
+        self._drain = state_store.load_drain()
+
+    def configure_drain(
+        self,
+        token: str,
+        draining: bool,
+        *,
+        active_build_count: Callable[[], int],
+    ) -> NodeDrainSnapshot:
+        token = token.strip()
+        if not token or not OPERATION_ID_RE.fullmatch(token):
+            raise ValueError("drain token contains unsupported characters")
+        with self._drain_guard:
+            current = self._drain
+            if current.draining and current.token != token:
+                raise SandboxConflictError("node is draining with another token")
+            if not draining and current.token != token:
+                raise SandboxConflictError("node is not draining with this token")
+            self._drain = NodeDrainState(
+                draining=draining,
+                token=token,
+                drain_activity_epoch=0,
+                admission_open=not draining,
+            )
+            self._state_store.save_drain(self._drain)
+            return self._snapshot_locked(active_build_count)
+
+    @contextmanager
+    def image_operation(self, image_manager: ImageManager):
+        with self._drain_guard:
+            if self._drain.draining:
+                raise SandboxAdmissionClosedError("builder node admission is closed")
+            operation = image_manager.image_operation()
+            operation.__enter__()
+        try:
+            yield
+        finally:
+            operation.__exit__(None, None, None)
+
+    def heartbeat_snapshot(
+        self, *, active_build_count: Callable[[], int]
+    ) -> NodeDrainSnapshot:
+        with self._drain_guard:
+            return self._snapshot_locked(active_build_count)
+
+    def _snapshot_locked(self, active_build_count: Callable[[], int]) -> NodeDrainSnapshot:
+        return NodeDrainSnapshot(
+            activity=_EMPTY_ACTIVITY,
+            drain=self._drain,
+            active_image_builds=max(0, active_build_count()),
+        )
 
 
 def _host_runtime_metrics_sampler(
@@ -141,7 +246,10 @@ def _image_build_cancel_id_from_path(path: str) -> str | None:
     return key[: -len(":cancel")] or None
 
 
-class BuilderAgentHandler(BuildContextHttpHandler):
+@dataclass
+class BuilderState:
+    """Typed shared state for a builder-agent HTTP server instance."""
+
     manager: BuilderNodeRuntime
     image_manager: ImageManager
     build_context_store: BuildContextBlobStore
@@ -157,8 +265,10 @@ class BuilderAgentHandler(BuildContextHttpHandler):
     node_epoch: str
     physical_disk_path: Path
     node_control_bearer_token: str
-    max_file_body_bytes = DEFAULT_MAX_FILE_BODY_BYTES
-    server_version = "ucloud-sandboxes-builder-agent/0.1"
+    max_json_body_bytes: int
+    max_file_body_bytes: int
+    telemetry: Telemetry
+    require_auth: bool = True
 
     def node_heartbeat(self) -> NodeHeartbeat:
         admission: dict[str, int] = {}
@@ -216,8 +326,26 @@ class BuilderAgentHandler(BuildContextHttpHandler):
             ),
         )
 
+
+class BuilderAgentHandler(JsonHttpHandler):
+    server_version = "ucloud-sandboxes-builder-agent/0.1"
+
+    @property
+    def state(self) -> BuilderState:
+        return self.server.state  # type: ignore[attr-defined]
+
+    @property
+    def max_json_body_bytes(self) -> int:  # type: ignore[override]
+        return self.state.max_json_body_bytes
+
+    @property
+    def telemetry(self) -> Telemetry:  # type: ignore[override]
+        return self.state.telemetry
+
     def _check_node_control_authorized(self) -> bool:
-        expected = self.node_control_bearer_token
+        if not self.state.require_auth:
+            return True
+        expected = self.state.node_control_bearer_token
         authorization = self.headers.get("Authorization") or ""
         supplied = authorization[7:] if authorization.startswith("Bearer ") else ""
         if supplied and hmac.compare_digest(supplied, expected):
@@ -237,7 +365,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
         digest = build_context_digest_from_path(parsed.path)
         if digest is not None:
             try:
-                size = self.build_context_store.size_and_touch(digest)
+                size = self.state.build_context_store.size_and_touch(digest)
             except (FileNotFoundError, ValueError):
                 self.send_response(HTTPStatus.NOT_FOUND)
                 self.send_header("Content-Length", "0")
@@ -261,14 +389,16 @@ class BuilderAgentHandler(BuildContextHttpHandler):
         if not self._check_node_control_authorized():
             return
         if parsed.path == "/v1/heartbeat":
-            self._write_json({"heartbeat": heartbeat_to_dict(self.node_heartbeat())})
+            self._write_json({"heartbeat": heartbeat_to_dict(self.state.node_heartbeat())})
             return
         if parsed.path == "/v1/images":
             self._write_json(
                 {
                     "images": [
                         record.to_dict()
-                        for record in sorted(self.image_manager.list(), key=lambda item: item.id)
+                        for record in sorted(
+                            self.state.image_manager.list(), key=lambda item: item.id
+                        )
                     ]
                 }
             )
@@ -276,7 +406,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
         digest = build_context_digest_from_path(parsed.path)
         if digest is not None:
             try:
-                size = self.build_context_store.size_and_touch(digest)
+                size = self.state.build_context_store.size_and_touch(digest)
             except (FileNotFoundError, ValueError):
                 self._write_json({"error": "build context not found"}, status=HTTPStatus.NOT_FOUND)
                 return
@@ -288,7 +418,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
                     "builds": [
                         record.to_dict()
                         for record in sorted(
-                            self.image_manager.list_builds(),
+                            self.state.image_manager.list_builds(),
                             key=lambda item: (item.created_at, item.build_id),
                         )
                     ]
@@ -297,7 +427,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
             return
         build_key = _image_build_key_from_path(parsed.path)
         if build_key is not None:
-            record = self.image_manager.get_build(build_key)
+            record = self.state.image_manager.get_build(build_key)
             if record is None:
                 self._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
                 return
@@ -312,7 +442,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
         parsed = urlparse(self.path)
         digest = build_context_digest_from_path(parsed.path)
         if digest is not None:
-            self._store_build_context(digest)
+            store_build_context_exchange(self, digest, store=self.state.build_context_store)
             return
         self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
@@ -356,10 +486,10 @@ class BuilderAgentHandler(BuildContextHttpHandler):
             draining = raw.get("draining")
             if not isinstance(draining, bool):
                 raise ValueError("draining must be a boolean")
-            snapshot = self.manager.configure_drain(
+            snapshot = self.state.manager.configure_drain(
                 token,
                 draining,
-                active_build_count=self.image_manager.active_build_count,
+                active_build_count=self.state.image_manager.active_build_count,
             )
         except SandboxConflictError as exc:
             self._write_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
@@ -386,6 +516,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
     def _build_image(self) -> None:
         started = time.monotonic()
         phases: dict[str, int] = {}
+        state = self.state
         try:
             phase = time.monotonic()
             raw = self._read_json_body()
@@ -396,16 +527,16 @@ class BuilderAgentHandler(BuildContextHttpHandler):
             wait = bool(raw.get("wait", True))
             logical_spec = ImageBuildSpec.from_dict(raw)
             phase = time.monotonic()
-            digest, _stored_size = uploaded_build_context_reference(raw, self.build_context_store)
+            digest, _stored_size = uploaded_build_context_reference(raw, state.build_context_store)
             context_identity = f"archive:{digest}"
 
             def materialize_context():
-                return materialize_uploaded_build_context(digest, self.build_context_store)
+                return materialize_uploaded_build_context(digest, state.build_context_store)
 
             phases["parse_spec_ms"] = _elapsed_ms(phase)
             phase = time.monotonic()
-            with self.manager.image_operation(self.image_manager):
-                build, build_started = self.image_manager.start_build(
+            with state.manager.image_operation(state.image_manager):
+                build, build_started = state.image_manager.start_build(
                     logical_spec,
                     push=push,
                     context_identity=context_identity,
@@ -414,7 +545,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
             phases["start_build_ms"] = _elapsed_ms(phase)
             if wait:
                 phase = time.monotonic()
-                build = self.image_manager.wait_for_build(build.build_id) or build
+                build = state.image_manager.wait_for_build(build.build_id) or build
                 phases["wait_for_build_ms"] = _elapsed_ms(phase)
         except (RuntimeError, ValueError) as exc:
             self._write_exception(exc)
@@ -424,8 +555,8 @@ class BuilderAgentHandler(BuildContextHttpHandler):
             "phases": phases,
             "build": build.timings,
         }
-        self.telemetry.add_event("image.build.timings", timings)
-        self.telemetry.set_current_attributes(
+        state.telemetry.add_event("image.build.timings", timings)
+        state.telemetry.set_current_attributes(
             {
                 "image.build.id": build.build_id,
                 "image.build.status": build.status,
@@ -448,7 +579,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
                 status=HTTPStatus.BAD_REQUEST,
             )
             return
-        image_record = self.image_manager.get_image(build.image_id)
+        image_record = state.image_manager.get_image(build.image_id)
         payload: dict[str, Any] = {
             "build": build.to_dict(),
             "image": image_record.to_dict() if image_record is not None else build.image,
@@ -463,7 +594,7 @@ class BuilderAgentHandler(BuildContextHttpHandler):
 
     def _cancel_image_build(self, build_id: str) -> None:
         try:
-            outcome, record = self.image_manager.cancel_build(build_id)
+            outcome, record = self.state.image_manager.cancel_build(build_id)
         except (RuntimeError, ValueError) as exc:
             self._write_exception(exc)
             return
@@ -490,18 +621,19 @@ class BuilderAgentHandler(BuildContextHttpHandler):
         started = time.monotonic()
         failed_phase = "read_request"
         pull_queue_ms = 0
+        state = self.state
         try:
             raw = self._read_json_body()
             if not isinstance(raw, dict):
                 raise ValueError("image pull payload must be a JSON object")
             image = str(raw.get("image") or "")
             image_id = str(raw["id"]) if raw.get("id") else None
-            with self.manager.image_operation(self.image_manager):
-                failed_phase = getattr(self.image_manager.runtime, "pull_phase", "docker_pull")
-                with self.image_manager.pull_slot() as pull_admission:
+            with state.manager.image_operation(state.image_manager):
+                failed_phase = getattr(state.image_manager.runtime, "pull_phase", "docker_pull")
+                with state.image_manager.pull_slot() as pull_admission:
                     pull_queue_ms = int(pull_admission["queue_wait_ms"])
                     pull_started = time.monotonic()
-                    record, result = self.image_manager.pull(image, image_id=image_id)
+                    record, result = state.image_manager.pull(image, image_id=image_id)
                 pull_finished = time.monotonic()
         except SandboxAdmissionClosedError as exc:
             self._write_exception(exc)
@@ -573,14 +705,18 @@ class BuilderAgentHandler(BuildContextHttpHandler):
 
 
 class BuilderAgentHTTPServer(HighBacklogThreadingHTTPServer):
-    """Builder node API with optional background heartbeat sender."""
+    """Builder node API with typed state and optional background heartbeat sender."""
 
+    state: BuilderState
     heartbeat_sender: NodeHeartbeatSender | None = None
+
+    def __init__(self, server_address: tuple[str, int], state: BuilderState) -> None:
+        self.state = state
+        super().__init__(server_address, BuilderAgentHandler)
 
     def attach_heartbeats(self, config: HeartbeatSenderConfig | None) -> None:
         if config is not None:
-            sample = object.__new__(self.RequestHandlerClass).node_heartbeat
-            self.heartbeat_sender = NodeHeartbeatSender(sample, config)
+            self.heartbeat_sender = NodeHeartbeatSender(self.state.node_heartbeat, config)
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         if self.heartbeat_sender is not None:
@@ -667,30 +803,26 @@ def build_builder_node_agent_server(
         max_entries=DEFAULT_MAX_BUILD_CONTEXT_ENTRIES,
         max_age_seconds=DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS,
     )
-
-    class BuilderHandler(BuilderAgentHandler):
-        pass
-
-    BuilderHandler.manager = runtime
-    BuilderHandler.image_manager = image_manager
-    BuilderHandler.build_context_store = context_store
-    BuilderHandler.job_id = job_id
-    BuilderHandler.node_id = node_id
-    BuilderHandler.node_url = node_url
-    BuilderHandler.agent_version = agent_version
-    BuilderHandler.deployment_id = deployment_id
-    BuilderHandler.init_version = init_version
-    BuilderHandler.total_resources = resources
-    BuilderHandler.capabilities = ("image-cache", "image-build", REQUEST_BODY_KEEPALIVE_CAPABILITY)
-    BuilderHandler.node_epoch = _resolve_node_epoch(node_epoch)
-    BuilderHandler.physical_disk_path = physical_disk_path or image_file.parent
-    BuilderHandler.node_control_bearer_token = token
-    BuilderHandler.max_json_body_bytes = max_json_body_bytes
-    BuilderHandler.max_file_body_bytes = max_file_body_bytes
-    BuilderHandler.runtime_metrics_provider = staticmethod(
-        _host_runtime_metrics_sampler(runtime_metrics_provider)
+    state = BuilderState(
+        manager=runtime,
+        image_manager=image_manager,
+        build_context_store=context_store,
+        job_id=job_id,
+        node_id=node_id,
+        node_url=node_url,
+        agent_version=agent_version,
+        deployment_id=deployment_id,
+        init_version=init_version,
+        total_resources=resources,
+        capabilities=("image-cache", "image-build", REQUEST_BODY_KEEPALIVE_CAPABILITY),
+        runtime_metrics_provider=_host_runtime_metrics_sampler(runtime_metrics_provider),
+        node_epoch=_resolve_node_epoch(node_epoch),
+        physical_disk_path=physical_disk_path or image_file.parent,
+        node_control_bearer_token=token,
+        max_json_body_bytes=max_json_body_bytes,
+        max_file_body_bytes=max_file_body_bytes,
+        telemetry=resolved_telemetry,
     )
-    BuilderHandler.telemetry = resolved_telemetry
-    server = BuilderAgentHTTPServer((host, port), BuilderHandler)
+    server = BuilderAgentHTTPServer((host, port), state)
     server.attach_heartbeats(heartbeat)
     return server

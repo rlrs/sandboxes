@@ -628,7 +628,7 @@ class GatewayState:
         return outcome
 
     def recipe_ensurer(self) -> Any:
-        from ..images import ImageRecord
+        from ..image_models import ImageRecord
         from .image_recipes import RecipeEnsurer, Submission, restore_context
         from .image_resolution import image_record_available_to_sandboxes
 

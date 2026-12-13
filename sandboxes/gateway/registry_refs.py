@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ..host_locks import HOST_LOCKS
-from ..images import ImageBuildSpec
+from ..image_models import ImageBuildSpec
 from ..managed_registry import (
     RegistryUsageStateError, RegistryUsageStore, digest_protection_tag,
     image_ref_with_manifest_digest, manifest_digest_from_image_ref,

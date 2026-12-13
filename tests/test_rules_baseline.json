@@ -25,9 +25,6 @@
  "test_cold_offload.py": {
   "test_import": 1
  },
- "test_control_plane.py": {
-  "private": 1
- },
  "test_control_transport.py": {
   "private": 4,
   "private_patch": 2

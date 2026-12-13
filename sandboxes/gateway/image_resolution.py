@@ -12,7 +12,7 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 from ..image_inventory_cache import ImageInventoryCache, ImageInventorySnapshot
-from ..images import ImageRecord
+from ..image_models import ImageRecord
 from ..managed_registry import (
     RegistryClient, RegistryRequestError, image_ref_with_manifest_digest, manifest_digest_from_image_ref,
     normalize_manifest_digest, registry_host_from_image_ref, registry_repository_tag_from_image_ref,

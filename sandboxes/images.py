@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import codecs
 import gzip
-import hashlib
 import json
 import os
-import re
 import selectors
 import signal
 import sqlite3
@@ -15,17 +13,14 @@ import tempfile
 import time
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from dataclasses import dataclass, replace
 from io import IncrementalNewlineDecoder
 from pathlib import Path
 from threading import BoundedSemaphore, Condition, RLock, Thread
-from typing import Any, Callable, Generic, Iterable, Iterator, TypeVar
+from typing import Any, Callable, Generic, Iterator, TypeVar
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError
-
-from .build_context_store import BuildContextBlobStore
+from .build_context_store import BuildContextBlobStore, uploaded_build_context_reference
 from .build_deadline import (
     BUILD_CANCELLED_ERROR,
     DEFAULT_BUILD_EXECUTION_TIMEOUT_SECONDS,
@@ -36,18 +31,27 @@ from .build_deadline import (
     remaining_build_execution_seconds,
     without_build_execution_deadline,
 )
+from .image_models import (
+    BUILD_TERMINAL_STATES,
+    DEFAULT_MAX_ACTIVE_IMAGE_BUILDS,
+    IMAGE_ID_RE,
+    ImageBuildCapacityError,
+    ImageBuildConflictError,
+    ImageBuildRecord,
+    ImageBuildSpec,
+    ImageRecord,
+    _normalize_dockerfile_path,
+    image_build_fingerprint,
+    image_id_from_tag,
+)
 from .managed_registry import (
-    canonical_image_digest_ref,
     manifest_digest_from_image_ref,
     normalize_manifest_digest,
 )
-from .models import parse_iso_datetime, utc_now
+from .models import utc_now
 from .sandbox import CommandExecutor, CommandResult, SubprocessExecutor
 from .telemetry import Telemetry
 
-IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_UPLOADED_CONTEXT_IDENTITY_RE = re.compile(r"archive:sha256:[0-9a-f]{64}")
-BUILD_TERMINAL_STATES = {"succeeded", "failed"}
 BUILD_LOG_TAIL_CHARS = 64 * 1024
 COMMAND_OUTPUT_TAIL_CHARS = 64 * 1024
 COMMAND_OUTPUT_READ_CHARS = 16 * 1024
@@ -59,7 +63,6 @@ BUILD_EXIT_WAIT_SLICE_SECONDS = 0.5
 # answers 202 (still stopping); below the gateway's proxy timeout.
 BUILD_CANCEL_WAIT_SECONDS = 5.0
 DEFAULT_TERMINAL_BUILD_HISTORY = 256
-DEFAULT_MAX_ACTIVE_IMAGE_BUILDS = 4
 BUILD_LOG_FLUSH_CHARS = 16 * 1024
 BUILD_LOG_FLUSH_INTERVAL_SECONDS = 0.25
 MAX_BUILD_CONTEXT_EXTRACTED_BYTES = 2 * 1024**3
@@ -70,13 +73,25 @@ MAX_BUILD_CONTEXT_DECOMPRESSED_ARCHIVE_BYTES = 2 * 1024**3
 _IMAGE_STATE_ERROR = "image state database is invalid or unavailable"
 _IMAGE_STATE_APPLICATION_ID = 0x55435349
 
-
-class ImageBuildCapacityError(RuntimeError):
-    pass
-
-
-class ImageBuildConflictError(RuntimeError):
-    pass
+__all__ = [
+    "BUILD_TERMINAL_STATES",
+    "DEFAULT_MAX_ACTIVE_IMAGE_BUILDS",
+    "IMAGE_ID_RE",
+    "DockerImageRuntime",
+    "ImageBuildCapacityError",
+    "ImageBuildConflictError",
+    "ImageBuildRecord",
+    "ImageBuildSpec",
+    "ImageBuildStore",
+    "ImageManager",
+    "ImageRecord",
+    "ImageStore",
+    "MaterializedBuildContext",
+    "image_build_fingerprint",
+    "image_id_from_tag",
+    "materialize_uploaded_build_context",
+    "uploaded_build_context_reference",
+]
 
 
 def _stop_owned_build_process(process: subprocess.Popen[bytes]) -> None:
@@ -108,235 +123,6 @@ def _stop_owned_build_process(process: subprocess.Popen[bytes]) -> None:
         elif process.poll() is None:
             process.kill()
         process.wait(timeout=BUILD_PROCESS_KILL_WAIT_SECONDS)
-
-
-@dataclass(frozen=True)
-class ImageBuildSpec:
-    id: str
-    tag: str
-    context_path: str
-    dockerfile: str = "Dockerfile"
-    build_args: dict[str, str] = field(default_factory=dict)
-    labels: dict[str, str] = field(default_factory=dict)
-    # Gateway-set BuildKit named contexts: an OCI-released image a build names
-    # -> its regenerated copy (docker-image://...); M2 plan §5.4.
-    base_contexts: dict[str, str] = field(default_factory=dict)
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "ImageBuildSpec":
-        build_args = raw.get("build_args") or {}
-        labels = raw.get("labels") or {}
-        tag = str(raw.get("tag") or "")
-        return cls(
-            id=str(raw.get("id") or image_id_from_tag(tag)),
-            tag=tag,
-            context_path=str(raw.get("context_path") or "."),
-            dockerfile=_normalize_dockerfile_path(
-                str(raw.get("dockerfile") or "Dockerfile")
-            ),
-            build_args={str(k): str(v) for k, v in dict(build_args).items()},
-            labels={str(k): str(v) for k, v in dict(labels).items()},
-            base_contexts={str(k): str(v) for k, v in dict(raw.get("base_contexts") or {}).items()},
-        )
-
-    def validate(self) -> None:
-        if not IMAGE_ID_RE.match(self.id):
-            raise ValueError(
-                "image id must be 1-64 characters of letters, digits, _, . or - "
-                "and start with a letter or digit."
-            )
-        if not self.tag.strip():
-            raise ValueError("image tag is required.")
-        if not self.context_path.strip():
-            raise ValueError("image context_path is required.")
-        _normalize_dockerfile_path(self.dockerfile)
-        for name, value in self.base_contexts.items():
-            if (not re.fullmatch(r"[^\s=]+", name) or not value.startswith("docker-image://")
-                    or not re.fullmatch(r"\S+", value)):
-                raise ValueError("image base_contexts must map image references to docker-image:// references.")
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-def image_build_fingerprint(
-    spec: ImageBuildSpec,
-    *,
-    context_identity: str,
-    push: bool = False,
-) -> str:
-    """Return the exact immutable identity used for build single-flight."""
-
-    spec.validate()
-    if _UPLOADED_CONTEXT_IDENTITY_RE.fullmatch(context_identity) is None:
-        raise ValueError("image builds require an uploaded content-addressed context")
-    payload = {
-        "build_args": dict(spec.build_args),
-        "context_identity": context_identity,
-        "dockerfile": _normalize_dockerfile_path(spec.dockerfile),
-        "image_id": spec.id,
-        "labels": dict(spec.labels),
-        "push": bool(push),
-        "tag": spec.tag,
-        "version": 1,
-    }
-    if spec.base_contexts:  # Only then: every other build keeps its identity.
-        payload["base_contexts"] = dict(spec.base_contexts)
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-class _ImageRecordPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    id: StrictStr = ""
-    tag: StrictStr = ""
-    source: StrictStr = ""
-    state: StrictStr = ""
-    created_at: Any = None
-    updated_at: Any = None
-    labels: dict[StrictStr, StrictStr] = Field(default_factory=dict)
-    pushed: StrictBool = False
-    manifest_digest: StrictStr = ""
-
-
-@dataclass(frozen=True)
-class ImageRecord:
-    id: str
-    tag: str
-    source: str
-    state: str
-    created_at: datetime
-    updated_at: datetime
-    labels: dict[str, str] = field(default_factory=dict)
-    pushed: bool = False
-    manifest_digest: str = ""
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "ImageRecord":
-        unsupported = sorted(
-            set(raw) - set(cls.__dataclass_fields__) - {"available_to_sandboxes"}
-        )
-        if unsupported:
-            raise ValueError("unsupported image record fields: " + ", ".join(unsupported))
-        p = _ImageRecordPayload.model_validate(
-            {k: v for k, v in raw.items() if k in cls.__dataclass_fields__ and v is not None}
-        )
-        created_at = parse_iso_datetime(p.created_at)
-        updated_at = parse_iso_datetime(p.updated_at)
-        if created_at is None or updated_at is None:
-            raise ValueError("image record has invalid timestamps.")
-        if not IMAGE_ID_RE.fullmatch(p.id):
-            raise ValueError("image record has an invalid image id.")
-        if not p.tag or not p.source or not p.state:
-            raise ValueError("image record is missing tag, source, or state.")
-        manifest_digest = normalize_manifest_digest(p.manifest_digest)
-        if p.manifest_digest and not manifest_digest:
-            raise ValueError("image record has an invalid manifest digest.")
-        return cls(
-            id=p.id, tag=p.tag, source=p.source, state=p.state,
-            created_at=created_at, updated_at=updated_at,
-            labels=dict(p.labels), pushed=p.pushed, manifest_digest=manifest_digest,
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        raw = asdict(self)
-        raw.update(
-            created_at=self.created_at.isoformat(),
-            updated_at=self.updated_at.isoformat(),
-            available_to_sandboxes=self.pushed or self.source == "registry",
-        )
-        return raw
-
-    @property
-    def digest_ref(self) -> str:
-        return canonical_image_digest_ref(self.tag, self.manifest_digest)
-
-
-class _ImageBuildRecordPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    build_id: StrictStr = Field(min_length=1)
-    image_id: StrictStr = Field(min_length=1)
-    tag: StrictStr
-    status: StrictStr = Field(min_length=1)
-    created_at: StrictStr = Field(min_length=1)
-    updated_at: StrictStr = Field(min_length=1)
-    context_path: StrictStr
-    dockerfile: StrictStr
-    push: StrictBool
-    command: list[StrictStr]
-    push_command: list[StrictStr]
-    exit_code: StrictInt | None
-    push_exit_code: StrictInt | None
-    error: StrictStr
-    log_tail: StrictStr
-    started_at: StrictStr
-    finished_at: StrictStr
-    image: dict[StrictStr, Any]
-    timings: dict[StrictStr, Any]
-    owner_pid: StrictInt = Field(ge=0)
-    request_fingerprint: StrictStr
-    queued_at: StrictStr = ""
-    execution_started_at: StrictStr = ""
-    admission_phase: StrictStr = ""
-
-
-@dataclass(frozen=True)
-class ImageBuildRecord:
-    build_id: str
-    image_id: str
-    tag: str
-    status: str
-    created_at: str
-    updated_at: str
-    context_path: str = ""
-    dockerfile: str = "Dockerfile"
-    push: bool = False
-    command: tuple[str, ...] = ()
-    push_command: tuple[str, ...] = ()
-    exit_code: int | None = None
-    push_exit_code: int | None = None
-    error: str = ""
-    log_tail: str = ""
-    started_at: str = ""
-    finished_at: str = ""
-    image: dict[str, Any] = field(default_factory=dict)
-    timings: dict[str, Any] = field(default_factory=dict)
-    owner_pid: int = 0
-    request_fingerprint: str = ""
-    queued_at: str = ""
-    execution_started_at: str = ""
-    admission_phase: str = ""
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "ImageBuildRecord | None":
-        try:
-            p = _ImageBuildRecordPayload.model_validate(
-                {"queued_at": "", "execution_started_at": "", "admission_phase": "", **raw}
-            )
-        except ValidationError:
-            return None
-        if p.admission_phase not in {"", "preparing_solving", "finishing", "released"}:
-            return None
-        values = p.model_dump() | {"command": tuple(p.command), "push_command": tuple(p.push_command)}
-        return cls(**values)
-
-    def to_dict(self) -> dict[str, Any]:
-        raw = asdict(self)
-        raw.update(command=list(self.command), push_command=list(self.push_command))
-        if not self.admission_phase:
-            raw.pop("admission_phase")
-        return raw
-
-    @property
-    def terminal(self) -> bool:
-        return self.status in BUILD_TERMINAL_STATES
 
 
 class DockerImageRuntime:
@@ -694,6 +480,23 @@ class _ImageStateStore(Generic[_ImageStateRecordT]):
             ),
         )
 
+    def _get_exact(self, conn: sqlite3.Connection, record_id: str) -> _ImageStateRecordT | None:
+        row = conn.execute(
+            f"SELECT record_json FROM {self._table} WHERE record_id = ?",
+            (record_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        raw = json.loads(row[0])
+        record = self._decode(raw) if isinstance(raw, dict) else None
+        if record is None or getattr(record, self._id_field) != record_id:
+            raise ValueError("image state contains an invalid record")
+        return record
+
+    def get_exact(self, record_id: str) -> _ImageStateRecordT | None:
+        with self._transaction(write=False) as conn:
+            return self._get_exact(conn, record_id)
+
     def _compact(self, conn: sqlite3.Connection) -> None:
         del conn
 
@@ -704,54 +507,7 @@ class ImageStore(_ImageStateStore[ImageRecord]):
     _decode = staticmethod(ImageRecord.from_dict)
 
     def get(self, image_id: str) -> ImageRecord | None:
-        with self._transaction(write=False) as conn:
-            row = conn.execute(
-                "SELECT record_json FROM image_state_v1_images WHERE record_id = ?",
-                (image_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            raw = json.loads(row[0])
-            record = self._decode(raw) if isinstance(raw, dict) else None
-            if record is None or record.id != image_id:
-                raise ValueError("image state contains an invalid record")
-            return record
-
-    def upsert_if_changed(self, record: ImageRecord) -> bool:
-        """Observe an image without taking a write lock for unchanged polls."""
-        payload = json.dumps(record.to_dict(), separators=(",", ":"), sort_keys=True)
-
-        def unchanged(conn: sqlite3.Connection) -> bool:
-            row = conn.execute(
-                "SELECT record_json FROM image_state_v1_images WHERE record_id = ?",
-                (record.id,),
-            ).fetchone()
-            return row == (payload,)
-
-        with self._transaction(write=False) as conn:
-            if unchanged(conn):
-                return False
-        # Recheck under the writer lock: another observer may have committed
-        # this same result since our read. Deletions must still be observable.
-        with self._transaction(write=True) as conn:
-            if unchanged(conn):
-                return False
-            self._put(conn, record)
-            return True
-
-    def delete_by_tags(self, tags: Iterable[str]) -> list[ImageRecord]:
-        tag_set = {tag for tag in tags if tag}
-        if not tag_set:
-            return []
-        with self._transaction(write=True) as conn:
-            removed = [
-                record for record in self._load(conn).values() if record.tag in tag_set
-            ]
-            conn.executemany(
-                f"DELETE FROM {self._table} WHERE record_id = ?",
-                ((record.id,) for record in removed),
-            )
-            return removed
+        return self.get_exact(image_id)
 
 
 def _build_owns_admission(record: ImageBuildRecord) -> bool:
@@ -855,20 +611,6 @@ class ImageBuildStore(_ImageStateStore[ImageBuildRecord]):
             finishing += count if phase == "finishing" else 0
         return {"active_builds": active, "finishing_builds": finishing,
                 "preparing_solving_builds": active - finishing}
-
-    def _get_exact(self, conn: sqlite3.Connection, build_id: str) -> ImageBuildRecord | None:
-        row = conn.execute(f"SELECT record_json FROM {self._table} WHERE record_id = ?", (build_id,)).fetchone()
-        if row is None:
-            return None
-        raw = json.loads(row[0])
-        record = self._decode(raw) if isinstance(raw, dict) else None
-        if record is None or record.build_id != build_id:
-            raise ValueError("image state contains an invalid record")
-        return record
-
-    def get_exact(self, build_id: str) -> ImageBuildRecord | None:
-        with self._transaction(write=False) as conn:
-            return self._get_exact(conn, build_id)
 
     def try_enter_finishing(self, build_id: str, *, max_finishing_builds: int) -> bool:
         with self._transaction(write=True, timeout_seconds=remaining_build_execution_seconds(60)) as conn:
@@ -1687,24 +1429,6 @@ class ImageManager:
         return updated
 
 
-def image_id_from_tag(image: str) -> str:
-    if IMAGE_ID_RE.fullmatch(image):
-        return image
-
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", image).strip("-._")
-    if not cleaned:
-        cleaned = "image"
-
-    # Sanitizing and truncating are both many-to-one transformations. Keep a
-    # readable prefix, but bind every transformed ID to the exact source ref so
-    # two tags cannot silently address the same image record.
-    suffix = "-" + hashlib.sha256(
-        image.encode("utf-8", errors="surrogatepass")
-    ).hexdigest()[:16]
-    prefix = cleaned[: 64 - len(suffix)].rstrip("-._") or "image"
-    return prefix + suffix
-
-
 def _build_timings(phases: dict[str, int], started: float, environment: dict | None = None,
                    *, queue_wait_ms: int | None = None,
                    preparation_ms: int | None = None) -> dict[str, Any]:
@@ -1745,18 +1469,6 @@ def _dockerfile_path(context_path: str, dockerfile: str) -> str:
     return str(Path(context_path) / _normalize_dockerfile_path(dockerfile))
 
 
-def _normalize_dockerfile_path(dockerfile: str) -> str:
-    if not dockerfile.strip() or "\\" in dockerfile:
-        raise ValueError("dockerfile must be a context-relative path")
-    path = Path(dockerfile)
-    if path.is_absolute() or ".." in path.parts:
-        raise ValueError("dockerfile must stay within the build context")
-    normalized = path.as_posix()
-    if normalized in {"", "."}:
-        raise ValueError("dockerfile must name a file within the build context")
-    return normalized
-
-
 def _validate_materialized_dockerfile(
     context_path: Path,
     dockerfile: str,
@@ -1784,35 +1496,6 @@ class MaterializedBuildContext:
 
     def cleanup(self) -> None:
         self._temporary_directory.cleanup()
-
-
-def uploaded_build_context_reference(
-    raw: dict[str, Any],
-    context_store: BuildContextBlobStore,
-) -> tuple[str, int]:
-    digest = raw.get("context_archive_digest")
-    if digest is None:
-        raise ValueError("context_archive_digest is required.")
-    if not isinstance(digest, str):
-        raise ValueError("context_archive_digest must be a string.")
-    if raw.get("context_archive_format") != "tar.gz":
-        raise ValueError("unsupported context_archive_format; expected tar.gz.")
-    if raw.get("context_path") != ".":
-        raise ValueError("context_path must be '.' for an uploaded build context.")
-    archive_size = raw.get("context_archive_size")
-    if isinstance(archive_size, bool) or not isinstance(archive_size, int):
-        raise ValueError("context_archive_size must be a non-negative integer.")
-    if archive_size < 0:
-        raise ValueError("context_archive_size must be a non-negative integer.")
-    try:
-        stored_size = context_store.size(digest)
-    except (FileNotFoundError, ValueError) as exc:
-        raise ValueError(f"build context {digest!r} has not been uploaded.") from exc
-    if stored_size != archive_size:
-        raise ValueError(
-            f"build context size mismatch: expected {archive_size}, stored {stored_size}."
-        )
-    return digest, stored_size
 
 
 def materialize_uploaded_build_context(

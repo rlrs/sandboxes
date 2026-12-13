@@ -15,7 +15,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .config import DeploymentConfig
-from .images import ImageRecord
+from .image_models import ImageRecord
 from .managed_registry import (
     RegistryClient,
     RegistryRequestError,
