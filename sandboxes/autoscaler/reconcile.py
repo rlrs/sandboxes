@@ -720,8 +720,8 @@ def run_reconcile_cycle(
         execute=execution_requested,
         telemetry=telemetry,
     )
-    control_state_file = config.control_state_file()
-    control_state = ControlStateStore(control_state_file)
+    control_state_file = config.routing_file()
+    control_state = ControlStateStore(routing_store if routing_store is not None else control_state_file)
     effective_policy = config.policy
     node_control_bearer_token = ports.read_required_token_file(
         config.node_control_token_file(), "node control bearer token"

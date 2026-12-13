@@ -1,11 +1,8 @@
 from datetime import timedelta
-from pathlib import Path
-import tempfile
 import unittest
 
 from hypothesis import given, strategies as st
 
-from sandboxes.autoscaler_state import AutoscalerStateStore
 from sandboxes.models import (
     InstancePhase,
     NodeHeartbeat,
@@ -165,36 +162,6 @@ class StuckStartsDueTests(unittest.TestCase):
 
         self.assertEqual(len(stuck_starts_due(items, first_seen, now, budget=budget)),
                          min(count, max(0, budget)))
-
-
-class StuckStartSightingTests(unittest.TestCase):
-    def test_age_counts_only_an_unbroken_run_of_sightings(self):
-        start = utc_now()
-        with tempfile.TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "autoscaler.sqlite"
-            a, b = stuck("a").key, stuck("b").key
-
-            AutoscalerStateStore(path).track_stuck_starts(deployment_id="d", keys=[a, b], now=start)
-            later = AutoscalerStateStore(path).track_stuck_starts(
-                deployment_id="d", keys=[a], now=start + timedelta(minutes=10))
-            self.assertEqual(set(later), {a})
-            self.assertEqual(int(later[a].timestamp()), int(start.timestamp()))
-
-            back = AutoscalerStateStore(path).track_stuck_starts(
-                deployment_id="d", keys=[a, b], now=start + timedelta(minutes=30))
-            self.assertEqual(int(back[a].timestamp()), int(start.timestamp()))
-            self.assertEqual(int(back[b].timestamp()), int((start + timedelta(minutes=30)).timestamp()))
-
-    def test_deployments_track_their_own_sightings(self):
-        now = utc_now()
-        with tempfile.TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
-            key = stuck("a").key
-            store.track_stuck_starts(deployment_id="one", keys=[key], now=now - timedelta(hours=1))
-
-            other = store.track_stuck_starts(deployment_id="two", keys=[key], now=now)
-
-            self.assertEqual(int(other[key].timestamp()), int(now.timestamp()))
 
 
 if __name__ == "__main__":

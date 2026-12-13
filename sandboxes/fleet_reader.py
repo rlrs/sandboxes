@@ -90,23 +90,23 @@ class FleetResponseRenderer:
         return b'{"sandboxes":[' + b','.join(encoded) + b'],"cached":true,"refresh_supported":true}'
 
 
-def _identities(paths):
-    return tuple((info.st_dev, info.st_ino) for info in (Path(p).stat() for p in paths))
+def _identity(path):
+    info = Path(path).stat()
+    return (info.st_dev, info.st_ino)
 
 
-def _serve(connection, control_path, routing_path, ttl, identities):
-    # Spawn, never fork a multithreaded gateway or inherit SQLite connections.
+def _serve(connection, routing_path, ttl, identity):
+    # Spawn, never fork a multithreaded gateway or inherit database pools.
     from .control_plane import _sandbox_list_bytes
     from .control_state import ControlStateStore
     from .routing import open_routing_store
 
     try:
-        paths = (control_path, routing_path)
-        if _identities(paths) != identities:
+        if _identity(routing_path) != identity:
             connection.send_bytes(b'error')
             return
-        control = ControlStateStore(Path(control_path))
         routing = open_routing_store(Path(routing_path))
+        control = ControlStateStore(routing)
         renderer = FleetResponseRenderer()
         status_renderer = FleetResponseRenderer(status_only=True)
         while True:
@@ -114,8 +114,8 @@ def _serve(connection, control_path, routing_path, ttl, identities):
             if command == b'close':
                 break
             try:
-                if _identities(paths) != identities:
-                    raise ValueError('fleet state files changed')
+                if _identity(routing_path) != identity:
+                    raise ValueError('fleet state descriptor changed')
                 if command == b'read':
                     payload = _sandbox_list_bytes(control, routing, ttl, renderer=renderer)
                 elif command.startswith(b'status:'):
@@ -124,8 +124,8 @@ def _serve(connection, control_path, routing_path, ttl, identities):
                         renderer=status_renderer, status_only=True, sandbox_ids=ids)
                 else:
                     raise ValueError('unknown fleet read command')
-                if _identities(paths) != identities:
-                    raise ValueError('fleet state files changed')
+                if _identity(routing_path) != identity:
+                    raise ValueError('fleet state descriptor changed')
             except Exception:
                 # No partial/stale snapshot and no database contents in errors.
                 connection.send_bytes(b'error')
@@ -145,9 +145,9 @@ class FleetSnapshotReader:
     A failed read is retried in a fresh process, never served from stale data.
     """
 
-    def __init__(self, control_path, routing_path, ttl):
-        paths = (str(control_path), str(routing_path))
-        self._args = (*paths, ttl, _identities(paths))
+    def __init__(self, routing_path, ttl):
+        path = str(routing_path)
+        self._args = (path, ttl, _identity(path))
         self._guard = Lock()
         self._process = None
         self._connection = None

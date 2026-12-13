@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import json
 import os
 from pathlib import Path
-import sqlite3
 from threading import Lock, RLock
-from typing import Any, Collection, Iterable, Iterator, Sequence
+from typing import Any, Collection, Iterable, Mapping, Sequence
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .models import ProviderInstance
+from .routing import open_routing_store
 
 
 PROVIDER_OPERATION_LABEL = "ucloud-sandboxes/provider-operation"
@@ -209,14 +208,18 @@ def stable_provider_operation_id(
 
 
 class AutoscalerStateStore:
-    """Compact local journal for provider ambiguity and desired drain state."""
+    """PostgreSQL journal for provider ambiguity and desired drain state."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
-        self._ensure_database()
+    def __init__(self, source: Path | Any) -> None:
+        self._routing = (
+            open_routing_store(Path(source))
+            if isinstance(source, (str, Path))
+            else source
+        )
+        self.path = Path(self._routing.path)
 
     def process_lock(self) -> AutoscalerProcessLock:
-        return AutoscalerProcessLock(self.path.with_name(self.path.name + ".lock"))
+        return AutoscalerProcessLock(self.path.with_name("autoscaler-state.lock"))
 
     def prepare_drain_intent(
         self,
@@ -238,7 +241,7 @@ class AutoscalerStateStore:
                     INSERT INTO drain_intents (
                         deployment_id, job_id, role, token, state,
                         created_at_us, updated_at_us
-                    ) VALUES (?, ?, ?, ?, 'active', ?, ?)
+                    ) VALUES (%s, %s, %s, %s, 'active', %s, %s)
                     """,
                     (
                         deployment,
@@ -258,8 +261,8 @@ class AutoscalerStateStore:
                         f"drain intent for job {job} is {intent.state}"
                     )
                 conn.execute(
-                    "UPDATE drain_intents SET updated_at_us = ? "
-                    "WHERE deployment_id = ? AND job_id = ?",
+                    "UPDATE drain_intents SET updated_at_us = %s "
+                    "WHERE deployment_id = %s AND job_id = %s",
                     (now_us, deployment, job),
                 )
             row = self._drain_row(conn, deployment, job)
@@ -273,7 +276,7 @@ class AutoscalerStateStore:
         deployment = _required("deployment_id", deployment_id)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM drain_intents WHERE deployment_id = ? "
+                "SELECT * FROM drain_intents WHERE deployment_id = %s "
                 "ORDER BY created_at_us, job_id",
                 (deployment,),
             ).fetchall()
@@ -294,8 +297,8 @@ class AutoscalerStateStore:
             intent = _drain_from_row(row)
             if intent.state == "active":
                 conn.execute(
-                    "UPDATE drain_intents SET state = 'canceling', updated_at_us = ? "
-                    "WHERE deployment_id = ? AND job_id = ? AND state = 'active'",
+                    "UPDATE drain_intents SET state = 'canceling', updated_at_us = %s "
+                    "WHERE deployment_id = %s AND job_id = %s AND state = 'active'",
                     (now_us, deployment, job),
                 )
             elif intent.state != "canceling":
@@ -319,7 +322,7 @@ class AutoscalerStateStore:
                 return None
             intent = _drain_from_row(row)
             conn.execute(
-                "DELETE FROM drain_intents WHERE deployment_id = ? AND job_id = ?",
+                "DELETE FROM drain_intents WHERE deployment_id = %s AND job_id = %s",
                 (deployment, job),
             )
         return intent
@@ -340,15 +343,27 @@ class AutoscalerStateStore:
         with self._transaction() as conn:
             attempted = {(row[0], row[1]): row[2] for row in conn.execute(
                 "SELECT sandbox_id, delete_operation_id, attempted_at_us "
-                "FROM pending_delete_attempts WHERE deployment_id = ?", (deployment,))}
+                "FROM pending_delete_attempts WHERE deployment_id = %s", (deployment,)).fetchall()}
             selected = sorted(order, key=lambda key: (attempted.get(key, -1), order[key]))
-            conn.executemany(
-                "DELETE FROM pending_delete_attempts WHERE deployment_id = ? "
-                "AND sandbox_id = ? AND delete_operation_id = ?",
-                [(deployment, *key) for key in attempted if key not in recorded])
-            conn.executemany(
-                "INSERT OR REPLACE INTO pending_delete_attempts VALUES (?, ?, ?, ?)",
-                [(deployment, *key, now_us) for key in selected[:max(0, budget)]])
+            stale_keys = [(deployment, *key) for key in attempted if key not in recorded]
+            if stale_keys:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "DELETE FROM pending_delete_attempts WHERE deployment_id = %s "
+                        "AND sandbox_id = %s AND delete_operation_id = %s",
+                        stale_keys,
+                    )
+            stamped = [(deployment, *key, now_us) for key in selected[:max(0, budget)]]
+            if stamped:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO pending_delete_attempts "
+                        "(deployment_id, sandbox_id, delete_operation_id, attempted_at_us) "
+                        "VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT (deployment_id, sandbox_id, delete_operation_id) "
+                        "DO UPDATE SET attempted_at_us = EXCLUDED.attempted_at_us",
+                        stamped,
+                    )
         return selected[:max(0, budget)]
 
     def track_stuck_starts(
@@ -366,14 +381,24 @@ class AutoscalerStateStore:
         with self._transaction() as conn:
             seen = {(row[0], row[1], int(row[2]), row[3]): int(row[4]) for row in conn.execute(
                 "SELECT job_id, sandbox_id, generation, operation_id, first_seen_us "
-                "FROM stuck_start_sightings WHERE deployment_id = ?", (deployment,))}
-            conn.executemany(
-                "DELETE FROM stuck_start_sightings WHERE deployment_id = ? AND job_id = ? "
-                "AND sandbox_id = ? AND generation = ? AND operation_id = ?",
-                [(deployment, *key) for key in seen if key not in current])
-            conn.executemany(
-                "INSERT INTO stuck_start_sightings VALUES (?, ?, ?, ?, ?, ?)",
-                [(deployment, *key, now_us) for key in current if key not in seen])
+                "FROM stuck_start_sightings WHERE deployment_id = %s", (deployment,)).fetchall()}
+            gone = [(deployment, *key) for key in seen if key not in current]
+            if gone:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "DELETE FROM stuck_start_sightings WHERE deployment_id = %s AND job_id = %s "
+                        "AND sandbox_id = %s AND generation = %s AND operation_id = %s",
+                        gone,
+                    )
+            added = [(deployment, *key, now_us) for key in current if key not in seen]
+            if added:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO stuck_start_sightings "
+                        "(deployment_id, job_id, sandbox_id, generation, operation_id, first_seen_us) "
+                        "VALUES (%s, %s, %s, %s, %s, %s)",
+                        added,
+                    )
         return {key: _us_to_datetime(seen.get(key, now_us)) for key in current}
 
     def get_drain_intent(
@@ -402,7 +427,7 @@ class AutoscalerStateStore:
         with self._transaction() as conn:
             row = conn.execute(
                 "SELECT incarnation, state FROM operation_slots "
-                "WHERE deployment_id = ? AND kind = ? AND base_key = ?",
+                "WHERE deployment_id = %s AND kind = %s AND base_key = %s",
                 (deployment, operation_kind, base),
             ).fetchone()
             if row is None:
@@ -410,7 +435,7 @@ class AutoscalerStateStore:
                 conn.execute(
                     "INSERT INTO operation_slots "
                     "(deployment_id, kind, base_key, incarnation, state, updated_at_us) "
-                    "VALUES (?, ?, ?, 1, 'reserved', ?)",
+                    "VALUES (%s, %s, %s, 1, 'reserved', %s)",
                     (deployment, operation_kind, base, now_us),
                 )
             else:
@@ -418,9 +443,9 @@ class AutoscalerStateStore:
                 if str(row["state"]) in {"settled", "failed"}:
                     incarnation += 1
                     conn.execute(
-                        "UPDATE operation_slots SET incarnation = ?, state = 'reserved', "
-                        "updated_at_us = ? WHERE deployment_id = ? AND kind = ? "
-                        "AND base_key = ?",
+                        "UPDATE operation_slots SET incarnation = %s, state = 'reserved', "
+                        "updated_at_us = %s WHERE deployment_id = %s AND kind = %s "
+                        "AND base_key = %s",
                         (incarnation, now_us, deployment, operation_kind, base),
                     )
         return base if incarnation == 1 else f"{base}#{incarnation}"
@@ -466,7 +491,7 @@ class AutoscalerStateStore:
                     operation_id, intent_key, kind, deployment_id, role, state,
                     request_json, response_json, target_job_ids_json,
                     created_at_us, updated_at_us, last_error
-                ) VALUES (?, ?, ?, ?, ?, 'prepared', ?, '{}', ?, ?, ?, '')
+                ) VALUES (%s, %s, %s, %s, %s, 'prepared', %s, '{}', %s, %s, %s, '')
                 """,
                 (
                     operation_id,
@@ -563,7 +588,7 @@ class AutoscalerStateStore:
         clauses: list[str] = []
         parameters: list[str] = []
         if kind is not None:
-            clauses.append("kind = ?")
+            clauses.append("kind = %s")
             parameters.append(_operation_kind(kind))
         state_values = tuple(dict.fromkeys(str(state) for state in (states or ())))
         if state_values:
@@ -572,7 +597,7 @@ class AutoscalerStateStore:
                 raise ValueError(
                     f"invalid provider operation states: {sorted(invalid)}"
                 )
-            clauses.append("state IN (" + ",".join("?" for _ in state_values) + ")")
+            clauses.append("state IN (" + ",".join("%s" for _ in state_values) + ")")
             parameters.extend(state_values)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
@@ -720,7 +745,7 @@ class AutoscalerStateStore:
                     SELECT operation_id FROM provider_operations
                     WHERE state IN ('settled', 'failed')
                     ORDER BY updated_at_us DESC, operation_id DESC
-                    LIMIT -1 OFFSET ?
+                    OFFSET %s
                 )
                 """,
                 (retain,),
@@ -773,9 +798,9 @@ class AutoscalerStateStore:
                 operation.last_error if last_error is None else str(last_error)
             )
             conn.execute(
-                "UPDATE provider_operations SET state = ?, response_json = ?, "
-                "target_job_ids_json = ?, updated_at_us = ?, last_error = ? "
-                "WHERE operation_id = ? AND state = ?",
+                "UPDATE provider_operations SET state = %s, response_json = %s, "
+                "target_job_ids_json = %s, updated_at_us = %s, last_error = %s "
+                "WHERE operation_id = %s AND state = %s",
                 (
                     new_state,
                     _json_dump(response_value),
@@ -799,7 +824,7 @@ class AutoscalerStateStore:
 
     @staticmethod
     def _update_slot_state(
-        conn: sqlite3.Connection,
+        conn: Any,
         deployment_id: str,
         kind: str,
         intent_key: str,
@@ -811,25 +836,25 @@ class AutoscalerStateStore:
             """
             INSERT INTO operation_slots (
                 deployment_id, kind, base_key, incarnation, state, updated_at_us
-            ) VALUES (?, ?, ?, ?, ?, ?)
+            ) VALUES (%s, %s, %s, %s, %s, %s)
             ON CONFLICT(deployment_id, kind, base_key) DO UPDATE SET
-                incarnation = excluded.incarnation,
-                state = excluded.state,
-                updated_at_us = excluded.updated_at_us
-            WHERE operation_slots.incarnation <= excluded.incarnation
+                incarnation = EXCLUDED.incarnation,
+                state = EXCLUDED.state,
+                updated_at_us = EXCLUDED.updated_at_us
+            WHERE operation_slots.incarnation <= EXCLUDED.incarnation
             """,
             (deployment_id, kind, base_key, incarnation, state, now_us),
         )
 
     @staticmethod
     def _operation_row(
-        conn: sqlite3.Connection,
+        conn: Any,
         operation_id: str,
         *,
         required: bool = True,
-    ) -> sqlite3.Row | None:
+    ) -> Mapping[str, Any] | None:
         row = conn.execute(
-            "SELECT * FROM provider_operations WHERE operation_id = ?",
+            "SELECT * FROM provider_operations WHERE operation_id = %s",
             (str(operation_id),),
         ).fetchone()
         if row is None and required:
@@ -838,122 +863,28 @@ class AutoscalerStateStore:
 
     @staticmethod
     def _drain_row(
-        conn: sqlite3.Connection,
+        conn: Any,
         deployment_id: str,
         job_id: str,
         *,
         required: bool = True,
-    ) -> sqlite3.Row | None:
+    ) -> Mapping[str, Any] | None:
         row = conn.execute(
-            "SELECT * FROM drain_intents WHERE deployment_id = ? AND job_id = ?",
+            "SELECT * FROM drain_intents WHERE deployment_id = %s AND job_id = %s",
             (deployment_id, job_id),
         ).fetchone()
         if row is None and required:
             raise KeyError(f"drain intent not found: {deployment_id}/{job_id}")
         return row
 
-    def _ensure_database(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS provider_operations (
-                    operation_id TEXT PRIMARY KEY,
-                    intent_key TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    deployment_id TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK (role IN ('sandbox', 'builder')),
-                    state TEXT NOT NULL,
-                    request_json TEXT NOT NULL,
-                    response_json TEXT NOT NULL,
-                    target_job_ids_json TEXT NOT NULL,
-                    created_at_us INTEGER NOT NULL,
-                    updated_at_us INTEGER NOT NULL,
-                    last_error TEXT NOT NULL,
-                    UNIQUE (deployment_id, kind, intent_key)
-                )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS provider_operations_state_idx "
-                "ON provider_operations (kind, state, updated_at_us)"
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS operation_slots (
-                    deployment_id TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    base_key TEXT NOT NULL,
-                    incarnation INTEGER NOT NULL,
-                    state TEXT NOT NULL,
-                    updated_at_us INTEGER NOT NULL,
-                    PRIMARY KEY (deployment_id, kind, base_key)
-                )
-                """
-            )
-            # Additive: older controllers ignore it and replay oldest-first.
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS pending_delete_attempts (deployment_id TEXT NOT NULL,"
-                " sandbox_id TEXT NOT NULL, delete_operation_id TEXT NOT NULL, attempted_at_us"
-                " INTEGER NOT NULL, PRIMARY KEY (deployment_id, sandbox_id, delete_operation_id))"
-            )
-            # Additive: older controllers ignore it and never delete stuck starts.
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS stuck_start_sightings (deployment_id TEXT NOT NULL,"
-                " job_id TEXT NOT NULL, sandbox_id TEXT NOT NULL, generation INTEGER NOT NULL,"
-                " operation_id TEXT NOT NULL, first_seen_us INTEGER NOT NULL,"
-                " PRIMARY KEY (deployment_id, job_id, sandbox_id, generation, operation_id))"
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS drain_intents (
-                    deployment_id TEXT NOT NULL,
-                    job_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    token TEXT NOT NULL UNIQUE,
-                    state TEXT NOT NULL,
-                    created_at_us INTEGER NOT NULL,
-                    updated_at_us INTEGER NOT NULL,
-                    PRIMARY KEY (deployment_id, job_id)
-                )
-                """
-            )
-        self._secure_database_files()
+    def _connect(self):
+        return self._routing.read_connection()
 
-    def _secure_database_files(self) -> None:
-        for path in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
-            try:
-                path.chmod(0o600)
-            except FileNotFoundError:
-                pass
-
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
-        self._secure_database_files()
-        try:
-            yield conn
-        finally:
-            self._secure_database_files()
-            conn.close()
-
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                conn.rollback()
-                raise
-            else:
-                conn.commit()
+    def _transaction(self):
+        return self._routing.advisory_transaction("autoscaler_state")
 
 
-def _operation_from_row(row: sqlite3.Row) -> ProviderOperation:
+def _operation_from_row(row: Mapping[str, Any]) -> ProviderOperation:
     state = str(row["state"])
     if state not in OPERATION_STATES:
         raise AutoscalerStateError(f"invalid provider operation state: {state}")
@@ -973,7 +904,7 @@ def _operation_from_row(row: sqlite3.Row) -> ProviderOperation:
     )
 
 
-def _drain_from_row(row: sqlite3.Row) -> DrainIntent:
+def _drain_from_row(row: Mapping[str, Any]) -> DrainIntent:
     state = str(row["state"])
     if state not in DRAIN_INTENT_STATES:
         raise AutoscalerStateError(f"invalid drain state: {state}")

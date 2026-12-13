@@ -251,11 +251,6 @@
   "private": 3,
   "test_import": 1
  },
- "test_sqlite_pool.py": {
-  "clock": 2,
-  "private": 2,
-  "sleep": 1
- },
  "test_startup_scaling.py": {
   "private": 3,
   "test_import": 2

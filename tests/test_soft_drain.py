@@ -34,7 +34,7 @@ from tests.test_cli import (
 from tests.gateway_support import gateway_services
 from tests.test_control_plane import _portable_snapshot, _sandbox_route
 from tests.test_policy import demand, node
-from tests.support import routing_store_for
+from tests.support import postgres_routing_file, routing_store_for
 
 TEST_TIER = "contract"
 
@@ -101,7 +101,7 @@ class SoftDrainControlStateTests(unittest.TestCase):
 
     def test_label_survives_receipts_and_quarantine_recovery(self):
         with TemporaryDirectory() as raw:
-            store = ControlStateStore(Path(raw) / "control.sqlite")
+            store = ControlStateStore(postgres_routing_file(self, Path(raw) / "routes.sqlite"))
             store.upsert_heartbeat(self.heartbeat())
             self.assertFalse(store.clear_soft_drain("300"))
             self.assertFalse(store.set_soft_drain("missing", "t0"))
@@ -240,7 +240,7 @@ class SoftDrainMoverTests(unittest.TestCase):
             )
 
     def store(self, root):
-        store = ControlStateStore(root / "control.sqlite")
+        store = ControlStateStore(postgres_routing_file(self, root / "routes.sqlite"))
         for job_id in ("200", "300"):
             store.upsert_heartbeat(replace(worker(job_id).heartbeat, deployment_id="prod"))
         store.set_soft_drain("200", "t0")
@@ -354,7 +354,7 @@ class SoftDrainCycleTests(unittest.TestCase):
 
         with temporary_root() as root:
             jobs_file = write_jobs(root, owned_node_job(agent_version=True), newer)
-            heartbeat_file = root / "control-state.sqlite"
+            heartbeat_file = postgres_routing_file(self, root / "routes.sqlite")
             save_heartbeats(
                 heartbeat_file,
                 {job_id: heartbeat(job_id) for job_id in ("owned", "owned-2")},
@@ -365,7 +365,7 @@ class SoftDrainCycleTests(unittest.TestCase):
                 ucloud_session_file=str(root / "session.json"),
                 data_root=str(root),
             )
-            state = AutoscalerStateStore(root / "autoscaler-state.sqlite")
+            state = AutoscalerStateStore(heartbeat_file)
             with patch.object(cli, "_post_gateway_sandbox_migration", side_effect=post):
                 result = reconcile(
                     config,
@@ -373,7 +373,7 @@ class SoftDrainCycleTests(unittest.TestCase):
                     state,
                     route_reservations={"owned": busy, "owned-2": parks},
                 )
-            stored = ControlStateStore(config.control_state_file()).load_heartbeats()
+            stored = ControlStateStore(config.routing_file()).load_heartbeats()
 
         self.assertEqual(result["softDrain"]["jobId"], "owned-2")
         self.assertTrue(result["softDrain"]["selected"])
@@ -436,7 +436,7 @@ class SoftDrainGatewayTests(unittest.TestCase):
                 node_url="http://node-300:8090",
             )
         )
-        store = ControlStateStore(root / "control.sqlite")
+        store = ControlStateStore(routing)
         store.upsert_heartbeat(self.heartbeat("300"))
         for destination in destinations:
             store.upsert_heartbeat(destination)

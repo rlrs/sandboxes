@@ -1985,13 +1985,14 @@ def build_server(
     if create_target_concurrency_per_node < 1:
         raise ValueError("create target concurrency per node must be positive")
     resolved_telemetry = telemetry or Telemetry.disabled("ucloud-sandbox-gateway")
-    store = ControlStateStore(control_state_file)
+    del control_state_file, metrics_file
+    routing_store = open_routing_store(routing_file)
+    routing_store.telemetry = resolved_telemetry
+    store = ControlStateStore(routing_store)
     # Validate persisted worker state before creating threads or binding HTTP.
     # Otherwise /healthz can succeed while every fleet request fails decoding.
     store.load_heartbeats()
-    routing_store = open_routing_store(routing_file)
-    routing_store.telemetry = resolved_telemetry
-    metrics_store = MetricsStore(metrics_file)
+    metrics_store = MetricsStore(routing_store)
     registry_usage_store = (
         RegistryUsageStore(registry_usage_file)
         if registry_usage_file is not None
@@ -2052,7 +2053,7 @@ def build_server(
     BoundHandler.build_context_store = build_context_store
     BoundHandler.metrics_store = metrics_store
     from .fleet_reader import FleetSnapshotReader
-    fleet_reader = (FleetSnapshotReader(control_state_file, routing_file, heartbeat_ttl_seconds)
+    fleet_reader = (FleetSnapshotReader(routing_file, heartbeat_ttl_seconds)
                     if isolate_fleet_reads else None)
     BoundHandler.fleet_snapshot_reader = fleet_reader
     loopback = ["127.0.0.1" if host in {"", "0.0.0.0", "::"} else host, port]

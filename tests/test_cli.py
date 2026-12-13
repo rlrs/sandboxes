@@ -400,7 +400,7 @@ class CliTests(unittest.TestCase):
                 return job_payload(include_updates=include_updates)
 
         with temporary_root() as root:
-            heartbeat_path = root / "control-state.sqlite"
+            heartbeat_path = postgres_routing_file(self, root / "routes.sqlite")
             ControlStateStore(heartbeat_path).upsert_heartbeat(
                 build_heartbeat(
                     job_id="replaced-job",
@@ -527,9 +527,9 @@ class CliTests(unittest.TestCase):
                 create_server=None, delete_server=lambda sid: deleted.append(sid) or {},
             )
             with self.subTest(stopped=stopped), temporary_root() as root:
-                postgres_routing_file(self, root / "routes.sqlite")
+                route_file = postgres_routing_file(self, root / "routes.sqlite")
                 jobs_file = write_jobs(root, hetzner_server("running"))
-                save_heartbeats(root / "control-state.sqlite", {"42": stale})
+                save_heartbeats(route_file, {"42": stale})
                 output = io.StringIO()
                 with (
                     patch.object(cli, "compute_provider_from_args",
@@ -548,7 +548,7 @@ class CliTests(unittest.TestCase):
                         "--output", "json",
                     ])
                 payload = json.loads(output.getvalue())
-                fresh = ControlStateStore(root / "control-state.sqlite").get_heartbeat("42")
+                fresh = ControlStateStore(route_file).get_heartbeat("42")
             self.assertEqual(payload["unreachableNodeProbes"], [] if probe is None else [{
                 "jobId": "42", "status": "unreachable" if stopped else "healthy",
             }])
@@ -566,7 +566,7 @@ class CliTests(unittest.TestCase):
         # the stored record say how the attempt went, never "attempting".
         client = SimpleNamespace(create_server=None, delete_server=None)
         with temporary_root() as root:
-            postgres_routing_file(self, root / "routes.sqlite")
+            route_file = postgres_routing_file(self, root / "routes.sqlite")
             # Just booted: inside the eviction lease, so it is initialised.
             server = {**hetzner_server("running"), "created": utc_now().isoformat()}
             jobs_file = write_jobs(root, server)
@@ -586,7 +586,7 @@ class CliTests(unittest.TestCase):
                 ])
             payload = json.loads(output.getvalue())
             record = ControlStateStore(
-                root / "control-state.sqlite"
+                route_file
             ).load_bootstrap_records()["42"]
 
         self.assertEqual(exit_code, 0)
@@ -631,7 +631,7 @@ class CliTests(unittest.TestCase):
                     "pending-one",
                     ResourceQuantity(vcpu=1, memory_mb=1024, disk_mb=2048),
                 )
-                state = AutoscalerStateStore(root / "autoscaler-state.sqlite")
+                state = AutoscalerStateStore(route_file)
                 held = state.process_lock()
                 self.assertTrue(held.acquire())
 
@@ -810,7 +810,7 @@ class CliTests(unittest.TestCase):
                                generation=2)
         with temporary_root() as root:
             jobs_file = write_jobs(root, owned_node_job(agent_version=True))
-            heartbeat_file = root / "control-state.sqlite"
+            heartbeat_file = postgres_routing_file(self, root / "routes.sqlite")
             save_heartbeats(heartbeat_file, {"owned": owned_heartbeat(
                 node_url=f"http://127.0.0.1:{server.server_port}", inventory_complete=True,
                 inventory=(planned("orphan", 2), planned("young"), planned("live"),
@@ -822,7 +822,7 @@ class CliTests(unittest.TestCase):
                 autoscaler_max_stuck_start_deletes_per_cycle=4,
                 autoscaler_max_unrouted_sandbox_deletes_per_cycle=4,
             )
-            state = AutoscalerStateStore(root / "autoscaler-state.sqlite")
+            state = AutoscalerStateStore(heartbeat_file)
             # All but "young" were seen as long ago as the minimum age.
             state.track_stuck_starts(
                 deployment_id="prod-a",
@@ -830,7 +830,7 @@ class CliTests(unittest.TestCase):
                       ("owned", "leaked", 1, "create-leaked-1"), ("owned", "moving", 1, "create-moving-1")],
                 now=utc_now() - timedelta(minutes=21),
             )
-            routing_store = routing_store_for(self, root / "routes.json")
+            routing_store = routing_store_for(self, heartbeat_file)
             routing_store.upsert_sandbox(moving)
 
             result = reconcile(
@@ -901,7 +901,7 @@ class CliTests(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                heartbeat_file = root / "control-state.sqlite"
+                heartbeat_file = postgres_routing_file(self, root / "routes.sqlite")
                 save_heartbeats(
                     heartbeat_file,
                     {
@@ -981,7 +981,7 @@ class CliTests(unittest.TestCase):
                 # A fresh store each cycle: the rotation survives restarts.
                 results = cli._replay_pending_deletes(
                     pending, skip_job_ids=set(skip), budget=budget,
-                    provider_state=AutoscalerStateStore(root / path),
+                    provider_state=AutoscalerStateStore(postgres_routing_file(self, root / path)),
                     deployment_id="prod-a", gateway_url="http://gw", bearer_token="t",
                 )
                 return sorted((r["sandbox_id"], r["request_succeeded"]) for r in results)
@@ -1070,7 +1070,7 @@ class CliTests(unittest.TestCase):
 
         with temporary_root() as root:
             jobs_file = write_jobs(root, owned_node_job())
-            heartbeat_file = root / "control-state.sqlite"
+            heartbeat_file = postgres_routing_file(self, root / "routes.sqlite")
             save_heartbeats(
                 heartbeat_file,
                 {
@@ -1093,7 +1093,7 @@ class CliTests(unittest.TestCase):
                 policy=ScalePolicy(max_stop_per_cycle=1, scale_down_idle_seconds=0),
             )
             args = autoscaler_args(jobs_file, heartbeat_file)
-            state = AutoscalerStateStore(root / "autoscaler-state.sqlite")
+            state = AutoscalerStateStore(heartbeat_file)
 
             cancel_attempts = 0
 
@@ -1168,7 +1168,7 @@ class CliTests(unittest.TestCase):
 
         with temporary_root() as root:
             jobs_file = write_jobs(root, owned_node_job(agent_version=True))
-            heartbeat_file = root / "control-state.sqlite"
+            heartbeat_file = postgres_routing_file(self, root / "routes.sqlite")
             save_heartbeats(
                 heartbeat_file,
                 {
@@ -1185,7 +1185,7 @@ class CliTests(unittest.TestCase):
                 policy=ScalePolicy(max_stop_per_cycle=1, scale_down_idle_seconds=0),
             )
             args = autoscaler_args(jobs_file, heartbeat_file)
-            state = AutoscalerStateStore(root / "autoscaler-state.sqlite")
+            state = AutoscalerStateStore(heartbeat_file)
             original_client = cli.UCloudClient
             cli.UCloudClient = AmbiguousStopClient
             try:

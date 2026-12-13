@@ -1368,15 +1368,15 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
     if not provider.scope_id:
         raise ValueError("provider.scope_id is required")
     route_file = config.routing_file()
-    metrics_file = config.metrics_path()
-    metrics_store = MetricsStore(metrics_file)
+    metrics_file = route_file
     interval = config.autoscaler_interval_seconds
     cycle = 0
     last_registry_disk_state = "ok"
     execution_requested = bool(args.execute)
     reject_mutating_jobs_fixture(args, execution_requested=execution_requested)
+    metrics_store = MetricsStore(route_file)
     provider_state = (
-        AutoscalerStateStore(config.autoscaler_state_file())
+        AutoscalerStateStore(route_file)
         if execution_requested
         else None
     )
@@ -1502,7 +1502,7 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                     result,
                     config.policy,
                     stale=bool(args.execute),
-                    control_state_file=config.control_state_file(),
+                    control_state_file=route_file,
                 )
                 if registry_usage_store is not None:
                     for removed_route in removed_routes:
@@ -1685,7 +1685,7 @@ def _reconcile_deployment_named_pools(
     enabled_pools = {name: pool for name, pool in config.pools.items() if pool.enabled}
     if not enabled_pools or not providers:
         return []
-    heartbeats = ControlStateStore(config.control_state_file()).load_heartbeats()
+    heartbeats = ControlStateStore(config.routing_file()).load_heartbeats()
     has_job_pool = any(pool.mode == "gpu_job_worker" for pool in enabled_pools.values())
     queued_jobs = _fetch_queued_gpu_jobs(config) if has_job_pool else []
     node_token_file = config.node_control_token_file()
@@ -1792,12 +1792,15 @@ def _delete_lost_routes(
             active_job_ids.update(outcome.active_job_ids)
             active_node_ids.update(outcome.active_node_ids)
         if control_state_file is not None and control_state_file.exists():
-            for hb in ControlStateStore(control_state_file).load_heartbeats().values():
-                if hb.is_fresh(now, ttl):
-                    if hb.job_id:
-                        active_job_ids.add(hb.job_id)
-                    if hb.node_id:
-                        active_node_ids.add(hb.node_id)
+            source = control_state_file
+        else:
+            source = routing_store
+        for hb in ControlStateStore(source).load_heartbeats().values():
+            if hb.is_fresh(now, ttl):
+                if hb.job_id:
+                    active_job_ids.add(hb.job_id)
+                if hb.node_id:
+                    active_node_ids.add(hb.node_id)
         removed.extend(routing_store.delete_stale_sandboxes(
             active_job_ids=active_job_ids,
             active_node_ids=active_node_ids,

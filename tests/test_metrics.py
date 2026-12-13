@@ -1,10 +1,10 @@
 from datetime import timedelta
 from tempfile import TemporaryDirectory
 from pathlib import Path
-import sqlite3
 import unittest
 from unittest.mock import patch
 
+from tests.support import postgres_routing_file
 from sandboxes.agent import build_heartbeat as _build_heartbeat
 from sandboxes.metrics import (
     GatewayBusySampler,
@@ -97,9 +97,9 @@ class MetricsTests(unittest.TestCase):
             event.data["actual_usage"].pop("memory_working_set_mb")
         self.assertEqual(build_live_scale_signals(events, ScalePolicy()).pressure_samples, 0)
 
-    def test_sqlite_store_filters_indexed_recent_events(self) -> None:
+    def test_metrics_store_filters_indexed_recent_events(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "metrics.sqlite"
+            path = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
             store = MetricsStore(path)
             store.append("heartbeat", {"index": 1})
             store.append("trace", {"index": 2})
@@ -110,20 +110,16 @@ class MetricsTests(unittest.TestCase):
                 kinds=("heartbeat",),
                 since_seconds=60,
             )
-            mode = path.stat().st_mode & 0o777
 
         self.assertEqual([event.data["index"] for event in events], [1, 3])
-        self.assertEqual(mode, 0o600)
 
-    def test_sqlite_writer_collision_does_not_fail_product_path(self) -> None:
+    def test_metrics_store_unavailable_write_does_not_fail_product_path(self) -> None:
+        from sandboxes.routing import RoutingUnavailable, open_routing_store
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "metrics.sqlite"
-            store = MetricsStore(path)
-            blocker = sqlite3.connect(path)
-            blocker.execute("BEGIN IMMEDIATE")
-            store.append("heartbeat", {"index": 1})
-            blocker.rollback()
-            blocker.close()
+            routing = open_routing_store(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
+            store = MetricsStore(routing)
+            with patch.object(routing, "read_connection", side_effect=RoutingUnavailable("busy")):
+                store.append("heartbeat", {"index": 1})
 
             store.append("heartbeat", {"index": 2})
             events = store.load_events()
@@ -135,9 +131,9 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(events[0].data["count"], 1)
         self.assertEqual(events[1].data["index"], 2)
 
-    def test_sqlite_store_enforces_event_limit(self) -> None:
+    def test_metrics_store_enforces_event_limit(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "metrics.sqlite"
+            path = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
             store = MetricsStore(path, max_event_bytes=8 * 1024, max_events=10)
             for index in range(30):
                 store.append("bounded", {"index": index})
@@ -325,20 +321,17 @@ class MetricsTests(unittest.TestCase):
 
     def test_gateway_busy_signals_are_aggregated_between_samples(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = MetricsStore(Path(raw_dir) / "metrics.sqlite")
-            sampler = GatewayBusySampler(store, min_interval_seconds=60)
+            store = MetricsStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
+            ticks = iter([0.0, *([1.0] * 99), 61.0])
+            sampler = GatewayBusySampler(store, min_interval_seconds=60, clock=lambda: next(ticks))
 
-            with patch(
-                "sandboxes.metrics.time.monotonic",
-                side_effect=[0.0, *([1.0] * 99), 61.0],
-            ):
-                emitted = [
-                    sampler.record(
-                        max_concurrent_sandbox_creates=32,
-                    )
-                    for _index in range(100)
-                ]
-                emitted.append(sampler.record(max_concurrent_sandbox_creates=32))
+            emitted = [
+                sampler.record(
+                    max_concurrent_sandbox_creates=32,
+                )
+                for _index in range(100)
+            ]
+            emitted.append(sampler.record(max_concurrent_sandbox_creates=32))
             events = store.load_events()
 
         self.assertEqual(emitted.count(True), 2)
@@ -355,7 +348,7 @@ class MetricsTests(unittest.TestCase):
     def test_metrics_store_replaces_oversized_event_with_marker(self) -> None:
         with TemporaryDirectory() as raw_dir:
             store = MetricsStore(
-                Path(raw_dir) / "metrics.sqlite",
+                postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"),
                 max_bytes=64 * 1024,
                 max_event_bytes=160,
             )

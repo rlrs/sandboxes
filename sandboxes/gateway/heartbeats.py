@@ -19,7 +19,7 @@ from ..metrics import MetricsStore, record_node_heartbeat
 from ..models import NodeHeartbeat, SandboxInventoryEntry, utc_now
 from ..registry import HeartbeatIdentityError, heartbeat_from_dict, heartbeat_to_dict
 from ..routing import (
-    RoutingStore, SandboxRoute, SandboxRouteConflictError, route_with_inventory_snapshot,
+    RoutingStore, RoutingUnavailable, SandboxRoute, SandboxRouteConflictError, route_with_inventory_snapshot,
 )
 from ..worker_receipts import record_generation
 from .job_reads import parked_job_record
@@ -274,10 +274,14 @@ class HeartbeatIngest:
             receipt = self.store.receive_heartbeat(heartbeat)
         except HeartbeatIdentityError as exc:
             return _rejected(HTTPStatus.FORBIDDEN, str(exc))
+        except RoutingUnavailable:
+            return HeartbeatOutcome(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "heartbeat storage is temporarily busy",
+                 "error_code": "heartbeat_storage_busy", "retryable": True},
+                {"Retry-After": "1", "X-UCloud-Retryable": "true"},
+            )
         except ValueError as exc:
-            # The store preserves SQLite's cause when wrapping storage errors.
-            # A heartbeat can safely retry after lock contention, including an
-            # ambiguous receipt. Do not turn corruption or I/O errors into busy.
             cause = exc.__cause__
             if not isinstance(cause, sqlite3.OperationalError) or not str(cause).startswith(
                 ("database is locked", "database table is locked")

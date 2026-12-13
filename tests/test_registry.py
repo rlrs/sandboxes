@@ -3,11 +3,11 @@ from dataclasses import asdict, replace
 from datetime import timedelta
 import json
 from pathlib import Path
-import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 
+from tests.support import postgres_routing_file
 from sandboxes.agent import build_heartbeat as _build_heartbeat
 from sandboxes.bootstrap import VmBootstrapRecord
 from sandboxes.control_state import ControlStateStore
@@ -149,44 +149,13 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(heartbeat.labels["provider"], "ucloud")
         self.assertEqual(heartbeat.inventory[0].storage_snapshot["driver"], "ublk")
 
-    def test_control_state_first_open_is_fenced_and_rejects_schema_drift(self) -> None:
+    def test_heartbeat_state_is_durable(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "control-state.sqlite"
-            barrier = Barrier(5)
-
-            def open_store() -> None:
-                barrier.wait()
-                ControlStateStore(path)
-
-            with ThreadPoolExecutor(max_workers=4) as executor:
-                futures = [executor.submit(open_store) for _ in range(4)]
-                barrier.wait()
-                for future in futures:
-                    future.result()
-
-            with sqlite3.connect(path) as connection:
-                connection.execute(
-                    "CREATE INDEX unexpected_control_state_index "
-                    "ON control_records(record_id)"
-                )
-
-            with self.assertRaisesRegex(ValueError, "unsupported control state"):
-                ControlStateStore(path)
-
-            with sqlite3.connect(path) as connection:
-                connection.execute("DROP INDEX unexpected_control_state_index")
-                connection.execute("PRAGMA user_version = 2")
-            with self.assertRaisesRegex(ValueError, "unsupported control state"):
-                ControlStateStore(path)
-
-    def test_heartbeat_state_is_durable_and_owner_only(self) -> None:
-        with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "control-state.sqlite"
+            path = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
             ControlStateStore(path).upsert_heartbeat(
                 build_heartbeat(job_id="job-1", node_id="node-1")
             )
 
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             reopened = ControlStateStore(path)
             self.assertIn("job-1", reopened.load_heartbeats())
             self.assertEqual(reopened.get_heartbeat("job-1").node_id, "node-1")
@@ -259,8 +228,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_idle_transition_uses_gateway_receipt_time(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "control-state.sqlite"
-            store = ControlStateStore(path)
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             node_reported_at = utc_now() - timedelta(hours=1)
             received_at = utc_now()
 
@@ -281,8 +249,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_older_gateway_receipt_cannot_overwrite_newer_node_state(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "control-state.sqlite"
-            store = ControlStateStore(path)
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             older_at = utc_now()
             newer_at = older_at + timedelta(seconds=1)
             older = replace(
@@ -325,7 +292,7 @@ class RegistryTests(unittest.TestCase):
     def test_new_boot_accepts_reset_activity_and_retires_previous_epoch(self) -> None:
         for label, restarted_activity in (("same", 100), ("lower", 1)):
             with self.subTest(activity=label), TemporaryDirectory() as raw_dir:
-                store = ControlStateStore(Path(raw_dir) / "control-state.sqlite")
+                store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
                 first = replace(
                     build_heartbeat(
                         job_id="job-1",
@@ -361,7 +328,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_heartbeat_identity_is_immutable_for_a_job(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = ControlStateStore(Path(raw_dir) / "control-state.sqlite")
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             original = replace(
                 build_heartbeat(
                     job_id="job-1",
@@ -390,7 +357,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_cross_job_node_binding_is_atomic(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = ControlStateStore(Path(raw_dir) / "control-state.sqlite")
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             barrier = Barrier(3)
             received_at = utc_now()
 
@@ -424,7 +391,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_canonical_node_url_binding_is_atomic(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = ControlStateStore(Path(raw_dir) / "control-state.sqlite")
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             barrier = Barrier(3)
             received_at = utc_now()
 
@@ -466,10 +433,12 @@ class RegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unreadable"):
                 ControlStateStore(legacy)
 
-            path = root / "control-state.sqlite"
-            store = ControlStateStore(path)
+            from sandboxes.routing import open_routing_store
+            path = postgres_routing_file(self, root / "routes.sqlite")
+            routing = open_routing_store(path)
+            store = ControlStateStore(routing)
             store.upsert_heartbeat(build_heartbeat(job_id="job-1", node_id="node-1"))
-            with sqlite3.connect(path) as connection:
+            with routing.advisory_transaction("control_records") as connection:
                 connection.execute(
                     "UPDATE control_records SET payload = ' ' || payload "
                     "WHERE namespace = 'heartbeat'"
@@ -480,7 +449,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_control_state_namespaces_do_not_overwrite_each_other(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = ControlStateStore(Path(raw_dir) / "control-state.sqlite")
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             heartbeat = build_heartbeat(job_id="job-1", node_id="node-1")
             bootstrap = VmBootstrapRecord(job_id="job-1", attempts=1)
 

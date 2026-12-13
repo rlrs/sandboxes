@@ -3,6 +3,7 @@
 from dataclasses import replace
 import unittest
 
+from tests.support import postgres_routing_file
 from tests.test_cli import (
     owned_heartbeat,
     sandbox_route,
@@ -66,7 +67,7 @@ class GuestContinuityTests(unittest.TestCase):
 
     def test_quarantine_survives_push_restart_and_rejects_obsolete_recovery(self):
         with temporary_root() as root:
-            path = root / "control-state.sqlite"
+            path = postgres_routing_file(self, root / "routes.sqlite")
             store = ControlStateStore(path)
             heartbeat, _ = continuity_pair()
             store.receive_heartbeat(heartbeat)

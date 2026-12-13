@@ -1,9 +1,10 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
 
+from tests.support import postgres_routing_file
 from sandboxes.autoscaler_state import (
     DEPLOYMENT_LABEL,
     PROVIDER_OPERATION_LABEL,
@@ -58,9 +59,12 @@ def provider_job(
 
 
 class AutoscalerStateTests(unittest.TestCase):
+    def _store(self, raw_dir: str) -> AutoscalerStateStore:
+        return AutoscalerStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
+
     def test_process_lock_has_one_local_holder_and_releases(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             first = store.process_lock()
             second = store.process_lock()
 
@@ -70,25 +74,22 @@ class AutoscalerStateTests(unittest.TestCase):
             self.assertTrue(second.acquire())
             second.release()
 
-    def test_database_and_lock_files_are_owner_only(self) -> None:
+    def test_lock_file_is_owner_only(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "autoscaler.sqlite"
-            store = AutoscalerStateStore(path)
+            store = self._store(raw_dir)
             lock = store.process_lock()
             self.assertTrue(lock.acquire())
             lock.release()
 
-            for candidate in (path, path.with_name(path.name + ".lock")):
-                self.assertEqual(stat.S_IMODE(candidate.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(lock.path.stat().st_mode), 0o600)
 
     def test_drain_desired_state_survives_restart_and_cancellation(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "autoscaler.sqlite"
-            store = AutoscalerStateStore(path)
+            store = self._store(raw_dir)
             intent = store.prepare_drain_intent(
                 deployment_id="prod-a", job_id="job-1", role="sandbox", now=NOW
             )
-            repeated = AutoscalerStateStore(path).prepare_drain_intent(
+            repeated = AutoscalerStateStore(store.path).prepare_drain_intent(
                 deployment_id="prod-a", job_id="job-1", role="sandbox", now=NOW
             )
             self.assertEqual(repeated.token, intent.token)
@@ -108,7 +109,7 @@ class AutoscalerStateTests(unittest.TestCase):
 
     def test_operation_is_stable_and_conflicting_reuse_is_rejected(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             request = create_request("sandbox:seed")
             operation = store.prepare_operation(
                 intent_key="sandbox:seed",
@@ -139,7 +140,7 @@ class AutoscalerStateTests(unittest.TestCase):
 
     def test_uncertain_create_recovers_by_indexed_provider_labels(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             operation = store.prepare_operation(
                 intent_key="sandbox:seed",
                 kind="create",
@@ -164,7 +165,7 @@ class AutoscalerStateTests(unittest.TestCase):
 
     def test_duplicate_create_label_correlation_fails_closed(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             operation = store.prepare_operation(
                 intent_key="sandbox:seed",
                 kind="create",
@@ -188,7 +189,7 @@ class AutoscalerStateTests(unittest.TestCase):
 
     def test_uncertain_stop_retries_same_record_or_recovers_from_final(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             operation = store.prepare_operation(
                 intent_key="sandbox:job-1:drain-1",
                 kind="stop",
@@ -215,7 +216,7 @@ class AutoscalerStateTests(unittest.TestCase):
 
     def test_accepted_stop_recovers_when_provider_no_longer_lists_target(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             operation = store.prepare_operation(
                 intent_key="sandbox:job-1:drain-1",
                 kind="stop",
@@ -244,7 +245,7 @@ class AutoscalerStateTests(unittest.TestCase):
 
     def test_accepted_stop_stays_pending_while_target_is_running(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             operation = store.prepare_operation(
                 intent_key="sandbox:job-1:drain-1",
                 kind="stop",
@@ -271,7 +272,7 @@ class AutoscalerStateTests(unittest.TestCase):
 
     def test_slot_incarnation_does_not_scan_or_reuse_terminal_operation(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = AutoscalerStateStore(Path(raw_dir) / "autoscaler.sqlite")
+            store = self._store(raw_dir)
             first_key = store.allocate_operation_intent_key(
                 deployment_id="prod-a", kind="create", base_key="sandbox:seed"
             )
@@ -298,6 +299,28 @@ class AutoscalerStateTests(unittest.TestCase):
             self.assertEqual(second_key, "sandbox:seed#2")
             self.assertEqual(store.compact_terminal_history(keep=0), 1)
             self.assertEqual(store.list_operations(), [])
+
+    def test_stuck_start_sightings_track_unbroken_runs_per_deployment(self) -> None:
+        with TemporaryDirectory() as raw_dir:
+            store = self._store(raw_dir)
+            a, b = ("j1", "a", 1, "op-a"), ("j1", "b", 1, "op-b")
+            store.track_stuck_starts(deployment_id="d", keys=[a, b], now=NOW)
+            later = store.track_stuck_starts(
+                deployment_id="d", keys=[a], now=NOW + timedelta(minutes=10)
+            )
+            self.assertEqual(set(later), {a})
+            self.assertEqual(int(later[a].timestamp()), int(NOW.timestamp()))
+
+            back = store.track_stuck_starts(
+                deployment_id="d", keys=[a, b], now=NOW + timedelta(minutes=30)
+            )
+            self.assertEqual(int(back[a].timestamp()), int(NOW.timestamp()))
+            self.assertEqual(
+                int(back[b].timestamp()),
+                int((NOW + timedelta(minutes=30)).timestamp()),
+            )
+            other = store.track_stuck_starts(deployment_id="two", keys=[a], now=NOW + timedelta(hours=1))
+            self.assertEqual(int(other[a].timestamp()), int((NOW + timedelta(hours=1)).timestamp()))
 
 
 if __name__ == "__main__":

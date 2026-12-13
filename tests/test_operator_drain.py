@@ -26,6 +26,7 @@ from sandboxes.models import (
 )
 from sandboxes.policy import evaluate_scale
 from tests.harness import LocalFleet
+from tests.support import postgres_routing_file
 
 TEST_TIER = "contract"
 CAPACITY = ResourceQuantity(vcpu=32, memory_mb=98_304, disk_mb=1_000_000)
@@ -73,7 +74,7 @@ class OperatorDrainControlStateTests(unittest.TestCase):
 
     def test_label_closes_placement_admission_and_outlives_receipts(self):
         with TemporaryDirectory() as raw:
-            store = ControlStateStore(Path(raw) / "control.sqlite")
+            store = ControlStateStore(postgres_routing_file(self, Path(raw) / "routes.sqlite"))
             store.upsert_heartbeat(self.heartbeat())
             self.assertFalse(store.set_operator_drain("missing", "t0"))
             self.assertTrue(store.set_operator_drain("300", "t0"))

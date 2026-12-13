@@ -127,7 +127,8 @@ class SdkGatewayContractTests(unittest.TestCase):
                 node_host, node_port = node.server_address
                 node_url = f"http://{node_host}:{node_port}"
                 now = utc_now()
-                ControlStateStore(root / "control.sqlite").upsert_heartbeat(
+                routing_file = postgres_routing_file(self, root / "routes.sqlite")
+                ControlStateStore(routing_file).upsert_heartbeat(
                     NodeHeartbeat(
                         node_id="node-contract",
                         job_id="job-contract",
@@ -166,8 +167,8 @@ class SdkGatewayContractTests(unittest.TestCase):
                 gateway = build_server(
                     "127.0.0.1",
                     0,
-                    root / "control.sqlite",
-                    routing_file=postgres_routing_file(self, root / "routes.sqlite"),
+                    routing_file,
+                    routing_file=routing_file,
                     image_file=root / "images.json",
                     metrics_file=root / "metrics.sqlite",
                     gateway_bearer_token="gateway-secret",

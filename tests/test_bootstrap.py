@@ -1,12 +1,12 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from time import monotonic
 import unittest
 
+from tests.support import postgres_routing_file
 from sandboxes import cli
 from sandboxes.bootstrap import (
     VmBootstrapIntent,
@@ -243,8 +243,9 @@ class BootstrapRetryTests(unittest.TestCase):
         coordinator = None
         try:
             with TemporaryDirectory() as raw_dir:
-                store = ControlStateStore(Path(raw_dir) / "control-state.sqlite")
-                metrics = MetricsStore(Path(raw_dir) / "metrics.sqlite")
+                routing = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
+                store = ControlStateStore(routing)
+                metrics = MetricsStore(routing)
                 coordinator = cli._VmBootstrapCoordinator(2, metrics)
                 records: dict[str, VmBootstrapRecord] = {}
                 fence_checks = 0
@@ -310,7 +311,7 @@ class BootstrapRetryTests(unittest.TestCase):
 
     def test_store_roundtrips_exact_bootstrap_records(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "control-state.sqlite"
+            path = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
             store = ControlStateStore(path)
             record = VmBootstrapRecord(
                 job_id="job-1",
@@ -340,14 +341,16 @@ class BootstrapRetryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unreadable"):
                 ControlStateStore(legacy)
 
-            path = root / "control-state.sqlite"
-            store = ControlStateStore(path)
+            from sandboxes.routing import open_routing_store
+            path = postgres_routing_file(self, root / "routes.sqlite")
+            routing = open_routing_store(path)
+            store = ControlStateStore(routing)
             record = VmBootstrapRecord(job_id="job-1", attempts=1)
             store.save_bootstrap_records({"job-1": record})
-            with sqlite3.connect(path) as connection:
+            with routing.advisory_transaction("control_records") as connection:
                 connection.execute(
                     "UPDATE control_records SET payload = ' ' || payload "
-                    "WHERE namespace = 'bootstrap' AND record_id = ?",
+                    "WHERE namespace = 'bootstrap' AND record_id = %s",
                     ("job-1",),
                 )
             with self.assertRaisesRegex(ValueError, "invalid bootstrap control-state"):

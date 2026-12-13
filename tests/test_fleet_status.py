@@ -42,8 +42,8 @@ class StatusProjectionContracts:
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
-        self.control = ControlStateStore(root / "control.sqlite")
         self.routes = self.make_routes(root / "routes.sqlite")
+        self.control = ControlStateStore(self.routes)
         self.now = utc_now()
         self.route = route(created_at=(self.now - timedelta(seconds=10)).isoformat(),
                            updated_at=(self.now - timedelta(seconds=5)).isoformat())
@@ -133,7 +133,7 @@ class FleetStatusTests(StatusProjectionContracts, unittest.TestCase):
 
     def test_isolated_reader_separates_projection_filter_and_full_caches(self):
         self.routes.upsert_sandbox(route("other"))
-        reader = FleetSnapshotReader(self.control.path, self.routes.path, 120)
+        reader = FleetSnapshotReader(self.routes.path, 120)
         self.addCleanup(reader.close)
         full = json.loads(reader.read())
         status = json.loads(reader.read_status(["agent"]))
@@ -149,7 +149,7 @@ class FleetStatusTests(StatusProjectionContracts, unittest.TestCase):
         self.assertIsNot(reader._process, child)
 
     def test_bounds_are_checked_before_sending_to_child(self):
-        reader = FleetSnapshotReader(self.control.path, self.routes.path, 120)
+        reader = FleetSnapshotReader(self.routes.path, 120)
         self.addCleanup(reader.close)
         for invalid in ([""], ["x"] * 257, ["x" * 513], ["a\0b"],
                         [str(i) + "\U0001f600" * 500 for i in range(256)]):

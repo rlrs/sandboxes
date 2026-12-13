@@ -625,27 +625,28 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_registry_connection_and_streaming_share_execution_budget(self) -> None:
         import io
-        import time
         from sandboxes.build_deadline import ImageBuildTimeoutError, build_execution_deadline
         from sandboxes.managed_registry import RegistryClient, _read_response_bytes, _upload_blocks
 
         client = RegistryClient("http://registry.invalid", timeout_seconds=30)
         with build_execution_deadline(0.05):
             with patch("sandboxes.managed_registry.request.urlopen") as opened:
-                client._request("/v2/", timeout_seconds=600)
+                client.blob_exists("environments", "sha256:" + "a" * 64)
                 self.assertGreater(opened.call_args.kwargs["timeout"], 0)
                 self.assertLessEqual(opened.call_args.kwargs["timeout"], 0.05)
 
-            class SlowResponse:
-                def read1(self, size):
-                    time.sleep(0.06)
-                    return b"x"
-                read = read1
+        ticks = iter([0.0, 0.0, 0.06, 0.06])
+        with patch("sandboxes.build_deadline.time.monotonic", side_effect=lambda: next(ticks)):
+            with build_execution_deadline(0.05):
+                class SlowResponse:
+                    def read1(self, size):
+                        return b"x"
+                    read = read1
 
-            with self.assertRaises(ImageBuildTimeoutError):
-                _read_response_bytes(SlowResponse(), 100, deadline=None)
-            with self.assertRaises(ImageBuildTimeoutError):
-                next(_upload_blocks(io.BytesIO(b"payload")))
+                with self.assertRaises(ImageBuildTimeoutError):
+                    _read_response_bytes(SlowResponse(), 100, deadline=None)
+                with self.assertRaises(ImageBuildTimeoutError):
+                    next(_upload_blocks(io.BytesIO(b"payload")))
 
 
 if __name__ == "__main__":

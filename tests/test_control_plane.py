@@ -229,9 +229,9 @@ def _seed_gateway_node(
 ) -> tuple[Path, Path]:
     """Install one canonical heartbeat and matching route for proxy tests."""
 
-    heartbeat_file = root / "control-state.sqlite"
     route_file = root / "routes.sqlite"
-    route = routing_store_for(test, route_file).upsert_sandbox(
+    routing_store = routing_store_for(test, route_file)
+    route = routing_store.upsert_sandbox(
         _sandbox_route(
             sandbox_id=sandbox_id,
             node_id="node-1",
@@ -241,7 +241,7 @@ def _seed_gateway_node(
             state="running",
         )
     )
-    ControlStateStore(heartbeat_file).upsert_heartbeat(
+    ControlStateStore(routing_store).upsert_heartbeat(
         build_heartbeat(
             node_id=route.node_id,
             job_id=route.job_id,
@@ -262,7 +262,7 @@ def _seed_gateway_node(
             inventory_complete=True,
         )
     )
-    return heartbeat_file, route_file
+    return route_file, route_file
 
 
 @contextmanager
@@ -603,7 +603,7 @@ class ControlPlaneTests(unittest.TestCase):
                     ),
                 )
                 after = utc_now()
-                stored = ControlStateStore(heartbeat_file).load_heartbeats()["job-1"]
+                stored = ControlStateStore(server.RequestHandlerClass.routing_store).load_heartbeats()["job-1"]
 
         self.assertEqual(rejected.status, 403)
         self.assertEqual(accepted.status, 200)
@@ -1026,7 +1026,7 @@ class ControlPlaneTests(unittest.TestCase):
                     ),
                     {"Authorization": "Bearer heartbeat-secret"},
                 )
-            stored = ControlStateStore(root / "control-state.sqlite").load_heartbeats()
+            stored = ControlStateStore(route_file).load_heartbeats()
 
         self.assertEqual(response.status, 403)
         self.assertEqual(stored, {})

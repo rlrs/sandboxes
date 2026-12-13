@@ -2,9 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
-import sqlite3
 from threading import RLock
 import time
 from typing import Any
@@ -24,8 +22,10 @@ from .routing import (
     PendingSandboxDemand,
     ProgramRequestState,
     RoutingState,
+    RoutingUnavailable,
     SandboxRoute,
     is_portable_parked_route,
+    open_routing_store,
 )
 
 DEFAULT_SCALE_UP_SAMPLE_LIMIT = 200
@@ -33,8 +33,6 @@ DEFAULT_METRICS_MAX_BYTES = 64 * 1024**2
 DEFAULT_METRICS_MAX_EVENT_BYTES = 1024**2
 DEFAULT_METRICS_MAX_EVENTS = 10_000
 _PRUNE_INTERVAL = 256
-_METRICS_LOCKS_GUARD = RLock()
-_METRICS_LOCKS: dict[Path, RLock] = {}
 
 
 @dataclass(frozen=True)
@@ -48,28 +46,27 @@ class MetricEvent:
 
 
 class MetricsStore:
-    """Best-effort bounded SQLite event log shared between gateway and autoscaler."""
+    """Best-effort bounded PostgreSQL event log shared between gateway and autoscaler."""
 
     def __init__(
         self,
-        path: Path,
+        source: Path | Any,
         *,
         max_bytes: int = DEFAULT_METRICS_MAX_BYTES,
         max_event_bytes: int = DEFAULT_METRICS_MAX_EVENT_BYTES,
         max_events: int = DEFAULT_METRICS_MAX_EVENTS,
     ) -> None:
-        if path.suffix != ".sqlite":
-            raise ValueError("metrics path must use the .sqlite suffix")
-        self.path = path
-        self._lock = _metrics_lock(path)
+        self._routing = (
+            open_routing_store(Path(source))
+            if isinstance(source, (str, Path))
+            else source
+        )
+        self.path = Path(self._routing.path)
+        self._lock = RLock()
         self._max_event_bytes = max(1, min(max_event_bytes, max(1, max_bytes)))
         self._max_events = max(1, max_events)
-        self._conn: sqlite3.Connection | None = None
-        self._pid = 0
         self._dropped = 0
         self._writes_since_prune = 0
-        with self._lock:
-            self._connect_locked()
 
     def append(
         self,
@@ -86,29 +83,33 @@ class MetricsStore:
             data_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         event = MetricEvent(timestamp=ts, kind=kind, data=payload)
         with self._lock:
-            conn = self._connect_locked()
-            try:
-                rows: list[tuple[str, float, str, str]] = []
-                if self._dropped:
-                    dropped_json = json.dumps(
-                        {"count": self._dropped, "reason": "sqlite_busy"},
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    rows.append((ts, _timestamp_epoch(ts), "metrics_dropped_events", dropped_json))
-                rows.append((ts, _timestamp_epoch(ts), kind, data_json))
-                conn.executemany(
-                    "INSERT INTO metric_events(timestamp, timestamp_epoch, kind, data_json) VALUES (?, ?, ?, ?)",
-                    rows,
+            rows: list[tuple[str, float, str, str]] = []
+            if self._dropped:
+                dropped_json = json.dumps(
+                    {"count": self._dropped, "reason": "db_unavailable"},
+                    sort_keys=True,
+                    separators=(",", ":"),
                 )
-                self._writes_since_prune += len(rows)
-                if self._writes_since_prune >= min(_PRUNE_INTERVAL, self._max_events):
-                    self._prune_locked(conn)
-                    self._writes_since_prune = 0
-                conn.commit()
+                rows.append((ts, _timestamp_epoch(ts), "metrics_dropped_events", dropped_json))
+            rows.append((ts, _timestamp_epoch(ts), kind, data_json))
+            try:
+                with self._routing.read_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            "INSERT INTO metric_events (timestamp, timestamp_epoch, kind, data_json) "
+                            "VALUES (%s, %s, %s, %s)",
+                            rows,
+                        )
+                    self._writes_since_prune += len(rows)
+                    if self._writes_since_prune >= min(_PRUNE_INTERVAL, self._max_events):
+                        conn.execute(
+                            "DELETE FROM metric_events "
+                            "WHERE sequence <= (SELECT COALESCE(MAX(sequence), 0) - %s FROM metric_events)",
+                            (self._max_events,),
+                        )
+                        self._writes_since_prune = 0
                 self._dropped = 0
-            except sqlite3.OperationalError:
-                conn.rollback()
+            except (RoutingUnavailable, OSError):
                 self._dropped += 1
         return event
 
@@ -123,19 +124,19 @@ class MetricsStore:
         params: list[Any] = []
         normalized_kinds = tuple(dict.fromkeys(k for k in kinds if k))
         if normalized_kinds:
-            clauses.append(f"kind IN ({','.join('?' for _ in normalized_kinds)})")
+            clauses.append(f"kind IN ({','.join('%s' for _ in normalized_kinds)})")
             params.extend(normalized_kinds)
         if since_seconds is not None:
-            clauses.append("timestamp_epoch >= ?")
+            clauses.append("timestamp_epoch >= %s")
             params.append(time.time() - max(0, since_seconds))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit = ""
         if max_events > 0:
-            limit = "LIMIT ?"
+            limit = "LIMIT %s"
             params.append(max_events)
         query = f"SELECT timestamp, kind, data_json FROM metric_events {where} ORDER BY sequence DESC {limit}"
-        with self._lock:
-            rows = self._connect_locked().execute(query, params).fetchall()
+        with self._routing.read_connection() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
         events: list[MetricEvent] = []
         for ts, kind, raw in reversed(rows):
             try:
@@ -150,61 +151,7 @@ class MetricsStore:
         return True
 
     def close(self, timeout: float = 5) -> bool:
-        with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
         return True
-
-    def _connect_locked(self) -> sqlite3.Connection:
-        pid = os.getpid()
-        if self._conn is not None and self._pid == pid:
-            return self._conn
-        if self._conn is not None:
-            self._conn.close()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=1000")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS metric_events (
-                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                timestamp_epoch REAL NOT NULL,
-                kind TEXT NOT NULL,
-                data_json TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute("DROP TRIGGER IF EXISTS metric_events_track_insert")
-        conn.execute("DROP TRIGGER IF EXISTS metric_events_track_delete")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS metric_events_kind_sequence ON metric_events(kind, sequence DESC)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS metric_events_timestamp ON metric_events(timestamp_epoch)"
-        )
-        self._prune_locked(conn)
-        conn.commit()
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            conn.close()
-            raise
-        self._conn = conn
-        self._pid = pid
-        return conn
-
-    def _prune_locked(self, conn: sqlite3.Connection) -> None:
-        conn.execute(
-            """
-            DELETE FROM metric_events
-            WHERE sequence <= (SELECT COALESCE(MAX(sequence), 0) - ? FROM metric_events)
-            """,
-            (self._max_events,),
-        )
 
 
 def _timestamp_epoch(value: str) -> float:
@@ -215,9 +162,16 @@ def _timestamp_epoch(value: str) -> float:
 class GatewayBusySampler:
     """Aggregate admission failures for the autoscaler's local feedback loop."""
 
-    def __init__(self, store: MetricsStore | None, *, min_interval_seconds: float = 1.0) -> None:
+    def __init__(
+        self,
+        store: MetricsStore | None,
+        *,
+        min_interval_seconds: float = 1.0,
+        clock: Any = time.monotonic,
+    ) -> None:
         self.store = store
         self.min_interval_seconds = max(0.0, float(min_interval_seconds))
+        self._clock = clock
         self._lock = RLock()
         self._last_emit_monotonic: float | None = None
         self._pending_rejections = 0
@@ -225,7 +179,7 @@ class GatewayBusySampler:
     def record(self, *, max_concurrent_sandbox_creates: int) -> bool:
         if self.store is None:
             return False
-        now_monotonic = time.monotonic()
+        now_monotonic = self._clock()
         with self._lock:
             self._pending_rejections += 1
             if (
@@ -692,15 +646,6 @@ def _percentile_float(sorted_values: list[float], quantile: float) -> float | No
     if not sorted_values:
         return None
     return sorted_values[int(round((len(sorted_values) - 1) * max(0.0, min(1.0, quantile))))]
-
-
-def _metrics_lock(path: Path) -> RLock:
-    key = path.resolve()
-    with _METRICS_LOCKS_GUARD:
-        lock = _METRICS_LOCKS.get(key)
-        if lock is None:
-            lock = _METRICS_LOCKS[key] = RLock()
-        return lock
 
 
 def _resource_load(used: ResourceQuantity, total: ResourceQuantity) -> dict[str, float | None]:

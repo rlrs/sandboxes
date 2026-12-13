@@ -28,7 +28,7 @@ class WakePlacementTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         self.routes = routing_store_for(self, root / "routes.sqlite")
-        self.control = ControlStateStore(root / "control.sqlite")
+        self.control = ControlStateStore(self.routes)
         self.owner = build_heartbeat(
             node_id="source",
             job_id="source-job",

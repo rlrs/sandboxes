@@ -548,6 +548,9 @@ class PostgresRoutingStore(RoutingStore):
                     "ALTER TABLE pending ADD COLUMN IF NOT EXISTS "
                     "gpu_json TEXT NOT NULL DEFAULT ''"
                 )
+            conn.execute(
+                files(__package__).joinpath("control_state_schema.sql").read_text()
+            )
         self.check_schema()
 
     def check_schema(self):
@@ -585,6 +588,27 @@ class PostgresRoutingStore(RoutingStore):
                 yield conn
         except psycopg.Error as exc:
             raise RoutingUnavailable("PostgreSQL routing read failed") from exc
+
+    @contextmanager
+    def read_connection(self):
+        """Autocommit pooled connection for sibling tables in this schema."""
+        with self._read() as conn:
+            yield conn
+
+    @contextmanager
+    def advisory_transaction(self, lock_name: str):
+        """Serialized READ COMMITTED transaction fenced by a schema-scoped advisory lock."""
+        self.validate_authority()
+        key = f"{self.schema}/{lock_name}"
+        try:
+            with self.pool.connection() as conn, _begun(
+                conn, "BEGIN ISOLATION LEVEL READ COMMITTED"
+            ):
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+                yield conn
+                self.validate_authority()
+        except psycopg.Error as exc:
+            raise RoutingUnavailable("PostgreSQL control-state transaction failed") from exc
 
     @contextmanager
     def _connect(self):

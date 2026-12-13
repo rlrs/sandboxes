@@ -1,5 +1,4 @@
 import json
-import sqlite3
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
@@ -23,9 +22,9 @@ class FleetReaderTests(unittest.TestCase):
     def test_render_preserves_shared_inputs_and_rechecks_external_inventory(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)
-            control = ControlStateStore(root / 'control.sqlite')
-            writer = ControlStateStore(control.path)
             routes = routing_store_for(self, root / 'routes.sqlite')
+            control = ControlStateStore(routes)
+            writer = ControlStateStore(routes)
             entry = SandboxInventoryEntry(
                 sandbox_id='agent', generation=1, operation_id='create',
                 spec_hash='a' * 64, state='parked',
@@ -72,7 +71,7 @@ class FleetReaderTests(unittest.TestCase):
             writer.quarantine_node('job', 'untrusted inventory')
             self.assertEqual(render()['sandboxes'][0]['state'], 'parked')
             self.assertEqual(heartbeat_to_dict(cached), original)
-            with sqlite3.connect(control.path) as db:
+            with routes.advisory_transaction('control_records') as db:
                 db.execute("UPDATE control_records SET payload='broken' WHERE namespace='heartbeat'")
             with self.assertRaises(ValueError):
                 render()
@@ -80,8 +79,8 @@ class FleetReaderTests(unittest.TestCase):
     def test_reads_fresh_external_changes_and_recovers_dead_child(self):
         with TemporaryDirectory() as raw:
             root = Path(raw)
-            control = ControlStateStore(root / 'control.sqlite')
             routes = routing_store_for(self, root / 'routes.sqlite')
+            control = ControlStateStore(routes)
             heartbeat = replace(build_heartbeat(job_id='job'), node_id='node',
                                 node_url='http://node:8090', active_sandboxes=1,
                                 updated_at=utc_now())
@@ -91,7 +90,7 @@ class FleetReaderTests(unittest.TestCase):
                 spec={'id':'agent', 'image':'python'}, state='running', generation=1,
                 create_operation_id='create', spec_hash='a'*64)
             routes.upsert_sandbox(route)
-            reader = FleetSnapshotReader(control.path, routes.path, 120)
+            reader = FleetSnapshotReader(routes.path, 120)
             try:
                 self.assertEqual(json.loads(reader.read()), json.loads(_sandbox_list_bytes(control, routes, 120)))
                 routes.upsert_sandbox(replace(route, state='parked'))
@@ -102,7 +101,7 @@ class FleetReaderTests(unittest.TestCase):
                 routes.delete_sandbox('agent')
                 self.assertEqual(json.loads(reader.read())['sandboxes'], [])
                 self.assertIsNot(reader._process, first)
-                with sqlite3.connect(control.path) as db:
+                with routes.advisory_transaction('control_records') as db:
                     db.execute("UPDATE control_records SET payload='broken' WHERE namespace='heartbeat'")
                 with self.assertRaisesRegex(ValueError, 'unreadable'):
                     reader.read()
@@ -114,25 +113,22 @@ class FleetReaderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'closed'):
                 reader.read()
 
-    def test_missing_or_replaced_database_cannot_be_recreated_on_child_restart(self):
+    def test_missing_or_replaced_descriptor_cannot_be_recreated_on_child_restart(self):
         for replaced in (False, True):
             with self.subTest(replaced=replaced), TemporaryDirectory() as raw:
                 root = Path(raw)
-                control = ControlStateStore(root / 'control.sqlite')
                 routes = routing_store_for(self, root / 'routes.sqlite')
-                reader = FleetSnapshotReader(control.path, routes.path, 120)
+                reader = FleetSnapshotReader(routes.path, 120)
                 try:
                     reader.read()
                     reader._process.terminate()
                     reader._process.join(2)
-                    control.path.rename(root / 'original.sqlite')
+                    routes.path.rename(root / 'original.sqlite')
                     if replaced:
-                        # Retain the original inode so the replacement cannot
-                        # accidentally reuse it during this test.
-                        ControlStateStore(control.path)
+                        routes.path.write_bytes((root / 'original.sqlite').read_bytes())
                     with self.assertRaises((RuntimeError, ValueError)):
                         reader.read()
                     if not replaced:
-                        self.assertFalse(control.path.exists())
+                        self.assertFalse(routes.path.exists())
                 finally:
                     reader.close()
