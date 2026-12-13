@@ -134,25 +134,24 @@ class ColdOffloadTests(unittest.TestCase):
     def test_gateway_revalidates_new_model_request_before_autonomous_eviction(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
         from unittest.mock import Mock
-        from sandboxes.control_plane import ControlPlaneHandler
+        from sandboxes.gateway.state import GatewayError
         from sandboxes.routing import cold_offload_fence
         from tests.gateway_support import gateway_services
         with TemporaryDirectory() as root:
             store = routing_store_for(self, Path(root) / 'routing.sqlite')
             route = store.upsert_sandbox(self.route('cold'))
-            handler = object.__new__(ControlPlaneHandler)
-            handler.routing_store = store
-            handler._read_json_body = lambda: {'if_cold': cold_offload_fence(route)}
-            handler.services = gateway_services()
-            handler.services.registry_refs.ensure_route_reference = lambda *_, **__: store.upsert_program_request_transition_with_change(
+            state = SimpleNamespace(routing_store=store, services=gateway_services())
+            state.services.registry_refs.ensure_route_reference = lambda *_, **__: store.upsert_program_request_transition_with_change(
                 route, request_id='arrived-after-selection', rollout_id='rollout', state='model_wait')
-            handler.services.migrations.finish_sandbox_detach = Mock()
-            responses = []
-            handler._write_json = lambda payload, **kwargs: responses.append((payload, kwargs))
-            handler.services.migrations.detach_sandbox(handler, route.sandbox_id)
-            self.assertEqual(responses[0][1]['status'], 409)
-            handler.services.migrations.finish_sandbox_detach.assert_not_called()
+            state.services.migrations.finish_sandbox_detach = Mock()
+            with self.assertRaises(GatewayError) as raised:
+                state.services.migrations.detach_sandbox(
+                    state, route.sandbox_id, {'if_cold': cold_offload_fence(route)},
+                )
+            self.assertEqual(raised.exception.status, 409)
+            state.services.migrations.finish_sandbox_detach.assert_not_called()
             self.assertEqual(store.get_sandbox_readonly(route.sandbox_id).worker_state, 'attached')
 
     def test_admission_offload_requires_enough_cold_claims_within_expense_budget(self):

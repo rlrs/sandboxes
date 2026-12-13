@@ -251,7 +251,7 @@ class ImageResolution:
             images.append(raw)
         complete = True
         for heartbeat in self.fleet.ready_heartbeats():
-            response = ex._proxy_request(heartbeat.node_url or "", "/v1/images", method="GET")
+            response = ex.proxy_request(heartbeat.node_url or "", "/v1/images", method="GET")
             if response.status >= 400:
                 complete = False
                 continue

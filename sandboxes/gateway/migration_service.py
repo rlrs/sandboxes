@@ -15,7 +15,6 @@ from ..lifecycle_commit import route_with_snapshot_payload
 from ..models import NodeHeartbeat, ResourceQuantity, utc_now
 from ..routing import (
     RoutingStore,
-    RoutingUnavailable,
     SandboxRoute,
     SandboxRouteConflictError,
     cold_offload_fence,
@@ -40,6 +39,7 @@ from .registry_refs import (
     RegistryReferences,
     portable_snapshot_for_route,
 )
+from .state import GatewayError, missing_sandbox_route_error, wake_unavailable_error
 
 RETRY_AFTER_SECONDS = 5
 MIGRATION_RPC_TIMEOUT_SECONDS = 3600
@@ -77,18 +77,13 @@ class SandboxMigrations:
             return self.routing_store
         return ex.routing_store
 
-    def detach_sandbox(self, ex: Any, sandbox_id: str) -> None:
-        routing = self._routing(ex)
-        retry_headers = {
-            "Retry-After": str(RETRY_AFTER_SECONDS),
-            "X-UCloud-Sandbox-Retryable": "true",
-        }
+    def detach_sandbox(self, state: Any, sandbox_id: str, raw_body: Any) -> dict[str, Any]:
+        routing = self._routing(state)
         try:
-            require_cold, if_cold = parse_detach_request(ex._read_json_body())
+            require_cold, if_cold = parse_detach_request(raw_body)
             route = routing.get_sandbox_readonly(sandbox_id)
             if route is None:
-                ex.services.sandbox_proxy.write_missing_sandbox_route(ex, sandbox_id)
-                return
+                raise missing_sandbox_route_error(routing, sandbox_id)
             if require_cold:
                 assert if_cold is not None
                 if not cold_offload_fence_matches(cold_offload_fence(route), if_cold):
@@ -96,25 +91,20 @@ class SandboxMigrations:
                         "cold offload observation no longer owns the snapshot"
                     )
             if route.worker_state == "detached":
-                ex._write_json({"ok": True, "sandbox": route.to_dict()})
-                return
+                return {"ok": True, "sandbox": route.to_dict()}
             if route.worker_state == "attached" and not is_portable_parked_route(route):
                 if not is_worker_detachable_parked_route(route):
                     raise SandboxRouteConflictError(
                         "only a parked sandbox can detach from a worker"
                     )
-                route, publication_error = self.publish_route_for_detach(ex, route)
+                route, publication_error = self.publish_route_for_detach(state, route)
                 if route is None:
-                    ex._write_json(
-                        {
-                            "error": publication_error
-                            or "parked snapshot publication is incomplete",
-                            "retryable": True,
-                        },
-                        status=HTTPStatus.SERVICE_UNAVAILABLE,
-                        headers=retry_headers,
+                    raise GatewayError(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        publication_error or "parked snapshot publication is incomplete",
+                        retryable=True,
+                        retry_after=RETRY_AFTER_SECONDS,
                     )
-                    return
             if not is_portable_parked_route(route):
                 raise SandboxRouteConflictError(
                     "only a fully published parked sandbox can detach from a worker"
@@ -126,22 +116,17 @@ class SandboxMigrations:
                 raise SandboxRouteConflictError(
                     "sandbox route changed before worker detach began"
                 )
-            detached, error_message = self.finish_sandbox_detach(ex, fenced)
+            detached, error_message = self.finish_sandbox_detach(state, fenced)
             if detached is None:
-                ex._write_json(
-                    {
-                        "error": error_message or "worker detach is incomplete",
-                        "retryable": True,
-                    },
-                    status=HTTPStatus.SERVICE_UNAVAILABLE,
-                    headers=retry_headers,
+                raise GatewayError(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    error_message or "worker detach is incomplete",
+                    retryable=True,
+                    retry_after=RETRY_AFTER_SECONDS,
                 )
-                return
-            ex._write_json({"ok": True, "sandbox": detached.to_dict()})
-        except RegistryImageReferenceUnavailable as exc:
-            ex._write_registry_lease_unavailable(exc)
+            return {"ok": True, "sandbox": detached.to_dict()}
         except (SandboxRouteConflictError, ValueError) as exc:
-            ex._write_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+            raise GatewayError(HTTPStatus.CONFLICT, str(exc)) from exc
 
     def publish_route_for_detach(
         self,
@@ -149,7 +134,7 @@ class SandboxMigrations:
         route: SandboxRoute,
     ) -> tuple[SandboxRoute | None, str]:
         routing = self._routing(ex)
-        response = ex._proxy_request(
+        response = ex.proxy_request(
             route.node_url,
             f"/v1/sandboxes/{quote(route.sandbox_id, safe='')}/publish-parked",
             method="POST",
@@ -221,7 +206,7 @@ class SandboxMigrations:
             return current, ""
         if current.worker_state != "detaching" or not is_portable_parked_route(current):
             return None, "sandbox route changed during worker detach"
-        heartbeat = ex._heartbeat_for_route(job_id=current.job_id)
+        heartbeat = ex.heartbeat_for_route(job_id=current.job_id)
         if heartbeat_proves_route_absent(
             heartbeat,
             sandbox_id=current.sandbox_id,
@@ -231,7 +216,7 @@ class SandboxMigrations:
         ):
             completed = routing.complete_sandbox_detach(current)
             return completed, "" if completed is not None else "detach fence changed"
-        response = ex._proxy_request(
+        response = ex.proxy_request(
             current.node_url,
             f"/v1/sandboxes/{quote(current.sandbox_id, safe='')}/evict-published",
             method="POST",
@@ -280,7 +265,7 @@ class SandboxMigrations:
             None,
         )
         if source_heartbeat is None and source.worker_state == "attached":
-            owner = ex._heartbeat_for_route(job_id=source.job_id)
+            owner = ex.heartbeat_for_route(job_id=source.job_id)
             if (
                 owner is not None
                 and owner.node_id == source.node_id
@@ -382,7 +367,7 @@ class SandboxMigrations:
             # Step 3: Import immutable S3/registry snapshot onto destination worker.
             snapshot = portable_snapshot_for_route(current)
             import_started = time.monotonic()
-            import_response = ex._proxy_request(
+            import_response = ex.proxy_request(
                 destination.node_url or "",
                 "/v1/migrations/import",
                 method="POST",
@@ -460,21 +445,20 @@ class SandboxMigrations:
             measured["protocol_total"] = precise_elapsed_ms(total_started)
             return claimed
 
-    def migrate_sandbox(self, ex: Any, sandbox_id: str) -> None:
-        routing = self._routing(ex)
-        sandbox_proxy = ex.services.sandbox_proxy
+    def migrate_sandbox(self, state: Any, sandbox_id: str, raw_body: Any) -> dict[str, Any]:
+        routing = self._routing(state)
         try:
             migration_id, requested_destination, soft_drain = parse_migration_request(
-                ex._read_json_body(),
+                raw_body,
                 default_migration_id=f"migration-{uuid4().hex}",
             )
             source = routing.get_sandbox_readonly(sandbox_id)
             if source is None:
-                sandbox_proxy.write_missing_sandbox_route(ex, sandbox_id)
-                return
-            def _not_parked(message: str) -> None:
-                sandbox_proxy.write_wake_unavailable(
-                    ex,
+                raise missing_sandbox_route_error(routing, sandbox_id)
+
+            def _not_parked(message: str) -> GatewayError:
+                return wake_unavailable_error(
+                    routing,
                     WakeUnavailable(
                         message,
                         error_code="migration_source_not_parked",
@@ -484,17 +468,14 @@ class SandboxMigrations:
 
             if soft_drain and source.worker_state == "attached" and not is_portable_parked_route(source):
                 if source.state.lower() != "parked" or source.delete_operation_id:
-                    _not_parked("sandbox is no longer a parked sandbox")
-                    return
-                published, pub_err = self.publish_route_for_detach(ex, source)
+                    raise _not_parked("sandbox is no longer a parked sandbox")
+                published, pub_err = self.publish_route_for_detach(state, source)
                 if published is None:
-                    _not_parked(pub_err or "sandbox is no longer a parked sandbox")
-                    return
+                    raise _not_parked(pub_err or "sandbox is no longer a parked sandbox")
                 source = published
             if soft_drain and not is_portable_parked_route(source):
-                _not_parked("sandbox is no longer a published park")
-                return
-            destination = self.select_destination(ex, source, requested_node_id=requested_destination)
+                raise _not_parked("sandbox is no longer a published park")
+            destination = self.select_destination(state, source, requested_node_id=requested_destination)
             if destination is None:
                 if not soft_drain:
                     _, demand = routing.upsert_pending_with_demand(
@@ -505,8 +486,8 @@ class SandboxMigrations:
                     pending_res = demand.pending_resources
                 else:
                     pending_res = None
-                sandbox_proxy.write_wake_unavailable(
-                    ex,
+                raise wake_unavailable_error(
+                    routing,
                     WakeUnavailable(
                         "no ready destination has disk capacity for parked sandbox migration",
                         error_code="migration_destination_unavailable",
@@ -514,11 +495,10 @@ class SandboxMigrations:
                         pending_resources=pending_res,
                     ),
                 )
-                return
             routing.clear_pending(migration_pending_demand_id(sandbox_id))
             timings_ms: dict[str, float] = {}
             claimed = self.relocate_sandbox(
-                ex,
+                state,
                 source,
                 destination,
                 migration_id=migration_id,
@@ -526,32 +506,22 @@ class SandboxMigrations:
                 timings_ms=timings_ms,
             )
         except WakePlacementStopped as stopped:
-            sandbox_proxy.write_wake_unavailable(ex, stopped.outcome)
-            return
+            raise wake_unavailable_error(routing, stopped.outcome) from stopped
         except (SandboxRouteConflictError, ValueError) as exc:
-            ex._write_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
-            return
-        except RoutingUnavailable as exc:
-            ex._write_routing_store_unavailable(exc)
-            return
-        ex._write_json(
-            {
-                "migration": {
-                    "migration_id": migration_id,
-                    "sandbox_id": claimed.sandbox_id,
-                    "phase": "complete",
-                    "source_node_id": source.node_id,
-                    "destination_node_id": claimed.node_id,
-                    "generation": claimed.generation,
-                },
-                "sandbox": claimed.to_dict(),
-                "timings_ms": timings_ms,
-            }
-        )
+            raise GatewayError(HTTPStatus.CONFLICT, str(exc)) from exc
+        return {
+            "migration": {
+                "migration_id": migration_id,
+                "sandbox_id": claimed.sandbox_id,
+                "phase": "complete",
+                "source_node_id": source.node_id,
+                "destination_node_id": claimed.node_id,
+                "generation": claimed.generation,
+            },
+            "sandbox": claimed.to_dict(),
+            "timings_ms": timings_ms,
+        }
 
-    def cancel_migration(self, ex: Any, sandbox_id: str) -> None:
+    def cancel_migration(self, sandbox_id: str) -> None:
         _ = sandbox_id
-        ex._write_json(
-            {"error": "sandbox migration not found"},
-            status=HTTPStatus.NOT_FOUND,
-        )
+        raise GatewayError(HTTPStatus.NOT_FOUND, "sandbox migration not found")

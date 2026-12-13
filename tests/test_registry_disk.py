@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import Mock
 from urllib import error, request
 
-from sandboxes import control_plane
 from sandboxes.gateway.image_resolution import RegistryManifestResolutionCache
 from sandboxes.config import DeploymentConfig
 from sandboxes.systemd import (
@@ -216,20 +215,24 @@ class GatewayDiskPressureTests(unittest.TestCase):
         self.assertIn("context_archive_digest", body["error"])
 
     def test_imports_are_not_submitted_while_the_registry_is_full(self) -> None:
-        subject = object.__new__(control_plane.ControlPlaneHandler)
-        subject.services = gateway_services(
-            registry_url="http://registry.internal:5000",
-            registry_worker_url="http://registry.internal:5000",
-            registry_disk_monitor=Mock(refusal=Mock(return_value=usage_at(95))),
+        from types import SimpleNamespace
+        from sandboxes.gateway.state import GatewayState
+
+        subject = SimpleNamespace(
+            services=gateway_services(
+                registry_url="http://registry.internal:5000",
+                registry_worker_url="http://registry.internal:5000",
+                registry_disk_monitor=Mock(refusal=Mock(return_value=usage_at(95))),
+            ),
+            image_import_submitter=Mock(),
         )
-        subject.image_import_submitter = Mock()
         subject.services.images.resolve = Mock(
             return_value=("x", {"error_code": "image_id_not_found"}),
         )
         external = "docker.io/library/python:3.12"
 
-        image, waited = subject._external_image_import(external, wait=True)
-        _image, background = subject._external_image_import(external, wait=False)
+        image, waited = GatewayState.external_image_import(subject, external, wait=True)
+        _image, background = GatewayState.external_image_import(subject, external, wait=False)
 
         self.assertEqual(image, external)
         self.assertEqual(waited["error_code"], REGISTRY_DISK_PRESSURE_ERROR_CODE)

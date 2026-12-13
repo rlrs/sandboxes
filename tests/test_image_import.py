@@ -6,7 +6,6 @@ import time
 import unittest
 from unittest.mock import Mock
 
-from sandboxes import control_plane
 from sandboxes.image_import import (
     ImageImportSubmitter,
     import_build_context,
@@ -54,16 +53,23 @@ class ImageImportHelperTests(unittest.TestCase):
 
 
 def handler(*, resolved=None, failure=""):
-    subject = object.__new__(control_plane.ControlPlaneHandler)
-    subject.services = gateway_services(
-        registry_url="http://registry.internal:5000",
-        registry_worker_url="http://registry.internal:5000",
+    from types import SimpleNamespace
+    from sandboxes.gateway.state import GatewayState
+
+    subject = SimpleNamespace(
+        services=gateway_services(
+            registry_url="http://registry.internal:5000",
+            registry_worker_url="http://registry.internal:5000",
+        ),
+        image_import_submitter=Mock(),
+        image_import_failure=Mock(return_value=failure),
     )
-    subject.image_import_submitter = Mock()
     subject.services.images.resolve = Mock(return_value=(
         (resolved, None) if resolved else ("x", {"error_code": "image_id_not_found"})
     ))
-    subject._image_import_failure = Mock(return_value=failure)
+    subject.external_image_import = lambda image, *, wait: GatewayState.external_image_import(
+        subject, image, wait=wait,
+    )
     return subject
 
 
@@ -71,16 +77,16 @@ class ExternalImageImportTests(unittest.TestCase):
     def test_without_immutable_workers_images_pass_through(self):
         subject = handler()
         subject.image_import_submitter = None
-        self.assertEqual(subject._external_image_import(EXTERNAL, wait=True), (EXTERNAL, None))
+        self.assertEqual(subject.external_image_import(EXTERNAL, wait=True), (EXTERNAL, None))
 
     def test_managed_images_are_not_imported(self):
         subject = handler()
-        self.assertEqual(subject._external_image_import(MANAGED, wait=True), (MANAGED, None))
+        self.assertEqual(subject.external_image_import(MANAGED, wait=True), (MANAGED, None))
         subject.image_import_submitter.ensure_submitted.assert_not_called()
 
     def test_a_published_import_replaces_the_external_reference(self):
         subject = handler(resolved=MANAGED)
-        self.assertEqual(subject._external_image_import(EXTERNAL, wait=True), (MANAGED, None))
+        self.assertEqual(subject.external_image_import(EXTERNAL, wait=True), (MANAGED, None))
         subject.services.images.resolve.assert_called_once_with(
             subject, import_image_id(EXTERNAL), reference_kind="name",
         )
@@ -88,17 +94,17 @@ class ExternalImageImportTests(unittest.TestCase):
 
     def test_creates_wait_for_an_import_and_preparation_does_not(self):
         subject = handler()
-        image, pending = subject._external_image_import(EXTERNAL, wait=True)
+        image, pending = subject.external_image_import(EXTERNAL, wait=True)
         self.assertEqual((image, pending["error_code"], pending["retryable"]),
                          (EXTERNAL, "image_import_pending", True))
         subject.image_import_submitter.ensure_submitted.assert_called_with(
             import_image_id(EXTERNAL), EXTERNAL,
         )
-        self.assertEqual(subject._external_image_import(EXTERNAL, wait=False), (EXTERNAL, None))
+        self.assertEqual(subject.external_image_import(EXTERNAL, wait=False), (EXTERNAL, None))
 
     def test_a_failed_import_is_reported_and_resubmitted(self):
         subject = handler(failure="manifest unknown")
-        _, error = subject._external_image_import(EXTERNAL, wait=True)
+        _, error = subject.external_image_import(EXTERNAL, wait=True)
         self.assertEqual(error["error_code"], "image_import_failed")
         self.assertFalse(error["retryable"])
         self.assertIn("manifest unknown", error["error"])

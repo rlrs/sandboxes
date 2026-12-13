@@ -49,7 +49,7 @@ class RecipeReleaseTests(unittest.TestCase):
     def test_a_chunk_store_image_gets_its_roots_row_and_its_manifest_released(self):
         from pathlib import Path
         from unittest.mock import patch
-        from sandboxes.control_plane import ControlPlaneHandler
+        from sandboxes.gateway.state import GatewayState
         from sandboxes.gateway.image_roots import ImageRootsStore
         fixture = ChunkStoreFixture(self)
         sample_images(fixture.client)
@@ -75,8 +75,8 @@ class RecipeReleaseTests(unittest.TestCase):
 
         reference = f"10.0.0.1:5000/{REPOSITORY}:a@{digest}"
         with patch("sandboxes.chunk_migrate.release_oci", release_oci):
-            outcome = ControlPlaneHandler._release_recipe_images(handler, {"recipe-x": reference})
-            again = ControlPlaneHandler._release_recipe_images(handler, {"recipe-x": reference})
+            outcome = GatewayState.release_recipe_images(handler, {"recipe-x": reference})
+            again = GatewayState.release_recipe_images(handler, {"recipe-x": reference})
         root, _ = load_image_environment(fixture.registry, REPOSITORY, digest)
         row = roots.get(REPOSITORY, digest)
         self.assertEqual(outcome, {"recipe-x": "released"})

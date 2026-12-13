@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from sandboxes import cli, control_plane
+from sandboxes import cli
 from sandboxes.autoscaler_state import AutoscalerStateStore
 from sandboxes.capabilities import (
     RUNTIME_COMPATIBILITY_CAPABILITY_PREFIX,
@@ -445,68 +445,75 @@ class SoftDrainGatewayTests(unittest.TestCase):
             if is_soft_drained(destination):
                 store.set_soft_drain(destination.job_id, "t0")
 
-        class Handler(control_plane.ControlPlaneHandler):
-            pass
+        from types import SimpleNamespace
 
-        handler = object.__new__(Handler)
-        handler.routing_store = routing
-        handler.services = gateway_services(store=store, routing_store=routing)
-        handler.wake_consolidation_policy = ScalePolicy()
-        return handler, route
+        services = gateway_services(store=store, routing_store=routing)
+        state = SimpleNamespace(
+            routing_store=routing,
+            services=services,
+            wake_consolidation_policy=ScalePolicy(),
+            heartbeat_for_route=services.fleet.heartbeat_for_route,
+        )
+        return state, route
 
     def test_soft_drain_move_without_destination_records_no_demand(self):
+        from sandboxes.gateway.state import GatewayError
+
         with TemporaryDirectory() as raw:
-            handler, route = self.handler(Path(raw), self.heartbeat("100", drained=True))
-            outcomes = []
-            handler._read_json_body = lambda: {"migration_id": "m-1", "soft_drain": True}
-            handler.services.placement.atomic = lambda operation, **_kwargs: operation()
-            handler.services.sandbox_proxy.write_wake_unavailable = lambda _ex, out: outcomes.append(out)
-            handler.services.migrations.migrate_sandbox(handler, route.sandbox_id)
-            self.assertEqual(outcomes[0].error_code, "migration_destination_unavailable")
-            self.assertEqual(handler.routing_store.pending_sandboxes(), [])
+            state, route = self.handler(Path(raw), self.heartbeat("100", drained=True))
+            state.services.placement.atomic = lambda operation, **_kwargs: operation()
+            with self.assertRaises(GatewayError) as raised:
+                state.services.migrations.migrate_sandbox(
+                    state, route.sandbox_id, {"migration_id": "m-1", "soft_drain": True},
+                )
+            self.assertEqual(raised.exception.payload["error_code"], "migration_destination_unavailable")
+            self.assertEqual(state.routing_store.pending_sandboxes(), [])
 
     def test_soft_drain_move_publishes_a_park_the_gateway_has_not_seen(self):
+        from sandboxes.gateway.state import GatewayError
+
         with TemporaryDirectory() as raw:
-            handler, _route = self.handler(Path(raw), self.heartbeat("100", drained=True))
-            unseen = handler.routing_store.upsert_sandbox(portable_route(
+            state, _route = self.handler(Path(raw), self.heartbeat("100", drained=True))
+            unseen = state.routing_store.upsert_sandbox(portable_route(
                 "unseen", node_id="node-300", job_id="300",
                 node_url="http://node-300:8090", snapshot_tag="",
             ))
-            outcomes, asked = [], []
+            asked = []
 
-            def publish(_ex, route):
+            def publish(_state, route):
                 asked.append(route.sandbox_id)
                 return None, "sandbox woke before publication"
 
-            handler.services.migrations.publish_route_for_detach = publish
-            handler._read_json_body = lambda: {"migration_id": "m-2", "soft_drain": True}
-            handler.services.placement.atomic = lambda operation, **_kwargs: operation()
-            handler.services.sandbox_proxy.write_wake_unavailable = lambda _ex, out: outcomes.append(out)
-            handler.services.migrations.migrate_sandbox(handler, unseen.sandbox_id)
+            state.services.migrations.publish_route_for_detach = publish
+            state.services.placement.atomic = lambda operation, **_kwargs: operation()
+            with self.assertRaises(GatewayError) as raised:
+                state.services.migrations.migrate_sandbox(
+                    state, unseen.sandbox_id, {"migration_id": "m-2", "soft_drain": True},
+                )
             self.assertEqual(asked, ["unseen"])
-            self.assertEqual(outcomes[0].error_code, "migration_source_not_parked")
+            self.assertEqual(raised.exception.payload["error_code"], "migration_source_not_parked")
 
     def test_failed_drain_move_returns_unavailable_without_blocking_source_wake(self):
+        from sandboxes.gateway.state import GatewayError
         from sandboxes.wake_placement import WakePlacementStopped, WakeUnavailable
 
         with TemporaryDirectory() as raw:
-            handler, route = self.handler(Path(raw), self.heartbeat("150"))
-            outcomes = []
-            handler._read_json_body = lambda: {"migration_id": "m-3", "soft_drain": True}
-            handler.services.placement.atomic = lambda operation, **_kwargs: operation()
+            state, route = self.handler(Path(raw), self.heartbeat("150"))
+            state.services.placement.atomic = lambda operation, **_kwargs: operation()
 
             def fail_relocate(*_args, **_kwargs):
                 raise WakePlacementStopped(
                     WakeUnavailable("storage-native snapshot does not match the required runtime")
                 )
 
-            handler.services.migrations.relocate_sandbox = fail_relocate
-            handler.services.sandbox_proxy.write_wake_unavailable = lambda _ex, out: outcomes.append(out)
-            handler.services.migrations.migrate_sandbox(handler, route.sandbox_id)
-            self.assertEqual(len(outcomes), 1)
-            self.assertIn("does not match the required runtime", outcomes[0].message)
+            state.services.migrations.relocate_sandbox = fail_relocate
+            with self.assertRaises(GatewayError) as raised:
+                state.services.migrations.migrate_sandbox(
+                    state, route.sandbox_id, {"migration_id": "m-3", "soft_drain": True},
+                )
+            self.assertIn("does not match the required runtime", raised.exception.payload["error"])
             self.assertEqual(
-                handler.routing_store.get_sandbox_readonly(route.sandbox_id).state,
+                state.routing_store.get_sandbox_readonly(route.sandbox_id).state,
                 "parked",
             )
 

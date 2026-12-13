@@ -16,7 +16,8 @@ from urllib.request import urlopen
 from tests.support import routing_store_for
 from tests.test_control_plane import _gateway_server, _running_server
 from tests.test_registry import build_heartbeat
-from sandboxes.control_plane import ControlPlaneHandler, _sandbox_list_bytes
+from sandboxes.control_plane import _sandbox_list_bytes
+from sandboxes.gateway.fleet import list_sandbox_statuses
 from sandboxes.control_state import ControlStateStore
 from sandboxes.fleet_reader import FleetResponseRenderer, FleetSnapshotReader, status_ids
 from sandboxes.models import ResourceQuantity, SandboxInventoryEntry, utc_now
@@ -198,21 +199,18 @@ class FleetStatusTests(StatusProjectionContracts, unittest.TestCase):
                         raise TimeoutError("test reader not released")
                 return json.dumps(ids).encode()
 
+        from types import SimpleNamespace
         from sandboxes.gateway.state import GatewayRuntimeState, SingleflightCoalescer
 
-        class Handler(ControlPlaneHandler):
-            runtime_state = GatewayRuntimeState(
+        state = SimpleNamespace(
+            runtime_state=GatewayRuntimeState(
                 fleet_status=SingleflightCoalescer(future_factory=ObservedFuture)
-            )
-            fleet_snapshot_reader = Reader()
-
-            def _write_bytes(self, body, content_type):
-                self.response = body
+            ),
+            fleet_snapshot_reader=Reader(),
+        )
 
         def read(ids):
-            handler = object.__new__(Handler)
-            handler._list_sandbox_statuses(ids)
-            return handler.response
+            return list_sandbox_statuses(state, ids)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(read, ("a",))
@@ -226,10 +224,10 @@ class FleetStatusTests(StatusProjectionContracts, unittest.TestCase):
                 release.set()
             self.assertEqual(first.result(2), b'["a"]')
             self.assertEqual(same.result(2), b'["a"]')
-        self.assertEqual(Handler.runtime_state.fleet_status.in_flight_count, 0)
-        with patch.object(Handler.fleet_snapshot_reader, "read_status", side_effect=ValueError("failed")):
+        self.assertEqual(state.runtime_state.fleet_status.in_flight_count, 0)
+        with patch.object(state.fleet_snapshot_reader, "read_status", side_effect=ValueError("failed")):
             with self.assertRaisesRegex(ValueError, "failed"):
                 read(("a",))
-        self.assertEqual(Handler.runtime_state.fleet_status.in_flight_count, 0)
+        self.assertEqual(state.runtime_state.fleet_status.in_flight_count, 0)
         self.assertEqual(read(("a",)), b'["a"]')
 

@@ -41,6 +41,7 @@ from .registry_refs import (
     RegistryReferences,
     registry_operation_lease_owner,
 )
+from .state import GatewayError, image_resolution_error
 
 
 IMAGE_BUILD_PROXY_TIMEOUT_SECONDS = 30 * 60
@@ -193,57 +194,51 @@ class ImageBuilds:
 
     def get_build(
         self,
-        ex: Any,
+        state: Any,
         build_key: str,
         *,
         records_for_key: Callable[[str], list[dict[str, Any]]] | None = None,
         record_successful_image: Callable[[dict[str, Any]], None] | None = None,
-    ) -> None:
-        lookup = records_for_key or (lambda key: self.records_for_key(ex, key))
+    ) -> dict[str, Any]:
+        lookup = records_for_key or (lambda key: self.records_for_key(state, key))
         record_success = record_successful_image or (
-            lambda build: self.record_successful_image(ex, build)
+            lambda build: self.record_successful_image(state, build)
         )
         try:
             builds = lookup(build_key)
         except ImageBuildLookupUnavailableError as exc:
-            ex._write_json(
-                {
-                    "error": str(exc),
-                    "error_code": "image_build_status_unavailable",
-                    "retryable": True,
-                },
-                status=exc.status,
-                headers={"Retry-After": "2", "X-UCloud-Sandbox-Retryable": "true"},
-            )
-            return
+            raise GatewayError(
+                exc.status,
+                str(exc),
+                error_code="image_build_status_unavailable",
+                retryable=True,
+                retry_after=2,
+            ) from exc
         selected = select_latest_build_record(builds, build_key)
         if selected is None:
-            ex._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-            return
+            raise GatewayError(HTTPStatus.NOT_FOUND, "image build not found")
         selected_image_id = str(selected.get("image_id") or "")
         if selected_image_id and image_build_payload_is_terminal({"build": selected}):
-            self._routing(ex).clear_pending_image_build(selected_image_id)
+            self._routing(state).clear_pending_image_build(selected_image_id)
         record_success(selected)
-        ex._write_json({"build": selected})
+        return {"build": selected}
 
     def cancel_build(
         self,
-        ex: Any,
+        state: Any,
         build_key: str,
         *,
         records_for_key: Callable[[str], list[dict[str, Any]]] | None = None,
         record_successful_image: Callable[[dict[str, Any]], None] | None = None,
-    ) -> None:
+    ) -> tuple[int, dict[str, Any]]:
         """POST /v1/images/builds/<id>:cancel."""
-        def unavailable(error: str) -> None:
-            ex._write_json(
-                {
-                    "error": error,
-                    "error_code": "image_build_cancel_unavailable",
-                    "retryable": True,
-                },
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
-                headers={"Retry-After": "2", "X-UCloud-Sandbox-Retryable": "true"},
+        def _unavailable(error: str) -> GatewayError:
+            return GatewayError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                error,
+                error_code="image_build_cancel_unavailable",
+                retryable=True,
+                retry_after=2,
             )
 
         statuses = {
@@ -251,19 +246,17 @@ class ImageBuilds:
             "stopping": HTTPStatus.ACCEPTED,
             "finished": HTTPStatus.CONFLICT,
         }
-        lookup = records_for_key or (lambda key: self.records_for_key(ex, key))
+        lookup = records_for_key or (lambda key: self.records_for_key(state, key))
         record_success = record_successful_image or (
-            lambda build: self.record_successful_image(ex, build)
+            lambda build: self.record_successful_image(state, build)
         )
         try:
             builds = lookup(build_key)
         except ImageBuildLookupUnavailableError as exc:
-            unavailable(str(exc))
-            return
+            raise _unavailable(str(exc)) from exc
         build = next((item for item in builds if item.get("build_id") == build_key), None)
         if build is None:
-            ex._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-            return
+            raise GatewayError(HTTPStatus.NOT_FOUND, "image build not found")
         owner = next(
             (
                 heartbeat
@@ -274,10 +267,9 @@ class ImageBuilds:
             None,
         )
         if owner is None:
-            unavailable("the builder that owns this build is not ready")
-            return
+            raise _unavailable("the builder that owns this build is not ready")
         try:
-            response = ex._proxy_request(
+            response = state.proxy_request(
                 owner.node_url or "",
                 "/v1/images/builds/" + quote(build_key, safe="") + ":cancel",
                 method="POST",
@@ -285,23 +277,20 @@ class ImageBuilds:
             )
             payload = response.json()
         except (OSError, ValueError) as exc:
-            unavailable(f"the builder did not answer the cancellation: {exc}")
-            return
+            raise _unavailable(f"the builder did not answer the cancellation: {exc}") from exc
         record = payload.get("build") if isinstance(payload, dict) else None
         if response.status == HTTPStatus.NOT_FOUND:
-            ex._write_json({"error": "image build not found"}, status=HTTPStatus.NOT_FOUND)
-            return
+            raise GatewayError(HTTPStatus.NOT_FOUND, "image build not found")
         if response.status not in statuses.values() or not isinstance(record, dict):
-            unavailable(str((payload or {}).get("error") or f"the builder answered {response.status}"))
-            return
+            raise _unavailable(str((payload or {}).get("error") or f"the builder answered {response.status}"))
         record = {**record, "location": owner.node_id, "node": node_metadata(owner)}
         if image_build_payload_is_terminal({"build": record}):
-            self._routing(ex).clear_pending_image_build(str(record.get("image_id") or ""))
+            self._routing(state).clear_pending_image_build(str(record.get("image_id") or ""))
             record_success(record)
         answer: dict[str, Any] = {"build": record}
         if response.status == HTTPStatus.CONFLICT:
             answer["error"] = "image build already finished"
-        ex._write_json(answer, status=response.status)
+        return int(response.status), answer
 
     def records_for_key(self, ex: Any, build_key: str) -> list[dict[str, Any]]:
         """Read one build, using an incarnation-checked owner hint for exact IDs."""
@@ -314,7 +303,7 @@ class ImageBuilds:
             return (heartbeat.job_id, heartbeat.node_id, heartbeat.node_epoch)
 
         def fetch(heartbeat: NodeHeartbeat) -> dict[str, Any] | None:
-            response = ex._proxy_request(
+            response = ex.proxy_request(
                 heartbeat.node_url or "",
                 "/v1/images/builds/" + quote(build_key, safe=""),
                 method="GET",
@@ -380,7 +369,7 @@ class ImageBuilds:
         for heartbeat in self.fleet.ready_heartbeats():
             if "image-build" not in heartbeat.capabilities:
                 continue
-            response = ex._proxy_request(
+            response = ex.proxy_request(
                 heartbeat.node_url or "",
                 "/v1/images/builds",
                 method="GET",
@@ -561,7 +550,7 @@ class ImageBuilds:
                     "gateway.image_build_proxy_builder",
                     attributes={"node.id": heartbeat.node_id},
                 ) as span:
-                    response = ex._proxy_request(
+                    response = ex.proxy_request(
                         heartbeat.node_url or "",
                         "/v1/images/build",
                         method="POST",
@@ -632,7 +621,7 @@ class ImageBuilds:
         digest, size = reference
         path = f"/v1/image-contexts/{quote(digest, safe=':')}"
         if size > BUILD_CONTEXT_PROBE_MIN_BYTES:
-            probe = ex._proxy_request(node_url, path, method="GET")
+            probe = ex.proxy_request(node_url, path, method="GET")
             if 200 <= probe.status < 300:
                 payload = probe.json()
                 if payload.get("digest") == digest and payload.get("size") == size:
@@ -642,7 +631,7 @@ class ImageBuilds:
 
         try:
             with ex.build_context_store.open(digest) as archive:
-                return ex._proxy_request(
+                return ex.proxy_request(
                     node_url,
                     path,
                     method="PUT",
@@ -662,19 +651,21 @@ class ImageBuilds:
                 ).encode("utf-8"),
             )
 
-    def route_image_pull(self, ex: Any) -> None:
+    def route_image_pull(
+        self,
+        state: Any,
+        raw: Any,
+        *,
+        headers: Any = None,
+    ) -> dict[str, Any]:
         try:
-            body = ex._read_raw_body(max_bytes=ex.max_json_body_bytes)
-            raw = json.loads(body.decode("utf-8")) if body else None
             image, count, resources, sandbox_nodes_only, image_id = parse_image_pull_request(raw)
         except (json.JSONDecodeError, ValueError) as exc:
-            ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
+            raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
 
-        image, image_error = ex._resolve_request_image_reference(image)
+        image, image_error = state.resolve_request_image_reference(image, headers=headers)
         if image_error is not None:
-            ex._write_image_resolution_error(image_error)
-            return
+            raise image_resolution_error(image_error)
 
         self.registry_refs.ensure_image_lease(
             image,
@@ -691,7 +682,7 @@ class ImageBuilds:
             touch=True,
         )
         result = self.warm_image_on_ready_nodes(
-            ex,
+            state,
             image,
             count=count,
             resources=resources,
@@ -704,16 +695,15 @@ class ImageBuilds:
                 if result["failed"]
                 else "no ready image-cache node is available"
             )
-            ex._write_json(
-                {
+            raise GatewayError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                payload={
                     "error": error_message,
                     "image": image,
                     "result": result,
                 },
-                status=HTTPStatus.SERVICE_UNAVAILABLE,
             )
-            return
-        ex._write_json(result, status=HTTPStatus.OK)
+        return result
 
     def select_builder_node(
         self,
@@ -732,7 +722,7 @@ class ImageBuilds:
         baseline = self.dispatch_tracker.snapshot_baseline(candidates)
         if image_id:
             for heartbeat in candidates:
-                response = ex._proxy_request(
+                response = ex.proxy_request(
                     heartbeat.node_url or "",
                     f"/v1/images/builds/{quote(image_id, safe='')}",
                     method="GET",
@@ -755,7 +745,7 @@ class ImageBuilds:
                     )
         refreshed = []
         for heartbeat in candidates:
-            response = ex._proxy_request(
+            response = ex.proxy_request(
                 heartbeat.node_url or "",
                 "/v1/heartbeat",
                 method="GET",
@@ -820,7 +810,7 @@ class ImageBuilds:
             require_digest=self.registry_refs.requires_digest_identity(image),
         )
         for heartbeat in uncached:
-            response = ex._proxy_request(
+            response = ex.proxy_request(
                 heartbeat.node_url or "",
                 "/v1/images",
                 method="GET",
@@ -958,12 +948,12 @@ class ImageBuilds:
         payload: dict[str, Any] = {"image": image}
         if image_id:
             payload["id"] = image_id
-        environment_root = environment_root or ex._dispatched_root(image)
+        environment_root = environment_root or ex.dispatched_root(image)
         if environment_root:
             payload["environment_root"] = environment_root
         response: ProxiedResponse | None = None
         for attempt in range(IMAGE_PULL_RETRY_ATTEMPTS):
-            response = ex._proxy_request(
+            response = ex.proxy_request(
                 heartbeat.node_url or "",
                 "/v1/images/pull",
                 method="POST",

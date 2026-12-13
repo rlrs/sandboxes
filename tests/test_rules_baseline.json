@@ -3,10 +3,6 @@
   "clock": 2,
   "private": 7
  },
- "test_builder_selection.py": {
-  "new": 1,
-  "private": 8
- },
  "test_chunk_convert.py": {
   "clock": 1,
   "private": 1,
@@ -27,13 +23,10 @@
   "private_patch": 6
  },
  "test_cold_offload.py": {
-  "new": 1,
-  "private": 2,
   "test_import": 1
  },
  "test_control_plane.py": {
-  "new": 1,
-  "private": 7
+  "private": 3
  },
  "test_control_transport.py": {
   "private": 4,
@@ -70,8 +63,7 @@
   "test_import": 1
  },
  "test_fleet_status.py": {
-  "new": 1,
-  "private": 5,
+  "private": 4,
   "test_import": 2
  },
  "test_gateway_job_reads.py": {
@@ -111,8 +103,7 @@
  },
  "test_image_import.py": {
   "clock": 2,
-  "new": 1,
-  "private": 11,
+  "private": 4,
   "sleep": 1,
   "test_import": 1
  },
@@ -194,15 +185,11 @@
   "private": 1,
   "test_import": 1
  },
- "test_rafs_build_publisher.py": {
-  "private": 2
- },
  "test_registry_client_contract.py": {
   "private_patch": 1
  },
  "test_registry_disk.py": {
-  "new": 1,
-  "private": 5,
+  "private": 3,
   "test_import": 1
  },
  "test_registry_sweep.py": {
@@ -228,8 +215,6 @@
   "private_patch": 1
  },
  "test_soft_drain.py": {
-  "new": 1,
-  "private": 3,
   "private_patch": 1,
   "test_import": 3
  },

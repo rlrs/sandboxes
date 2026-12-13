@@ -391,10 +391,14 @@ class ControlPlaneTests(unittest.TestCase):
                 control_plane.route_with_sandbox_record(route, dict(record, node_epoch="retired-boot"))
 
     def test_image_reference_kind_header_controls_bare_resolution(self) -> None:
-        handler = object.__new__(control_plane.ControlPlaneHandler)
-        handler.services = gateway_services(
-            image_manager=Mock(get_image=Mock(return_value=None)),
-            registry_url="", registry_worker_url="",
+        from types import SimpleNamespace
+        from sandboxes.gateway.state import GatewayState
+
+        state = SimpleNamespace(
+            services=gateway_services(
+                image_manager=Mock(get_image=Mock(return_value=None)),
+                registry_url="", registry_worker_url="",
+            )
         )
         cache_reads = 0
 
@@ -406,13 +410,12 @@ class ControlPlaneTests(unittest.TestCase):
                 complete=True,
             )
 
-        handler.services.images.cached_raw_inventory = complete_empty_inventory
+        state.services.images.cached_raw_inventory = complete_empty_inventory
 
-        handler.headers = {
-            image_resolution.IMAGE_REFERENCE_KIND_HEADER: "registry",
-        }
-        registry_ref, registry_error = handler._resolve_request_image_reference(
-            "busybox"
+        registry_ref, registry_error = GatewayState.resolve_request_image_reference(
+            state,
+            "busybox",
+            headers={image_resolution.IMAGE_REFERENCE_KIND_HEADER: "registry"},
         )
         self.assertEqual(registry_ref, "busybox")
         self.assertIsNone(registry_error)
@@ -420,28 +423,32 @@ class ControlPlaneTests(unittest.TestCase):
 
         for explicit_auto in (False, True):
             with self.subTest(explicit_auto=explicit_auto):
-                handler.headers = (
+                headers = (
                     {image_resolution.IMAGE_REFERENCE_KIND_HEADER: "auto"}
                     if explicit_auto
                     else {}
                 )
-                auto_ref, auto_error = handler._resolve_request_image_reference(
-                    "busybox"
+                auto_ref, auto_error = GatewayState.resolve_request_image_reference(
+                    state, "busybox", headers=headers,
                 )
                 self.assertEqual(auto_ref, "busybox")
                 self.assertIsNone(auto_error)
 
-        handler.headers = {image_resolution.IMAGE_REFERENCE_KIND_HEADER: "name"}
-        name_ref, name_error = handler._resolve_request_image_reference("busybox")
+        name_ref, name_error = GatewayState.resolve_request_image_reference(
+            state,
+            "busybox",
+            headers={image_resolution.IMAGE_REFERENCE_KIND_HEADER: "name"},
+        )
         self.assertEqual(name_ref, "busybox")
         self.assertIsNotNone(name_error)
         assert name_error is not None
         self.assertEqual(name_error["error_code"], "image_id_not_found")
         self.assertFalse(name_error["retryable"])
 
-        handler.headers = {image_resolution.IMAGE_REFERENCE_KIND_HEADER: "invalid"}
-        _invalid_ref, invalid_error = handler._resolve_request_image_reference(
-            "busybox"
+        _invalid_ref, invalid_error = GatewayState.resolve_request_image_reference(
+            state,
+            "busybox",
+            headers={image_resolution.IMAGE_REFERENCE_KIND_HEADER: "invalid"},
         )
         self.assertIsNotNone(invalid_error)
         assert invalid_error is not None

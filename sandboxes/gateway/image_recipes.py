@@ -38,6 +38,7 @@ from pathlib import Path
 import re
 import threading
 import time
+from typing import Any
 
 from ..chunk_index import DEADLINE_EXCEEDED, TRANSPORT_FAILURE
 from ..routing import open_routing_store
@@ -598,3 +599,169 @@ class RecipeEnsurer:
             return {"state": "failed", "error": submission.error, "attempts": recipe["attempts"] + 1}
         self.store.record(image_id, "absent", error=submission.error, now=self.now())
         return {"state": "queued", **({"reason": submission.error} if submission.error else {})}
+
+
+def register_image_recipes(state: Any, raw: Any) -> dict[str, Any]:
+    """POST /v1/image-recipes implementation operating on ``GatewayState``."""
+    from http import HTTPStatus
+    from ..images import uploaded_build_context_reference
+    from .state import GatewayError
+
+    if state.image_recipes is None:
+        raise GatewayError(
+            HTTPStatus.BAD_REQUEST,
+            "image recipes are not available on this deployment",
+            error_code="image_recipes_unavailable",
+        )
+    try:
+        rows = raw.get("recipes") if isinstance(raw, dict) and set(raw) <= {"recipes", "partial"} else None
+        partial = raw.get("partial") is True if isinstance(raw, dict) else False
+        if not isinstance(rows, list) or not 0 < len(rows) <= MAX_RECIPES_PER_REQUEST:
+            raise RecipeError(
+                f'payload must be {{"recipes": [...]}} with 1-{MAX_RECIPES_PER_REQUEST} recipes'
+            )
+        recipes = [validate_recipe(row) for row in rows]
+        missing: list[str] = []
+        unprepared: list[str] = []
+        for recipe in recipes:
+            if recipe.get("prepared_reference"):
+                if state.prepared_image_reference(recipe["prepared_reference"]) is None:
+                    unprepared.append(recipe["name"])
+                continue
+            digest, size = recipe["context_archive_digest"], recipe["context_archive_size"]
+            try:
+                uploaded_build_context_reference(
+                    {
+                        "context_archive_digest": digest,
+                        "context_archive_size": size,
+                        "context_archive_format": "tar.gz",
+                        "context_path": ".",
+                    },
+                    state.build_context_store,
+                )
+                keep_context(state.build_context_store, state.image_recipe_contexts, digest, size)
+            except (FileNotFoundError, ValueError):
+                missing.append(recipe["name"])
+                continue
+        refused = (
+            [{"name": name, "error_code": "build_context_missing"} for name in missing]
+            + [
+                {
+                    "name": name,
+                    "error_code": "image_not_prepared",
+                    "error": "the prepared image is not in the chunk store",
+                }
+                for name in unprepared
+            ]
+        )
+        if partial:
+            skip = {row["name"] for row in refused}
+            registered = state.image_recipes.register([r for r in recipes if r["name"] not in skip])
+            return {
+                "registered": len(registered),
+                "changed": sum(row["changed"] for row in registered),
+                "recipes": registered,
+                "refused": refused,
+            }
+        if missing:
+            raise GatewayError(
+                HTTPStatus.BAD_REQUEST,
+                "build contexts are not uploaded",
+                error_code="build_context_missing",
+                payload={"names": missing[:100]},
+            )
+        if unprepared:
+            raise GatewayError(
+                HTTPStatus.BAD_REQUEST,
+                "prepared images are not in the chunk store",
+                error_code="image_not_prepared",
+                payload={"names": unprepared[:100]},
+            )
+        registered = state.image_recipes.register(recipes)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise GatewayError(
+            HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_image_recipe",
+        ) from exc
+    return {
+        "registered": len(registered),
+        "changed": sum(row["changed"] for row in registered),
+        "recipes": registered,
+    }
+
+
+def ensure_images(state: Any, raw: Any) -> dict[str, Any]:
+    """POST /v1/images/ensure implementation operating on ``GatewayState``."""
+    from http import HTTPStatus
+    from .state import GatewayError
+
+    if state.image_recipes is None:
+        raise GatewayError(
+            HTTPStatus.BAD_REQUEST,
+            "image recipes are not available on this deployment",
+            error_code="image_recipes_unavailable",
+        )
+    try:
+        names = raw.get("names") if isinstance(raw, dict) and set(raw) == {"names"} else None
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+            raise RecipeError('payload must be {"names": [non-empty strings]}')
+        images = state.recipe_ensurer().ensure(names)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise GatewayError(
+            HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_ensure_request",
+        ) from exc
+    counts: dict[str, int] = {}
+    for status in images.values():
+        counts[status["state"]] = counts.get(status["state"], 0) + 1
+    return {"images": images, "counts": counts}
+
+
+def read_image_index(state: Any, path: str, query: dict[str, str]) -> dict[str, Any]:
+    """GET /v1/image-index* implementation operating on ``GatewayState``."""
+    from http import HTTPStatus
+    import logging
+    from .state import GatewayError
+
+    if state.image_recipes is None:
+        raise GatewayError(
+            HTTPStatus.BAD_REQUEST,
+            "image recipes are not available on this deployment",
+            error_code="image_recipes_unavailable",
+        )
+    try:
+        state.recipe_ensurer().settle()
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).warning("image index: settling finished builds failed", exc_info=True)
+    try:
+        if path == "/v1/image-index":
+            summary = state.image_recipes.summary()
+            totals: dict[str, int] = {}
+            for row in summary.values():
+                for key in ("names", "tasks", "prepared", "recipes"):
+                    totals[key] = totals.get(key, 0) + row[key]
+            return {"environments": summary, "totals": totals}
+        if path == "/v1/image-index/names":
+            names, cursor = state.image_recipes.names(
+                environment=query.get("environment"),
+                state=query.get("state"),
+                after=query.get("after", ""),
+                limit=int(query.get("limit", 500)),
+            )
+            return {"names": names, "next": cursor}
+        if path == "/v1/image-index/name":
+            detail = state.image_recipes.detail(query.get("name", ""))
+            if detail is None:
+                raise GatewayError(
+                    HTTPStatus.NOT_FOUND, "name is not registered", error_code="image_name_unknown",
+                )
+            return detail
+        if path == "/v1/image-index/task-ids":
+            environment = query.get("environment")
+            if not environment:
+                raise RecipeError("environment is required")
+            task_ids, excluded = state.image_recipes.task_ids(environment)
+            return {"environment": environment, "task_ids": task_ids, "excluded": excluded}
+        raise GatewayError(HTTPStatus.NOT_FOUND, "not found")
+    except ValueError as exc:
+        raise GatewayError(
+            HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_image_index_request",
+        ) from exc

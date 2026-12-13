@@ -21,7 +21,7 @@ import json
 import socket
 import threading
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from uuid import uuid4
 
 import anyio
@@ -42,14 +42,27 @@ from ..http_server import (
 from ..metrics import build_metrics_snapshot
 from ..metrics_prometheus import CONTENT_TYPE as PROMETHEUS_CONTENT_TYPE, render_snapshot
 from ..registry import heartbeat_to_dict
-from ..routing import PlacementCommandRejected, RoutingUnavailable
+from ..routing import MAX_PREPARED_CAPACITY_COUNT, PlacementCommandRejected, RoutingUnavailable
 from ..telemetry import Telemetry, trace_id_hex
 from .auth import is_sdk_api_request, token_matches
+from .fleet import (
+    list_sandbox_statuses,
+    list_sandboxes_across_nodes,
+    list_sandboxes_from_cache,
+)
 from .groups import GROUP_PATH
+from .image_recipes import ensure_images as ensure_image_recipes, read_image_index as read_image_index_view, register_image_recipes as register_image_recipes_store
 from .operator import CREATES_CANCEL_PATH, CREATES_PATH, demand_payload
 from .registry_refs import RegistryImageReferenceUnavailable
-from .request_parsing import DrainNodePayload, PrepareBuilderPayload, truthy_query_param
-from .state import GatewayError, GatewayState
+from .request_parsing import (
+    DrainNodePayload,
+    PrepareBuilderPayload,
+    PrepareCapacityPayload,
+    prepared_resources_from_payload,
+    truthy_query_param,
+    validate_prepared_resources,
+)
+from .state import GatewayError, GatewayState, image_resolution_error
 from .node_rpc import (
     DEFAULT_MAX_PROXY_ERROR_BYTES,
     DEFAULT_MAX_PROXY_RESPONSE_BYTES,
@@ -799,9 +812,11 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
         return _delete_sandbox_in_process(handler_cls, server, sandbox_id)
 
     _register_core_routes(app, _native)
-    _register_operator_routes(app, _native, _run, delete_sandbox)
+    _register_operator_routes(app, _native, delete_sandbox)
+    _register_prepare_routes(app, _native)
     _register_gpu_job_routes(app, _native)
-    _register_resource_routes(app, _native, _run, delete_sandbox)
+    _register_image_routes(app, _native)
+    _register_sandbox_routes(app, _native, _run, delete_sandbox)
     return app
 
 
@@ -948,7 +963,6 @@ def _register_core_routes(app: FastAPI, native: Any) -> None:
 def _register_operator_routes(
     app: FastAPI,
     native: Any,
-    run: Any,
     delete_sandbox: Callable[[str], tuple[int, dict[str, Any]]],
 ) -> None:
     @app.get(CREATES_PATH)
@@ -990,6 +1004,8 @@ def _register_operator_routes(
             return _json_response(payload, status=status, trace_id=trace_id)
         return await native(request, _handle)
 
+
+def _register_prepare_routes(app: FastAPI, native: Any) -> None:
     @app.get("/v1/capacity/prepare")
     async def list_prepared_capacity(request: Request) -> Response:
         async def _handle(state: GatewayState, trace_id: str | None) -> Response:
@@ -1004,7 +1020,39 @@ def _register_operator_routes(
 
     @app.post("/v1/capacity/prepare")
     async def prepare_capacity(request: Request) -> Response:
-        return await run(request, lambda ex: ex._prepare_capacity())
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
+                if not isinstance(raw, dict):
+                    raise ValueError("prepare payload must be a JSON object")
+                parsed = PrepareCapacityPayload.model_validate(raw)
+                if parsed.count > MAX_PREPARED_CAPACITY_COUNT:
+                    raise ValueError(f"count cannot exceed {MAX_PREPARED_CAPACITY_COUNT}.")
+                prepare_id = parsed.id or f"prep-{uuid4().hex[:16]}"
+                resources = prepared_resources_from_payload(raw)
+                validate_prepared_resources(resources)
+                image = parsed.image.strip()
+            except (TypeError, ValueError) as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+
+            def _work() -> dict[str, Any]:
+                resolved_image = image
+                if resolved_image:
+                    resolved_image, image_error = state.resolve_request_image_reference(
+                        resolved_image, headers=request.headers,
+                    )
+                    if image_error is not None:
+                        raise image_resolution_error(image_error)
+                    resolved_image, _ = state.external_image_import(resolved_image, wait=False)
+                item = state.routing_store.upsert_prepared_capacity(
+                    prepare_id, resources, count=parsed.count,
+                    ttl_seconds=parsed.ttl_seconds, image=resolved_image,
+                )
+                return {"prepare": item.to_dict(), "demand": demand_payload(state.routing_store)}
+
+            payload = await anyio.to_thread.run_sync(_work)
+            return _json_response(payload, status=HTTPStatus.CREATED, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.delete("/v1/capacity/prepare/{prepare_id}")
     async def delete_prepared_capacity(request: Request, prepare_id: str) -> Response:
@@ -1069,58 +1117,149 @@ def _register_operator_routes(
         return await native(request, _handle)
 
 
-def _register_resource_routes(
-    app: FastAPI,
-    native: Any,
-    run: Any,
-    delete_sandbox: Callable[[str], tuple[int, dict[str, Any]]],
-) -> None:
+def _register_image_routes(app: FastAPI, native: Any) -> None:
     @app.get("/v1/images")
     async def list_images(request: Request) -> Response:
-        return await run(request, lambda ex: ex._write_json(ex.services.images.inventory(ex)))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            payload = await anyio.to_thread.run_sync(state.services.images.inventory, state)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get("/v1/images/builds")
     async def list_image_builds(request: Request) -> Response:
-        return await run(request, lambda ex: ex._write_json({"builds": ex.services.builds.records_across_nodes(ex)}))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            builds = await anyio.to_thread.run_sync(state.services.builds.records_across_nodes, state)
+            return _json_response({"builds": builds}, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/images/build")
     async def start_image_build(request: Request) -> Response:
-        return await run(request, lambda ex: ex._route_image_build())
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                body = await _read_raw_body(request, max_bytes=state.max_json_body_bytes)
+                raw = json.loads(body.decode("utf-8")) if body else None
+                if not isinstance(raw, dict):
+                    raise ValueError("image build payload must be a JSON object")
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            result = await anyio.to_thread.run_sync(state.services.builds.dispatch_build, state, raw)
+            if result.response is not None:
+                status, headers_dict, resp_body = finalize_proxied_response(result.response)
+                return _build_gateway_response(
+                    status,
+                    list(headers_dict.items()),
+                    resp_body,
+                    close_connection=not state.allow_http_keep_alive,
+                    trace_id=trace_id,
+                )
+            return _json_response(result.payload, status=result.status, headers=result.headers, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/images/pull")
     async def pull_image(request: Request) -> Response:
-        return await run(request, lambda ex: ex.services.builds.route_image_pull(ex))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                body = await _read_raw_body(request, max_bytes=state.max_json_body_bytes)
+                raw = json.loads(body.decode("utf-8")) if body else None
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            payload = await anyio.to_thread.run_sync(
+                lambda: state.services.builds.route_image_pull(state, raw, headers=request.headers)
+            )
+            return _json_response(payload, status=HTTPStatus.OK, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get("/v1/images/builds/{build_key}")
     async def get_image_build(request: Request, build_key: str) -> Response:
-        return await run(request, lambda ex: ex.services.builds.get_build(ex, build_key))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            payload = await anyio.to_thread.run_sync(state.services.builds.get_build, state, build_key)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/images/builds/{build_key}")
     async def cancel_image_build(request: Request, build_key: str) -> Response:
-        def _handle(ex: Any) -> None:
-            if build_key.endswith(":cancel") and len(build_key) > len(":cancel"):
-                ex.services.builds.cancel_build(ex, build_key[: -len(":cancel")])
-            else:
-                ex._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-        return await run(request, _handle)
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            if not (build_key.endswith(":cancel") and len(build_key) > len(":cancel")):
+                raise GatewayError(HTTPStatus.NOT_FOUND, "not found")
+            status, payload = await anyio.to_thread.run_sync(
+                state.services.builds.cancel_build, state, build_key[: -len(":cancel")],
+            )
+            return _json_response(payload, status=status, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/image-recipes")
     async def register_image_recipes(request: Request) -> Response:
-        return await run(request, lambda ex: ex._register_image_recipes())
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
+            except ValueError as exc:
+                raise GatewayError(
+                    HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_image_recipe",
+                ) from exc
+            payload = await anyio.to_thread.run_sync(register_image_recipes_store, state, raw)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/images/ensure")
     async def ensure_images(request: Request) -> Response:
-        return await run(request, lambda ex: ex._ensure_images())
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
+            except ValueError as exc:
+                raise GatewayError(
+                    HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_ensure_request",
+                ) from exc
+            payload = await anyio.to_thread.run_sync(ensure_image_recipes, state, raw)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get("/v1/image-index")
     @app.get("/v1/image-index/{subpath:path}")
     async def read_image_index(request: Request, subpath: str = "") -> Response:
         target = f"/v1/image-index/{subpath}" if subpath else "/v1/image-index"
-        return await run(request, lambda ex: ex._read_image_index(target))
 
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            query = {
+                key: values[-1]
+                for key, values in parse_qs(urlparse(_request_target_path(request)).query).items()
+            }
+            payload = await anyio.to_thread.run_sync(read_image_index_view, state, target, query)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
+
+
+def _register_sandbox_routes(
+    app: FastAPI,
+    native: Any,
+    run: Any,
+    delete_sandbox: Callable[[str], tuple[int, dict[str, Any]]],
+) -> None:
     @app.get("/v1/sandboxes")
     async def list_sandboxes(request: Request) -> Response:
-        return await run(request, lambda ex: ex._handle_list_sandboxes())
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            parsed = urlparse(_request_target_path(request))
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            view = query.get("view", ["full"])
+            if len(view) != 1 or view[0] not in {"full", "status"}:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, "view must be full or status")
+            if view[0] == "status":
+                from ..fleet_reader import status_ids
+                try:
+                    ids = status_ids(query.get("id", []))
+                    if truthy_query_param(parsed, "refresh"):
+                        raise ValueError("status view does not support refresh")
+                except ValueError as exc:
+                    raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+                body = await anyio.to_thread.run_sync(list_sandbox_statuses, state, ids)
+                return _bytes_response(body, "application/json", trace_id=trace_id)
+            if "id" in query:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, "id filters require view=status")
+            if truthy_query_param(parsed, "refresh"):
+                payload = await anyio.to_thread.run_sync(list_sandboxes_across_nodes, state)
+                return _json_response(payload, trace_id=trace_id)
+            body = await anyio.to_thread.run_sync(list_sandboxes_from_cache, state)
+            return _bytes_response(body, "application/json", trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get(f"{GROUP_PATH}/{{group_id}}")
     async def get_sandbox_group(request: Request, group_id: str) -> Response:
@@ -1140,15 +1279,36 @@ def _register_resource_routes(
 
     @app.post("/v1/sandboxes/{sandbox_id}/migration")
     async def migrate_sandbox(request: Request, sandbox_id: str) -> Response:
-        return await run(request, lambda ex: ex.services.migrations.migrate_sandbox(ex, sandbox_id))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.CONFLICT, str(exc)) from exc
+            payload = await anyio.to_thread.run_sync(
+                state.services.migrations.migrate_sandbox, state, sandbox_id, raw,
+            )
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.delete("/v1/sandboxes/{sandbox_id}/migration")
     async def cancel_sandbox_migration(request: Request, sandbox_id: str) -> Response:
-        return await run(request, lambda ex: ex.services.migrations.cancel_migration(ex, sandbox_id))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            state.services.migrations.cancel_migration(sandbox_id)
+            return _json_response({}, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/sandboxes/{sandbox_id}/detach")
     async def detach_sandbox(request: Request, sandbox_id: str) -> Response:
-        return await run(request, lambda ex: ex.services.migrations.detach_sandbox(ex, sandbox_id))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.CONFLICT, str(exc)) from exc
+            payload = await anyio.to_thread.run_sync(
+                state.services.migrations.detach_sandbox, state, sandbox_id, raw,
+            )
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
     async def dispatch_dynamic(request: Request, full_path: str = "") -> Response:

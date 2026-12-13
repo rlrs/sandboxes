@@ -11,8 +11,7 @@ from pathlib import Path
 from threading import RLock, Thread
 from typing import Any, Callable
 from urllib import error, request
-from urllib.parse import parse_qs, quote, urlparse
-from uuid import uuid4
+from urllib.parse import quote, urlparse
 
 from .registry_disk import (
     REGISTRY_DISK_PRESSURE_ERROR_CODE,
@@ -26,15 +25,10 @@ from .image_import import (
     import_build_context,
     import_image_id,
 )
-from .placement_accounting import (
-    route_targets_node,
-)
-
 from .worker_receipts import (
     create_incarnation_unowned,
     route_with_sandbox_record,
     sandbox_create_request_body,
-    sandbox_inventory_from_record,
     sandbox_record_matches_route,
 )
 
@@ -53,27 +47,26 @@ from .gateway.auth import is_sdk_api_request, token_matches
 from .gateway.create import (
     SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, is_duplicate_sandbox_response, node_create_rejection_reason,
 )
-from .gateway.fleet import heartbeat_has_image, node_metadata
+from .gateway.fleet import (
+    heartbeat_has_image,
+    route_only_sandbox_record,
+    sandbox_list_bytes,
+)
 from .gateway.groups import GROUP_PATH, parse_group_request
 from .gateway.image_resolution import (
-    TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES, image_record_available_to_sandboxes,
+    TRANSIENT_IMAGE_RESOLUTION_ERROR_CODES,
     image_reference_kind_from_headers,
 )
 from .gateway.node_rpc import (
     DEFAULT_PROXY_TIMEOUT_SECONDS, ProxiedResponse,
     node_request_headers, node_transport_error_response,
 )
-from .gateway.operator import demand_payload
 from .gateway.registry_refs import (
     RegistryImageReferenceUnavailable, registry_operation_lease_owner,
 )
 from .gateway.request_parsing import (
-    PrepareCapacityPayload,
     exec_session_id_from_path,
-    prepared_resources_from_payload,
     sandbox_id_from_path,
-    truthy_query_param,
-    validate_prepared_resources,
 )
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.image_resolution import GatewayImageStore
@@ -84,10 +77,6 @@ from .http_contract import (
     SANDBOX_GENERATION_HEADER,
     SANDBOX_OPERATION_ID_HEADER,
     match_sandbox_http_route,
-)
-from .images import (
-    ImageRecord,
-    uploaded_build_context_reference,
 )
 from .managed_registry import (
     RegistryUsageStore,
@@ -103,25 +92,21 @@ from .telemetry import Telemetry
 from .models import (
     NodeHeartbeat,
     ResourceQuantity,
-    SandboxInventoryEntry,
     ScalePolicy,
     sandbox_route_state_from_observation,
     utc_now,
 )
 from .control_state import ControlStateStore
-from .exec_routing import (ExecRoutingService, ExecRouteUnavailable,
-    heartbeat_proves_route_absent as _heartbeat_proves_route_absent)
+from .exec_routing import ExecRoutingService, ExecRouteUnavailable
 from .exec_session_routes import ExecSessionRoutes
 from .routing import (
     open_routing_store,
     ExecRoute,
     RoutingUnavailable,
-    MAX_PREPARED_CAPACITY_COUNT,
     PendingSandboxDemand,
     RoutingStore,
     SandboxGroup,
     SandboxRoute,
-    is_portable_parked_route,
 )
 from .sandbox import SandboxSpec, sandbox_spec_fingerprint, sandbox_specs_match
 
@@ -322,29 +307,6 @@ class ControlPlaneHandler(GatewayExchange):
             return True
         return False
 
-    def _handle_list_sandboxes(self) -> None:
-        parsed = urlparse(self.path)
-        query = parse_qs(parsed.query, keep_blank_values=True)
-        view = query.get("view", ["full"])
-        if len(view) != 1 or view[0] not in {"full", "status"}:
-            self._write_json({"error": "view must be full or status"}, status=400)
-        elif view[0] == "status":
-            from .fleet_reader import status_ids
-            try:
-                ids = status_ids(query.get("id", []))
-                if truthy_query_param(parsed, "refresh"):
-                    raise ValueError("status view does not support refresh")
-            except ValueError as exc:
-                self._write_json({"error": str(exc)}, status=400)
-            else:
-                self._list_sandbox_statuses(ids)
-        elif "id" in query:
-            self._write_json({"error": "id filters require view=status"}, status=400)
-        elif truthy_query_param(parsed, "refresh"):
-            self._list_sandboxes_across_nodes()
-        else:
-            self._list_sandboxes_from_cache()
-
     def _write_retryable_json(
         self,
         payload: dict[str, Any],
@@ -362,216 +324,6 @@ class ControlPlaneHandler(GatewayExchange):
 
     def _write_routing_store_unavailable(self, _exc: RoutingUnavailable) -> None:
         self._write_retryable_json({"error": "routing state unavailable", "retryable": True})
-
-    def _prepare_capacity(self) -> None:
-        try:
-            raw = self._read_json_body()
-            if not isinstance(raw, dict):
-                raise ValueError("prepare payload must be a JSON object")
-            parsed = PrepareCapacityPayload.model_validate(raw)
-            if parsed.count > MAX_PREPARED_CAPACITY_COUNT:
-                raise ValueError(f"count cannot exceed {MAX_PREPARED_CAPACITY_COUNT}.")
-            prepare_id = parsed.id or f"prep-{uuid4().hex[:16]}"
-            resources = prepared_resources_from_payload(raw)
-            validate_prepared_resources(resources)
-            image = parsed.image.strip()
-        except (TypeError, ValueError) as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        if image:
-            image, image_error = self._resolve_request_image_reference(image)
-            if image_error is not None:
-                self._write_image_resolution_error(image_error)
-                return
-            image, _ = self._external_image_import(image, wait=False)
-        item = self.routing_store.upsert_prepared_capacity(
-            prepare_id, resources, count=parsed.count, ttl_seconds=parsed.ttl_seconds, image=image,
-        )
-        self._write_json(
-            {"prepare": item.to_dict(), "demand": demand_payload(self.routing_store)},
-            status=HTTPStatus.CREATED,
-        )
-
-    def _list_sandboxes_from_cache(self) -> None:
-        # Concurrent public polls need the same observation. Share the scan
-        # and JSON encoding, not merely a lock that makes every waiter rescan.
-        # There is no TTL: a request after completion takes a new snapshot.
-        payload = self.runtime_state.fleet_list.run(None, self._sandbox_list_response)
-        self._write_bytes(payload, "application/json")
-
-    def _sandbox_list_response(self) -> bytes:
-        reader = getattr(type(self), "fleet_snapshot_reader", None)
-        if reader is not None:
-            return reader.read()
-        fleet = self.services.fleet
-        return _sandbox_list_bytes(fleet.store, self.routing_store, fleet.heartbeat_ttl_seconds)
-
-    def _list_sandbox_statuses(self, sandbox_ids: tuple[str, ...]) -> None:
-        # Coalesce identical in-flight projections only; full reads and other
-        # filters must never receive this response. Completion retains no TTL.
-        handler_cls = type(self)
-
-        def compute() -> bytes:
-            reader = getattr(handler_cls, "fleet_snapshot_reader", None)
-            if reader is not None:
-                return reader.read_status(sandbox_ids)
-            return _sandbox_list_bytes(
-                self.services.fleet.store,
-                self.routing_store,
-                self.services.fleet.heartbeat_ttl_seconds,
-                status_only=True,
-                sandbox_ids=sandbox_ids,
-            )
-
-        payload = self.runtime_state.fleet_status.run(sandbox_ids, compute)
-        self._write_bytes(payload, "application/json")
-
-    def _list_sandboxes_across_nodes(self) -> None:
-        sandboxes: list[dict[str, Any]] = []
-        observed_ids: set[str] = set()
-        reconciled_node_urls: set[str] = set()
-        heartbeats = self.services.fleet.ready_sandbox_heartbeats()
-        heartbeats_by_node_id = {
-            heartbeat.node_id: heartbeat for heartbeat in heartbeats
-        }
-        for heartbeat in heartbeats:
-            observed_at = utc_now().isoformat()
-            response = self._proxy_request(
-                heartbeat.node_url or "",
-                "/v1/sandboxes",
-                method="GET",
-                timeout_seconds=NODE_RECONCILE_PROXY_TIMEOUT_SECONDS,
-            )
-            if response.status >= 400:
-                continue
-            reconciled_node_urls.add((heartbeat.node_url or "").rstrip("/"))
-            payload = response.json()
-            raw_sandboxes = payload.get("sandboxes")
-            if not isinstance(raw_sandboxes, list):
-                continue
-            observations: list[SandboxInventoryEntry] = []
-            reported_ids: set[str] = set()
-            records_by_id: dict[str, dict[str, Any]] = {}
-            for record in raw_sandboxes:
-                if not isinstance(record, dict):
-                    continue
-                spec = record.get("spec")
-                sandbox_id = spec.get("id") if isinstance(spec, dict) else None
-                if isinstance(sandbox_id, str) and sandbox_id:
-                    reported_ids.add(sandbox_id)
-                    try:
-                        observation = sandbox_inventory_from_record(record)
-                    except (TypeError, ValueError):
-                        # Protect a known route from absence reconciliation, but do
-                        # not publish malformed node state as a gateway record.
-                        continue
-                    observed_ids.add(sandbox_id)
-                    observations.append(observation)
-                    records_by_id[sandbox_id] = record
-            removed_routes, stale_snapshot_routes = (
-                self.routing_store.reconcile_sandboxes_for_node(
-                    heartbeat.node_url or "",
-                    observations,
-                    node_id=heartbeat.node_id,
-                    job_id=heartbeat.job_id,
-                    reported_sandbox_ids=reported_ids,
-                    observed_at=observed_at,
-                    node_epoch=heartbeat.node_epoch,
-                    activity_epoch=heartbeat.activity_epoch,
-                )
-            )
-            for route in stale_snapshot_routes:
-                self.services.registry_refs.release_snapshot_reference(route)
-            for route in removed_routes:
-                self.services.registry_refs.release_route_reference(route)
-            for sandbox_id in reported_ids:
-                stored_route = self.routing_store.get_sandbox_readonly(sandbox_id)
-                record = records_by_id.get(sandbox_id)
-                if stored_route is None or record is None:
-                    continue
-                if route_targets_node(stored_route, heartbeat):
-                    try:
-                        # The record was sampled after this heartbeat revision,
-                        # not after whichever route happens to be current when
-                        # the network response arrives. Preserve that fence so
-                        # a delayed RUNNING/PARKED record cannot inherit and
-                        # overwrite a newer lifecycle revision.
-                        observed_route = replace(
-                            stored_route,
-                            node_epoch=heartbeat.node_epoch,
-                            activity_epoch=heartbeat.activity_epoch,
-                        )
-                        confirmed = route_with_sandbox_record(
-                            observed_route,
-                            record,
-                        )
-                    except (TypeError, ValueError):
-                        continue
-                    if (
-                        confirmed.generation == stored_route.generation
-                        and confirmed.create_operation_id
-                        == stored_route.create_operation_id
-                        and confirmed.spec_hash == stored_route.spec_hash
-                    ):
-                        try:
-                            self.services.registry_refs.ensure_route_reference(
-                                confirmed,
-                                touch=True,
-                            )
-                        except RegistryImageReferenceUnavailable:
-                            current_route = self.routing_store.get_sandbox_readonly(
-                                sandbox_id
-                            )
-                            self.services.registry_refs.release_route_reference(
-                                confirmed,
-                                keep_route=current_route,
-                            )
-                            continue
-                        try:
-                            stored_route = self.routing_store.confirm_sandbox_observation(
-                                confirmed,
-                                allow_node_epoch_adoption=False,
-                            )
-                        except BaseException:
-                            # A failed commit acknowledgement is ambiguous. Keep
-                            # only the owner required by durable route read-back;
-                            # if read-back fails, retain it conservatively.
-                            try:
-                                current_route = self.routing_store.get_sandbox_readonly(
-                                    sandbox_id
-                                )
-                            except BaseException:
-                                raise
-                            self.services.registry_refs.release_route_reference(
-                                confirmed,
-                                keep_route=current_route,
-                            )
-                            raise
-                        self.services.registry_refs.release_route_reference(
-                            confirmed,
-                            keep_route=stored_route,
-                        )
-                        if stored_route is not None:
-                            self.services.sandbox_proxy.cache_parked_job(
-                            self, stored_route, record
-                        )
-                if stored_route is None:
-                    continue
-                sandboxes.append(_enrich_sandbox_record(record, heartbeat))
-                self.services.registry_refs.ensure_route_reference(stored_route, touch=True)
-        for route in self.routing_store.sandbox_routes_readonly():
-            if route.sandbox_id in observed_ids:
-                continue
-            if route.node_url.rstrip("/") in reconciled_node_urls:
-                continue
-            sandboxes.append(
-                _route_only_sandbox_record(
-                    route,
-                    heartbeats_by_node_id.get(route.node_id),
-                    heartbeat_ttl_seconds=self.services.fleet.heartbeat_ttl_seconds,
-                )
-            )
-        self._write_json({"sandboxes": sandboxes, "cached": False})
 
     @contextmanager
     def _startup_request_admission(self, *, creating: bool = False, weight: int = 1):
@@ -813,7 +565,7 @@ class ControlPlaneHandler(GatewayExchange):
         if not self._gpu_target_uses_environment_roots(spec):
             return spec
         if self.image_recipes is not None and self.image_recipes.has(spec.image):
-            status = self._recipe_ensurer().ensure([spec.image])[spec.image]
+            status = self.state.recipe_ensurer().ensure([spec.image])[spec.image]
             root.set_attribute("image_recipe_state", status["state"])
             if status["state"] != "ready":
                 root.status = "error"
@@ -1133,266 +885,6 @@ class ControlPlaneHandler(GatewayExchange):
                 return record
         return None
 
-    def _register_image_recipes(self) -> None:
-        """POST /v1/image-recipes {"recipes": [{name, context_archive_digest,
-        context_archive_size, dockerfile?, build_args?, retention?}], "partial"?}:
-        names a trainer will ask for, with the recipe that builds each (contexts
-        are uploaded first through /v1/image-contexts) or the prepared image
-        (prepared_reference), and their environment, tasks and source. A refused
-        name refuses the request, unless "partial": the rest register and the
-        refused come back with their reasons."""
-        from .gateway.image_recipes import MAX_RECIPES_PER_REQUEST, RecipeError, keep_context, validate_recipe
-        if self.image_recipes is None:
-            self._write_json({"error": "image recipes are not available on this deployment",
-                              "error_code": "image_recipes_unavailable"}, status=HTTPStatus.BAD_REQUEST)
-            return
-        try:
-            raw = self._read_json_body()
-            rows = raw.get("recipes") if isinstance(raw, dict) and set(raw) <= {"recipes", "partial"} else None
-            partial = raw.get("partial") is True if isinstance(raw, dict) else False
-            if not isinstance(rows, list) or not 0 < len(rows) <= MAX_RECIPES_PER_REQUEST:
-                raise RecipeError(f"payload must be {{\"recipes\": [...]}} with 1-{MAX_RECIPES_PER_REQUEST} recipes")
-            recipes = [validate_recipe(row) for row in rows]
-            missing, unprepared = [], []
-            for recipe in recipes:
-                if recipe.get("prepared_reference"):
-                    if self._prepared_image_reference(recipe["prepared_reference"]) is None:
-                        unprepared.append(recipe["name"])
-                    continue
-                digest, size = recipe["context_archive_digest"], recipe["context_archive_size"]
-                try:
-                    uploaded_build_context_reference({"context_archive_digest": digest, "context_archive_size": size,
-                                                      "context_archive_format": "tar.gz", "context_path": "."},
-                                                     self.build_context_store)
-                    keep_context(self.build_context_store, self.image_recipe_contexts, digest, size)
-                except (FileNotFoundError, ValueError):
-                    missing.append(recipe["name"])
-                    continue
-            refused = ([{"name": name, "error_code": "build_context_missing"} for name in missing]
-                       + [{"name": name, "error_code": "image_not_prepared",
-                           "error": "the prepared image is not in the chunk store"} for name in unprepared])
-            if partial:
-                skip = {row["name"] for row in refused}
-                registered = self.image_recipes.register([r for r in recipes if r["name"] not in skip])
-                self._write_json({"registered": len(registered), "changed": sum(row["changed"] for row in registered),
-                                  "recipes": registered, "refused": refused})
-                return
-            if missing:
-                self._write_json({"error": "build contexts are not uploaded", "error_code": "build_context_missing",
-                                  "names": missing[:100]}, status=HTTPStatus.BAD_REQUEST)
-                return
-            if unprepared:
-                self._write_json({"error": "prepared images are not in the chunk store",
-                                  "error_code": "image_not_prepared", "names": unprepared[:100]},
-                                 status=HTTPStatus.BAD_REQUEST)
-                return
-            registered = self.image_recipes.register(recipes)
-        except (json.JSONDecodeError, ValueError) as exc:
-            self._write_json({"error": str(exc), "error_code": "invalid_image_recipe"}, status=HTTPStatus.BAD_REQUEST)
-            return
-        self._write_json({"registered": len(registered), "changed": sum(row["changed"] for row in registered),
-                          "recipes": registered})
-
-    def _ensure_images(self) -> None:
-        """POST /v1/images/ensure {"names": [...]}: each registered name's state
-        (ready with its reference, building, queued, failed, unknown); missing
-        images are submitted for building. Idempotent: callers poll it."""
-        from .gateway.image_recipes import RecipeError
-        if self.image_recipes is None:
-            self._write_json({"error": "image recipes are not available on this deployment",
-                              "error_code": "image_recipes_unavailable"}, status=HTTPStatus.BAD_REQUEST)
-            return
-        try:
-            raw = self._read_json_body()
-            names = raw.get("names") if isinstance(raw, dict) and set(raw) == {"names"} else None
-            if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
-                raise RecipeError('payload must be {"names": [non-empty strings]}')
-            images = self._recipe_ensurer().ensure(names)
-        except (json.JSONDecodeError, ValueError) as exc:
-            self._write_json({"error": str(exc), "error_code": "invalid_ensure_request"},
-                             status=HTTPStatus.BAD_REQUEST)
-            return
-        counts: dict[str, int] = {}
-        for status in images.values():
-            counts[status["state"]] = counts.get(status["state"], 0) + 1
-        self._write_json({"images": images, "counts": counts})
-
-    def _prepared_image_reference(self, reference: str) -> str | None:
-        """repository@digest of a prepared image -> the reference a sandbox
-        creates from (this registry's host), while the chunk store holds it."""
-        repository, _, digest = reference.partition("@")
-        roots = getattr(self.services.registry_refs.dependency_resolver, "image_roots", None)
-        host = urlparse(self.services.images.registry_url or "").netloc
-        row = roots.get(repository, digest) if roots is not None and host else None
-        if row is None or row["state"] not in ("switched", "released"):
-            return None
-        return f"{host}/{repository}@{digest}"
-
-    def _read_image_index(self, path: str) -> None:
-        """GET /v1/image-index: names per environment and state.
-        GET /v1/image-index/names?environment=&state=&after=&limit=: a page of names.
-        GET /v1/image-index/name?name=: one name in full.
-        GET /v1/image-index/task-ids?environment=: the tasks a trainer may sample."""
-        from .gateway.image_recipes import RecipeError
-        if self.image_recipes is None:
-            self._write_json({"error": "image recipes are not available on this deployment",
-                              "error_code": "image_recipes_unavailable"}, status=HTTPStatus.BAD_REQUEST)
-            return
-        query = {key: values[-1] for key, values in parse_qs(urlparse(self.path).query).items()}
-        try:
-            # Builds that finished since their last ensure read as ready, not building.
-            self._recipe_ensurer().settle()
-        except Exception:  # noqa: BLE001 - the index still answers from its rows.
-            import logging
-            logging.getLogger(__name__).warning("image index: settling finished builds failed", exc_info=True)
-        try:
-            if path == "/v1/image-index":
-                summary = self.image_recipes.summary()
-                totals: dict[str, int] = {}
-                for row in summary.values():
-                    for key in ("names", "tasks", "prepared", "recipes"):
-                        totals[key] = totals.get(key, 0) + row[key]
-                self._write_json({"environments": summary, "totals": totals})
-            elif path == "/v1/image-index/names":
-                names, cursor = self.image_recipes.names(
-                    environment=query.get("environment"), state=query.get("state"), after=query.get("after", ""),
-                    limit=int(query.get("limit", 500)))
-                self._write_json({"names": names, "next": cursor})
-            elif path == "/v1/image-index/name":
-                detail = self.image_recipes.detail(query.get("name", ""))
-                if detail is None:
-                    self._write_json({"error": "name is not registered", "error_code": "image_name_unknown"},
-                                     status=HTTPStatus.NOT_FOUND)
-                else:
-                    self._write_json(detail)
-            elif path == "/v1/image-index/task-ids":
-                environment = query.get("environment")
-                if not environment:
-                    raise RecipeError("environment is required")
-                task_ids, excluded = self.image_recipes.task_ids(environment)
-                self._write_json({"environment": environment, "task_ids": task_ids, "excluded": excluded})
-            else:
-                self._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-        except ValueError as exc:
-            self._write_json({"error": str(exc), "error_code": "invalid_image_index_request"},
-                             status=HTTPStatus.BAD_REQUEST)
-
-    def _recipe_ensurer(self) -> Any:
-        from .gateway.image_recipes import RecipeEnsurer, Submission, restore_context
-
-        def resolve(image_id: str) -> str | None:
-            reference, error = self.services.images.resolve(self, image_id, reference_kind="name")
-            return None if error is not None or reference == image_id else reference
-
-        def build_status(build_id: str) -> tuple[str | None, dict[str, Any] | None]:
-            try:
-                records = self.services.builds.records_for_key(self, build_id)
-            except Exception:  # noqa: BLE001 - builders unreachable: unknown for now, not lost.
-                return "unknown", None
-            if not records:
-                return None, None
-            build = records[0]
-            status = str(build.get("status") or "")
-            return (status if status in {"succeeded", "failed"} else "running"), build
-
-        def adopt(build: dict[str, Any]) -> None:
-            image = build.get("image")
-            if isinstance(image, dict) and image_record_available_to_sandboxes(image):
-                image = self.services.images.record_with_digest(image)
-                try:
-                    self.image_manager.store.upsert(ImageRecord.from_dict(image))
-                except ValueError:
-                    return
-                self.services.images.invalidate_inventory()
-
-        def submit(payload: dict[str, Any]) -> Any:
-            restore_context(self.image_recipe_contexts, self.build_context_store,
-                            payload["context_archive_digest"], payload["context_archive_size"])
-            result = self.services.builds.dispatch_build(self, payload)
-            body = result.response.json() if result.response is not None else (result.payload or {})
-            if 200 <= int(result.status) < 300 and isinstance(body.get("build"), dict):
-                build = body["build"]
-                if build.get("status") == "failed":
-                    return Submission("failed", error=str(build.get("error") or "build failed")[:2000])
-                return Submission("building", build_id=str(build.get("build_id") or payload["id"]))
-            error = str(body.get("error") or f"build dispatch answered {int(result.status)}")[:2000]
-            if int(result.status) >= 500 or body.get("retryable"):
-                return Submission("queued", error=error)
-            return Submission("failed", error=error)
-
-        def protect(image_id: str) -> None:
-            reference = resolve(image_id)
-            if reference is not None:
-                self.services.registry_refs.ensure_image_reference(reference, f"image-recipe-pinned:{image_id}")
-
-        return RecipeEnsurer(self.image_recipes, resolve=resolve, build_status=build_status, adopt=adopt,
-                             submit=submit, protect=protect, release=self._release_recipe_images,
-                             resolve_prepared=self._prepared_image_reference)
-
-    def _release_recipe_images(self, references: dict[str, str]) -> dict[str, str]:
-        """{image_id: reference} -> {image_id: released | kept | pending}. An image
-        built into the chunk store gets its image_roots row (born there: old and
-        new root are one) and loses its OCI manifest through release_oci's
-        fences; one held by a lease or a route waits for a later call."""
-        import logging
-        from .chunk_migrate import release_oci
-        from .environment_artifact import RafsEnvironmentComponent, load_image_environment
-        from .managed_registry import RegistryClient, manifest_digest_from_image_ref, registry_repository_tag_from_image_ref
-        refs = self.services.registry_refs
-        resolver = refs.dependency_resolver
-        roots = getattr(resolver, "image_roots", None)
-        if roots is None or refs.usage_store is None or not self.services.images.registry_url:
-            return {}
-        outcome, keys = {}, {}
-        for image_id, reference in references.items():
-            coordinates = registry_repository_tag_from_image_ref(reference)
-            digest = manifest_digest_from_image_ref(reference)
-            if coordinates is None or not digest:
-                continue
-            key = (coordinates[0], digest)
-            try:
-                row = roots.get(*key)
-                if row is None:
-                    root, environment = load_image_environment(resolver.registry, *key)
-                    if type(resolver.registry.load(environment.environment.base)) is not RafsEnvironmentComponent:
-                        outcome[image_id] = "kept"  # An EROFS build: its OCI copy is its image.
-                        continue
-                    roots.record_converted(*key, config_digest=environment.source_image, old_root=root,
-                                           new_root=root, wave="recipe", build_input=False,
-                                           detail="built into the chunk store from an image recipe")
-                    row = roots.get(*key)
-                for state in {"converted": ("switched", "released"), "switched": ("released",)}.get(row["state"], ()):
-                    roots.transition(*key, state, detail="image recipe")
-                keys[key] = image_id
-            except Exception as exc:  # noqa: BLE001 - registry trouble: retried on a later ensure.
-                logging.getLogger(__name__).warning("image recipe %s: not released yet: %s", image_id, exc)
-        if not keys:
-            return outcome
-        summary = release_oci(roots, RegistryClient(self.services.images.registry_url), refs.usage_store, "recipe",
-                              routing_store=self.routing_store, keys=set(keys), execute=True)
-        done = roots.oci_released()
-        released = {key for key in keys if key in done}
-        for key, image_id in keys.items():
-            outcome[image_id] = "released" if key in released else "pending"
-        if summary.get("errors"):
-            logging.getLogger(__name__).warning("image recipe release errors: %s", summary["errors"])
-        return outcome
-
-    def _route_image_build(self) -> None:
-        try:
-            body = self._read_raw_body(max_bytes=self.max_json_body_bytes)
-            raw = json.loads(body.decode("utf-8")) if body else None
-            if not isinstance(raw, dict):
-                raise ValueError("image build payload must be a JSON object")
-        except (json.JSONDecodeError, ValueError) as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        result = self.services.builds.dispatch_build(self, raw)
-        if result.response is not None:
-            self._send_proxied_response(result.response)
-        else:
-            self._write_json(result.payload, status=result.status, headers=result.headers)
-
     def _route_exec_request(self, session_id: str) -> None:
         try:
             route, heartbeat = self.exec_routing.resolve(
@@ -1469,6 +961,8 @@ class ControlPlaneHandler(GatewayExchange):
         heartbeat = fleet.heartbeat_for_route(job_id=job_id, include_inventory=include_inventory)
         self._pooled_node_body_origin = fleet.body_keepalive_origin(heartbeat)
         return heartbeat
+
+    heartbeat_for_route = _heartbeat_for_route
 
     def _route_worker_is_fresh(self, route: SandboxRoute | ExecRoute, *, pull: bool = False) -> bool:
         heartbeat = self._heartbeat_for_route(
@@ -1639,6 +1133,8 @@ class ControlPlaneHandler(GatewayExchange):
         digest = manifest_digest_from_image_ref(image)
         return roots.dispatch_root(coordinates[0], digest) if roots is not None and coordinates and digest else None
 
+    dispatched_root = _dispatched_root
+
     def _proxy_request(
         self, node_url: str, path: str, *, method: str, body: Any = None,
         timeout_seconds: float = DEFAULT_PROXY_TIMEOUT_SECONDS,
@@ -1659,6 +1155,8 @@ class ControlPlaneHandler(GatewayExchange):
                 getattr(self, "_pooled_node_body_origin", None) == node_url.rstrip("/")
             ),
         )
+
+    proxy_request = _proxy_request
 
     def _build_proxy_request(
         self, node_url: str, path: str, *, method: str, body: Any = None,
@@ -1840,11 +1338,11 @@ def build_server(
     fleet_reader = (FleetSnapshotReader(routing_file, heartbeat_ttl_seconds)
                     if isolate_fleet_reads else None)
     server_holder: list[Any] = [None]
+    state_holder: list[Any] = [None]
     image_import_submitter = (
         ImageImportSubmitter(_in_process_image_import(
             build_context_store,
-            BoundHandler,
-            lambda: server_holder[0],
+            lambda: state_holder[0],
         ))
         if import_external_images else None
     )
@@ -1939,6 +1437,7 @@ def build_server(
         placement_claims=None,
         allow_http_keep_alive=False,
     )
+    state_holder[0] = state
     BoundHandler.state = state
     for field_info in fields(state):
         setattr(BoundHandler, field_info.name, getattr(state, field_info.name))
@@ -2127,7 +1626,7 @@ def _start_pull_heartbeat_thread(
     )
 
 
-def _in_process_image_import(build_context_store, handler_cls, get_server):
+def _in_process_image_import(build_context_store, get_state):
     """Submit an image import as an ordinary managed build in-process."""
 
     def submit(import_id: str, image: str) -> None:
@@ -2136,12 +1635,10 @@ def _in_process_image_import(build_context_store, handler_cls, get_server):
         archive = import_build_context(image)
         digest = "sha256:" + hashlib.sha256(archive).hexdigest()
         build_context_store.put_with_status(digest, BytesIO(archive), content_length=len(archive))
-        status, _headers, body = invoke_in_process(
-            handler_cls,
-            get_server(),
-            method="POST",
-            path="/v1/images/build",
-            payload={
+        state = get_state()
+        result = state.services.builds.dispatch_build(
+            state,
+            {
                 "id": import_id,
                 "context_path": ".",
                 "dockerfile": "Dockerfile",
@@ -2150,32 +1647,18 @@ def _in_process_image_import(build_context_store, handler_cls, get_server):
                 "context_archive_size": len(archive),
                 "labels": {"org.ucloud.import-source": image[:512]},
             },
-            action=lambda ex: ex._route_image_build(),
         )
+        body = result.response.body if result.response is not None else json.dumps(result.payload or {}).encode("utf-8")
         # No builder yet: the build is queued and the autoscaler boots one;
         # the next create retry resubmits.
-        if status >= 400 and status != HTTPStatus.SERVICE_UNAVAILABLE:
-            raise RuntimeError(f"import build rejected ({status}): {body[:500]!r}")
+        if int(result.status) >= 400 and int(result.status) != HTTPStatus.SERVICE_UNAVAILABLE:
+            raise RuntimeError(f"import build rejected ({int(result.status)}): {body[:500]!r}")
 
     return submit
 
 
-def _sandbox_list_bytes(store, routing_store, heartbeat_ttl_seconds, *, renderer=None,
-                        status_only=False, sandbox_ids=()) -> bytes:
-    from .fleet_reader import FleetResponseRenderer
-
-    # Rendering only reads heartbeat data; retain inventory for absence checks
-    # without copying every sandbox descriptor on each fleet-list request.
-    heartbeats = store.load_heartbeats(shared=True)
-    heartbeats_by_node_id = {
-        heartbeat.node_id: heartbeat for heartbeat in heartbeats.values()
-    }
-    rows = (routing_store.sandbox_status_rows_readonly(sandbox_ids) if status_only else
-            routing_store.sandbox_route_rows_readonly())
-    return (renderer or FleetResponseRenderer(status_only=status_only)).render(
-        rows,
-        heartbeats_by_node_id, heartbeat_ttl_seconds,
-    )
+_sandbox_list_bytes = sandbox_list_bytes
+_route_only_sandbox_record = route_only_sandbox_record
 
 
 def _sandbox_record_is_ready(
@@ -2184,83 +1667,6 @@ def _sandbox_record_is_ready(
     """Return true only for externally usable lifecycle states."""
 
     return sandbox_route_state_from_observation(record.get("state")) is not None
-
-
-
-
-
-
-
-
-
-
-def _enrich_sandbox_record(
-    record: dict[str, Any],
-    heartbeat: NodeHeartbeat,
-) -> dict[str, Any]:
-    enriched = dict(record)
-    enriched["node"] = node_metadata(heartbeat)
-    return enriched
-
-
-def _route_only_sandbox_record(
-    route: SandboxRoute,
-    heartbeat: NodeHeartbeat | None,
-    *,
-    heartbeat_ttl_seconds: int = 120,
-) -> dict[str, Any]:
-    spec = dict(route.spec)
-    if spec.get("id") != route.sandbox_id:
-        raise ValueError("sandbox route spec does not match its id")
-    image = str(spec.get("image") or "")
-    labels = spec.get("labels")
-    labels = dict(labels) if isinstance(labels, dict) else {}
-    node_fresh = heartbeat is not None and heartbeat.is_fresh(
-        utc_now(), heartbeat_ttl_seconds
-    )
-    cached_state = route.state or "unknown"
-    route_absent = _heartbeat_proves_route_absent(
-        heartbeat,
-        sandbox_id=route.sandbox_id,
-        route_created_at=route.created_at,
-        route_updated_at=route.updated_at,
-        heartbeat_ttl_seconds=heartbeat_ttl_seconds,
-    )
-    visible_state = (
-        "parked"
-        if route.worker_state == "detached" and is_portable_parked_route(route)
-        else cached_state
-        if cached_state == "creating" or (node_fresh and not route_absent)
-        else "unknown"
-    )
-    record: dict[str, Any] = {
-        "id": route.sandbox_id,
-        "state": visible_state,
-        "cached_state": cached_state,
-        "cached": True,
-        "route_only": visible_state != "running",
-        "spec": spec,
-        "resources": route.resources.to_dict(),
-        "labels": {str(key): str(value) for key, value in labels.items()},
-        "node": {
-            "node_id": route.node_id,
-            "job_id": route.job_id,
-            "node_url": route.node_url,
-            "fresh": node_fresh,
-            "attached": route.worker_state == "attached",
-        },
-        "created_at": route.created_at,
-        "updated_at": route.updated_at,
-    }
-    if image:
-        record["image"] = image
-    if heartbeat is not None:
-        node = node_metadata(heartbeat)
-        node["fresh"] = node_fresh
-        node["attached"] = route.worker_state == "attached"
-        record["node"] = node
-    return record
-
 
 
 def _worker_delete(node_token: str, telemetry: Telemetry):

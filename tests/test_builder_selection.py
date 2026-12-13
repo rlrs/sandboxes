@@ -1,10 +1,11 @@
 import json
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from sandboxes.build_admission import BUILD_ADMISSION_CAPACITY_LABEL, build_admission_capacity
-from sandboxes.control_plane import ControlPlaneHandler, ProxiedResponse
+from sandboxes.gateway.node_rpc import ProxiedResponse
 from sandboxes.deployment import package_version
 from sandboxes.models import NodeHeartbeat, ResourceQuantity, utc_now
 from sandboxes.registry import heartbeat_to_dict
@@ -34,10 +35,11 @@ class BuilderSelectionTests(unittest.TestCase):
             active_image_builds=0,
             physical_disk_free_mb=240000,
         )
-        self.handler = object.__new__(ControlPlaneHandler)
-        self.handler.services = gateway_services()
+        self.handler = SimpleNamespace(
+            services=gateway_services(),
+            proxy_request=Mock(side_effect=self.probe),
+        )
         self.handler.services.fleet.ready_heartbeats = Mock(return_value=[self.busy, self.idle])
-        self.handler._proxy_request = Mock(side_effect=self.probe)
 
     def probe(self, url, path, **kwargs):
         if path == "/v1/heartbeat":
@@ -50,10 +52,10 @@ class BuilderSelectionTests(unittest.TestCase):
         return ProxiedResponse(status, {}, json.dumps(payload or {}).encode())
 
     def test_unknown_owner_does_not_dispatch_duplicate_build(self):
-        self.handler._proxy_request.side_effect = None
+        self.handler.proxy_request.side_effect = None
         for response in (self.response(503), self.response(200, {"build": {}})):
             with self.subTest(response=response.status):
-                self.handler._proxy_request.return_value = response
+                self.handler.proxy_request.return_value = response
                 self.assertIsNone(
                     self.handler.services.builds.select_builder_node(self.handler, image_id="existing")
                 )
@@ -62,13 +64,13 @@ class BuilderSelectionTests(unittest.TestCase):
         for status in ("succeeded", "failed"):
             for phase in ("preparing_solving", "finishing"):
                 with self.subTest(status=status, phase=phase):
-                    self.handler._proxy_request.reset_mock()
-                    self.handler._proxy_request.side_effect = None
-                    self.handler._proxy_request.return_value = self.response(
+                    self.handler.proxy_request.reset_mock()
+                    self.handler.proxy_request.side_effect = None
+                    self.handler.proxy_request.return_value = self.response(
                         200, {"build": {"status": status, "admission_phase": phase}})
                     self.assertEqual(
                         self.handler.services.builds.select_builder_node(self.handler, image_id="existing"), self.busy)
-                    self.assertEqual(self.handler._proxy_request.call_count, 1)
+                    self.assertEqual(self.handler.proxy_request.call_count, 1)
 
     def test_live_capacity_can_reopen_or_close_a_periodically_full_builder(self):
         stale = replace(self.busy, labels={BUILD_ADMISSION_CAPACITY_LABEL: "4"})
@@ -92,7 +94,7 @@ class BuilderSelectionTests(unittest.TestCase):
             replace(self.idle, node_epoch="new"),
         ):
             with self.subTest(node=changed):
-                self.handler._proxy_request.side_effect = [
+                self.handler.proxy_request.side_effect = [
                     self.response(404),
                     self.response(404),
                     self.probe(self.busy.node_url, "/v1/heartbeat"),
