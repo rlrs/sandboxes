@@ -282,10 +282,6 @@ class BootstrapRetryTests(unittest.TestCase):
                     store.load_bootstrap_records()["fast"].status,
                     "failed",
                 )
-                events = metrics.load_events()
-                self.assertEqual(len(events), 1)
-                self.assertEqual(events[0].data["job_id"], "fast")
-                self.assertEqual(events[0].data["duration_ms"], 7)
 
                 wait_started = monotonic()
                 coordinator.wait_for_activity(1.0)

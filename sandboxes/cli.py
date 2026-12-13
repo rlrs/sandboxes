@@ -96,8 +96,6 @@ from .registry_disk import (
 from .metrics import (
     MetricsStore,
     record_autoscaler_cycle,
-    record_vm_init_attempt,
-    record_vm_observed,
     record_vm_submitted,
 )
 from .models import (
@@ -1711,7 +1709,6 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
     interval = config.autoscaler_interval_seconds
     cycle = 0
     last_registry_disk_state = "ok"
-    observed_vm_keys: dict[str, tuple[object, ...]] = {}
     execution_requested = bool(args.execute)
     reject_mutating_jobs_fixture(args, execution_requested=execution_requested)
     provider_state = (
@@ -1910,7 +1907,6 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
             last_registry_disk_state = registry_disk_state
             record_autoscaler_cycle(metrics_store, cycle=cycle, result=result)
             record_submitted_vm_metrics(metrics_store, cycle, result)
-            record_observed_vm_metrics(metrics_store, cycle, result, observed_vm_keys)
             if args.output == "json":
                 printable = dict(result)
                 for key in (
@@ -2383,38 +2379,6 @@ def record_submitted_vm_metrics(
         )
 
 
-def record_observed_vm_metrics(
-    metrics_store: MetricsStore,
-    cycle: int,
-    result: dict[str, Any],
-    observed_vm_keys: dict[str, tuple[object, ...]],
-) -> None:
-    nodes = [
-        *list(result.get("rawSandboxNodes") or []),
-        *list(result.get("rawBuilderNodes") or []),
-    ]
-    for node in nodes:
-        job = getattr(node, "job", None)
-        if job is None or not getattr(job, "id", ""):
-            continue
-        job_id = str(job.id)
-        if getattr(job, "is_final", False) and job_id not in observed_vm_keys:
-            continue
-        key = (
-            getattr(job, "state", ""),
-            getattr(job, "started_at", None),
-            getattr(job, "expires_at", None),
-            getattr(job, "latest_note", None),
-            bool(getattr(node, "heartbeat_fresh", False)),
-            bool(getattr(node, "is_ready", False)),
-            getattr(job, "interrupted_at", None),
-        )
-        if observed_vm_keys.get(job_id) == key:
-            continue
-        observed_vm_keys[job_id] = key
-        record_vm_observed(metrics_store, cycle=cycle, node=node)
-
-
 @dataclass(frozen=True)
 class _VmBootstrapAttemptResult:
     result: dict[str, Any]
@@ -2566,24 +2530,6 @@ class _VmBootstrapCoordinator:
                             else min(self._next_retry_deadline, retry_deadline)
                         )
                 store.save_bootstrap_records(records)
-            duration_ms = _bootstrap_result_duration_ms(attempt_result)
-            record_vm_init_attempt_result(
-                self.metrics_store,
-                prepared.intent,
-                status=attempt_result.status,
-                attempts=prepared.attempt_count,
-                started_at=prepared.started_at,
-                attempt_started_perf=prepared.started_perf,
-                stage_duration_ms=attempt_result.stage_duration_ms,
-                run_duration_ms=attempt_result.run_duration_ms,
-                returncode=attempt_result.returncode,
-                error=attempt_result.error,
-                retry_delay_seconds=attempt_result.retry_delay_seconds,
-                init_phases_ms=attempt_result.init_phases_ms,
-                init_total_ms=attempt_result.init_total_ms,
-                duration_ms=duration_ms,
-                finished_at=(prepared.started_at + timedelta(milliseconds=duration_ms)),
-            )
             results.append(attempt_result.result)
         return records, results
 
@@ -2850,59 +2796,8 @@ def _bootstrap_retry_delay_seconds(
     return min(maximum, transient_delay)
 
 
-def record_vm_init_attempt_result(
-    metrics_store: MetricsStore | None,
-    intent: VmBootstrapIntent,
-    *,
-    status: str,
-    attempts: int,
-    started_at: Any,
-    attempt_started_perf: float,
-    stage_duration_ms: int | None,
-    run_duration_ms: int | None,
-    returncode: int | None,
-    error: str = "",
-    retry_delay_seconds: int | None = None,
-    init_phases_ms: dict[str, int] | None = None,
-    init_total_ms: int | None = None,
-    duration_ms: int | None = None,
-    finished_at: datetime | None = None,
-) -> None:
-    effective_duration_ms = (
-        _elapsed_ms(attempt_started_perf)
-        if duration_ms is None
-        else max(0, int(duration_ms))
-    )
-    effective_finished_at = finished_at or utc_now()
-    record_vm_init_attempt(
-        metrics_store,
-        job_id=intent.job_id,
-        node_id=intent.node_id,
-        role=intent.role,
-        status=status,
-        attempts=attempts,
-        started_at=started_at.isoformat(),
-        finished_at=effective_finished_at.isoformat(),
-        duration_ms=effective_duration_ms,
-        stage_duration_ms=stage_duration_ms,
-        run_duration_ms=run_duration_ms,
-        returncode=returncode,
-        error=error,
-        retry_delay_seconds=retry_delay_seconds,
-        init_phases_ms=init_phases_ms,
-        init_total_ms=init_total_ms,
-    )
-
-
 def _elapsed_ms(started_perf: float) -> int:
     return max(0, int((time.perf_counter() - started_perf) * 1000))
-
-
-def _bootstrap_result_duration_ms(result: _VmBootstrapAttemptResult) -> int:
-    value = result.result.get("durationMs")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0
-    return max(0, int(value))
 
 
 def load_instances_for_plan(

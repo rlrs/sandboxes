@@ -1,4 +1,3 @@
-from dataclasses import replace
 from datetime import timedelta
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -13,10 +12,8 @@ from sandboxes.metrics import (
     MetricsStore,
     build_live_scale_signals,
     build_metrics_snapshot,
-    record_vm_observed,
 )
 from sandboxes.models import (
-    NodeRuntimeMetrics,
     ResourceQuantity,
     ScalePolicy,
     utc_now,
@@ -27,7 +24,6 @@ from sandboxes.routing import (
     RoutingState,
     SandboxRoute,
 )
-from tests.test_policy import node as policy_node
 
 TEST_TIER = "contract"
 
@@ -327,29 +323,6 @@ class MetricsTests(unittest.TestCase):
         )
         self.assertEqual(programs["response_to_wake_p95_ms"], 10_000)
 
-    def test_provider_status_change_carries_the_boot_it_happened_to(self) -> None:
-        observed = policy_node("job-1", state="SUSPENDED")
-        observed = replace(observed, job=replace(observed.job, interrupted_at=utc_now()),
-                           heartbeat=replace(observed.heartbeat, node_epoch="boot-a"))
-        with TemporaryDirectory() as raw_dir:
-            store = MetricsStore(Path(raw_dir) / "metrics.sqlite")
-            record_vm_observed(store, cycle=1, node=observed)
-            (event,) = store.load_events()
-        self.assertEqual(
-            {key: event.data[key] for key in ("state", "phase", "node_epoch")},
-            {"state": "SUSPENDED", "phase": observed.job.phase.value, "node_epoch": "boot-a"},
-        )
-        self.assertEqual(event.data["interrupted_at"], observed.job.interrupted_at.isoformat())
-        # A suspend and resume between two polls is still a transition.
-        from sandboxes.cli import record_observed_vm_metrics
-
-        later = replace(observed, job=replace(observed.job, interrupted_at=utc_now()))
-        with TemporaryDirectory() as raw_dir:
-            store, keys = MetricsStore(Path(raw_dir) / "metrics.sqlite"), {}
-            for cycle, value in enumerate((observed, observed, later)):
-                record_observed_vm_metrics(store, cycle, {"rawSandboxNodes": [value]}, keys)
-            self.assertEqual([event.data["cycle"] for event in store.load_events()], [0, 2])
-
     def test_gateway_busy_signals_are_aggregated_between_samples(self) -> None:
         with TemporaryDirectory() as raw_dir:
             store = MetricsStore(Path(raw_dir) / "metrics.sqlite")
@@ -498,142 +471,23 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(snapshot["sandboxes"]["provisional_running_routes"], 1)
         self.assertEqual(snapshot["sandboxes"]["stale_routes"], 0)
 
-    def test_includes_recent_node_metric_samples(self) -> None:
+    def test_provisioning_p95_computed_from_submit_to_first_heartbeat(self) -> None:
         now = self.frozen_now()
-        heartbeat = build_heartbeat(
-            job_id="job-1",
-            node_id="node-1",
-            active_sandboxes=2,
-            capabilities=("sandbox", "image-cache", "disk-quota"),
-            total_resources=ResourceQuantity(vcpu=8, memory_mb=16384, disk_mb=100_000),
-            used_resources=ResourceQuantity(vcpu=3, memory_mb=4096, disk_mb=25_000),
-            runtime_metrics=NodeRuntimeMetrics(
-                collected_at=now,
-                cpu_percent=37.5,
-                cpu_vcpu=3.0,
-                cpu_count=8,
-                memory_total_mb=16384,
-                memory_used_mb=4096,
-                memory_available_mb=12288,
-                memory_percent=25.0,
-            ),
-            now=now,
-        )
-
-        with TemporaryDirectory() as raw_dir:
-            store = MetricsStore(Path(raw_dir) / "metrics.sqlite")
-            from sandboxes.metrics import record_node_heartbeat
-
-            record_node_heartbeat(store, heartbeat)
-            snapshot = build_metrics_snapshot(
-                {"job-1": heartbeat},
-                None,
-                store.load_events(),
-                heartbeat_ttl_seconds=120,
-            )
-
-        self.assertEqual(snapshot["nodes"]["samples"], 1)
-        sample = snapshot["nodes"]["recent_samples"][0]
-        self.assertEqual(sample["kind"], "node_heartbeat")
-        self.assertEqual(sample["data"]["node_id"], "node-1")
-        self.assertEqual(sample["data"]["active_sandboxes"], 2)
-        self.assertEqual(sample["data"]["load"]["vcpu"], 0.375)
-        self.assertEqual(sample["data"]["actual_usage"]["cpu_vcpu"], 3.0)
-        self.assertEqual(sample["data"]["actual_usage"]["memory_percent"], 25.0)
-        node = snapshot["nodes"]["items"][0]
-        self.assertEqual(
-            sample["data"],
-            {key: node[key] for key in sample["data"]},
-        )
-
-    def test_builds_vm_lifecycle_summary(self) -> None:
-        now = self.frozen_now()
-        with TemporaryDirectory() as raw_dir:
-            store = MetricsStore(Path(raw_dir) / "metrics.sqlite")
-            store.append(
-                "vm_submitted",
-                {
-                    "job_id": "job-1",
-                    "role": "sandbox",
-                    "node_id": "node-1",
-                    "product_id": "cpu-amd-zen5-16-vcpu",
-                },
+        events = [
+            MetricEvent(
                 timestamp=(now - timedelta(seconds=120)).isoformat(),
-            )
-            store.append(
-                "vm_observed",
-                {
-                    "job_id": "job-1",
-                    "role": "sandbox",
-                    "state": "RUNNING",
-                    "created_at": (now - timedelta(seconds=119)).isoformat(),
-                    "started_at": (now - timedelta(seconds=90)).isoformat(),
-                },
-                timestamp=(now - timedelta(seconds=89)).isoformat(),
-            )
-            store.append(
-                "vm_init_attempt",
-                {
-                    "job_id": "job-1",
-                    "node_id": "node-1",
-                    "role": "sandbox",
-                    "status": "succeeded",
-                    "attempts": 1,
-                    "started_at": (now - timedelta(seconds=80)).isoformat(),
-                    "finished_at": (now - timedelta(seconds=20)).isoformat(),
-                    "duration_ms": 60_000,
-                    "stage_duration_ms": 1000,
-                    "run_duration_ms": 59_000,
-                    "init_phases_ms": {"kernel-modules": 4_000},
-                    "init_total_ms": 58_000,
-                    "returncode": 0,
-                },
-                timestamp=(now - timedelta(seconds=20)).isoformat(),
-            )
-            store.append(
-                "node_heartbeat",
-                {
-                    "job_id": "job-1",
-                    "node_id": "node-1",
-                    "heartbeat_updated_at": (now - timedelta(seconds=15)).isoformat(),
-                },
+                kind="vm_submitted",
+                data={"job_id": "job-1", "role": "sandbox"},
+            ),
+            MetricEvent(
                 timestamp=(now - timedelta(seconds=15)).isoformat(),
-            )
-            store.append(
-                "sandbox_scheduled",
-                {
-                    "job_id": "job-1",
-                    "sandbox_id": "sandbox-1",
-                    "scale_up_wait_ms": 112_000,
-                },
-                timestamp=(now - timedelta(seconds=8)).isoformat(),
-            )
-
-            snapshot = build_metrics_snapshot(
-                {},
-                None,
-                store.load_events(),
-                heartbeat_ttl_seconds=120,
-            )
-
-        lifecycle = snapshot["vm_lifecycle"]
-        self.assertEqual(lifecycle["samples"], 1)
-        item = lifecycle["items"][0]
-        self.assertEqual(item["job_id"], "job-1")
-        self.assertEqual(item["role"], "sandbox")
-        self.assertEqual(item["submit_to_running_ms"], 30_000)
-        self.assertEqual(item["running_to_first_init_attempt_ms"], 10_000)
-        self.assertEqual(item["running_to_first_heartbeat_ms"], 75_000)
-        self.assertEqual(item["first_init_attempt_to_first_heartbeat_ms"], 65_000)
-        self.assertEqual(item["first_heartbeat_to_first_sandbox_ms"], 7_000)
-        self.assertEqual(item["last_successful_init_duration_ms"], 60_000)
-        self.assertEqual(item["last_successful_package_stage_ms"], 1_000)
-        self.assertEqual(item["last_successful_remote_init_ms"], 59_000)
-        self.assertEqual(
-            item["last_successful_init_phases_ms"], {"kernel-modules": 4_000}
-        )
-        self.assertEqual(item["last_successful_reported_init_ms"], 58_000)
-        self.assertEqual(item["first_sandbox_scale_up_wait_ms"], 112_000)
+                kind="node_first_heartbeat",
+                data={"job_id": "job-1", "heartbeat_updated_at": (now - timedelta(seconds=15)).isoformat()},
+            ),
+        ]
+        signals = build_live_scale_signals(events, ScalePolicy())
+        self.assertEqual(signals.provisioning_samples, 1)
+        self.assertEqual(signals.provisioning_p95_seconds, 105.0)
 
     def test_metrics_snapshot_does_not_embed_trace_storage(self) -> None:
         snapshot = build_metrics_snapshot(

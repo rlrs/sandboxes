@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 from ..control_state import QUARANTINE_REASON, ControlStateStore
 from ..exec_session_routes import MAX_WORKER_ID_BYTES, worker_id_fits
-from ..metrics import MetricsStore, record_node_epoch_retired, record_node_heartbeat
+from ..metrics import MetricsStore, record_node_heartbeat
 from ..models import NodeHeartbeat, SandboxInventoryEntry, utc_now
 from ..registry import HeartbeatIdentityError, heartbeat_from_dict, heartbeat_to_dict
 from ..routing import (
@@ -291,7 +291,6 @@ class HeartbeatIngest:
             )
         stored = receipt.stored
         if receipt.accepted:
-            record_node_epoch_retired(self.metrics_store, receipt.previous, stored)
             self._apply(stored, first=receipt.previous is None)
         return HeartbeatOutcome(
             HTTPStatus.OK, {"ok": True, "node": heartbeat_to_dict(stored)},

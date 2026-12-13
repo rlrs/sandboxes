@@ -42,7 +42,7 @@ from ..lifecycle_commit import (
     LifecycleRouteChanged,
     SnapshotReferences,
 )
-from ..metrics import MetricsStore, record_sandbox_pending_deleted
+from ..metrics import MetricsStore
 from ..models import (
     NodeHeartbeat,
     sandbox_route_state_from_observation,
@@ -522,14 +522,7 @@ class SandboxProxy:
 
     def write_absent_route(self, ex: Any, sandbox_id: str) -> None:
         if ex.command == "DELETE":
-            routing = self._routing(ex)
-            pending_before = routing.get_pending(sandbox_id)
-            routing.delete_sandbox(sandbox_id)
-            record_sandbox_pending_deleted(
-                self._metrics(ex),
-                sandbox_id=sandbox_id,
-                pending=pending_before,
-            )
+            self._routing(ex).delete_sandbox(sandbox_id)
             ex._write_json({"ok": True, "deleted": False})
             return
         self.write_missing_sandbox_route(ex, sandbox_id)

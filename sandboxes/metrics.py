@@ -9,17 +9,14 @@ from threading import RLock
 import time
 from typing import Any
 
-from .deployment import BUILDER_LABEL
 from .models import (
     LiveScaleSignals,
     NodeHeartbeat,
     ResourceQuantity,
-    SandboxNode,
     ScalePolicy,
     is_operator_drained,
     is_soft_drained,
     parse_iso_datetime,
-    repeatedly_rebooted,
     utc_now,
 )
 from .providers.base import InstanceCreateIntent
@@ -31,13 +28,10 @@ from .routing import (
     is_portable_parked_route,
 )
 
-DEFAULT_RECENT_EVENT_LIMIT = 50
 DEFAULT_SCALE_UP_SAMPLE_LIMIT = 200
-DEFAULT_VM_LIFECYCLE_LIMIT = 100
-DEFAULT_AUTOSCALER_OPERATION_SAMPLE_LIMIT = 100
 DEFAULT_METRICS_MAX_BYTES = 64 * 1024**2
 DEFAULT_METRICS_MAX_EVENT_BYTES = 1024**2
-DEFAULT_METRICS_MAX_EVENTS = 100_000
+DEFAULT_METRICS_MAX_EVENTS = 10_000
 _PRUNE_INTERVAL = 256
 _METRICS_LOCKS_GUARD = RLock()
 _METRICS_LOCKS: dict[Path, RLock] = {}
@@ -184,7 +178,6 @@ class MetricsStore:
             )
             """
         )
-        # Drop legacy byte-accounting triggers if opening an older metrics.sqlite.
         conn.execute("DROP TRIGGER IF EXISTS metric_events_track_insert")
         conn.execute("DROP TRIGGER IF EXISTS metric_events_track_delete")
         conn.execute(
@@ -273,31 +266,7 @@ def record_sandbox_scheduled(
             "sandbox_id": sandbox_id,
             "node_id": route.node_id,
             "job_id": route.job_id,
-            "resources": resources.to_dict(),
-            "had_pending_demand": pending is not None,
-            "pending_attempts": pending.attempts if pending is not None else 0,
             "scale_up_wait_ms": wait_ms,
-        },
-    )
-
-
-def record_sandbox_pending_deleted(
-    store: MetricsStore | None,
-    *,
-    sandbox_id: str,
-    pending: PendingSandboxDemand | None,
-) -> None:
-    if store is None or pending is None:
-        return
-    created = parse_iso_datetime(pending.created_at)
-    age_ms = max(0, int((utc_now() - created).total_seconds() * 1000)) if created else None
-    store.append(
-        "sandbox_pending_deleted",
-        {
-            "sandbox_id": sandbox_id,
-            "resources": pending.resources.to_dict(),
-            "pending_attempts": pending.attempts,
-            "pending_age_ms": age_ms,
         },
     )
 
@@ -330,102 +299,13 @@ def record_autoscaler_cycle(store: MetricsStore | None, *, cycle: int, result: d
             "total_nodes": decision.get("totalNodes", 0),
             "actions": decision.get("actions", []),
             "reasons": decision.get("reasons", []),
-            "created_job_ids": result.get("createdJobIds", []),
-            "stop_job_ids": result.get("stopJobIds", []),
-            "execution": _autoscaler_execution_summary(result),
             "pending_image_builds": result.get("pendingImageBuilds", 0),
             "active_image_builds": result.get("activeImageBuilds", 0),
             "prepared_builder_count": result.get("preparedBuilderCount", 0),
-            "build_warm_sandbox_resources": result.get("buildWarmSandboxResources", {}),
             "builder_actions": builder.get("actions", []),
-            "builder_reasons": builder.get("reasons", []),
             "registry_disk": result.get("registryDisk"),
         },
     )
-
-
-def _autoscaler_execution_summary(result: dict[str, Any]) -> dict[str, Any]:
-    """Expose controller outcomes without persisting drain tokens or payloads."""
-    return {
-        "execute": bool(result.get("execute")),
-        "controller_lock_held": bool(result.get("controllerLockHeld")),
-        "blocked_create_roles": _string_list(result.get("blockedCreateRoles")),
-        "created_job_ids": _string_list(result.get("createdJobIds")),
-        "provider_operations": _bounded_result_summaries(
-            result.get("providerOperationResults"),
-            (("operationId", "operation_id"), ("kind", "kind"), ("role", "role"),
-             ("state", "state"), ("jobIds", "job_ids"), ("source", "source"), ("error", "error")),
-        ),
-        "scale_down": {
-            "requested_job_ids": _string_list(result.get("requestedStopJobIds")),
-            "planned_job_ids": _string_list(result.get("stopJobIds")),
-            "blocked_job_ids": _string_list(result.get("blockedStopJobIds")),
-            "blocked_storage_detach_job_ids": _string_list(
-                result.get("blocked_storage_native_detach_stop_job_ids")
-            ),
-            "draining_job_ids": _string_list(result.get("drainingJobIds")),
-            "canceling_drain_job_ids": _string_list(result.get("cancelingDrainJobIds")),
-            "canceled_drain_job_ids": _string_list(result.get("canceledDrainJobIds")),
-            "drain_ready_job_ids": _string_list(result.get("drainReadyStopJobIds")),
-            "unreachable_ready_job_ids": _string_list(result.get("unreachableReadyStopJobIds")),
-            "terminated_job_ids": _string_list(result.get("definitelyTerminatedJobIds")),
-            "drain_attempts": _bounded_result_summaries(
-                result.get("drainResults"),
-                (("jobId", "job_id"), ("role", "role"), ("action", "action"),
-                 ("requestSucceeded", "request_succeeded"), ("heartbeatReady", "heartbeat_ready"),
-                 ("cancellationAcknowledged", "cancellation_acknowledged"), ("error", "error")),
-            ),
-            "storage_detach_attempts": _bounded_result_summaries(
-                result.get("storage_native_detach_results"),
-                (("job_id", "job_id"), ("sandbox_id", "sandbox_id"),
-                 ("request_succeeded", "request_succeeded"), ("error", "error")),
-            ),
-            "pending_delete_attempts": _bounded_result_summaries(
-                result.get("pending_delete_results"),
-                (("job_id", "job_id"), ("sandbox_id", "sandbox_id"),
-                 ("delete_operation_id", "delete_operation_id"),
-                 ("request_succeeded", "request_succeeded"), ("error", "error")),
-            ),
-            "stuck_start_deletes": _bounded_result_summaries(
-                result.get("stuck_start_results"),
-                (("job_id", "job_id"), ("sandbox_id", "sandbox_id"),
-                 ("generation", "generation"), ("deleted", "deleted"), ("error", "error")),
-            ),
-            "orphaned_migration_reconciles": _bounded_result_summaries(
-                result.get("orphanedMigrationReconciles"),
-                (("migration_id", "migration_id"), ("sandbox_id", "sandbox_id"),
-                 ("phase", "phase"), ("error", "error")),
-            ),
-        },
-    }
-
-
-def _string_list(value: Any) -> list[str]:
-    if not isinstance(value, (list, tuple, set)):
-        return []
-    return [str(item) for item in value][:DEFAULT_AUTOSCALER_OPERATION_SAMPLE_LIMIT]
-
-
-def _bounded_result_summaries(
-    value: Any, fields: tuple[tuple[str, str], ...],
-) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    summaries: list[dict[str, Any]] = []
-    for raw in value[:DEFAULT_AUTOSCALER_OPERATION_SAMPLE_LIMIT]:
-        if not isinstance(raw, dict):
-            continue
-        summary: dict[str, Any] = {}
-        for source, destination in fields:
-            item = raw.get(source)
-            if isinstance(item, str):
-                summary[destination] = item[:2000]
-            elif isinstance(item, (bool, int, float)) or item is None:
-                summary[destination] = item
-            elif isinstance(item, (list, tuple, set)):
-                summary[destination] = _string_list(item)
-        summaries.append(summary)
-    return summaries
 
 
 def record_vm_submitted(
@@ -433,114 +313,7 @@ def record_vm_submitted(
 ) -> None:
     if store is None:
         return
-    store.append(
-        "vm_submitted",
-        {
-            "cycle": cycle,
-            "job_id": job_id,
-            "role": intent.role,
-            "node_id": intent.node_id,
-            "node_url": intent.node_url,
-            "name": intent.name,
-            "hostname": intent.node_id,
-        },
-    )
-
-
-def record_vm_observed(store: MetricsStore | None, *, cycle: int, node: SandboxNode) -> None:
-    if store is None:
-        return
-    job = node.job
-    store.append(
-        "vm_observed",
-        {
-            "cycle": cycle,
-            "job_id": job.id,
-            "role": "builder" if job.labels.get(BUILDER_LABEL) == "true" else "sandbox",
-            "state": job.state,
-            "name": job.name,
-            "hostname": job.hostname or "",
-            "created_at": _iso_or_none(job.created_at),
-            "started_at": _iso_or_none(job.started_at),
-            "expires_at": _iso_or_none(job.expires_at),
-            "latest_note": job.latest_note or "",
-            "queue_status": job.queue_status or "",
-            "product_id": job.product_id,
-            "cpu": job.cpu,
-            "memory_gb": job.memory_gb,
-            "disk_gb": job.disk_gb,
-            "ready": node.is_ready,
-            "provisioning": node.is_provisioning,
-            "heartbeat_fresh": node.heartbeat_fresh,
-            "phase": job.phase.value,
-            "interrupted_at": _iso_or_none(job.interrupted_at),
-            "node_epoch": node.heartbeat.node_epoch if node.heartbeat else "",
-        },
-    )
-
-
-def record_node_epoch_retired(
-    store: MetricsStore | None, previous: NodeHeartbeat | None, heartbeat: NodeHeartbeat,
-) -> None:
-    if store is not None and previous is not None and previous.node_epoch not in ("", heartbeat.node_epoch):
-        store.append(
-            "node_epoch_retired",
-            {
-                "job_id": heartbeat.job_id,
-                "node_id": heartbeat.node_id,
-                "retired_node_epoch": previous.node_epoch,
-                "node_epoch": heartbeat.node_epoch,
-                "downtime_seconds": (heartbeat.freshness_at - previous.freshness_at).total_seconds(),
-                "retiring": repeatedly_rebooted(heartbeat, heartbeat.freshness_at),
-            },
-        )
-
-
-def record_vm_init_attempt(
-    store: MetricsStore | None,
-    *,
-    job_id: str,
-    node_id: str,
-    role: str,
-    status: str,
-    attempts: int,
-    started_at: str,
-    finished_at: str,
-    duration_ms: int,
-    stage_duration_ms: int | None = None,
-    run_duration_ms: int | None = None,
-    returncode: int | None = None,
-    error: str = "",
-    skipped: bool = False,
-    reason: str = "",
-    retry_delay_seconds: int | None = None,
-    init_phases_ms: dict[str, int] | None = None,
-    init_total_ms: int | None = None,
-) -> None:
-    if store is None:
-        return
-    store.append(
-        "vm_init_attempt",
-        {
-            "job_id": job_id,
-            "node_id": node_id,
-            "role": role,
-            "status": status,
-            "attempts": attempts,
-            "started_at": started_at,
-            "finished_at": finished_at,
-            "duration_ms": duration_ms,
-            "stage_duration_ms": stage_duration_ms,
-            "run_duration_ms": run_duration_ms,
-            "returncode": returncode,
-            "error": error,
-            "skipped": skipped,
-            "reason": reason,
-            "retry_delay_seconds": retry_delay_seconds,
-            "init_phases_ms": init_phases_ms or {},
-            "init_total_ms": init_total_ms,
-        },
-    )
+    store.append("vm_submitted", {"cycle": cycle, "job_id": job_id, "role": intent.role})
 
 
 def record_node_heartbeat(
@@ -552,12 +325,26 @@ def record_node_heartbeat(
     if first:
         store.append(
             "node_first_heartbeat",
-            {
-                "node_id": heartbeat.node_id,
-                "job_id": heartbeat.job_id,
-                "heartbeat_updated_at": heartbeat.updated_at.isoformat(),
-            },
+            {"node_id": heartbeat.node_id, "job_id": heartbeat.job_id, "heartbeat_updated_at": heartbeat.updated_at.isoformat()},
         )
+
+
+def _provisioning_durations_seconds(events: list[MetricEvent]) -> list[float]:
+    submitted: dict[str, str] = {}
+    first_hb: dict[str, str] = {}
+    for event in events:
+        job_id = event.data.get("job_id")
+        if not isinstance(job_id, str) or not job_id:
+            continue
+        if event.kind == "vm_submitted":
+            submitted.setdefault(job_id, event.timestamp)
+        elif event.kind in {"node_heartbeat", "node_first_heartbeat"}:
+            first_hb.setdefault(job_id, str(event.data.get("heartbeat_updated_at") or event.timestamp))
+    return sorted(
+        ms / 1000.0
+        for job_id, started in submitted.items()
+        if (ms := _duration_ms(started, first_hb.get(job_id))) is not None
+    )
 
 
 def build_live_scale_signals(events: list[MetricEvent], policy: ScalePolicy) -> LiveScaleSignals:
@@ -633,13 +420,7 @@ def build_live_scale_signals(events: list[MetricEvent], policy: ScalePolicy) -> 
             if latest_pressure_epoch is None or event_epoch >= latest_pressure_epoch:
                 latest_pressure_epoch = event_epoch
 
-    lifecycle = _vm_lifecycle_summary(events)
-    provisioning_values = sorted(
-        value / 1000.0
-        for item in lifecycle.get("items", [])
-        if isinstance(item, dict)
-        if (value := _optional_int(item.get("submit_to_first_heartbeat_ms"))) is not None
-    )
+    provisioning_values = _provisioning_durations_seconds(events)
     latest_schedule = max(
         (_timestamp_epoch(e.timestamp) for e in events if e.kind == "sandbox_scheduled"),
         default=None,
@@ -650,6 +431,7 @@ def build_live_scale_signals(events: list[MetricEvent], policy: ScalePolicy) -> 
         if e.kind == "sandbox_scheduled"
         if (value := _optional_int(e.data.get("scale_up_wait_ms"))) is not None
     )
+
     def _age(epoch: float | None) -> int | None:
         return None if epoch is None else max(0, int(now.timestamp() - epoch))
 
@@ -710,10 +492,11 @@ def build_metrics_snapshot(
     prepared_builders = [x for x in routing.prepared_builders.values() if not x.is_expired(now)]
     pending_builds = [x for x in routing.image_builds.values() if not x.is_expired(now)]
 
-    scale_events = [
-        e for e in events if e.kind == "sandbox_scheduled" and isinstance(e.data.get("scale_up_wait_ms"), int)
+    scale_values = [
+        int(e.data["scale_up_wait_ms"])
+        for e in events
+        if e.kind == "sandbox_scheduled" and isinstance(e.data.get("scale_up_wait_ms"), int)
     ][-DEFAULT_SCALE_UP_SAMPLE_LIMIT:]
-    node_events = [e for e in events if e.kind == "node_heartbeat"][-DEFAULT_RECENT_EVENT_LIMIT:]
     latest_autoscaler = next((e for e in reversed(events) if e.kind == "autoscaler_cycle"), None)
 
     return {
@@ -727,8 +510,6 @@ def build_metrics_snapshot(
             "sandbox_admission_closed": sum(1 for hb in sandbox_nodes if not hb.admission_open),
             "builder": len(builder_nodes),
             "items": [_node_metrics(hb, now, heartbeat_ttl_seconds) for hb in items],
-            "samples": sum(1 for e in events if e.kind == "node_heartbeat"),
-            "recent_samples": [e.to_dict() for e in node_events],
         },
         "resources": {
             "fresh": _aggregate_node_resources(fresh),
@@ -776,14 +557,12 @@ def build_metrics_snapshot(
             "next_expiration_seconds": _next_expiration_seconds(prepared_builders),
             "items": [x.to_dict() for x in prepared_builders],
         },
-        "scale_up": _scale_up_summary([int(e.data["scale_up_wait_ms"]) for e in scale_events], scale_events),
+        "scale_up": _scale_up_summary(scale_values),
         "autoscaler": (
             {"timestamp": latest_autoscaler.timestamp, **latest_autoscaler.data}
             if latest_autoscaler is not None
             else None
         ),
-        "vm_lifecycle": _vm_lifecycle_summary(events),
-        "events": {"recent": [e.to_dict() for e in events[-DEFAULT_RECENT_EVENT_LIMIT:]]},
     }
 
 
@@ -849,7 +628,7 @@ def _heartbeat_metrics(hb: NodeHeartbeat) -> dict[str, Any]:
         "free_resources": hb.free_resources.to_dict(),
         "load": _resource_load(used, total),
         "actual_usage": hb.runtime_metrics.to_dict() if hb.runtime_metrics is not None else None,
-        "idle_since": _iso_or_none(hb.idle_since),
+        "idle_since": hb.idle_since.isoformat() if hb.idle_since is not None else None,
         "heartbeat_updated_at": hb.updated_at.isoformat(),
     }
 
@@ -872,51 +651,17 @@ def _aggregate_node_resources(heartbeats: list[NodeHeartbeat]) -> dict[str, Any]
         "used": used.to_dict(),
         "free": free.to_dict(),
         "load": _resource_load(used, total),
-        "actual_usage": _aggregate_actual_usage(heartbeats),
     }
 
 
 def _routes_created_after_heartbeat_count(routes: Any, by_node: dict[str, NodeHeartbeat]) -> int:
-    count = 0
-    for route in routes:
-        hb = by_node.get(route.node_id)
-        if hb is not None:
-            created = parse_iso_datetime(route.created_at)
-            if created is not None and created > hb.updated_at:
-                count += 1
-    return count
-
-
-def _aggregate_actual_usage(heartbeats: list[NodeHeartbeat]) -> dict[str, Any]:
-    metrics = [hb.runtime_metrics for hb in heartbeats if hb.runtime_metrics is not None]
-    if not metrics:
-        return {
-            "samples": 0, "cpu_vcpu": None, "cpu_percent_avg": None,
-            "memory_total_mb": 0, "memory_used_mb": 0, "memory_available_mb": 0,
-            "memory_percent": None, "swap_total_mb": 0, "swap_used_mb": 0, "swap_free_mb": 0,
-            "memory_psi_some_avg10": None, "memory_psi_full_avg10": None,
-            "load_average_1m": None, "load_average_5m": None, "load_average_15m": None,
-        }
-    total_mem = sum(m.memory_total_mb for m in metrics)
-    used_mem = sum(m.memory_used_mb for m in metrics)
-    cpu_vcpus = [m.cpu_vcpu for m in metrics if m.cpu_vcpu is not None]
-    return {
-        "samples": len(metrics),
-        "cpu_vcpu": sum(cpu_vcpus) if cpu_vcpus else None,
-        "cpu_percent_avg": _avg([m.cpu_percent for m in metrics if m.cpu_percent is not None]),
-        "memory_total_mb": total_mem,
-        "memory_used_mb": used_mem,
-        "memory_available_mb": sum(m.memory_available_mb for m in metrics),
-        "memory_percent": (used_mem / total_mem) * 100.0 if total_mem > 0 else None,
-        "swap_total_mb": sum(m.swap_total_mb for m in metrics),
-        "swap_used_mb": sum(m.swap_used_mb for m in metrics),
-        "swap_free_mb": sum(m.swap_free_mb for m in metrics),
-        "memory_psi_some_avg10": _avg([m.memory_psi_some_avg10 for m in metrics if m.memory_psi_some_avg10 is not None]),
-        "memory_psi_full_avg10": _avg([m.memory_psi_full_avg10 for m in metrics if m.memory_psi_full_avg10 is not None]),
-        "load_average_1m": _avg([m.load_average_1m for m in metrics if m.load_average_1m is not None]),
-        "load_average_5m": _avg([m.load_average_5m for m in metrics if m.load_average_5m is not None]),
-        "load_average_15m": _avg([m.load_average_15m for m in metrics if m.load_average_15m is not None]),
-    }
+    return sum(
+        1
+        for route in routes
+        if (hb := by_node.get(route.node_id)) is not None
+        and (created := parse_iso_datetime(route.created_at)) is not None
+        and created > hb.updated_at
+    )
 
 
 def _optional_int(raw: object) -> int | None:
@@ -966,10 +711,6 @@ def _resource_load(used: ResourceQuantity, total: ResourceQuantity) -> dict[str,
     }
 
 
-def _avg(values: list[float | int]) -> float | None:
-    return float(sum(values)) / len(values) if values else None
-
-
 def _sum_resources(items: list[Any], attr: str) -> ResourceQuantity:
     total = ResourceQuantity()
     for item in items:
@@ -981,21 +722,17 @@ def _sum_resources(items: list[Any], attr: str) -> ResourceQuantity:
 
 def _oldest_age_seconds(items: list[Any]) -> int:
     now = utc_now()
-    oldest = 0
-    for item in items:
-        created = parse_iso_datetime(getattr(item, "created_at", ""))
-        if created is not None:
-            oldest = max(oldest, int((now - created).total_seconds()))
-    return max(0, oldest)
+    return max(
+        (max(0, int((now - created).total_seconds())) for item in items if (created := parse_iso_datetime(getattr(item, "created_at", ""))) is not None),
+        default=0,
+    )
 
 
 def _oldest_program_age_seconds(timestamps: Any, now: Any) -> int:
-    oldest = 0
-    for ts in timestamps:
-        parsed = parse_iso_datetime(ts)
-        if parsed is not None:
-            oldest = max(oldest, int((now - parsed).total_seconds()))
-    return max(0, oldest)
+    return max(
+        (max(0, int((now - parsed).total_seconds())) for ts in timestamps if (parsed := parse_iso_datetime(ts)) is not None),
+        default=0,
+    )
 
 
 def _next_expiration_seconds(items: list[Any]) -> int | None:
@@ -1008,9 +745,9 @@ def _next_expiration_seconds(items: list[Any]) -> int | None:
     return min(values) if values else None
 
 
-def _scale_up_summary(values: list[int], events: list[MetricEvent]) -> dict[str, Any]:
+def _scale_up_summary(values: list[int]) -> dict[str, Any]:
     if not values:
-        return {"samples": 0, "last_ms": None, "avg_ms": None, "p50_ms": None, "p95_ms": None, "max_ms": None, "recent": []}
+        return {"samples": 0, "last_ms": None, "avg_ms": None, "p50_ms": None, "p95_ms": None, "max_ms": None}
     s = sorted(values)
     return {
         "samples": len(values),
@@ -1019,7 +756,6 @@ def _scale_up_summary(values: list[int], events: list[MetricEvent]) -> dict[str,
         "p50_ms": _percentile(s, 0.50),
         "p95_ms": _percentile(s, 0.95),
         "max_ms": max(values),
-        "recent": [e.to_dict() for e in events[-DEFAULT_RECENT_EVENT_LIMIT:]],
     }
 
 
@@ -1029,105 +765,6 @@ def _percentile(sorted_values: list[int], quantile: float) -> int:
     return sorted_values[int(round((len(sorted_values) - 1) * max(0.0, min(1.0, quantile))))]
 
 
-def _vm_lifecycle_summary(events: list[MetricEvent]) -> dict[str, Any]:
-    lifecycle_kinds = {
-        "vm_submitted", "vm_observed", "vm_init_attempt",
-        "node_heartbeat", "node_first_heartbeat", "sandbox_scheduled",
-    }
-    lifecycle_events = [e for e in events if e.kind in lifecycle_kinds]
-    records: dict[str, dict[str, Any]] = {}
-    for event in lifecycle_events:
-        data = event.data
-        job_id = data.get("job_id")
-        if not isinstance(job_id, str) or not job_id:
-            continue
-        rec = records.setdefault(
-            job_id,
-            {
-                "job_id": job_id, "role": "", "state": "", "node_id": "",
-                "submitted_at": None, "ucloud_created_at": None, "ucloud_started_at": None,
-                "first_heartbeat_at": None, "last_heartbeat_at": None,
-                "first_sandbox_scheduled_at": None, "last_sandbox_scheduled_at": None,
-                "last_activity_at": event.timestamp, "init_attempts": [],
-            },
-        )
-        rec["last_activity_at"] = max(str(rec.get("last_activity_at") or ""), event.timestamp)
-        if event.kind == "vm_submitted":
-            rec["submitted_at"] = rec.get("submitted_at") or event.timestamp
-            for k in ("role", "node_id", "node_url", "hostname", "product_id", "disk_gb"):
-                _copy_first(rec, data, k)
-        elif event.kind == "vm_observed":
-            rec["state"] = data.get("state") or rec.get("state") or ""
-            for k in ("role", "node_id", "hostname", "product_id", "disk_gb"):
-                _copy_first(rec, data, k)
-            rec["ucloud_created_at"] = data.get("created_at") or rec.get("ucloud_created_at")
-            rec["ucloud_started_at"] = data.get("started_at") or rec.get("ucloud_started_at")
-            rec["latest_note"] = data.get("latest_note") or rec.get("latest_note") or ""
-            rec["ready"] = bool(data.get("ready"))
-            rec["provisioning"] = bool(data.get("provisioning"))
-        elif event.kind == "vm_init_attempt":
-            for k in ("role", "node_id"):
-                _copy_first(rec, data, k)
-            rec["init_attempts"].append({
-                "status": data.get("status"), "attempts": data.get("attempts"),
-                "started_at": data.get("started_at"), "finished_at": data.get("finished_at"),
-                "duration_ms": data.get("duration_ms"), "stage_duration_ms": data.get("stage_duration_ms"),
-                "run_duration_ms": data.get("run_duration_ms"),
-                "init_phases_ms": data.get("init_phases_ms") or {},
-                "init_total_ms": data.get("init_total_ms"), "returncode": data.get("returncode"),
-                "retry_delay_seconds": data.get("retry_delay_seconds"),
-                "skipped": data.get("skipped"), "reason": data.get("reason") or "",
-            })
-        elif event.kind in {"node_heartbeat", "node_first_heartbeat"}:
-            _copy_first(rec, data, "node_id")
-            hb_at = data.get("heartbeat_updated_at") or event.timestamp
-            rec["first_heartbeat_at"] = rec.get("first_heartbeat_at") or hb_at
-            rec["last_heartbeat_at"] = hb_at
-        elif event.kind == "sandbox_scheduled":
-            if not rec.get("first_sandbox_scheduled_at"):
-                rec["first_sandbox_scheduled_at"] = event.timestamp
-                rec["first_sandbox_scale_up_wait_ms"] = data.get("scale_up_wait_ms")
-            rec["last_sandbox_scheduled_at"] = event.timestamp
-
-    items = sorted(records.values(), key=lambda i: str(i.get("last_activity_at") or ""), reverse=True)[
-        :DEFAULT_VM_LIFECYCLE_LIMIT
-    ]
-    for item in items:
-        item["submit_to_running_ms"] = _duration_ms(item.get("submitted_at"), item.get("ucloud_started_at"))
-        item["ucloud_created_to_running_ms"] = _duration_ms(item.get("ucloud_created_at"), item.get("ucloud_started_at"))
-        item["running_to_first_heartbeat_ms"] = _duration_ms(item.get("ucloud_started_at"), item.get("first_heartbeat_at"))
-        item["submit_to_first_heartbeat_ms"] = _duration_ms(item.get("submitted_at"), item.get("first_heartbeat_at"))
-        item["first_heartbeat_to_first_sandbox_ms"] = _duration_ms(
-            item.get("first_heartbeat_at"), item.get("first_sandbox_scheduled_at")
-        )
-        ordered = sorted(item["init_attempts"], key=lambda a: str(a.get("started_at") or ""))
-        first_at = ordered[0].get("started_at") if ordered else None
-        succeeded = [a for a in ordered if a.get("status") == "succeeded" and isinstance(a.get("duration_ms"), int)]
-        last_ok = succeeded[-1] if succeeded else None
-        item["running_to_first_init_attempt_ms"] = _duration_ms(item.get("ucloud_started_at"), first_at)
-        item["first_init_attempt_to_first_heartbeat_ms"] = _duration_ms(first_at, item.get("first_heartbeat_at"))
-        item["last_successful_init_duration_ms"] = last_ok["duration_ms"] if last_ok else None
-        item["last_successful_package_stage_ms"] = _optional_int(last_ok.get("stage_duration_ms")) if last_ok else None
-        item["last_successful_remote_init_ms"] = _optional_int(last_ok.get("run_duration_ms")) if last_ok else None
-        item["last_successful_init_phases_ms"] = dict(last_ok.get("init_phases_ms") or {}) if last_ok else {}
-        item["last_successful_reported_init_ms"] = _optional_int(last_ok.get("init_total_ms")) if last_ok else None
-        item["init_attempts"] = ordered[-10:]
-    return {
-        "samples": len(records),
-        "items": items,
-        "recent_events": [e.to_dict() for e in lifecycle_events[-DEFAULT_RECENT_EVENT_LIMIT:]],
-    }
-
-
-def _copy_first(target: dict[str, Any], source: dict[str, Any], key: str) -> None:
-    if target.get(key) in (None, "") and source.get(key) not in (None, ""):
-        target[key] = source.get(key)
-
-
 def _duration_ms(start: object, end: object) -> int | None:
     start_dt, end_dt = parse_iso_datetime(start), parse_iso_datetime(end)
     return max(0, int((end_dt - start_dt).total_seconds() * 1000)) if start_dt and end_dt else None
-
-
-def _iso_or_none(value: Any) -> str | None:
-    return value.isoformat() if hasattr(value, "isoformat") else None
