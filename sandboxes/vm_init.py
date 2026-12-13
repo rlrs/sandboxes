@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import math
 from functools import lru_cache
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -12,12 +11,15 @@ import shlex
 import subprocess
 import sys
 import time
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
 
 from .deployment import DEFAULT_INIT_VERSION, package_version
 from .relay_network import DirectNetworkTcpEgress
 from .models import ResourceQuantity
+from .validation import NonNegInt, PortInt, PosInt, RepoStr, Sha1HexStr, Sha256HexStr, StrictFiniteFloat
 from .environment_config import (DEFAULT_DEVICE_BUDGET_PERCENT, NYDUSD_FEATURES, NYDUSD_INSTALL_PATH,
                                  PINNED_NYDUS_COMMIT)
 from .gvisor_distribution import GVISOR_COMMIT, GVISOR_SIDECARS
@@ -2382,118 +2384,103 @@ def render_vm_init_script(options: VmInitOptions) -> str:
     )
 
 
-def _validate_core_vm_init_options(options: VmInitOptions) -> None:
-    if not options.job_id:
-        raise ValueError("job id is required.")
-    if not options.heartbeat_url:
-        raise ValueError("heartbeat url is required.")
-    if not options.package_spec:
-        raise ValueError("package spec is required.")
-    if options.node_agent_port < 1 or options.node_agent_port > 65535:
-        raise ValueError("node agent port must be in [1, 65535].")
-    if options.ssh_port_start < 1 or options.ssh_port_start > 65535:
-        raise ValueError("ssh port start must be in [1, 65535].")
-    if options.ssh_port_end < 1 or options.ssh_port_end > 65535:
-        raise ValueError("ssh port end must be in [1, 65535].")
-    if options.ssh_port_start > options.ssh_port_end:
-        raise ValueError("ssh port start must be <= ssh port end.")
-    if options.heartbeat_interval_seconds < 1:
-        raise ValueError("heartbeat interval must be positive.")
-    if options.role not in {"sandbox", "builder", "store"}:
-        raise ValueError("node role must be sandbox, builder or store")
-    from .chunk_store_node import validate_store_options
-
-    validate_store_options(options)
-    for name in (
-        "direct_ram_memory_backing",
-        "direct_pause_tier_zswap",
-        "direct_node_standalone_rust",
-        "dedicated_enabled",
-        "dedicated_only",
-    ):
-        if not isinstance(getattr(options, name), bool):
-            raise ValueError(f"{name} must be a boolean")
-    if options.role != "sandbox" and options.direct_ram_memory_backing:
-        raise ValueError("split memory backing is only supported by sandbox workers")
-    if options.role != "sandbox" and options.dedicated_enabled:
-        raise ValueError("dedicated resources are only supported by sandbox workers")
-    if options.dedicated_only and not options.dedicated_enabled:
-        raise ValueError("dedicated_only requires dedicated_enabled")
-    for name in (
-        "dedicated_host_reserved_cores",
-        "dedicated_host_reserved_memory_mb",
-        "dedicated_max_sandboxes_per_node",
-    ):
-        value = getattr(options, name)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{name} must be a non-negative integer")
-    grant = options.direct_workspace_initial_grant_mb
-    if isinstance(grant, bool) or not isinstance(grant, int) or (grant and grant < 512):
-        raise ValueError("direct_workspace_initial_grant_mb must be 0 or at least 512")
+_NO_NEWLINE_STR_FIELDS = (
+    "job_id", "heartbeat_url", "heartbeat_bearer_token_file", "heartbeat_bearer_token",
+    "node_control_bearer_token_file", "node_control_bearer_token", "service_user",
+    "node_id", "node_agent_host", "deployment_id", "work_dir", "state_dir",
+    "package_spec", "package_sha256", "storage_native_registry_url",
+    "storage_native_repository", "storage_native_snapshot_backend",
+    "storage_native_s3_endpoint", "storage_native_s3_bucket",
+    "storage_native_s3_region", "storage_native_s3_prefix",
+    "buildx_cache_ref", "buildx_cache_registry_url",
+)
+_REQUIRED_BOOTSTRAP_FIELDS = (
+    ("job id", "job_id"),
+    ("heartbeat url", "heartbeat_url"),
+    ("package spec", "package_spec"),
+    ("package sha256", "package_sha256"),
+    ("deployment id", "deployment_id"),
+    ("heartbeat bearer token file", "heartbeat_bearer_token_file"),
+    ("heartbeat bearer token", "heartbeat_bearer_token"),
+    ("node control bearer token file", "node_control_bearer_token_file"),
+    ("node control bearer token", "node_control_bearer_token"),
+)
 
 
-def _validate_sandbox_role_storage_options(options: VmInitOptions) -> None:
-    if options.storage_native_snapshot_backend not in {"registry", "s3"}:
-        raise ValueError("storage-native snapshot backend must be registry or s3")
-    if options.storage_native_snapshot_backend == "s3":
-        if not re.fullmatch(r"https?://[^\s]+", options.storage_native_s3_endpoint):
-            raise ValueError("storage-native S3 endpoint must be HTTP(S)")
+class _VmInitOptionsSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True, arbitrary_types_allowed=True)
+
+    role: Literal["sandbox", "builder", "store"]
+    node_agent_port: PortInt
+    ssh_port_start: PortInt
+    ssh_port_end: PortInt
+    heartbeat_interval_seconds: PosInt
+    docker_quota_image_gb: NonNegInt
+    swap_gb: NonNegInt
+    max_concurrent_image_pulls: PosInt
+    max_finishing_image_builds: Annotated[StrictInt, Field(ge=0, le=2)]
+    build_execution_timeout_seconds: Annotated[StrictFiniteFloat, Field(gt=0.0)]
+    direct_ram_memory_backing: StrictBool
+    direct_pause_tier_zswap: StrictBool
+    direct_node_standalone_rust: StrictBool
+    dedicated_enabled: StrictBool
+    dedicated_only: StrictBool
+    dedicated_host_reserved_cores: NonNegInt
+    dedicated_host_reserved_memory_mb: NonNegInt
+    dedicated_max_sandboxes_per_node: NonNegInt
+    direct_workspace_initial_grant_mb: NonNegInt
+    package_sha256: Sha256HexStr
+    service_user: StrictStr
+
+    @field_validator("direct_workspace_initial_grant_mb")
+    @classmethod
+    def _validate_grant(cls, value: int) -> int:
+        if value and value < 512:
+            raise ValueError("direct_workspace_initial_grant_mb must be 0 or at least 512")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_cross_fields(self) -> "_VmInitOptionsSchema":
+        if self.ssh_port_start > self.ssh_port_end:
+            raise ValueError("ssh port start must be <= ssh port end.")
+        if self.role != "sandbox" and self.direct_ram_memory_backing:
+            raise ValueError("split memory backing is only supported by sandbox workers")
+        if self.role != "sandbox" and self.dedicated_enabled:
+            raise ValueError("dedicated resources are only supported by sandbox workers")
+        if self.dedicated_only and not self.dedicated_enabled:
+            raise ValueError("dedicated_only requires dedicated_enabled")
+        _validate_service_user(self.service_user)
+        return self
+
+
+class _SandboxRoleOptionsSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True, arbitrary_types_allowed=True)
+
+    direct_runsc_commit: Sha1HexStr
+    direct_network: Literal["none", "sandbox"]
+    docker_quota_image_gb: PosInt
+    storage_native_registry_url: Annotated[StrictStr, Field(pattern=r"^https?://[^/\s]+$")]
+    storage_native_repository: RepoStr
+    storage_native_cache_gb: PosInt
+    storage_native_pool_low_watermark: NonNegInt
+    storage_native_pool_high_watermark: PosInt
+    storage_native_max_ublk_devices: NonNegInt
+    storage_native_max_concurrent_publications: PosInt
+    storage_native_max_concurrent_prepares: NonNegInt
+    direct_disk_headroom_mb: PosInt
+    direct_max_concurrent_startups: PosInt
+    direct_max_concurrent_restores: PosInt
+
+    @model_validator(mode="after")
+    def _validate_watermarks(self) -> "_SandboxRoleOptionsSchema":
+        if self.storage_native_pool_low_watermark > self.storage_native_pool_high_watermark:
+            raise ValueError("storage-native pool low watermark cannot exceed high watermark.")
         if (
-            not options.storage_native_s3_bucket
-            or "/" in options.storage_native_s3_bucket
-            or not options.storage_native_s3_region
-            or not options.storage_native_s3_prefix.strip("/")
+            self.storage_native_max_ublk_devices > 0
+            and self.storage_native_pool_high_watermark > self.storage_native_max_ublk_devices
         ):
-            raise ValueError(
-                "storage-native S3 bucket, region, and prefix are required"
-            )
-        if (
-            not options.storage_native_s3_access_key_id
-            or not options.storage_native_s3_secret_access_key
-        ):
-            raise ValueError("storage-native S3 credentials are required")
-    if (
-        not options.storage_native_repository
-        or options.storage_native_repository.startswith("/")
-        or options.storage_native_repository.endswith("/")
-        or not re.fullmatch(
-            r"[a-z0-9]+(?:[._/-][a-z0-9]+)*",
-            options.storage_native_repository,
-        )
-    ):
-        raise ValueError("invalid storage-native repository")
-    if options.storage_native_cache_gb < 1:
-        raise ValueError("storage-native cache size must be positive.")
-    if options.storage_native_pool_low_watermark < 0:
-        raise ValueError("storage-native pool low watermark cannot be negative.")
-    if options.storage_native_pool_high_watermark < 1:
-        raise ValueError("storage-native pool high watermark must be positive.")
-    if (
-        options.storage_native_pool_low_watermark
-        > options.storage_native_pool_high_watermark
-    ):
-        raise ValueError(
-            "storage-native pool low watermark cannot exceed high watermark."
-        )
-    if options.storage_native_max_ublk_devices < 0:
-        raise ValueError("storage-native maximum ublk devices cannot be negative.")
-    if (
-        options.storage_native_max_ublk_devices > 0
-        and options.storage_native_pool_high_watermark
-        > options.storage_native_max_ublk_devices
-    ):
-        raise ValueError(
-            "storage-native pool high watermark cannot exceed maximum ublk devices."
-        )
-    if options.storage_native_max_concurrent_publications < 1:
-        raise ValueError(
-            "storage-native publication concurrency must be positive."
-        )
-    if (
-        options.storage_native_max_concurrent_prepares < 0
-        or options.storage_native_prepare_concurrency() < 1
-    ):
-        raise ValueError("storage-native prepare concurrency must be positive.")
+            raise ValueError("storage-native pool high watermark cannot exceed maximum ublk devices.")
+        return self
 
 
 def _validate_sandbox_role_options(options: VmInitOptions) -> None:
@@ -2502,14 +2489,9 @@ def _validate_sandbox_role_options(options: VmInitOptions) -> None:
             "split memory backing requires registry checkpoint publication; "
             "S3 split checkpoints are unsupported"
         )
-    if not re.fullmatch(r"[0-9a-f]{40}", options.direct_runsc_commit):
-        raise ValueError(
-            "direct runtime requires an exact 40-character runsc commit"
-        )
-    if options.direct_network not in {"none", "sandbox"}:
-        raise ValueError(
-            "direct runtime network must be either 'none' or 'sandbox'."
-        )
+    if options.storage_native_max_concurrent_prepares < 0 or options.storage_native_prepare_concurrency() < 1:
+        raise ValueError("storage-native prepare concurrency must be positive.")
+    _SandboxRoleOptionsSchema.model_validate(options)
     from .relay_network import parse_network_relays
 
     parse_network_relays(options.network_relays or {})
@@ -2519,17 +2501,6 @@ def _validate_sandbox_role_options(options: VmInitOptions) -> None:
         DirectNetworkTcpEgress.parse(endpoint)
     if options.direct_network == "none" and options.direct_network_allow_tcp:
         raise ValueError("direct network TCP egress requires sandbox networking.")
-    if options.docker_quota_image_gb < 1:
-        raise ValueError(
-            "direct runtime requires bounded Docker image infrastructure."
-        )
-    if not re.fullmatch(r"https?://[^/\s]+", options.storage_native_registry_url):
-        raise ValueError(
-            "direct runtime requires an HTTP(S) storage-native Registry origin"
-        )
-    _validate_sandbox_role_storage_options(options)
-    if options.direct_disk_headroom_mb < 1:
-        raise ValueError("direct runtime disk headroom must be positive.")
     guaranteed_mb = (
         int(options.total_resources.disk_mb)
         - options.docker_quota_image_gb * 1024
@@ -2542,72 +2513,6 @@ def _validate_sandbox_role_options(options: VmInitOptions) -> None:
             "direct runtime physical disk cannot guarantee Docker, swap, "
             "cache, headroom, and one writable MiB"
         )
-    if options.direct_max_concurrent_startups < 1:
-        raise ValueError("direct max concurrent startups must be positive.")
-    if options.direct_max_concurrent_restores < 1:
-        raise ValueError("direct max concurrent restores must be positive.")
-
-
-def _validate_vm_init_limits_and_strings(options: VmInitOptions) -> None:
-    if options.docker_quota_image_gb < 0:
-        raise ValueError("docker quota image size cannot be negative.")
-    if options.swap_gb < 0:
-        raise ValueError("swap size cannot be negative.")
-    if options.max_concurrent_image_pulls < 1:
-        raise ValueError("max concurrent image pulls must be positive.")
-    if (
-        type(options.max_finishing_image_builds) is not int
-        or not 0 <= options.max_finishing_image_builds <= 2
-    ):
-        raise ValueError(
-            "max finishing image builds must be an integer between 0 and 2."
-        )
-    if (
-        type(options.build_execution_timeout_seconds) not in {int, float}
-        or not math.isfinite(options.build_execution_timeout_seconds)
-        or options.build_execution_timeout_seconds <= 0
-    ):
-        raise ValueError("build execution timeout must be positive and finite.")
-    _validate_service_user(options.service_user)
-    for value_name, value in {
-        "job id": options.job_id,
-        "heartbeat url": options.heartbeat_url,
-        "heartbeat bearer token file": options.heartbeat_bearer_token_file,
-        "heartbeat bearer token": options.heartbeat_bearer_token,
-        "node control bearer token file": options.node_control_bearer_token_file,
-        "node control bearer token": options.node_control_bearer_token,
-        "service user": options.service_user,
-        "node id": options.node_id,
-        "node agent host": options.node_agent_host,
-        "deployment id": options.deployment_id,
-        "work dir": options.work_dir,
-        "state dir": options.state_dir,
-        "package spec": options.package_spec,
-        "package sha256": options.package_sha256,
-        "storage-native registry URL": options.storage_native_registry_url,
-        "storage-native repository": options.storage_native_repository,
-        "storage-native snapshot backend": options.storage_native_snapshot_backend,
-        "storage-native S3 endpoint": options.storage_native_s3_endpoint,
-        "storage-native S3 bucket": options.storage_native_s3_bucket,
-        "storage-native S3 region": options.storage_native_s3_region,
-        "storage-native S3 prefix": options.storage_native_s3_prefix,
-    }.items():
-        _reject_newline(value_name, value)
-    if not options.package_sha256:
-        raise ValueError("package sha256 is required.")
-    if len(options.package_sha256) != 64 or any(
-        character not in "0123456789abcdef" for character in options.package_sha256
-    ):
-        raise ValueError("package sha256 must be a lowercase SHA-256 digest.")
-    for name, value in (
-        ("deployment id", options.deployment_id),
-        ("heartbeat bearer token file", options.heartbeat_bearer_token_file),
-        ("heartbeat bearer token", options.heartbeat_bearer_token),
-        ("node control bearer token file", options.node_control_bearer_token_file),
-        ("node control bearer token", options.node_control_bearer_token),
-    ):
-        if not value.strip():
-            raise ValueError(f"{name} is required")
 
 
 def _validate_vm_init_lists_and_buildx(options: VmInitOptions) -> None:
@@ -2619,10 +2524,8 @@ def _validate_vm_init_lists_and_buildx(options: VmInitOptions) -> None:
         if not alias.strip():
             raise ValueError("host alias cannot be empty.")
         _reject_newline("host alias", alias)
-        if alias.count("=") != 1:
-            raise ValueError("host alias must use HOST=ADDRESS.")
-        host, address = alias.split("=", 1)
-        if not host or not address:
+        host, sep, address = alias.partition("=")
+        if not sep or "=" in address or not host or not address:
             raise ValueError("host alias must use HOST=ADDRESS.")
         if any(ch.isspace() for ch in host + address):
             raise ValueError("host alias cannot contain whitespace.")
@@ -2631,10 +2534,8 @@ def _validate_vm_init_lists_and_buildx(options: VmInitOptions) -> None:
         _reject_newline("label value", value)
         if "=" in key:
             raise ValueError("label keys cannot contain '='.")
-    _reject_newline("buildx cache ref", options.buildx_cache_ref)
     if options.buildx_cache_ref and options.role != "builder":
         raise ValueError("buildx_cache_ref requires the builder role")
-    _reject_newline("buildx cache registry URL", options.buildx_cache_registry_url)
     if options.buildx_cache_registry_url:
         cache_url = urlsplit(options.buildx_cache_registry_url)
         if (
@@ -2652,9 +2553,7 @@ def _validate_vm_init_lists_and_buildx(options: VmInitOptions) -> None:
                 "buildx cache registry URL requires a cache ref and an HTTP(S) registry authority"
             )
         if options.buildx_cache_ref.split("/", 1)[0] != cache_url.netloc:
-            raise ValueError(
-                "buildx cache registry URL must match the cache ref registry"
-            )
+            raise ValueError("buildx cache registry URL must match the cache ref registry")
     for key in options.init_authorized_keys:
         if not key.strip():
             raise ValueError("init authorized keys cannot contain empty keys.")
@@ -2664,13 +2563,19 @@ def _validate_vm_init_lists_and_buildx(options: VmInitOptions) -> None:
 
 
 def validate_vm_init_options(options: VmInitOptions) -> None:
+    from .chunk_store_node import validate_store_options
     from .environment_bootstrap import validate as validate_environment_bootstrap
 
     validate_environment_bootstrap(options)
-    _validate_core_vm_init_options(options)
+    for label, attr in _REQUIRED_BOOTSTRAP_FIELDS:
+        if not str(getattr(options, attr) or "").strip():
+            raise ValueError(f"{label} is required.")
+    for attr in _NO_NEWLINE_STR_FIELDS:
+        _reject_newline(attr.replace("_", " "), getattr(options, attr))
+    _VmInitOptionsSchema.model_validate(options)
+    validate_store_options(options)
     if options.role == "sandbox":
         _validate_sandbox_role_options(options)
-    _validate_vm_init_limits_and_strings(options)
     _validate_vm_init_lists_and_buildx(options)
 
 
