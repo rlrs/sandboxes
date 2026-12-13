@@ -32,7 +32,8 @@ class OciReleaseTests(unittest.TestCase):
         manifest, self.source = EnvironmentManifest(self.digest), self.component.source_image
         self.old, self.new = (publish_environment(self.registry, source_image=self.source, environment=manifest,
                                                   image_config={"Cmd": [f"/bin/{name}"]}, signing_key=self.key,
-                                                  tag=name) for name in ("old", "new"))
+                                                  tag=name, source_diff_ids=self.component.source_layers)
+                              for name in ("old", "new"))
 
     def released(self, roots, repository, digest, *, state="released", build_input=False):
         roots.record_converted(repository, digest, config_digest=self.source, old_root=self.old, new_root=self.new,

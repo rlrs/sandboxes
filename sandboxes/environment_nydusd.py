@@ -27,9 +27,10 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from .environment_nbd import CLEAR_SOCK, DISCONNECT, ReadOnlyEnvironmentDevice
-from .environment_rafs import NydusdImage, RafsImage
+from .environment_rafs import NydusdImage
 
+CLEAR_SOCK = 0xAB04  # _IO(0xab, 4)
+DISCONNECT = 0xAB08  # _IO(0xab, 8)
 READY_SECONDS = 30.0
 # One read must never reach the kernel's NBD timeout: each expiry marks one of
 # nydusd's connections dead for good, and the last one fails the device (M2
@@ -43,7 +44,7 @@ NBD_SET_TIMEOUT = 0xAB09  # _IO(0xab, 9)
 
 
 class NydusdFactory:
-    """The backend's device factory: nydusd for RAFS images, else the Python export."""
+    """The backend's device factory: nydusd for RAFS images."""
 
     def __init__(self, nydusd, sha256, store_url, token, root, *, threads=4):
         digest = hashlib.sha256()
@@ -109,9 +110,9 @@ class NydusdFactory:
                     for path in self.cache.glob(blob + ".*"):
                         path.unlink(missing_ok=True)
 
-    def __call__(self, device, component, cache, workers, *, trusted_keys):
-        if not isinstance(component, (RafsImage, NydusdImage)):
-            return ReadOnlyEnvironmentDevice(device, component, cache, workers, trusted_keys=trusted_keys)
+    def __call__(self, device, component, *, trusted_keys):
+        if not isinstance(component, NydusdImage):
+            raise TypeError("nydusd export requires a NydusdImage component")
         return NydusdDevice(device, component, self, trusted_keys=trusted_keys)
 
 

@@ -27,9 +27,7 @@ BUILDER_MATERIAL = {"chunk_store_config_json": json.dumps(chunk_store()), "chunk
 
 
 class EnvironmentBootstrapTests(unittest.TestCase):
-    def test_builders_need_the_chunk_store_and_publish_environment_an_allowlist(self):
-        from sandboxes.environment_builder import FreshEnvironmentBuilder, publish_from_args
-
+    def test_builders_need_the_chunk_store(self):
         self.assertIsNone(environment_publisher_from_args(SimpleNamespace()))
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -40,22 +38,6 @@ class EnvironmentBootstrapTests(unittest.TestCase):
                         "environment_signing_key": Path(key["private_key_file"])}
             with self.assertRaisesRegex(ValueError, "--chunk-store-config"):
                 environment_publisher_from_args(SimpleNamespace(**registry, image_file=root / "images.json"))
-            # publish-environment (toolkits) keeps the allowlisted EROFS builder.
-            toolkit = {**registry, "image_ref": "registry:5000/owned/toolkit:1", "state_root": root,
-                       "docker_binary": "docker", "environment_preserve_mtimes": True}
-            with self.assertRaisesRegex(ValueError, "allowlist"):
-                publish_from_args(SimpleNamespace(**toolkit, environment_allow_path=[]))
-            seen = []
-
-            def publish_image(builder, image_ref, *, allowlist):
-                seen.append((builder.preserve_mtimes, builder.work_root, image_ref, allowlist))
-                raise LookupError("stop before the registry")
-
-            with patch.object(FreshEnvironmentBuilder, "publish_image", publish_image), \
-                    self.assertRaises(LookupError):
-                publish_from_args(SimpleNamespace(**toolkit, environment_allow_path=["opt/ucloud/toolkits/kit"]))
-            self.assertEqual(seen, [(True, root / "environment-build/scratch", "registry:5000/owned/toolkit:1",
-                                     ("opt/ucloud/toolkits/kit",))])
 
     def test_config_stays_disabled_until_explicitly_selected_and_roundtrips(self):
         config = DeploymentConfig.default()

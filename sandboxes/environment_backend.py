@@ -20,10 +20,8 @@ import subprocess
 from threading import BoundedSemaphore, Condition, Lock, RLock
 import time
 
-from .environment_artifact import RafsEnvironmentComponent, canonical_bytes, require_digest
-from .environment_cache import VerifiedEnvironmentCache
-from .environment_nbd import EnvironmentReadWorkers, ReadOnlyEnvironmentDevice
-from .models import retired_environment_io_metrics
+from .environment_artifact import canonical_bytes, require_digest
+from .models import ENVIRONMENT_IO_METRICS
 
 _LOG = logging.getLogger(__name__)
 MAX_RPC_BYTES = 64 * 1024
@@ -127,15 +125,16 @@ class MountTable:
 
 
 class EnvironmentBackend:
-    def __init__(self, root, registry, *, devices=None, device_factory=ReadOnlyEnvironmentDevice,
+    def __init__(self, root, registry, *, devices=None, device_factory=None,
                  mount=None, unmount=None, mounted=_mounted, referenced=mount_has_dependents, cache_bytes=1024 ** 3,
-                 cache_options=None, rafs=None, attach_concurrency=1, held=lambda: MountTable().holds):
+                 rafs=None, attach_concurrency=RAFS_ATTACH_CONCURRENCY, held=lambda: MountTable().holds):
         self.root, self.registry = Path(root), registry
         if not self.root.is_absolute():
             raise ValueError("environment backend root must be absolute")
         _private_directory(self.root)
         self.mounts = self.root / "components"
         _private_directory(self.mounts)
+        self.cache_bytes = int(cache_bytes)
         self._lock_fd = os.open(self.root / "owner.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -144,9 +143,6 @@ class EnvironmentBackend:
             # mixing a failed filesystem with a newly bound block device.
             if any(mounted(path) for path in self.mounts.iterdir()):
                 raise RuntimeError("environment backend lost with retained mounts; fence and drain affected sandboxes")
-            self.cache = VerifiedEnvironmentCache(self.root / "cache", registry, max_bytes=cache_bytes,
-                                                  **(cache_options or {}))
-            self.workers = EnvironmentReadWorkers()
         except BaseException:
             os.close(self._lock_fd)
             raise
@@ -162,17 +158,12 @@ class EnvironmentBackend:
         self._held = held
         self._guard = RLock()
         self._evicting = Lock()  # One cache-budget pass at a time.
-        # (digest, RafsEnvironmentComponent) -> verified RafsImage; None
-        # without a chunk index (docs/images.md).
+        # (digest, RafsEnvironmentComponent) -> verified NydusdImage.
         self._rafs = rafs
         self._attaching = {}  # Digest -> Future of the one attach in flight.
         if type(attach_concurrency) is not int or attach_concurrency < 1:
             raise ValueError("attach concurrency must be a positive integer")
         self._attach_slots = BoundedSemaphore(attach_concurrency)
-        # RAFS attaches (nydusd) never queue behind the EROFS limit: serial
-        # nydusd attaches cost a 20-sandbox burst about 30 s (M2 wave 1), and
-        # 8 at once is what the nydusd spike and M1 gate measured.
-        self._rafs_attach_slots = BoundedSemaphore(RAFS_ATTACH_CONCURRENCY)
         self._reserved = set()  # Devices being bound outside the guard.
         self._released = Condition(self._guard)
         self._active = {}
@@ -186,7 +177,10 @@ class EnvironmentBackend:
         Never takes the attach guard: heartbeats read metrics while an attach
         or drop holds it across a registry load, mount or unmount."""
         # A single len() read of the attach-guarded map: at most one attach stale.
-        return retired_environment_io_metrics() | self.cache.metrics() | {"active_components": len(self._active)}
+        return {
+            name: False if name == "prefetch_enabled" else 0.0 if name.endswith("_seconds") else 0
+            for name in ENVIRONMENT_IO_METRICS
+        } | {"active_components": len(self._active)}
 
     def pressure(self):
         """What the agent's idle-image sweep reads: attached components, and
@@ -195,7 +189,7 @@ class EnvironmentBackend:
         the agent collecting them frees that cache."""
         usage = getattr(self._factory, "cache_bytes", None)
         return {"active_components": len(self._active),
-                "over_cache_budget": usage is not None and usage() > self.cache.max_bytes}
+                "over_cache_budget": usage is not None and usage() > self.cache_bytes}
 
     def ensure(self, digest):
         """Attach and mount a component; every read then loads on demand.
@@ -232,8 +226,7 @@ class EnvironmentBackend:
             return pending.result()
         try:
             component = self.registry.load(digest)  # Signature before any privileged operation.
-            rafs = isinstance(component, RafsEnvironmentComponent)
-            with self._rafs_attach_slots if rafs else self._attach_slots:
+            with self._attach_slots:
                 target = self._attach_owned(digest, component)
         except BaseException as exc:
             with self._guard:
@@ -246,9 +239,7 @@ class EnvironmentBackend:
         return target
 
     def _attach_owned(self, digest, component):
-        if isinstance(component, RafsEnvironmentComponent):
-            if self._rafs is None:
-                raise RuntimeError("chunk-store environments need a chunk index on this worker")
+        if self._rafs is not None:
             # Bootstrap and chunk map verified against the signed digests.
             component = self._rafs(digest, component)
         target = self.mounts / digest[7:]
@@ -307,8 +298,9 @@ class EnvironmentBackend:
                     continue
                 self._reserved.add(device)
             try:
-                return self._factory(device, component, self.cache, self.workers,
-                                     trusted_keys=self.registry.trusted_keys)
+                if self._factory is None:
+                    raise RuntimeError("environment backend requires a device factory")
+                return self._factory(device, component, trusted_keys=self.registry.trusted_keys)
             except BaseException as exc:
                 with self._guard:
                     self._reserved.discard(device)
@@ -323,7 +315,7 @@ class EnvironmentBackend:
         no sandbox uses, never ``keep``. Their blob files go with the last image
         that shares them; a dropped image attaches again on its next use."""
         usage = getattr(self._factory, "cache_bytes", None)
-        if usage is None or usage() <= self.cache.max_bytes:
+        if usage is None or usage() <= self.cache_bytes:
             return
         # Over budget, every attach of a new component lands here. Concurrent
         # passes would each check every attached component, under the guard
@@ -348,7 +340,7 @@ class EnvironmentBackend:
                 if digest in self._attaching or not self._drop(digest):
                     continue  # In use: an overlay still holds it.
                 self._used.pop(digest, None)
-            if usage() <= self.cache.max_bytes:
+            if usage() <= self.cache_bytes:
                 return
         _LOG.warning("device cache stays over its budget: every attached component is in use")
 
@@ -388,8 +380,6 @@ class EnvironmentBackend:
                 if not self.drop(digest):
                     raise RuntimeError("environment backend still has live filesystem users")
             self._closed = True
-            self.workers.close()
-            self.cache.close()
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
                 self._lock_fd = None
@@ -497,43 +487,28 @@ class EnvironmentBackendClient:
 
 
 def serve_backend(registry, *, root, socket_path, cache_bytes=1024 ** 3, chunk_index=None,
-                  concurrent_misses=32, chunk_store_url=None, attach_concurrency=1, nydusd=None):
-    """``chunk_index`` is (URL, read token) when chunk-store images are enabled;
-    ``chunk_store_url`` makes the store node, with that token, the only source;
-    ``nydusd`` (path, sha256) serves RAFS images from its virtual blobs (C2.1)."""
+                  concurrent_misses=32, chunk_store_url=None, attach_concurrency=RAFS_ATTACH_CONCURRENCY, nydusd=None):
+    """``chunk_index`` is (URL, read token); ``chunk_store_url`` names the store
+    node; ``nydusd`` (path, sha256) serves RAFS images from its virtual blobs."""
+    del concurrent_misses
     if os.geteuid() != 0 or registry is None:
         raise ValueError("the artifact I/O backend requires root and registry trust")
-    rafs, cache_options, factory = None, None, {}
-    if chunk_index is not None:
-        from .chunk_index import ChunkIndexClient
-        from .environment_rafs import load_rafs_image, store_access
-        client, meta = ChunkIndexClient(*chunk_index), Path(root) / "rafs"
-        # Verified bootstraps of mounted images; none survive a backend restart.
-        shutil.rmtree(meta, ignore_errors=True)
-        _private_directory(meta)
-        access = {}
-        if chunk_store_url:
-            reader, getter = store_access(chunk_store_url, chunk_index[1])
-            access = {"reader": reader, "getter": getter, "origin": chunk_store_url}
-        rafs = lambda digest, component: load_rafs_image(digest, component, client, meta_root=meta,  # noqa: E731
-                                                         **access)
-        if nydusd is not None and chunk_store_url:  # nydusd verifies chunks: load headers only.
-            from .environment_rafs import load_nydusd_image
-            rafs = lambda digest, component: load_nydusd_image(  # noqa: E731
-                digest, component, getter=access["getter"], meta_root=meta, origin=chunk_store_url)
-        # S3 demand misses wait 30-100 ms, not the registry's 3 ms.
-        cache_options = {"concurrent_misses": concurrent_misses}
-        # C2.1 (the 2026-10-03 nydusd-spike run): nydusd serves RAFS
-        # images from the store node's virtual blobs; our cache never sees
-        # their reads.
-        if nydusd is not None:
-            if not chunk_store_url:
-                raise ValueError("nydusd reads only from the chunk store node")
-            from .environment_nydusd import NydusdFactory
-            factory = {"device_factory": NydusdFactory(*nydusd, chunk_store_url, chunk_index[1],
-                                                       Path(root) / "nydusd")}
-    backend = EnvironmentBackend(root, registry, cache_bytes=cache_bytes, rafs=rafs, cache_options=cache_options,
-                                 attach_concurrency=attach_concurrency, **factory)
+    if chunk_index is None or not chunk_store_url or nydusd is None:
+        raise ValueError("the artifact I/O backend requires chunk_index, chunk_store_url, and nydusd")
+    from .environment_nydusd import NydusdFactory
+    from .environment_rafs import load_nydusd_image, store_access
+    meta = Path(root) / "rafs"
+    # Verified bootstraps of mounted images; none survive a backend restart.
+    shutil.rmtree(meta, ignore_errors=True)
+    _private_directory(meta)
+    _, getter = store_access(chunk_store_url, chunk_index[1])
+    rafs = lambda digest, component: load_nydusd_image(  # noqa: E731
+        digest, component, getter=getter, meta_root=meta, origin=chunk_store_url)
+    factory = NydusdFactory(*nydusd, chunk_store_url, chunk_index[1], Path(root) / "nydusd")
+    backend = EnvironmentBackend(
+        root, registry, cache_bytes=cache_bytes, rafs=rafs, device_factory=factory,
+        attach_concurrency=max(int(attach_concurrency), RAFS_ATTACH_CONCURRENCY),
+    )
     try:
         with EnvironmentBackendServer(socket_path, backend) as server:
             server.serve_forever()

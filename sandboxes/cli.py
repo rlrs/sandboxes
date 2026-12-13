@@ -258,24 +258,11 @@ def build_parser() -> argparse.ArgumentParser:
     toolkit_register.add_argument("--name", required=True)
     toolkit_register.add_argument("--tag", required=True)
     toolkit_register.add_argument("--image-ref", required=True,
-                                  help="The toolkit image, published with publish-environment "
-                                       "--environment-allow-path opt/ucloud/toolkits/<name>.")
+                                  help="The toolkit image, converted with convert-environment --attach-tag.")
     toolkit_register.set_defaults(func=cmd_toolkit_register)
     toolkit_list = subparsers.add_parser("toolkit-list", help="List registered toolkits.")
     add_config_args(toolkit_list)
     toolkit_list.set_defaults(func=cmd_toolkit_list)
-
-    publish_environment = subparsers.add_parser(
-        "publish-environment", help="Publish a fresh allowlisted immutable artifact for an existing OCI image.",
-    )
-    publish_environment.add_argument("--image-ref", required=True)
-    publish_environment.add_argument("--state-root", type=Path, required=True)
-    publish_environment.add_argument("--docker-binary", default="docker")
-    publish_environment.add_argument("--environment-signing-key", type=Path, required=True)
-    publish_environment.add_argument("--environment-allow-path", action="append", default=[])
-    publish_environment.add_argument("--environment-preserve-mtimes", action="store_true")
-    add_environment_registry_args(publish_environment)
-    publish_environment.set_defaults(func=cmd_publish_environment)
 
     serve = subparsers.add_parser(
         "serve-control-plane",
@@ -717,11 +704,6 @@ def cmd_toolkit_list(args: argparse.Namespace) -> int:
     from .gateway.toolkits import ToolkitStore, toolkits_path
     print(json.dumps(ToolkitStore(toolkits_path(load_config(args).image_file())).listing(), indent=2))
     return 0
-
-
-def cmd_publish_environment(args: argparse.Namespace) -> int:
-    from .environment_builder import publish_from_args
-    return publish_from_args(args)
 
 
 def cmd_provision_environment_key(args: argparse.Namespace) -> int:

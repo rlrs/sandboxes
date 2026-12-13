@@ -197,7 +197,8 @@ class VirtualBlobTests(unittest.TestCase):
 
     def test_nydusd_attach_loads_only_what_nydusd_reads(self):
         from dataclasses import replace
-        from sandboxes.environment_rafs import load_nydusd_image, load_rafs_image, store_access
+        from sandboxes.chunk_store import ChunkMap, zstd_decompress
+        from sandboxes.environment_rafs import load_nydusd_image, store_access, store_prefix
         self.store.index.service.store_url = self.url
         component_digest = load_environment(self.store.registry, self.roots[0]).components[0]
         loaded = self.store.registry.load(component_digest)
@@ -205,14 +206,19 @@ class VirtualBlobTests(unittest.TestCase):
         client = ChunkStoreClient(self.url, WRITE)
         keys = [item["key"] for item in locator_objects(self.store.index.reader.locator(component_digest), self.url)]
         self.assertEqual(client.wait(client.warm([{"key": key} for key in keys])["job"], timeout=60)["failed"], 0)
-        reader, getter = store_access(self.url, READ)
+        _reader, getter = store_access(self.url, READ)
+        base = store_prefix(self.url) + "meta/"
+        expected_boot = zstd_decompress(
+            getter(base + loaded.bootstrap["digest"][7:] + ".boot.zst", loaded.bootstrap["size"] + (1 << 20)),
+            loaded.bootstrap["size"],
+        )
+        expected_map = ChunkMap.decode(
+            getter(base + loaded.chunk_map["digest"][7:] + ".map", loaded.chunk_map["size"])
+        )
         with TemporaryDirectory() as meta:
-            full = load_rafs_image(
-                component_digest, loaded, self.store.index.reader, reader=reader, getter=getter, origin=self.url
-            )
             light = load_nydusd_image(component_digest, loaded, getter=getter, meta_root=meta, origin=self.url)
-            self.assertEqual(light.path.read_bytes(), full.bootstrap.read(0, full.bootstrap.size))
-            self.assertEqual((light.map.regions, light.image_size), (full.map.regions, full.image_size))
+            self.assertEqual(light.path.read_bytes(), expected_boot)
+            self.assertEqual((light.map.regions, light.image_size), (expected_map.regions, expected_map.device_size))
             light.close()
             self.assertFalse(light.path.exists())
             wrong = replace(loaded, chunk_map={**loaded.chunk_map, "digest": loaded.bootstrap["digest"]})

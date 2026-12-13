@@ -1537,7 +1537,7 @@ class ImageManager:
             manifest_digest = ""
             if push and not self.runtime.dry_run and self.environment_publisher is not None:
                 phase = time.monotonic()
-                from .environment_builder import publication_metrics
+                from .build_deadline import publication_metrics
                 try:
                     with publication_metrics() as environment_metrics:
                         manifest_digest = self.environment_publisher(spec)

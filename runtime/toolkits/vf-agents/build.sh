@@ -20,7 +20,7 @@
 # (prime_kernel_sync.mjs, in SYNC_IMAGE with the trees at their sandbox paths, the
 # bundle's uv and PyPI): the kernel ships with the skills installed and recorded. The
 # bundle's uv (.local/bin) is used for that only; the toolkit leaves it out.
-# Publish it with publish-environment --environment-allow-path opt/ucloud/toolkits/vf-agents,
+# Push the image, convert it with convert-environment --layout image --attach-tag <tag>,
 # then register it with toolkit-register.
 set -euo pipefail
 [[ $# -ge 2 ]] || { echo "usage: $0 IMAGE_REF BUNDLE.tar.gz..." >&2; exit 2; }

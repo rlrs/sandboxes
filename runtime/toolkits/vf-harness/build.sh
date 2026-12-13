@@ -5,7 +5,7 @@
 # verifiers/v1/harnesses/<name>/program.py; a path with a slash is any other uv script
 # in the checkout (a task's verifier, e.g. environments/gsm8k/gsm8k/verify.py). Each is
 # copied byte for byte: verifiers names its prepared script by the file's sha256.
-# Publish it with publish-environment --environment-allow-path opt/ucloud/toolkits/vf-harness,
+# Push the image, convert it with convert-environment --layout image --attach-tag <tag>,
 # then register it with toolkit-register.
 set -euo pipefail
 [[ $# -ge 2 ]] || { echo "usage: $0 VERIFIERS_CHECKOUT IMAGE_REF [HARNESS...]" >&2; exit 2; }

@@ -12,8 +12,8 @@ from types import SimpleNamespace
 
 from tests.harness import LocalFleet
 from tests.test_environment_artifact import MemoryRegistry
-from sandboxes.environment_artifact import (CHUNK_BYTES, EnvironmentArtifactRegistry, content_digest,
-                                                   load_environment, publish_environment, sign_component,
+from sandboxes.environment_artifact import (EnvironmentArtifactRegistry, content_digest,
+                                                   load_environment, publish_environment,
                                                    sign_rafs_component)
 from sandboxes.environment_manifest import EnvironmentManifest
 from sandboxes.gateway.toolkits import ToolkitComposer, ToolkitError, ToolkitStore
@@ -67,29 +67,19 @@ class ToolkitCompositionTests(unittest.TestCase):
         self.registry = EnvironmentArtifactRegistry(MemoryRegistry(), "environments", {content_digest(public): public})
         self.store = ToolkitStore(self.root / "toolkits.sqlite3")
         self.composer = ToolkitComposer(self.registry, self.store, self.key)
-        self.toolkit_root, self.toolkit_component = self.erofs_root("toolkit", "9")
+        self.toolkit_root, self.toolkit_component = self.rafs_root("toolkit", "9", layers=["sha256:" + "9" * 64])
         self.store.register("vf-harness", "v1", self.toolkit_root)
 
-    def erofs_root(self, name, fill):
-        image = self.root / f"{name}.erofs"
-        image.write_bytes(fill.encode() * (CHUNK_BYTES + 4096))
-        component = sign_component(image, source_image="sha256:" + fill * 64, signing_key=self.key)
-        digest = self.registry.publish(image, component, tag=f"{name}-component")
-        root = publish_environment(self.registry, source_image="sha256:" + fill * 64,
-                                   environment=EnvironmentManifest(digest), image_config=CONFIG,
-                                   signing_key=self.key, tag=f"{name}-root")
-        return root, digest
-
-    def rafs_root(self):
-        layers = ["sha256:" + "1" * 64, "sha256:" + "2" * 64]
-        component = sign_rafs_component(source_image="sha256:" + "c" * 64, source_layers=layers,
+    def rafs_root(self, name="rafs", fill="c", *, layers=None):
+        layers = list(layers or ["sha256:" + "1" * 64, "sha256:" + "2" * 64])
+        component = sign_rafs_component(source_image="sha256:" + fill * 64, source_layers=layers,
                                         bootstrap={"digest": "sha256:" + "b" * 64, "size": 8192},
                                         chunk_map={"digest": "sha256:" + "d" * 64, "size": 44},
                                         device_size=4096 * 300, layout="image", signing_key=self.key)
-        digest = self.registry.publish_rafs(component, tag="rafs-component")
-        root = publish_environment(self.registry, source_image="sha256:" + "c" * 64,
+        digest = self.registry.publish_rafs(component, tag=f"{name}-component")
+        root = publish_environment(self.registry, source_image="sha256:" + fill * 64,
                                    environment=EnvironmentManifest(digest), image_config=CONFIG,
-                                   signing_key=self.key, tag="rafs-root", source_diff_ids=layers)
+                                   signing_key=self.key, tag=f"{name}-root", source_diff_ids=layers)
         return root, digest
 
     def test_a_rafs_image_gets_the_toolkit_on_top_in_one_signed_root(self):
@@ -108,23 +98,41 @@ class ToolkitCompositionTests(unittest.TestCase):
         self.assertIn(root, self.store.live_roots())
         self.assertIn(self.toolkit_root, self.store.live_roots())
 
-    def test_a_whole_image_erofs_image_composes_too(self):
-        image_root, image_component = self.erofs_root("image", "5")
-        root = self.composer.compose(image_root, self.composer.pin(["vf-harness:v1"]))
-        self.assertEqual(load_environment(self.registry, root).components, (image_component, self.toolkit_component))
+    def test_multiple_rafs_toolkits_and_layer_images_compose_cleanly(self):
+        second_root, second_component = self.rafs_root("agents", "8", layers=["sha256:" + "8" * 64])
+        self.store.register("vf-agents", "v1", second_root)
+        # Stacked layer-layout base image + two whole-image RAFS toolkits.
+        layer_ids = ["sha256:" + "3" * 64, "sha256:" + "4" * 64]
+        layer_digests = []
+        for idx, layer_id in enumerate(layer_ids):
+            comp = sign_rafs_component(source_image=None, source_layers=[layer_id],
+                                       bootstrap={"digest": "sha256:" + "b" * 64, "size": 8192},
+                                       chunk_map={"digest": "sha256:" + "d" * 64, "size": 44},
+                                       device_size=4096 * 10, layout="layer", signing_key=self.key)
+            layer_digests.append(self.registry.publish_rafs(comp, tag=f"layer-{idx}"))
+        layered_root = publish_environment(
+            self.registry, source_image="sha256:" + "5" * 64,
+            environment=EnvironmentManifest(layer_digests[0], toolkits=(layer_digests[1],)),
+            image_config=CONFIG, signing_key=self.key, tag="layered-root", source_diff_ids=layer_ids,
+        )
+        pinned = self.composer.pin(["vf-harness:v1", "vf-agents:v1"])
+        composed = self.composer.compose(layered_root, pinned)
+        self.assertEqual(load_environment(self.registry, composed).components,
+                         (*layer_digests, self.toolkit_component, second_component))
 
     def test_unknown_tags_foreign_roots_and_composite_toolkits_are_refused(self):
         with self.assertRaisesRegex(ToolkitError, "not registered"):
             self.composer.pin(["vf-harness:v2"])
-        other_root, _ = self.erofs_root("other", "7")
+        other_root, _ = self.rafs_root("other", "7", layers=["sha256:" + "7" * 64])
         with self.assertRaisesRegex(ToolkitError, "not a registered root"):
             self.composer.pin([f"vf-harness@{other_root}"])
-        # A toolkit must be exactly one whole-image component.
-        image_root, _ = self.erofs_root("image", "5")
+        # A toolkit must be exactly one whole-image RAFS component.
+        image_root, _ = self.rafs_root("image", "5", layers=["sha256:" + "5" * 64])
         stacked = publish_environment(self.registry, source_image="sha256:" + "9" * 64,
                                       environment=EnvironmentManifest(self.toolkit_component,
                                                                       toolkits=(self.toolkit_component,)),
-                                      image_config=CONFIG, signing_key=self.key, tag="stacked")
+                                      image_config=CONFIG, signing_key=self.key, tag="stacked",
+                                      source_diff_ids=["sha256:" + "9" * 64])
         self.store.register("stacked", "v1", stacked)
         with self.assertRaisesRegex(ToolkitError, "one whole-image component"):
             self.composer.compose(image_root, self.composer.pin(["stacked:v1"]))

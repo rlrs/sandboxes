@@ -3,10 +3,6 @@
   "clock": 2,
   "private": 7
  },
- "test_build_publication_deadline.py": {
-  "private": 2,
-  "sleep": 1
- },
  "test_builder_selection.py": {
   "new": 1,
   "private": 8
@@ -58,27 +54,20 @@
   "test_import": 1
  },
  "test_environment_artifact.py": {
-  "clock": 4,
-  "private": 4,
-  "sleep": 1
+  "private": 2
  },
  "test_environment_backend.py": {
-  "private": 7,
+  "private": 4,
   "sleep": 1,
-  "test_import": 2
+  "test_import": 1
  },
  "test_environment_bootstrap.py": {
   "private": 17,
   "test_import": 3
  },
- "test_environment_builder.py": {
-  "private_patch": 2,
-  "test_import": 1
- },
  "test_environment_rafs.py": {
-  "clock": 3,
-  "private": 5,
-  "sleep": 5,
+  "clock": 2,
+  "sleep": 4,
   "test_import": 1
  },
  "test_fleet_reader.py": {

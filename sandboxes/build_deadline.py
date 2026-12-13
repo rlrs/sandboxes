@@ -143,3 +143,29 @@ def remaining_build_execution_seconds(limit: float | None = None) -> float | Non
     if remaining <= 0:
         raise ImageBuildTimeoutError("image build exceeded its server execution deadline")
     return remaining if maximum is None else min(remaining, maximum)
+
+
+_PUBLICATION_METRICS: ContextVar[dict[str, float] | None] = ContextVar(
+    "environment_publication_metrics", default=None
+)
+
+
+@contextmanager
+def publication_metrics() -> Iterator[dict[str, float]]:
+    """Collect per-publication measurements without mixing concurrent builds."""
+    current = _PUBLICATION_METRICS.get()
+    if current is not None:
+        yield current
+        return
+    values: dict[str, float] = {}
+    token = _PUBLICATION_METRICS.set(values)
+    try:
+        yield values
+    finally:
+        _PUBLICATION_METRICS.reset(token)
+
+
+def _measure(name: str, value: float = 1) -> None:
+    values = _PUBLICATION_METRICS.get()
+    if values is not None:
+        values[name] = values.get(name, 0) + value

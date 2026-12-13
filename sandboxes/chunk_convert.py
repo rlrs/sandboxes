@@ -666,7 +666,7 @@ def rafs_build_publisher(registry, store, index, signing_key, work_root):
     manifest's digest. Layers another build converted (a foundation's) are reused
     through the index's layer claims, so a task image costs its own layers.
     No full-tree check: these images can be rebuilt from their recipes."""
-    from .environment_builder import _measure
+    from .build_deadline import _measure
     from .managed_registry import registry_repository_tag_from_image_ref
 
     def publish(spec):
@@ -796,79 +796,6 @@ def compare_trees(expected, actual, *, limit=20):
     return differences
 
 
-@contextmanager
-def mounted_images(images, root, *, devices, trusted_keys, cache=None, runner=subprocess.run):
-    """Mount verified RAFS images through the worker's own device (root, NBD
-    and kernel EROFS with device tables, Linux 5.16+); yields the tree."""
-    from .environment_cache import VerifiedEnvironmentCache
-    from .environment_nbd import EnvironmentReadWorkers, ReadOnlyEnvironmentDevice
-    cache = cache or VerifiedEnvironmentCache(Path(root) / "cache", None, max_bytes=8 * 1024 ** 3,
-                                              concurrent_misses=32)
-    workers, attached, mounts = EnvironmentReadWorkers(), [], []
-    try:
-        free = iter(devices)
-        for position, image in enumerate(images):
-            for device in free:
-                try:
-                    attached.append(ReadOnlyEnvironmentDevice(Path(device), image, cache, workers,
-                                                              trusted_keys=trusted_keys))
-                    break
-                except OSError:
-                    continue
-            else:
-                raise RuntimeError("no free NBD device for verification")
-            target = Path(root) / f"lower-{position}"
-            target.mkdir(parents=True, exist_ok=True)
-            runner(["mount", "-t", "erofs", "-o", "ro", str(attached[-1].path), str(target)], check=True)
-            mounts.append(target)
-        if len(mounts) == 1:
-            yield mounts[0]
-        else:
-            merged = Path(root) / "merged"
-            merged.mkdir(exist_ok=True)
-            runner(["mount", "-t", "overlay", "overlay", "-o",
-                    "ro,lowerdir=" + ":".join(str(path) for path in reversed(mounts)), str(merged)], check=True)
-            mounts.append(merged)
-            yield merged
-    finally:
-        for target in reversed(mounts):
-            runner(["umount", str(target)], check=False)
-        for device in attached:
-            device.close()
-        workers.close()
-        cache.close()
-
-
-def mount_verifier(*, devices, trusted_keys, work_root, store_node=None):
-    """§3 step 7: mount through the worker's own RAFS device and compare the
-    whole tree with the OCI layers before anything is published. ``store_node``
-    (URL, prefix, token) reads through the node, as workers do: S3's tail
-    outlasts the kernel's 30 s NBD timeout under load (S12, M1 gate)."""
-    def verify(signed, tars):
-        from .environment_rafs import RafsImage, store_access, store_locator
-        options = {}
-        if store_node is not None:
-            from .chunk_store_node import ChunkStoreClient, locator_objects
-            base_url, prefix, token = store_node
-            options = {"reader": store_access(base_url, token)[0], "origin": base_url}
-            signed = [(component, bootstrap, chunk_map, store_locator(locator, base_url, prefix))
-                      for component, bootstrap, chunk_map, locator in signed]
-            # Warm first: a fill retries past S3's tail (p99 12 s, max 58 s with
-            # 12 converters) where a mounted read would hit the NBD timeout.
-            objects = {item["key"]: item for *_, locator in signed for item in locator_objects(locator, base_url)}
-            client = ChunkStoreClient(base_url, token)
-            if objects:
-                client.wait(client.warm(list(objects.values()))["job"], timeout=1800)
-        images = [RafsImage(None, component, bootstrap, chunk_map, locator, **options)
-                  for component, bootstrap, chunk_map, locator in signed]
-        with TemporaryDirectory(dir=work_root) as temporary, \
-                mounted_images(images, temporary, devices=devices, trusted_keys=trusted_keys) as tree:
-            differences = compare_trees(expected_tree(tars), scan_tree(tree))
-        if differences:
-            raise ValueError("converted tree differs from the OCI layers: " + "; ".join(differences))
-    return verify
-
-
 # --- Commands: serve-chunk-index, convert-environment ---
 
 
@@ -917,7 +844,6 @@ def _registry_and_index(args, store):
 
 def convert_command(args):
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
-    from .environment_config import read_token
     from .managed_registry import manifest_digest_from_image_ref, registry_repository_tag_from_image_ref
     store = _chunk_store(args.config)
     registry, index = _registry_and_index(args, store)
@@ -925,13 +851,9 @@ def convert_command(args):
     if coordinates is None:
         raise ValueError("convert-environment needs an image in the managed registry")
     key = load_pem_private_key(Path(args.environment_signing_key).read_bytes(), password=None)
-    store_node = store.store_node and (store.store_node.url, store.prefix,
-                                       read_token(args.chunk_index_token_file).decode())
-    verifier = mount_verifier(devices=args.verify_device, trusted_keys=registry.trusted_keys,
-                              work_root=args.work_root, store_node=store_node) if args.verify_device else None
     converter = RafsConverter(registry, store.object_store(), index, key, args.work_root,
                               nydus_image=store.nydus_image, layout=args.layout or store.mount_granularity,
-                              verifier=verifier, nydusd_blobs=args.nydusd_blobs,
+                              nydusd_blobs=args.nydusd_blobs,
                               **({"owner": args.owner} if args.owner else {}))
     result = converter.convert(coordinates[0], manifest_digest_from_image_ref(args.image_ref) or coordinates[1],
                                attach_tag=args.attach_tag or None)
@@ -962,7 +884,5 @@ def add_commands(subparsers):
     command.add_argument("--attach-tag", default="", help="also tag an annotated copy for workers")
     command.add_argument("--nydusd-blobs", action="store_true",
                          help="spike: blob-toc blobs nydusd can read through the store node")
-    command.add_argument("--verify-device", action="append", default=[],
-                         help="NBD device for the full-tree verification mount (root); repeatable")
     command.set_defaults(func=convert_command)
 

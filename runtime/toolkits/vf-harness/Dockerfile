@@ -26,7 +26,7 @@ RUN uv python install ${PYTHON_VERSION} && mkdir -p /tmp/vf-scripts \
       "${TOOLKIT}" "${VERIFIERS_COMMIT}" "${UV_VERSION}" "$(uv python find ${PYTHON_VERSION})" > $T/toolkit.json \
  && cat $T/programs.txt && du -sh $T
 
-# Only the toolkit's own tree: publish-environment's allow path keeps exactly it.
+# Only the toolkit's own tree in a FROM scratch image for RAFS conversion.
 FROM scratch
 ARG TOOLKIT=vf-harness
 COPY --from=build /opt/ucloud/toolkits/${TOOLKIT} /opt/ucloud/toolkits/${TOOLKIT}

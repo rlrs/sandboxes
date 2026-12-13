@@ -31,7 +31,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from sandboxes.environment_artifact import (
     OCI_IMAGE, EnvironmentArtifactRegistry, attach_environment_to_image, canonical_bytes, content_digest,
-    publish_environment, sign_component,
+    publish_environment, sign_rafs_component,
 )
 from sandboxes.environment_backend import EnvironmentBackendServer
 from sandboxes.environment_manifest import EnvironmentManifest
@@ -264,11 +264,19 @@ class EnvironmentPublisher:
         return digest
 
     def _component(self, archive: bytes, *, source_image: str) -> str:
-        image = self.root / f"{content_digest(archive)[7:]}.tar"
-        image.write_bytes(archive)
-        component = sign_component(image, source_image=source_image, signing_key=self.key)
+        digest = self._upload(self.repository, archive)
+        descriptor = {"digest": digest, "size": len(archive)}
+        component = sign_rafs_component(
+            source_image=source_image,
+            source_layers=(digest,),
+            bootstrap=descriptor,
+            chunk_map=descriptor,
+            device_size=len(archive),
+            layout="image",
+            signing_key=self.key,
+        )
         tag = "c-" + content_digest(canonical_bytes(component.to_dict()))[7:]
-        return self.environments.publish(image, component, tag=tag)
+        return self.environments.publish_rafs(component, tag=tag)
 
     def publish(self, ref: str, layers: Sequence[Mapping[str, bytes | str]], config: DockerImageConfig) -> str:
         """Publish ``layers`` (the base first, then toolkits stacked above it)
@@ -290,7 +298,8 @@ class EnvironmentPublisher:
             root = publish_environment(
                 self.environments, source_image=source_image,
                 environment=EnvironmentManifest(base=components[0], toolkits=tuple(components[1:])),
-                image_config=inspection, signing_key=self.key, tag="e-" + source_image[7:])
+                image_config=inspection, signing_key=self.key, tag="e-" + source_image[7:],
+                source_diff_ids=(content_digest(archives[0]),))
             self.client.put_manifest(repository, tag, canonical_bytes({
                 "schemaVersion": 2, "mediaType": OCI_IMAGE, "layers": [],
                 "config": {"mediaType": OCI_CONFIG, "digest": source_image, "size": len(oci_config)}}))
@@ -336,8 +345,8 @@ class FakeEnvironmentBackend:
             if not target.is_dir():
                 component = self.registry.load(digest)  # Authenticated against the trusted keys.
                 data = self.registry.client.blob_bytes(
-                    self.registry.repository, component.image_digest, max_bytes=component.image_size)
-                if content_digest(data) != component.image_digest:
+                    self.registry.repository, component.bootstrap["digest"], max_bytes=component.bootstrap["size"])
+                if content_digest(data) != component.bootstrap["digest"]:
                     raise ValueError("environment component image identity mismatch")
                 staging = self.mounts / f".{target.name}.staging"
                 shutil.rmtree(staging, ignore_errors=True)

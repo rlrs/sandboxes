@@ -56,9 +56,11 @@ class ImageRootsTests(artifact_fixtures.EnvironmentArtifactTests):
     def test_the_resolver_dispatches_a_switched_root_and_its_closure(self):
         manifest, source = EnvironmentManifest(self.digest), self.component.source_image
         old = publish_environment(self.registry, source_image=source, environment=manifest,
-                                  image_config={}, signing_key=self.key, tag="old")
+                                  image_config={}, signing_key=self.key, tag="old",
+                                  source_diff_ids=self.component.source_layers)
         new = publish_environment(self.registry, source_image=source, environment=manifest,
-                                  image_config={"Cmd": ["/bin/new"]}, signing_key=self.key, tag="new")
+                                  image_config={"Cmd": ["/bin/new"]}, signing_key=self.key, tag="new",
+                                  source_diff_ids=self.component.source_layers)
         self.client.manifests["image"] = canonical_bytes({"schemaVersion": 2, "mediaType": OCI_IMAGE,
                                                           "config": {"digest": source}, "layers": []})
         annotated = attach_environment_to_image(self.registry, image_repository="managed/a",

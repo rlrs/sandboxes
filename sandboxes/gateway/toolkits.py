@@ -1,21 +1,22 @@
 """Toolkit layers (C2.5, docs/images.md).
 
-A toolkit is a signed environment whose one whole-image component holds only
-``/opt/ucloud/toolkits/<name>/`` (``publish-environment`` with that allow path
-builds it). ``toolkits.sqlite3``, beside ``image-roots.sqlite3``, maps
-``name:tag`` to the toolkit's root and remembers every composition. A create
-that asks for toolkits gets the image's root with the toolkits' components
-appended to ``EnvironmentManifest.toolkits`` (the slot the signed-artifact
-rules reserve for them), signed by the gateway and dispatched as the sandbox's
-``environment_root``. Nodes lease, mount and share it like any other root.
+A toolkit is a signed RAFS environment whose one whole-image component holds
+only ``/opt/ucloud/toolkits/<name>/`` (built as a ``FROM scratch`` OCI image
+and converted with ``convert-environment --attach-tag``). ``toolkits.sqlite3``,
+beside ``image-roots.sqlite3``, maps ``name:tag`` to the toolkit's root and
+remembers every composition. A create that asks for toolkits gets the image's
+root with the toolkits' components appended to ``EnvironmentManifest.toolkits``
+(the slot the signed-artifact rules reserve for them), signed by the gateway
+and dispatched as the sandbox's ``environment_root``. Nodes lease, mount and
+share it like any other root.
 """
 import hashlib
 from pathlib import Path
 import threading
 import time
 
-from ..environment_artifact import (EnvironmentComponent, RafsEnvironmentComponent, load_environment,
-                                     publish_environment, require_digest)
+from ..environment_artifact import (RafsEnvironmentComponent, load_environment,
+                                     publish_environment, rafs_base_components, require_digest)
 from ..environment_manifest import EnvironmentManifest
 from ..sandbox import TOOLKIT_REF_RE
 from ..sqlite_store import SqliteFileStore
@@ -114,11 +115,12 @@ class ToolkitComposer:
         return tuple(pinned)
 
     def validate_toolkit(self, name, root):
-        """A toolkit root is one signed whole-image component; returns its digest."""
+        """A toolkit root is one signed whole-image RAFS component; returns its digest."""
         toolkit = load_environment(self.registry, root)
         if toolkit.environment.workspace is not None or toolkit.environment.toolkits:
             raise ToolkitError(f"toolkit {name} must be one whole-image component")
-        if type(self.registry.load(toolkit.environment.base)) is not EnvironmentComponent:
+        component = self.registry.load(toolkit.environment.base)
+        if type(component) is not RafsEnvironmentComponent or component.format["layout"] != "image":
             raise ToolkitError(f"toolkit {name} must be one whole-image component")
         return toolkit.environment.base
 
@@ -156,11 +158,10 @@ class ToolkitComposer:
         added = [digest for digest in toolkit_components if digest not in image.components]
         if len(image.components) + len(added) > MAX_COMPONENTS:
             raise ToolkitError("the image and its toolkits exceed the component bound")
-        # The image's own RAFS components already rebuilt its layers when its
+        # The image's own RAFS base components already rebuilt its layers when its
         # root was published; they say which, also for a released image.
-        diff_ids = [layer for component in components
-                    if isinstance(component, RafsEnvironmentComponent)
-                    for layer in component.source_layers] or None
+        base_components, _ = rafs_base_components(components)
+        diff_ids = [layer for component in base_components for layer in component.source_layers]
         manifest = EnvironmentManifest(image.environment.base, workspace=image.environment.workspace,
                                        toolkits=(*image.environment.toolkits, *added))
         tag = "toolkit-composition-" + hashlib.sha256(f"{image_root}|{key}".encode()).hexdigest()[:40]

@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import unittest
 
 from tests.chunk_store_support import REPOSITORY, ChunkStoreFixture, fake_nydus, sample_images
+from sandboxes.build_deadline import publication_metrics
 from sandboxes.chunk_convert import rafs_build_publisher
 from sandboxes.environment_artifact import RafsEnvironmentComponent, load_environment, load_image_environment
-from sandboxes.environment_builder import publication_metrics
 
 
 class RafsBuildPublisherTests(unittest.TestCase):

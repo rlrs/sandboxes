@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 import socket
 import os
-import stat
 from types import SimpleNamespace
 from unittest.mock import patch
 from threading import Event, Thread
@@ -13,9 +12,9 @@ import unittest
 # Import the module, not the TestCase: discovery would rerun it here.
 from tests import test_environment_artifact as artifact_fixtures
 from tests.support import wait_until
+from sandboxes.environment_artifact import sign_rafs_component
 from sandboxes.environment_backend import (EnvironmentBackend, EnvironmentBackendClient, EnvironmentBackendServer,
                                           MountTable, mount_has_dependents)
-from sandboxes.environment_nbd import EnvironmentReadWorkers, ReadOnlyEnvironmentDevice, ReadOnlyNbdExport, REQUEST, REPLY, REQUEST_MAGIC, REPLY_MAGIC
 from sandboxes.models import (ENVIRONMENT_IO_METRICS, RETIRED_ENVIRONMENT_IO_METRICS, NodeRuntimeMetrics,
                               retired_environment_io_metrics, utc_now)
 
@@ -37,80 +36,17 @@ class EnvironmentBackendTests(artifact_fixtures.EnvironmentArtifactTests):
             self.assertTrue(mount_has_dependents(self.root))
             self.assertTrue(mount_has_dependents(self.root, include_bind_mounts=False))
 
-    def test_device_waits_for_capacity_and_owner_publication_before_mount(self):
-        device = self.root / "sysfs"
-        device.mkdir()
-        (device / "size").write_text("0\n")
-        waits = []
-        def publish(delay):
-            waits.append(delay)
-            (device / "size").write_text("8\n")
-            (device / "pid").write_text("123\n")
-        export = SimpleNamespace(healthy=True, _export=SimpleNamespace(cancel=SimpleNamespace(wait=publish)))
-        ReadOnlyEnvironmentDevice._await_ready(export, device, 4096)
-        self.assertEqual(waits, [.005])
-        (device / "size").write_text("0\n")
-        with patch("sandboxes.environment_nbd.time.monotonic", side_effect=[0, 6]), \
-             self.assertRaisesRegex(RuntimeError, "did not become ready"):
-            ReadOnlyEnvironmentDevice._await_ready(export, device, 4096)
-        export.healthy = False
-        with self.assertRaisesRegex(RuntimeError, "did not become ready"):
-            ReadOnlyEnvironmentDevice._await_ready(export, device, 4096)
-
-    def test_devices_are_sized_in_blocks_beyond_two_gib(self):
-        from sandboxes.environment_nbd import SET_BLKSIZE, SET_SIZE_BLOCKS, size_ioctls
-        size = 3 * 1024 ** 3 + 4096
-        self.assertEqual(size_ioctls(size), ((SET_BLKSIZE, 4096), (SET_SIZE_BLOCKS, size // 4096)))
-        for argument in (value for _, value in size_ioctls(size)):
-            self.assertLess(argument, 2 ** 31)
-        for invalid in (0, 4097):
-            with self.assertRaises(ValueError):
-                size_ioctls(invalid)
-
-    def test_device_owner_checks_precede_all_configuration(self):
-        device = self.root / "device"
-        device.touch()
-        block = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(43, 0))
-        with patch("sandboxes.environment_nbd.os.fstat", return_value=block), \
-             patch("sandboxes.environment_nbd.fcntl.flock", side_effect=BlockingIOError()), \
-             patch("sandboxes.environment_nbd.fcntl.ioctl") as ioctl:
-            with self.assertRaises(OSError) as raised:
-                ReadOnlyEnvironmentDevice(device, self.component, None, None, trusted_keys=self.registry.trusted_keys)
-            self.assertEqual(raised.exception.errno, errno.EBUSY)
-            ioctl.assert_not_called()
-        with patch("sandboxes.environment_nbd.os.fstat", return_value=block), \
-             patch("sandboxes.environment_nbd.Path.read_text", return_value="123\n"), \
-             patch("sandboxes.environment_nbd.fcntl.ioctl") as ioctl:
-            with self.assertRaises(OSError) as raised:
-                ReadOnlyEnvironmentDevice(device, self.component, None, None, trusted_keys=self.registry.trusted_keys)
-            self.assertEqual(raised.exception.errno, errno.EBUSY)
-            ioctl.assert_not_called()
-
-    def test_readonly_protocol_and_disconnect(self):
-        cache = self.cache()
-        workers = EnvironmentReadWorkers(concurrency=2)
-        self.addCleanup(workers.close)
-        client, server = socket.socketpair()
-        client.settimeout(3)
-        self.addCleanup(client.close)
-        export = ReadOnlyNbdExport(server, self.component, cache, workers)
-        self.addCleanup(export.close)
-        handle = b"12345678"
-        def receive(count):
-            data = b""
-            while len(data) < count:
-                data += client.recv(count - len(data))
-            return data
-        client.sendall(REQUEST.pack(REQUEST_MAGIC, 0, handle, 12, 11))
-        self.assertEqual(REPLY.unpack(receive(REPLY.size)), (REPLY_MAGIC, 0, handle))
-        self.assertEqual(receive(11), self.bytes[12:23])
-        client.sendall(REQUEST.pack(REQUEST_MAGIC, 1, handle, 0, 4) + b"EVIL")
-        self.assertEqual(REPLY.unpack(receive(REPLY.size)), (REPLY_MAGIC, errno.EROFS, handle))
-        client.sendall(REQUEST.pack(REQUEST_MAGIC, 0, handle, len(self.bytes), 1))
-        self.assertEqual(REPLY.unpack(receive(REPLY.size)), (REPLY_MAGIC, errno.EINVAL, handle))
-        client.sendall(REQUEST.pack(REQUEST_MAGIC, 2, handle, 0, 0))
-        self.assertEqual(client.recv(1), b"")
-        self.assertEqual(cache.read(self.component, 0, 4), b"aaaa")
+    def _publish_fixture(self, fill: str, tag: str) -> str:
+        component = sign_rafs_component(
+            source_image="sha256:" + fill * 64,
+            source_layers=("sha256:" + fill * 64,),
+            bootstrap={"digest": "sha256:" + fill * 64, "size": 4096},
+            chunk_map={"digest": "sha256:" + fill * 64, "size": 4096},
+            device_size=8192,
+            layout="image",
+            signing_key=self.key,
+        )
+        return self.registry.publish_rafs(component, tag=tag)
 
     def test_frontend_restart_keeps_backend_and_busy_mount(self):
         mounts, devices = set(), []
@@ -200,14 +136,9 @@ class EnvironmentBackendTests(artifact_fixtures.EnvironmentArtifactTests):
 
     def test_a_device_cache_over_budget_detaches_the_least_recently_used_idle_components(self):
         # nydusd's shared filecache has no eviction of its own: cache_bytes bounds it.
-        from tests.test_environment_artifact import sign_component
         digests = [self.digest]
         for index in (1, 2):
-            image = self.root / f"image-{index}.erofs"
-            image.write_bytes(bytes([index]) * 8192)
-            digests.append(self.registry.publish(
-                image, sign_component(image, source_image="sha256:" + str(index) * 64, signing_key=self.key),
-                tag=f"fixture-{index}"))
+            digests.append(self._publish_fixture(str(index), f"fixture-{index}"))
         mounts, busy, closed, held, MIB = set(), set(), [], {"bytes": 0, "measured": 0}, 1024 ** 2
 
         class Device:
@@ -270,11 +201,7 @@ class EnvironmentBackendTests(artifact_fixtures.EnvironmentArtifactTests):
     def test_an_over_budget_pass_drops_only_components_nothing_holds(self):
         digests = [self.digest]
         for index in (1, 2, 3):
-            image = self.root / f"pass-{index}.erofs"
-            image.write_bytes(bytes([index]) * 8192)
-            digests.append(self.registry.publish(
-                image, artifact_fixtures.sign_component(image, source_image="sha256:" + str(index) * 64, signing_key=self.key),
-                tag=f"pass-{index}"))
+            digests.append(self._publish_fixture(str(index), f"pass-{index}"))
         mounts, overlays, stale, held, MIB = set(), set(), set(), {"bytes": 0}, 1024 ** 2
 
         class Device:

@@ -10,7 +10,7 @@ from tests.chunk_store_support import pseudo_random, signing, write_bootstrap
 from sandboxes.chunk_store import (PACK_ENTRY, PACK_TRAILER, RAW, ZSTD, ChunkMap, Locator, PackWriter,
                                           chunk_map_from_bootstrap, decode_chunk, parse_bootstrap, parse_pack_tail,
                                           store_encoding, zstd_compress, zstd_decompress)
-from sandboxes.environment_artifact import (CHUNK_BYTES, EnvironmentComponent, RafsEnvironmentComponent,
+from sandboxes.environment_artifact import (CHUNK_BYTES, RafsEnvironmentComponent,
                                                    bind_rafs_layers, sign_rafs_component)
 
 
@@ -173,7 +173,7 @@ class RafsComponentTests(unittest.TestCase):
 
     def test_signed_round_trip_and_tamper_detection(self):
         component = self.sign()
-        parsed = EnvironmentComponent.from_dict(component.to_dict())
+        parsed = RafsEnvironmentComponent.from_dict(component.to_dict())
         self.assertIsInstance(parsed, RafsEnvironmentComponent)
         self.assertEqual(parsed.authenticate(self.trusted), component)
         for name, value in (("chunk_map", {"digest": "sha256:" + "e" * 64, "size": 44}), ("device_size", 4096),
