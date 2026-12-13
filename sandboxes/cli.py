@@ -28,21 +28,13 @@ from .autoscaler import (
     AutoscalerPorts,
     CREATE_QUOTA_BACKOFF as CREATE_QUOTA_BACKOFF,
     PoolReconcileOutcome,
-    apply_prepared_provider_operations as apply_prepared_provider_operations,
     apply_route_reservations_to_heartbeats as apply_route_reservations_to_heartbeats,
-    apply_route_reservations_to_nodes as apply_route_reservations_to_nodes,
-    build_activity_sandbox_warm_resources as build_activity_sandbox_warm_resources,
-    builder_pool_nodes as builder_pool_nodes,
-    demand_with_build_warm_resources as demand_with_build_warm_resources,
-    is_managed_compute_instance as is_managed_compute_instance,
-    partition_storage_native_detachable_stop_job_ids as partition_storage_native_detachable_stop_job_ids,
     probe_nodes as _autoscaler_probe_nodes,
     probe_unreachable_node as _autoscaler_probe_unreachable_node,
     provider_for_pool as _autoscaler_provider_for_pool,
     quota_blocked_roles as quota_blocked_roles,
     reconcile_named_pools as _autoscaler_reconcile_named_pools,
     run_reconcile_cycle as _autoscaler_run_reconcile_cycle,
-    sandbox_pool_nodes as sandbox_pool_nodes,
     sandbox_route_reservations as sandbox_route_reservations,
     should_include_job as should_include_job,
 )
@@ -926,29 +918,6 @@ def cmd_serve_builder_agent(args: argparse.Namespace) -> int:
     return 0
 
 
-# Descriptors the node agent needs at density: three pipes per running
-# exec, pooled SQLite handles and one read connection per request thread.
-NODE_AGENT_OPEN_FILES = 65536
-
-
-def raise_open_file_limit(target: int = NODE_AGENT_OPEN_FILES) -> int:
-    """Raise the soft descriptor limit toward ``target``; return the result.
-
-    Service managers commonly start processes at a soft limit of 1024.
-    """
-    import resource
-
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    wanted = target if hard == resource.RLIM_INFINITY else min(target, hard)
-    if soft != resource.RLIM_INFINITY and soft < wanted:
-        try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
-        except (OSError, ValueError):
-            return soft
-        return wanted
-    return soft
-
-
 def cmd_serve_model_relay(args: argparse.Namespace) -> int:
     config = load_config(args)
     if config.relay_postgres is None:
@@ -1375,7 +1344,6 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                 )
             controller_active = bool(process_lock is not None and process_lock.held)
             routing_store = open_routing_store(route_file)
-            orphaned_migrations_terminalized = []
             if controller_active and execution_requested:
                 assert_process_fence()
             routing_state = routing_store.load()
@@ -1503,9 +1471,7 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
             result["consumedPreparedBuilders"] = [
                 item.to_dict() for item in consumed_prepared_builders
             ]
-            result["orphanedMigrationReconciles"] = [
-                item.to_dict() for item in orphaned_migrations_terminalized
-            ]
+            result["orphanedMigrationReconciles"] = []
             result["removedRoutes"] = [route.to_dict() for route in removed_routes]
             # The gateway host's registry volume; the pressure unit acts on it.
             registry_disk = registry_disk_usage(config)
@@ -1611,19 +1577,17 @@ def _fetch_queued_gpu_jobs(config: DeploymentConfig) -> list[dict[str, Any]]:
     if not token_file.exists():
         return []
     token = read_required_token_file(token_file, "gateway bearer token")
-    url = f"http://127.0.0.1:{config.gateway_port}/v1/gpu-jobs/queue"
-    req = Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-        method="GET",
-    )
-    opener = build_opener(_RejectControlRedirects())
     try:
-        with opener.open(req, timeout=5.0) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        payload, _ = _request_bounded_json(
+            "GET",
+            f"http://127.0.0.1:{config.gateway_port}",
+            "/v1/gpu-jobs/queue",
+            bearer_token=token,
+            invalid_url_error="gateway control URL is invalid",
+            empty_token_error="gateway control bearer token cannot be empty",
+            timeout_seconds=5.0,
+            response_name="gateway GPU job queue",
+        )
     except Exception:
         return []
     jobs = payload.get("queued_jobs")
@@ -1765,6 +1729,29 @@ def _delete_lost_routes(
     return removed
 
 
+def _gateway_json(
+    gateway_url: str,
+    path: str,
+    *,
+    method: str = "POST",
+    payload: dict[str, Any] | None = None,
+    bearer_token: str | None = None,
+    timeout_seconds: float,
+    response_name: str,
+) -> dict[str, Any]:
+    return _request_bounded_json(
+        method,
+        gateway_url,
+        path,
+        payload,
+        bearer_token=bearer_token,
+        invalid_url_error="gateway control URL is invalid",
+        empty_token_error="gateway control bearer token cannot be empty",
+        timeout_seconds=timeout_seconds,
+        response_name=response_name,
+    )[0]
+
+
 def _post_node_drain(
     node_url: str,
     token: str,
@@ -1799,16 +1786,14 @@ def _post_gateway_sandbox_migration(
         payload["migration_id"] = migration_id
     if soft_drain:
         payload["soft_drain"] = True
-    return _post_bounded_json(
+    return _gateway_json(
         gateway_url,
         f"/v1/sandboxes/{quote(sandbox_id, safe='')}/migration",
-        payload,
+        payload=payload,
         bearer_token=bearer_token,
-        invalid_url_error="gateway control URL is invalid",
-        empty_token_error="gateway control bearer token cannot be empty",
         timeout_seconds=timeout_seconds,
         response_name="gateway migration",
-    )[0]
+    )
 
 
 def _post_gateway_sandbox_detach(
@@ -1819,16 +1804,14 @@ def _post_gateway_sandbox_detach(
     timeout_seconds: float = 3600.0,
     if_cold: SandboxRoute | None = None,
 ) -> dict[str, Any]:
-    return _post_bounded_json(
+    return _gateway_json(
         gateway_url,
         f"/v1/sandboxes/{quote(sandbox_id, safe='')}/detach",
-        {"if_cold": cold_offload_fence(if_cold)} if if_cold is not None else {},
+        payload={"if_cold": cold_offload_fence(if_cold)} if if_cold is not None else {},
         bearer_token=bearer_token,
-        invalid_url_error="gateway control URL is invalid",
-        empty_token_error="gateway control bearer token cannot be empty",
         timeout_seconds=timeout_seconds,
         response_name="gateway worker detach",
-    )[0]
+    )
 
 
 def _delete_gateway_sandbox(
@@ -1838,15 +1821,14 @@ def _delete_gateway_sandbox(
     bearer_token: str | None = None,
     timeout_seconds: float,
 ) -> dict[str, Any]:
-    return _delete_bounded_json(
+    return _gateway_json(
         gateway_url,
         f"/v1/sandboxes/{quote(sandbox_id, safe='')}",
+        method="DELETE",
         bearer_token=bearer_token,
-        invalid_url_error="gateway control URL is invalid",
-        empty_token_error="gateway control bearer token cannot be empty",
         timeout_seconds=timeout_seconds,
         response_name="gateway sandbox delete replay",
-    )[0]
+    )
 
 
 # A hung worker holds one bounded slot, never the cycle; the durable delete
@@ -2199,6 +2181,52 @@ def _execute_vm_bootstrap_attempt(
         return result
 
 
+def _bootstrap_attempt_result(
+    intent: VmBootstrapIntent,
+    attempt_started_perf: float,
+    *,
+    status: str,
+    returncode: int | None,
+    error: str = "",
+    stage_payload: dict[str, Any] | None = None,
+    stage_duration_ms: int | None = None,
+    run_duration_ms: int | None = None,
+    retry_delay_seconds: int | None = None,
+    init_phases_ms: dict[str, int] | None = None,
+    init_total_ms: int | None = None,
+) -> _VmBootstrapAttemptResult:
+    result: dict[str, Any] = {
+        "jobId": intent.job_id,
+        "nodeId": intent.node_id,
+        "role": intent.role,
+        "returncode": returncode,
+        "status": status,
+        "durationMs": _elapsed_ms(attempt_started_perf),
+    }
+    if error:
+        result["error"] = error
+    if stage_payload is not None:
+        result["packageStage"] = stage_payload
+    if run_duration_ms is not None and stage_payload is not None:
+        result["runDurationMs"] = run_duration_ms
+    if retry_delay_seconds is not None:
+        result["retryDelaySeconds"] = retry_delay_seconds
+    if init_phases_ms is not None:
+        result["initPhasesMs"] = init_phases_ms
+        result["initTotalMs"] = init_total_ms
+    return _VmBootstrapAttemptResult(
+        result=result,
+        status=status,
+        returncode=returncode,
+        error=error,
+        stage_duration_ms=stage_duration_ms,
+        run_duration_ms=run_duration_ms,
+        retry_delay_seconds=retry_delay_seconds,
+        init_phases_ms=init_phases_ms,
+        init_total_ms=init_total_ms,
+    )
+
+
 def _execute_vm_bootstrap_attempt_unobserved(
     intent: VmBootstrapIntent,
     config: DeploymentConfig,
@@ -2209,10 +2237,8 @@ def _execute_vm_bootstrap_attempt_unobserved(
 ) -> _VmBootstrapAttemptResult:
     stage_duration_ms: int | None = None
     run_duration_ms: int | None = None
-    stage_payload: dict[str, Any] | None = None
     try:
         assert_provider_fence()
-        effective_options = intent.options
         known_hosts_file = _bootstrap_known_hosts_file(intent, config)
         stage_started_perf = time.perf_counter()
         stage_result = stage_vm_init_package_over_ssh(
@@ -2223,8 +2249,7 @@ def _execute_vm_bootstrap_attempt_unobserved(
             known_hosts_file=known_hosts_file,
             startup_probe_seconds=intent.access.startup_probe_seconds,
         )
-        stage_elapsed_ms = int((time.perf_counter() - stage_started_perf) * 1000)
-        stage_duration_ms = stage_elapsed_ms
+        stage_duration_ms = int((time.perf_counter() - stage_started_perf) * 1000)
         stage_payload = {
             "localPath": str(stage_result.local_path),
             "remotePath": stage_result.remote_path,
@@ -2234,36 +2259,26 @@ def _execute_vm_bootstrap_attempt_unobserved(
             "reused": stage_result.reused,
         }
         if stage_result.returncode != 0:
-            error = f"package staging exited with status {stage_result.returncode}"
-            retry_delay_seconds = _bootstrap_retry_delay_seconds(
+            retry_delay = _bootstrap_retry_delay_seconds(
                 stage_result.returncode,
                 attempt_count=attempt_count,
                 configured_retry_seconds=config.autoscaler_init_retry_seconds,
             )
-            return _VmBootstrapAttemptResult(
-                result={
-                    "jobId": intent.job_id,
-                    "nodeId": intent.node_id,
-                    "role": intent.role,
-                    "returncode": stage_result.returncode,
-                    "status": "failed",
-                    "error": error,
-                    "packageStage": stage_payload,
-                    "durationMs": _elapsed_ms(attempt_started_perf),
-                    "retryDelaySeconds": retry_delay_seconds,
-                },
+            return _bootstrap_attempt_result(
+                intent,
+                attempt_started_perf,
                 status="failed",
                 returncode=stage_result.returncode,
-                error=error,
+                error=f"package staging exited with status {stage_result.returncode}",
+                stage_payload=stage_payload,
                 stage_duration_ms=stage_duration_ms,
-                retry_delay_seconds=retry_delay_seconds,
+                retry_delay_seconds=retry_delay,
             )
         effective_options = replace(
             intent.options,
             package_spec=stage_result.remote_path,
             package_sha256=stage_result.package_sha256,
         )
-
         assert_provider_fence()
         run_started_perf = time.perf_counter()
         run_result = run_init_over_ssh(
@@ -2277,54 +2292,32 @@ def _execute_vm_bootstrap_attempt_unobserved(
         init_phases_ms = dict(getattr(run_result, "phase_durations_ms", ()))
         init_total_ms = getattr(run_result, "total_duration_ms", None)
         if run_result.returncode == 0:
-            return _VmBootstrapAttemptResult(
-                result={
-                    "jobId": intent.job_id,
-                    "nodeId": intent.node_id,
-                    "role": intent.role,
-                    "returncode": 0,
-                    "status": "succeeded",
-                    "packageStage": stage_payload,
-                    "durationMs": _elapsed_ms(attempt_started_perf),
-                    "runDurationMs": run_duration_ms,
-                    "initPhasesMs": init_phases_ms,
-                    "initTotalMs": init_total_ms,
-                },
+            return _bootstrap_attempt_result(
+                intent,
+                attempt_started_perf,
                 status="succeeded",
                 returncode=0,
+                stage_payload=stage_payload,
                 stage_duration_ms=stage_duration_ms,
                 run_duration_ms=run_duration_ms,
                 init_phases_ms=init_phases_ms,
                 init_total_ms=init_total_ms,
             )
-
-        error = f"init command exited with status {run_result.returncode}"
-        retry_delay_seconds = _bootstrap_retry_delay_seconds(
+        retry_delay = _bootstrap_retry_delay_seconds(
             run_result.returncode,
             attempt_count=attempt_count,
             configured_retry_seconds=config.autoscaler_init_retry_seconds,
         )
-        return _VmBootstrapAttemptResult(
-            result={
-                "jobId": intent.job_id,
-                "nodeId": intent.node_id,
-                "role": intent.role,
-                "returncode": run_result.returncode,
-                "status": "failed",
-                "error": error,
-                "packageStage": stage_payload,
-                "durationMs": _elapsed_ms(attempt_started_perf),
-                "runDurationMs": run_duration_ms,
-                "retryDelaySeconds": retry_delay_seconds,
-                "initPhasesMs": init_phases_ms,
-                "initTotalMs": init_total_ms,
-            },
+        return _bootstrap_attempt_result(
+            intent,
+            attempt_started_perf,
             status="failed",
             returncode=run_result.returncode,
-            error=error,
+            error=f"init command exited with status {run_result.returncode}",
+            stage_payload=stage_payload,
             stage_duration_ms=stage_duration_ms,
             run_duration_ms=run_duration_ms,
-            retry_delay_seconds=retry_delay_seconds,
+            retry_delay_seconds=retry_delay,
             init_phases_ms=init_phases_ms,
             init_total_ms=init_total_ms,
         )
@@ -2363,16 +2356,9 @@ def _failed_vm_bootstrap_attempt(
     run_duration_ms: int | None = None,
     retry_delay_seconds: int | None = None,
 ) -> _VmBootstrapAttemptResult:
-    return _VmBootstrapAttemptResult(
-        result={
-            "jobId": intent.job_id,
-            "nodeId": intent.node_id,
-            "role": intent.role,
-            "returncode": None,
-            "status": "failed",
-            "error": error,
-            "durationMs": _elapsed_ms(attempt_started_perf),
-        },
+    return _bootstrap_attempt_result(
+        intent,
+        attempt_started_perf,
         status="failed",
         returncode=None,
         error=error,
@@ -2947,23 +2933,6 @@ def vm_init_options_for_job(
             "chunk_store_config_json": json.dumps(store.to_dict(), sort_keys=True),
             "chunk_store_read_token": tokens[0], "chunk_store_write_token": tokens[1],
             "chunk_store_s3_access_key_id": key, "chunk_store_s3_secret_access_key": secret}
-    s3_access_key_id = ""
-    s3_secret_access_key = ""
-    s3_security_token = ""
-    if role == "sandbox" and snapshot_store.kind == "s3":
-        s3_access_key_id = os.environ.get(snapshot_store.access_key_id_env, "").strip()
-        s3_secret_access_key = os.environ.get(
-            snapshot_store.secret_access_key_env, ""
-        ).strip()
-        s3_security_token = os.environ.get(
-            snapshot_store.security_token_env, ""
-        ).strip()
-        if not s3_access_key_id or not s3_secret_access_key:
-            raise ValueError(
-                "S3 snapshot credentials are missing from "
-                f"{snapshot_store.access_key_id_env} and "
-                f"{snapshot_store.secret_access_key_env}"
-            )
     return VmInitOptions(
         **environment_options,
         job_id=job.id,
@@ -2979,15 +2948,12 @@ def vm_init_options_for_job(
             token_file=str(node_control_token_file),
             source_file=node_control_token_file,
         ),
-        service_user="ucloud",
         init_authorized_keys=authorized_keys,
         node_id=resolved_node_id,
         work_dir=DEFAULT_INSTALL_ROOT,
         state_dir=runtime_profile.state_dir,
         package_spec=package_spec,
         package_sha256=package_sha256,
-        node_agent_host="0.0.0.0",
-        node_agent_port=8090,
         deployment_id=config.deployment_id,
         telemetry_otlp_endpoint=config.telemetry.endpoint,
         telemetry_cloud_provider=config.provider.kind,
@@ -2997,8 +2963,6 @@ def vm_init_options_for_job(
         telemetry_export_timeout_ms=config.telemetry.export_timeout_ms,
         telemetry_max_queue_size=config.telemetry.max_queue_size,
         telemetry_max_export_batch_size=config.telemetry.max_export_batch_size,
-        ssh_port_start=22000,
-        ssh_port_end=22999,
         total_resources=resources,
         docker_quota_image_gb=(
             config.builder.docker_quota_image_gb
@@ -3040,15 +3004,6 @@ def vm_init_options_for_job(
         storage_native_snapshot_backend=(
             snapshot_store.kind if role == "sandbox" else "registry"
         ),
-        storage_native_s3_endpoint=(
-            snapshot_store.endpoint if role == "sandbox" else ""
-        ),
-        storage_native_s3_bucket=(snapshot_store.bucket if role == "sandbox" else ""),
-        storage_native_s3_region=(snapshot_store.region if role == "sandbox" else ""),
-        storage_native_s3_prefix=(snapshot_store.prefix if role == "sandbox" else ""),
-        storage_native_s3_access_key_id=s3_access_key_id,
-        storage_native_s3_secret_access_key=s3_secret_access_key,
-        storage_native_s3_security_token=s3_security_token,
         storage_native_cache_gb=(
             dedicated_cfg.storage_native_cache_gb
             if dedicated_cfg is not None
@@ -3116,18 +3071,16 @@ _VM_INIT_PUBLIC_FIELDS = (
     "package_sha256", "node_agent_host", "node_agent_port", "deployment_id",
     "telemetry_otlp_endpoint", "telemetry_cloud_provider", "telemetry_cloud_machine_type",
     "telemetry_trace_sample_ratio", "telemetry_export_interval_ms", "telemetry_export_timeout_ms",
-    "telemetry_max_queue_size", "telemetry_max_export_batch_size", "ssh_port_start",
-    "ssh_port_end", "docker_quota_image_gb", "swap_gb", "docker_insecure_registries",
-    "registry_mirrors", "host_aliases", "role", "direct_runsc_commit", "direct_network",
-    "direct_network_allow_tcp", "direct_ram_memory_backing", "direct_pause_tier_zswap",
-    "direct_node_standalone_rust", "direct_workspace_initial_grant_mb",
-    "storage_native_registry_url", "storage_native_repository", "storage_native_snapshot_backend",
-    "storage_native_s3_endpoint", "storage_native_s3_bucket", "storage_native_s3_region",
-    "storage_native_s3_prefix", "storage_native_cache_gb", "storage_native_pool_low_watermark",
-    "storage_native_pool_high_watermark", "storage_native_max_ublk_devices",
-    "storage_native_max_concurrent_publications", "direct_disk_headroom_mb",
-    "direct_max_concurrent_restores", "direct_max_concurrent_startups", "direct_idle_park_seconds",
-    "max_concurrent_image_pulls", "heartbeat_interval_seconds",
+    "telemetry_max_queue_size", "telemetry_max_export_batch_size", "docker_quota_image_gb",
+    "swap_gb", "docker_insecure_registries", "registry_mirrors", "host_aliases", "role",
+    "direct_runsc_commit", "direct_network", "direct_network_allow_tcp",
+    "direct_ram_memory_backing", "direct_pause_tier_zswap", "direct_node_standalone_rust",
+    "direct_workspace_initial_grant_mb", "storage_native_registry_url",
+    "storage_native_repository", "storage_native_snapshot_backend", "storage_native_cache_gb",
+    "storage_native_pool_low_watermark", "storage_native_pool_high_watermark",
+    "storage_native_max_ublk_devices", "storage_native_max_concurrent_publications",
+    "direct_disk_headroom_mb", "direct_max_concurrent_restores", "direct_max_concurrent_startups",
+    "direct_idle_park_seconds", "max_concurrent_image_pulls", "heartbeat_interval_seconds",
 )
 
 

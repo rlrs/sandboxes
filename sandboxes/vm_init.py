@@ -31,8 +31,6 @@ DEFAULT_WORK_DIR = "/work/ucloud-sandboxes"
 DEFAULT_UCLOUD_NODE_STATE_DIR = "/var/lib/ucloud-sandboxes/node-state"
 DEFAULT_NODE_AGENT_HOST = "0.0.0.0"
 DEFAULT_NODE_AGENT_PORT = 8090
-DEFAULT_SSH_PORT_START = 22000
-DEFAULT_SSH_PORT_END = 22999
 DEFAULT_PACKAGE_SPEC = "sandboxes"
 DEFAULT_DOCKER_QUOTA_IMAGE_GB = 200
 DEFAULT_SWAP_GB = 0
@@ -65,12 +63,6 @@ DEFAULT_STORAGE_NATIVE_BACKEND_CONFIG = (
 )
 DEFAULT_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG = (
     "/etc/ucloud-sandboxes/storage-native-resize-backend.json"
-)
-DEFAULT_STORAGE_NATIVE_CREDENTIAL_FILE = (
-    "/etc/ucloud-sandboxes/storage-native-s3-credentials.json"
-)
-DEFAULT_STORAGE_NATIVE_CREDENTIAL_PROCESS = (
-    "/usr/local/libexec/ucloud-storage-native-s3-credentials"
 )
 DEFAULT_STORAGE_NATIVE_CACHE_GB = 32
 DEFAULT_STORAGE_NATIVE_REPOSITORY = "ucloud-sandbox-snapshots"
@@ -202,8 +194,6 @@ class VmInitOptions:
     telemetry_export_timeout_ms: int = 3_000
     telemetry_max_queue_size: int = 4_096
     telemetry_max_export_batch_size: int = 512
-    ssh_port_start: int = DEFAULT_SSH_PORT_START
-    ssh_port_end: int = DEFAULT_SSH_PORT_END
     total_resources: ResourceQuantity = ResourceQuantity()
     docker_quota_image_gb: int = DEFAULT_DOCKER_QUOTA_IMAGE_GB
     swap_gb: int = DEFAULT_SWAP_GB
@@ -223,13 +213,6 @@ class VmInitOptions:
     storage_native_registry_url: str = ""
     storage_native_repository: str = DEFAULT_STORAGE_NATIVE_REPOSITORY
     storage_native_snapshot_backend: Literal["registry", "s3"] = "registry"
-    storage_native_s3_endpoint: str = ""
-    storage_native_s3_bucket: str = ""
-    storage_native_s3_region: str = ""
-    storage_native_s3_prefix: str = ""
-    storage_native_s3_access_key_id: str = ""
-    storage_native_s3_secret_access_key: str = ""
-    storage_native_s3_security_token: str = ""
     storage_native_cache_gb: int = DEFAULT_STORAGE_NATIVE_CACHE_GB
     storage_native_pool_low_watermark: int = DEFAULT_STORAGE_NATIVE_POOL_LOW_WATERMARK
     storage_native_pool_high_watermark: int = DEFAULT_STORAGE_NATIVE_POOL_HIGH_WATERMARK
@@ -448,45 +431,22 @@ log_init_phase "buildkit-cache"
 '''
 
 
+_NODE_ENV_FILE = "/etc/ucloud-sandboxes/node.env"
+_NODE_SERVICE = "/etc/systemd/system/ucloud-sandbox-node.service"
+_NODED_SERVICE = "/etc/systemd/system/ucloud-sandbox-noded.service"
+_STORAGE_BACKEND_SERVICE = "/etc/systemd/system/ucloud-storage-native-backend.service"
+_STORAGE_SERVICE = "/etc/systemd/system/ucloud-storage-native.service"
+
+
 @dataclass(frozen=True)
 class _VmInitRenderContext:
     options: VmInitOptions
     work_dir: str
-    agent_bin: str
-    docker_data_root: str
-    docker_quota_image: str
-    docker_quota_root: str
-    swap_file: str
     state_dir: str
-    package_cache_dir: str
-    static_runtime_receipt: str
-    cached_agent_runtime_dir: str
-    direct_runsc: str
-    storage_native_backend: str
-    storage_native_backend_socket: str
-    storage_native_root: str
-    storage_native_cache_root: str
-    storage_native_backend_config: str
-    storage_native_resize_backend_config: str
-    env_file: str
-    node_service: str
-    storage_backend_service: str
-    storage_service: str
-    authorized_keys_shell: str
-    runtime_role: str
-    runtime_packages_python: str
-    runtime_kernel_modules_python: str
-    runtime_kernel_modules_shell: str
-    telemetry_args: str
     writable_disk_mb: int
     direct_agent_command: str
     node_service_user: str
     node_service_group: str
-    node_service_supplementary_groups: str
-    node_service_exec_start_pre: str
-    node_service_wants: str
-    node_service_after: str
-    node_service_requires: str
     noded_setup: str
     noded_start: str
     dedicated_host_cpus_setup: str
@@ -496,8 +456,6 @@ class _VmInitRenderContext:
     chunk_store_environment: str
     buildkit_setup: str
     buildkit_service_environment: str
-    memory_filesystem_prestart: str
-    storage_runtime_root: str
     docker_registry_mirrors: list[str]
     docker_insecure_registries: list[str]
     nydusd_pin_check: str
@@ -506,47 +464,8 @@ class _VmInitRenderContext:
 def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContext:
     work_dir = _clean_posix_path(options.work_dir)
     agent_bin = str(PurePosixPath(work_dir) / "bin" / "sandboxes")
-    docker_storage_dir = _clean_posix_path(DEFAULT_DOCKER_STORAGE_DIR)
-    docker_data_root = str(PurePosixPath(docker_storage_dir) / "docker")
-    docker_quota_image = str(PurePosixPath(docker_storage_dir) / "docker-xfs.img")
-    docker_quota_root = str(PurePosixPath(docker_storage_dir) / "docker-xfs")
-    swap_file = str(PurePosixPath(docker_storage_dir) / "swapfile")
     state_dir = _clean_posix_path(
         options.state_dir or str(PurePosixPath(work_dir) / "state")
-    )
-    package_cache_dir = str(PurePosixPath(options.package_spec).parent)
-    static_runtime_receipt = static_runtime_receipt_for_remote_package(
-        options.package_spec,
-        role=options.role,
-    )
-    cached_agent_runtime_dir = str(PurePosixPath(package_cache_dir) / "agent-runtime")
-    direct_runsc = DEFAULT_DIRECT_RUNSC
-    storage_native_backend = DEFAULT_STORAGE_NATIVE_BACKEND
-    storage_native_backend_socket = DEFAULT_STORAGE_NATIVE_BACKEND_SOCKET
-    storage_native_root = DEFAULT_STORAGE_NATIVE_ROOT
-    storage_native_cache_root = DEFAULT_STORAGE_NATIVE_CACHE_ROOT
-    storage_native_backend_config = DEFAULT_STORAGE_NATIVE_BACKEND_CONFIG
-    storage_native_resize_backend_config = DEFAULT_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG
-    env_file = "/etc/ucloud-sandboxes/node.env"
-    node_service = "/etc/systemd/system/ucloud-sandbox-node.service"
-    noded_service = "/etc/systemd/system/ucloud-sandbox-noded.service"
-    storage_backend_service = (
-        "/etc/systemd/system/ucloud-storage-native-backend.service"
-    )
-    storage_service = "/etc/systemd/system/ucloud-storage-native.service"
-    authorized_keys_shell = "\n".join(
-        f"  {shlex.quote(key)}" for key in options.init_authorized_keys
-    )
-    runtime_role = options.role
-    runtime_packages = (
-        BUILDER_RUNTIME_PACKAGES
-        if options.role == "builder"
-        else SANDBOX_RUNTIME_PACKAGES
-    )
-    runtime_packages_python = repr(list(runtime_packages))
-    runtime_kernel_modules_python = repr(list(RUNTIME_KERNEL_MODULES))
-    runtime_kernel_modules_shell = " ".join(
-        shlex.quote(module) for module in RUNTIME_KERNEL_MODULES
     )
     heartbeat_flags = (
         " --heartbeat-url ${UCLOUD_HEARTBEAT_URL}"
@@ -561,18 +480,11 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         builder_flags += " --buildx-direct-push"
         builder_flags += f" --build-execution-timeout-seconds {options.build_execution_timeout_seconds:g}"
         builder_flags += f" --max-finishing-image-builds {options.max_finishing_image_builds}"
-    if options.role == "builder" and options.buildx_cache_ref:
-        builder_flags += f" --buildx-cache-ref {shlex.quote(options.buildx_cache_ref)}"
-        builder_flags += f" --buildx-builder {SHARED_BUILDX_BUILDER}"
-        if options.buildx_cache_registry_url:
-            builder_flags += f" --buildx-cache-registry-url {shlex.quote(options.buildx_cache_registry_url)}"
-    deployment_flag = " --deployment-id ${UCLOUD_DEPLOYMENT_ID}"
-    node_control_auth_flag = (
-        " --node-control-bearer-token-file ${UCLOUD_NODE_CONTROL_BEARER_TOKEN_FILE}"
-    )
-    version_flags = (
-        " --agent-version ${UCLOUD_AGENT_VERSION} --init-version ${UCLOUD_INIT_VERSION}"
-    )
+        if options.buildx_cache_ref:
+            builder_flags += f" --buildx-cache-ref {shlex.quote(options.buildx_cache_ref)}"
+            builder_flags += f" --buildx-builder {SHARED_BUILDX_BUILDER}"
+            if options.buildx_cache_registry_url:
+                builder_flags += f" --buildx-cache-registry-url {shlex.quote(options.buildx_cache_registry_url)}"
     telemetry_args = (
         ' --telemetry-otlp-endpoint "${UCLOUD_TELEMETRY_OTLP_ENDPOINT}"'
         ' --telemetry-cloud-provider "${UCLOUD_TELEMETRY_CLOUD_PROVIDER}"'
@@ -581,8 +493,7 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         " --telemetry-export-interval-ms ${UCLOUD_TELEMETRY_EXPORT_INTERVAL_MS}"
         " --telemetry-export-timeout-ms ${UCLOUD_TELEMETRY_EXPORT_TIMEOUT_MS}"
         " --telemetry-max-queue-size ${UCLOUD_TELEMETRY_MAX_QUEUE_SIZE}"
-        " --telemetry-max-export-batch-size "
-        "${UCLOUD_TELEMETRY_MAX_EXPORT_BATCH_SIZE}"
+        " --telemetry-max-export-batch-size ${UCLOUD_TELEMETRY_MAX_EXPORT_BATCH_SIZE}"
     )
     if options.role == "sandbox":
         writable_disk_mb = (
@@ -600,11 +511,6 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
         direct_agent_command = ""
         node_service_user = "root"
         node_service_group = "root"
-        node_service_supplementary_groups = ""
-        node_service_exec_start_pre = ""
-        node_service_wants = ""
-        node_service_after = ""
-        node_service_requires = ""
     else:
         writable_disk_mb = int(options.total_resources.disk_mb)
         direct_agent_command = (
@@ -614,29 +520,25 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
             " --node-url ${UCLOUD_NODE_URL}"
             " --host ${UCLOUD_NODE_AGENT_HOST}"
             " --port ${UCLOUD_NODE_AGENT_PORT}"
-            f"{deployment_flag}{version_flags}"
+            " --deployment-id ${UCLOUD_DEPLOYMENT_ID}"
+            " --agent-version ${UCLOUD_AGENT_VERSION} --init-version ${UCLOUD_INIT_VERSION}"
             " --state-file ${UCLOUD_STATE_DIR}/builder-node.json"
             " --image-file ${UCLOUD_STATE_DIR}/images.sqlite"
             " --total-vcpu ${UCLOUD_TOTAL_VCPU}"
             " --total-memory-mb ${UCLOUD_TOTAL_MEMORY_MB}"
             " --total-disk-mb ${UCLOUD_TOTAL_DISK_MB}"
             " --max-concurrent-image-pulls ${UCLOUD_MAX_CONCURRENT_IMAGE_PULLS}"
-            f"{builder_flags}{node_control_auth_flag}{heartbeat_flags}"
-            f"{telemetry_args}"
+            f"{builder_flags}"
+            " --node-control-bearer-token-file ${UCLOUD_NODE_CONTROL_BEARER_TOKEN_FILE}"
+            f"{heartbeat_flags}{telemetry_args}"
         )
         node_service_user = "$UCLOUD_SERVICE_USER"
         node_service_group = "$UCLOUD_SERVICE_GROUP"
-        node_service_supplementary_groups = "SupplementaryGroups=docker"
-        node_service_exec_start_pre = ""
-        node_service_wants = "network-online.target docker.service"
-        node_service_after = "network-online.target docker.service"
-        node_service_requires = "docker.service"
 
     if options.role == "sandbox":
         from .environment_bootstrap import SOCKET as ENV_SOCKET, TRUST_FILE as ENV_TRUST_FILE
         from .standalone_noded_config import DEFAULT_STANDALONE_NODED_CONFIG_PATH
 
-        storage_runtime_root = "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"
         memory_filesystem_prestart = (
             "ExecStartPre=/usr/bin/env PYTHONPATH=$UCLOUD_AGENT_RUNTIME_DIR/site-packages /usr/bin/python3"
             " -m sandboxes.memory_filesystem --mount-root $UCLOUD_STORAGE_NATIVE_MOUNT_ROOT"
@@ -704,7 +606,7 @@ fi
             "storage_backend_socket": "${UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET}",
             "storage_backend_global_config": "${UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG}",
             "storage_journal_path": "${UCLOUD_STORAGE_NATIVE_ROOT}/journal.sqlite",
-            "storage_runtime_root": storage_runtime_root,
+            "storage_runtime_root": "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime",
             "storage_hard_capacity_bytes": "${UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES}",
             "storage_device_pool_enabled": True,
             "storage_device_pool_low_watermark": "${UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}",
@@ -740,14 +642,6 @@ fi
                 for k, v in sorted((options.labels or {}).items())
             },
         }
-        if options.storage_native_snapshot_backend == "s3":
-            noded_spec.update({
-                "storage_snapshot_s3_endpoint": "${UCLOUD_STORAGE_NATIVE_S3_ENDPOINT}",
-                "storage_snapshot_s3_bucket": "${UCLOUD_STORAGE_NATIVE_S3_BUCKET}",
-                "storage_snapshot_s3_region": "${UCLOUD_STORAGE_NATIVE_S3_REGION}",
-                "storage_snapshot_s3_prefix": "${UCLOUD_STORAGE_NATIVE_S3_PREFIX}",
-                "storage_snapshot_s3_credential_process": "${UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS}",
-            })
         if options.direct_ram_memory_backing:
             noded_spec["application_memory_root"] = "${UCLOUD_APPLICATION_MEMORY_ROOT}"
         if options.direct_workspace_initial_grant_mb:
@@ -792,7 +686,7 @@ fi
             noded_after += " ucloud-environment-io.service"
         noded_setup = f"""echo "Writing standalone Rust ucloud-noded configuration and systemd service"
 $SUDO {standalone_cfg_cmd}
-$SUDO tee {shlex.quote(noded_service)} >/dev/null <<NODED_SERVICE
+$SUDO tee {shlex.quote(_NODED_SERVICE)} >/dev/null <<NODED_SERVICE
 [Unit]
 Description=UCloud sandbox node daemon (standalone Rust ucloud-noded)
 Wants=network-online.target {noded_requires}
@@ -803,7 +697,7 @@ Requires={noded_requires}
 Type=simple
 User=root
 Group=root
-EnvironmentFile={env_file}
+EnvironmentFile={_NODE_ENV_FILE}
 WorkingDirectory={work_dir}
 {memory_filesystem_prestart}{dedicated_allowed_cpus_line}ExecStart={DEFAULT_NODED} --listen {listen} --standalone-config {DEFAULT_STANDALONE_NODED_CONFIG_PATH} --node-control-token-file {shlex.quote(options.node_control_bearer_token_file)}
 LimitNOFILE=65536
@@ -813,13 +707,13 @@ RestartSec=1
 [Install]
 WantedBy=multi-user.target
 NODED_SERVICE
-if [ -e {shlex.quote(node_service)} ]; then
+if [ -e {shlex.quote(_NODE_SERVICE)} ]; then
   $SUDO systemctl disable --now ucloud-sandbox-node.service || true
-  $SUDO rm -f {shlex.quote(node_service)}
+  $SUDO rm -f {shlex.quote(_NODE_SERVICE)}
 fi
-if [ -e {shlex.quote(storage_service)} ]; then
+if [ -e {shlex.quote(_STORAGE_SERVICE)} ]; then
   $SUDO systemctl disable --now ucloud-storage-native.service || true
-  $SUDO rm -f {shlex.quote(storage_service)}
+  $SUDO rm -f {shlex.quote(_STORAGE_SERVICE)}
 fi
 """
         noded_start = (
@@ -828,13 +722,11 @@ fi
             "$SUDO systemctl restart ucloud-sandbox-noded.service\n"
         )
     else:
-        storage_runtime_root = "${UCLOUD_STORAGE_NATIVE_MOUNT_ROOT}/.runtime"
-        memory_filesystem_prestart = ""
         dedicated_host_cpus_setup = ""
         dedicated_allowed_cpus_line = ""
-        noded_setup = f"""if [ -e {shlex.quote(noded_service)} ]; then
+        noded_setup = f"""if [ -e {shlex.quote(_NODED_SERVICE)} ]; then
   $SUDO systemctl disable --now ucloud-sandbox-noded.service || true
-  $SUDO rm -f {shlex.quote(noded_service)}
+  $SUDO rm -f {shlex.quote(_NODED_SERVICE)}
 fi
 """
         noded_start = ""
@@ -850,9 +742,6 @@ fi
         node_service_group = "root"
         from .chunk_store_node import STORE_ENV
         chunk_store_environment = f"EnvironmentFile={STORE_ENV}"  # The chunk store's S3 key, root-only.
-    if environment_flags and options.role == "sandbox":
-        node_service_after += " ucloud-environment-io.service"
-        node_service_requires += " ucloud-environment-io.service"
     if not environment_flags and options.role == "sandbox":
         environment_setup = '''if [ -e "$UCLOUD_STATE_DIR/environment-adapter" ]; then
   echo 'immutable adapter rollback requires a fresh worker' >&2; exit 1
@@ -878,41 +767,11 @@ fi
     return _VmInitRenderContext(
         options=options,
         work_dir=work_dir,
-        agent_bin=agent_bin,
-        docker_data_root=docker_data_root,
-        docker_quota_image=docker_quota_image,
-        docker_quota_root=docker_quota_root,
-        swap_file=swap_file,
         state_dir=state_dir,
-        package_cache_dir=package_cache_dir,
-        static_runtime_receipt=static_runtime_receipt,
-        cached_agent_runtime_dir=cached_agent_runtime_dir,
-        direct_runsc=direct_runsc,
-        storage_native_backend=storage_native_backend,
-        storage_native_backend_socket=storage_native_backend_socket,
-        storage_native_root=storage_native_root,
-        storage_native_cache_root=storage_native_cache_root,
-        storage_native_backend_config=storage_native_backend_config,
-        storage_native_resize_backend_config=storage_native_resize_backend_config,
-        env_file=env_file,
-        node_service=node_service,
-        storage_backend_service=storage_backend_service,
-        storage_service=storage_service,
-        authorized_keys_shell=authorized_keys_shell,
-        runtime_role=runtime_role,
-        runtime_packages_python=runtime_packages_python,
-        runtime_kernel_modules_python=runtime_kernel_modules_python,
-        runtime_kernel_modules_shell=runtime_kernel_modules_shell,
-        telemetry_args=telemetry_args,
         writable_disk_mb=writable_disk_mb,
         direct_agent_command=direct_agent_command,
         node_service_user=node_service_user,
         node_service_group=node_service_group,
-        node_service_supplementary_groups=node_service_supplementary_groups,
-        node_service_exec_start_pre=node_service_exec_start_pre,
-        node_service_wants=node_service_wants,
-        node_service_after=node_service_after,
-        node_service_requires=node_service_requires,
         noded_setup=noded_setup,
         noded_start=noded_start,
         dedicated_host_cpus_setup=dedicated_host_cpus_setup,
@@ -922,8 +781,6 @@ fi
         chunk_store_environment=chunk_store_environment,
         buildkit_setup=buildkit_setup,
         buildkit_service_environment=buildkit_service_environment,
-        memory_filesystem_prestart=memory_filesystem_prestart,
-        storage_runtime_root=storage_runtime_root,
         docker_registry_mirrors=docker_registry_mirrors,
         docker_insecure_registries=docker_insecure_registries,
         nydusd_pin_check=nydusd_pin_check,
@@ -933,27 +790,11 @@ fi
 def _render_vm_init_header_and_env(ctx: _VmInitRenderContext) -> str:
     options = ctx.options
     work_dir = ctx.work_dir
-    agent_bin = ctx.agent_bin
-    docker_data_root = ctx.docker_data_root
-    docker_quota_image = ctx.docker_quota_image
-    docker_quota_root = ctx.docker_quota_root
-    swap_file = ctx.swap_file
-    state_dir = ctx.state_dir
-    package_cache_dir = ctx.package_cache_dir
-    static_runtime_receipt = ctx.static_runtime_receipt
-    cached_agent_runtime_dir = ctx.cached_agent_runtime_dir
-    direct_runsc = ctx.direct_runsc
-    storage_native_backend = ctx.storage_native_backend
-    storage_native_backend_socket = ctx.storage_native_backend_socket
-    storage_native_root = ctx.storage_native_root
-    storage_native_cache_root = ctx.storage_native_cache_root
-    storage_native_backend_config = ctx.storage_native_backend_config
-    storage_native_resize_backend_config = ctx.storage_native_resize_backend_config
-    authorized_keys_shell = ctx.authorized_keys_shell
-    runtime_role = ctx.runtime_role
-    writable_disk_mb = ctx.writable_disk_mb
-    docker_registry_mirrors = ctx.docker_registry_mirrors
-    docker_insecure_registries = ctx.docker_insecure_registries
+    agent_bin = str(PurePosixPath(work_dir) / "bin" / "sandboxes")
+    docker_storage_dir = PurePosixPath(_clean_posix_path(DEFAULT_DOCKER_STORAGE_DIR))
+    package_cache_dir = str(PurePosixPath(options.package_spec).parent)
+    static_runtime_receipt = static_runtime_receipt_for_remote_package(options.package_spec, role=options.role)
+    authorized_keys_shell = "\n".join(f"  {shlex.quote(key)}" for key in options.init_authorized_keys)
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
@@ -975,14 +816,14 @@ UCLOUD_NODE_CONTROL_BEARER_TOKEN={shlex.quote(options.node_control_bearer_token)
 UCLOUD_SERVICE_USER={shlex.quote(options.service_user)}
 UCLOUD_WORK_DIR={shlex.quote(work_dir)}
 UCLOUD_AGENT_BIN={shlex.quote(agent_bin)}
-UCLOUD_STATE_DIR={shlex.quote(state_dir)}
-UCLOUD_DOCKER_DATA_ROOT={shlex.quote(docker_data_root)}
+UCLOUD_STATE_DIR={shlex.quote(ctx.state_dir)}
+UCLOUD_DOCKER_DATA_ROOT={shlex.quote(str(docker_storage_dir / "docker"))}
 UCLOUD_PACKAGE_SPEC={shlex.quote(options.package_spec)}
 UCLOUD_PACKAGE_EXPECTED_SHA256={shlex.quote(options.package_sha256)}
 UCLOUD_PACKAGE_CACHE_DIR={shlex.quote(package_cache_dir)}
 UCLOUD_PACKAGE_CACHE_ROOT="$(dirname "$UCLOUD_PACKAGE_CACHE_DIR")"
 UCLOUD_STATIC_RUNTIME_RECEIPT={shlex.quote(static_runtime_receipt)}
-UCLOUD_CACHED_AGENT_RUNTIME_DIR={shlex.quote(cached_agent_runtime_dir)}
+UCLOUD_CACHED_AGENT_RUNTIME_DIR={shlex.quote(str(PurePosixPath(package_cache_dir) / "agent-runtime"))}
 UCLOUD_NODE_AGENT_HOST={shlex.quote(options.node_agent_host)}
 UCLOUD_NODE_AGENT_PORT={options.node_agent_port}
 UCLOUD_NODE_URL={shlex.quote(options.advertised_node_url())}
@@ -997,8 +838,6 @@ UCLOUD_TELEMETRY_EXPORT_TIMEOUT_MS={options.telemetry_export_timeout_ms}
 UCLOUD_TELEMETRY_MAX_QUEUE_SIZE={options.telemetry_max_queue_size}
 UCLOUD_TELEMETRY_MAX_EXPORT_BATCH_SIZE={options.telemetry_max_export_batch_size}
 UCLOUD_INIT_VERSION={shlex.quote(DEFAULT_INIT_VERSION)}
-UCLOUD_SSH_PORT_START={options.ssh_port_start}
-UCLOUD_SSH_PORT_END={options.ssh_port_end}
 UCLOUD_TOTAL_VCPU={options.total_resources.vcpu}
 UCLOUD_TOTAL_MEMORY_MB={options.total_resources.memory_mb}
 UCLOUD_TOTAL_DISK_MB={options.total_resources.disk_mb}
@@ -1007,34 +846,34 @@ UCLOUD_SWAP_GB={options.swap_gb}
 UCLOUD_DOCKER_MTU={DEFAULT_DOCKER_MTU}
 UCLOUD_DOCKER_MAX_CONCURRENT_DOWNLOADS={DEFAULT_DOCKER_MAX_CONCURRENT_DOWNLOADS}
 UCLOUD_MAX_CONCURRENT_IMAGE_PULLS={options.max_concurrent_image_pulls}
-UCLOUD_DOCKER_QUOTA_IMAGE={shlex.quote(docker_quota_image)}
-UCLOUD_DOCKER_QUOTA_ROOT={shlex.quote(docker_quota_root)}
-UCLOUD_SWAP_FILE={shlex.quote(swap_file)}
-UCLOUD_DOCKER_INSECURE_REGISTRIES_JSON={shlex.quote(json.dumps(docker_insecure_registries))}
-UCLOUD_DOCKER_REGISTRY_MIRRORS_JSON={shlex.quote(json.dumps(docker_registry_mirrors))}
+UCLOUD_DOCKER_QUOTA_IMAGE={shlex.quote(str(docker_storage_dir / "docker-xfs.img"))}
+UCLOUD_DOCKER_QUOTA_ROOT={shlex.quote(str(docker_storage_dir / "docker-xfs"))}
+UCLOUD_SWAP_FILE={shlex.quote(str(docker_storage_dir / "swapfile"))}
+UCLOUD_DOCKER_INSECURE_REGISTRIES_JSON={shlex.quote(json.dumps(ctx.docker_insecure_registries))}
+UCLOUD_DOCKER_REGISTRY_MIRRORS_JSON={shlex.quote(json.dumps(ctx.docker_registry_mirrors))}
 UCLOUD_HOST_ALIASES_JSON={shlex.quote(json.dumps(list(options.host_aliases)))}
-UCLOUD_NODE_ROLE={shlex.quote(runtime_role)}
-UCLOUD_DIRECT_RUNSC={shlex.quote(direct_runsc)}
+UCLOUD_NODE_ROLE={shlex.quote(options.role)}
+UCLOUD_DIRECT_RUNSC={shlex.quote(DEFAULT_DIRECT_RUNSC)}
 UCLOUD_DIRECT_RUNSC_COMMIT={shlex.quote(options.direct_runsc_commit)}
 UCLOUD_MANAGED_INIT={shlex.quote(DEFAULT_MANAGED_INIT)}
 UCLOUD_DIRECT_NETWORK={shlex.quote(options.direct_network)}
 UCLOUD_DIRECT_INIT_BINARY=/usr/libexec/docker-init
 UCLOUD_DIRECT_IMAGE_CACHE_ROOT=$UCLOUD_DOCKER_QUOTA_ROOT/ucloud-rootfs-cache
-UCLOUD_DIRECT_WRITABLE_DISK_MB={writable_disk_mb}
+UCLOUD_DIRECT_WRITABLE_DISK_MB={ctx.writable_disk_mb}
 UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES={options.direct_max_concurrent_restores}
 UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS={options.direct_max_concurrent_startups}
 UCLOUD_DIRECT_IDLE_PARK_SECONDS={options.direct_idle_park_seconds}
-UCLOUD_STORAGE_NATIVE_BACKEND={shlex.quote(storage_native_backend)}
-UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET={shlex.quote(storage_native_backend_socket)}
-UCLOUD_STORAGE_NATIVE_ROOT={shlex.quote(storage_native_root)}
+UCLOUD_STORAGE_NATIVE_BACKEND={shlex.quote(DEFAULT_STORAGE_NATIVE_BACKEND)}
+UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET={shlex.quote(DEFAULT_STORAGE_NATIVE_BACKEND_SOCKET)}
+UCLOUD_STORAGE_NATIVE_ROOT={shlex.quote(DEFAULT_STORAGE_NATIVE_ROOT)}
 UCLOUD_STORAGE_NATIVE_MOUNT_ROOT=$UCLOUD_STORAGE_NATIVE_ROOT/mounts
 UCLOUD_DIRECT_RAM_MEMORY_BACKING={int(options.direct_ram_memory_backing)}
 UCLOUD_DIRECT_PAUSE_TIER_ZSWAP={int(options.direct_pause_tier_zswap)}
 UCLOUD_APPLICATION_MEMORY_ROOT=/run/ucloud-sandboxes/application-memory
 UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES={int(options.total_resources.memory_mb) * 1024**2}
-UCLOUD_STORAGE_NATIVE_CACHE_ROOT={shlex.quote(storage_native_cache_root)}
-UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG={shlex.quote(storage_native_backend_config)}
-UCLOUD_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG={shlex.quote(storage_native_resize_backend_config)}
+UCLOUD_STORAGE_NATIVE_CACHE_ROOT={shlex.quote(DEFAULT_STORAGE_NATIVE_CACHE_ROOT)}
+UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG={shlex.quote(DEFAULT_STORAGE_NATIVE_BACKEND_CONFIG)}
+UCLOUD_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG={shlex.quote(DEFAULT_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG)}
 UCLOUD_STORAGE_NATIVE_CACHE_GB={options.storage_native_cache_gb}
 UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK={options.storage_native_pool_low_watermark}
 UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK={options.storage_native_pool_high_watermark}
@@ -1044,16 +883,7 @@ UCLOUD_STORAGE_NATIVE_MAX_CONCURRENT_PREPARES={options.storage_native_prepare_co
 UCLOUD_STORAGE_NATIVE_REGISTRY_URL={shlex.quote(options.storage_native_registry_url)}
 UCLOUD_STORAGE_NATIVE_REPOSITORY={shlex.quote(options.storage_native_repository)}
 UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND={shlex.quote(options.storage_native_snapshot_backend)}
-UCLOUD_STORAGE_NATIVE_S3_ENDPOINT={shlex.quote(options.storage_native_s3_endpoint)}
-UCLOUD_STORAGE_NATIVE_S3_BUCKET={shlex.quote(options.storage_native_s3_bucket)}
-UCLOUD_STORAGE_NATIVE_S3_REGION={shlex.quote(options.storage_native_s3_region)}
-UCLOUD_STORAGE_NATIVE_S3_PREFIX={shlex.quote(options.storage_native_s3_prefix)}
-UCLOUD_STORAGE_NATIVE_S3_ACCESS_KEY_ID={shlex.quote(options.storage_native_s3_access_key_id)}
-UCLOUD_STORAGE_NATIVE_S3_SECRET_ACCESS_KEY={shlex.quote(options.storage_native_s3_secret_access_key)}
-UCLOUD_STORAGE_NATIVE_S3_SECURITY_TOKEN={shlex.quote(options.storage_native_s3_security_token)}
-UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_FILE={shlex.quote(DEFAULT_STORAGE_NATIVE_CREDENTIAL_FILE)}
-UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS={shlex.quote(DEFAULT_STORAGE_NATIVE_CREDENTIAL_PROCESS)}
-UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES={writable_disk_mb * 1024 * 1024}
+UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES={ctx.writable_disk_mb * 1024 * 1024}
 UCLOUD_INIT_AUTHORIZED_KEYS=(
 {authorized_keys_shell}
 )
@@ -1120,9 +950,9 @@ log_init_phase "users-and-secrets"
 
 def _render_vm_init_packages_and_runtime(ctx: _VmInitRenderContext) -> str:
     options = ctx.options
-    runtime_role = ctx.runtime_role
-    runtime_packages_python = ctx.runtime_packages_python
-    runtime_kernel_modules_python = ctx.runtime_kernel_modules_python
+    runtime_role = options.role
+    runtime_packages_python = repr(list(BUILDER_RUNTIME_PACKAGES if options.role == "builder" else SANDBOX_RUNTIME_PACKAGES))
+    runtime_kernel_modules_python = repr(list(RUNTIME_KERNEL_MODULES))
     return f"""
 wait_for_base_image_initialization() {{
   local cloud_init_status
@@ -1651,7 +1481,29 @@ log_init_phase "runtime-bundle"
 
 def _render_vm_init_host_and_storage(ctx: _VmInitRenderContext) -> str:
     nydusd_pin_check = ctx.nydusd_pin_check
-    runtime_kernel_modules_shell = ctx.runtime_kernel_modules_shell
+    runtime_kernel_modules_shell = " ".join(shlex.quote(module) for module in RUNTIME_KERNEL_MODULES)
+    backend_cfg_json = json.dumps({
+        "cacheConfig": {
+            "cacheDir": f"{DEFAULT_STORAGE_NATIVE_CACHE_ROOT}/remote-blocks",
+            "cacheSizeGB": int(ctx.options.storage_native_cache_gb),
+            "cacheType": "file",
+            "refillSize": 262144,
+        },
+        "download": {"enable": False},
+        "nrIoRings": 4,
+        "registryFsVersion": "v2",
+    }, sort_keys=True)
+    resize_cfg_json = json.dumps({
+        "cacheConfig": {
+            "cacheDir": f"{DEFAULT_STORAGE_NATIVE_CACHE_ROOT}/resize-blocks",
+            "cacheSizeGB": 1,
+            "cacheType": "file",
+            "refillSize": 262144,
+        },
+        "download": {"enable": False},
+        "nrIoRings": 1,
+        "registryFsVersion": "v2",
+    }, sort_keys=True)
     return f"""
 if [ "$UCLOUD_HOST_ALIASES_JSON" != "[]" ]; then
   echo "Installing host aliases"
@@ -1918,108 +1770,19 @@ if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
     "$UCLOUD_STORAGE_NATIVE_CACHE_ROOT" \
     "$UCLOUD_STORAGE_NATIVE_CACHE_ROOT/remote-blocks" \
     "$UCLOUD_STORAGE_NATIVE_CACHE_ROOT/resize-blocks"
-  if [ "$UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND" = s3 ]; then
-    export \
-      UCLOUD_STORAGE_NATIVE_S3_ACCESS_KEY_ID \
-      UCLOUD_STORAGE_NATIVE_S3_SECRET_ACCESS_KEY \
-      UCLOUD_STORAGE_NATIVE_S3_SECURITY_TOKEN
-    UCLOUD_STORAGE_NATIVE_CREDENTIAL_TMP="$($SUDO mktemp "/etc/ucloud-sandboxes/.storage-native-s3-credentials.XXXXXX")"
-    python3 - <<'PY' | $SUDO tee "$UCLOUD_STORAGE_NATIVE_CREDENTIAL_TMP" >/dev/null
-import json
-import os
-
-payload = {{
-    "AccessKeyId": os.environ["UCLOUD_STORAGE_NATIVE_S3_ACCESS_KEY_ID"],
-    "SecretAccessKey": os.environ["UCLOUD_STORAGE_NATIVE_S3_SECRET_ACCESS_KEY"],
-}}
-token = os.environ.get("UCLOUD_STORAGE_NATIVE_S3_SECURITY_TOKEN", "")
-if token:
-    payload["SecurityToken"] = token
-print(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
-PY
-    $SUDO chown root:root "$UCLOUD_STORAGE_NATIVE_CREDENTIAL_TMP"
-    $SUDO chmod 0600 "$UCLOUD_STORAGE_NATIVE_CREDENTIAL_TMP"
-    $SUDO mv -f \
-      "$UCLOUD_STORAGE_NATIVE_CREDENTIAL_TMP" \
-      "$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_FILE"
-    $SUDO install -d -m 0755 -o root -g root \
-      "$(dirname "$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS")"
-    printf '%s\n' \
-      '#!/bin/sh' \
-      "exec cat '$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_FILE'" \
-      | $SUDO tee "$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS" >/dev/null
-    $SUDO chown root:root "$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS"
-    $SUDO chmod 0700 "$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS"
-    unset \
-      UCLOUD_STORAGE_NATIVE_S3_ACCESS_KEY_ID \
-      UCLOUD_STORAGE_NATIVE_S3_SECRET_ACCESS_KEY \
-      UCLOUD_STORAGE_NATIVE_S3_SECURITY_TOKEN
-  fi
   UCLOUD_STORAGE_NATIVE_CONFIG_TMP="$($SUDO mktemp "/etc/ucloud-sandboxes/.storage-native-backend.XXXXXX")"
-  python3 - \
-    "$UCLOUD_STORAGE_NATIVE_CACHE_ROOT/remote-blocks" \
-    "$UCLOUD_STORAGE_NATIVE_CACHE_GB" \
-    "$UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND" \
-    "$UCLOUD_STORAGE_NATIVE_S3_ENDPOINT" \
-    "$UCLOUD_STORAGE_NATIVE_S3_REGION" \
-    "$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS" <<'PY' \
-    | $SUDO tee "$UCLOUD_STORAGE_NATIVE_CONFIG_TMP" >/dev/null
-import json
-import sys
-
-config = {{
-    "cacheConfig": {{
-        "cacheDir": sys.argv[1],
-        "cacheSizeGB": int(sys.argv[2]),
-        "cacheType": "file",
-        "refillSize": 262144,
-    }},
-    "download": {{"enable": False}},
-    "nrIoRings": 4,
-    "registryFsVersion": "v2",
-}}
-if sys.argv[3] == "s3":
-    config["ossConfig"] = {{
-        "enable": True,
-        "accessKeyId": "",
-        "secretAccessKey": "",
-        "securityToken": "",
-        "credentialProcess": sys.argv[6],
-        "defaultEndpoint": sys.argv[4],
-        "defaultRegion": sys.argv[5],
-    }}
-print(json.dumps(config, sort_keys=True))
-PY
+  printf '%s\n' {shlex.quote(backend_cfg_json)} | $SUDO tee "$UCLOUD_STORAGE_NATIVE_CONFIG_TMP" >/dev/null
   $SUDO chown root:root "$UCLOUD_STORAGE_NATIVE_CONFIG_TMP"
   $SUDO chmod 0600 "$UCLOUD_STORAGE_NATIVE_CONFIG_TMP"
-  $SUDO mv -f \
-    "$UCLOUD_STORAGE_NATIVE_CONFIG_TMP" "$UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG"
+  $SUDO mv -f "$UCLOUD_STORAGE_NATIVE_CONFIG_TMP" "$UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG"
   # AgentEnv's offline resize helper uses the C++ file cache, whose eviction
   # rules are not compatible with the daemon's shared Rust runtime cache.
   # Keep it in an isolated directory even though background download is off.
   UCLOUD_STORAGE_NATIVE_RESIZE_CONFIG_TMP="$($SUDO mktemp "/etc/ucloud-sandboxes/.storage-native-resize-backend.XXXXXX")"
-  python3 - "$UCLOUD_STORAGE_NATIVE_CACHE_ROOT/resize-blocks" <<'PY' \
-    | $SUDO tee "$UCLOUD_STORAGE_NATIVE_RESIZE_CONFIG_TMP" >/dev/null
-import json
-import sys
-
-print(json.dumps({{
-    "cacheConfig": {{
-        "cacheDir": sys.argv[1],
-        "cacheSizeGB": 1,
-        "cacheType": "file",
-        "refillSize": 262144,
-    }},
-    "download": {{"enable": False}},
-    "nrIoRings": 1,
-    "registryFsVersion": "v2",
-}}, sort_keys=True))
-PY
+  printf '%s\n' {shlex.quote(resize_cfg_json)} | $SUDO tee "$UCLOUD_STORAGE_NATIVE_RESIZE_CONFIG_TMP" >/dev/null
   $SUDO chown root:root "$UCLOUD_STORAGE_NATIVE_RESIZE_CONFIG_TMP"
   $SUDO chmod 0600 "$UCLOUD_STORAGE_NATIVE_RESIZE_CONFIG_TMP"
-  $SUDO mv -f \
-    "$UCLOUD_STORAGE_NATIVE_RESIZE_CONFIG_TMP" \
-    "$UCLOUD_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG"
+  $SUDO mv -f "$UCLOUD_STORAGE_NATIVE_RESIZE_CONFIG_TMP" "$UCLOUD_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG"
   if [ ! -x "$UCLOUD_DIRECT_INIT_BINARY" ]; then
     for direct_init_candidate in \
       /usr/libexec/docker/docker-init \
@@ -2129,50 +1892,28 @@ log_init_phase "docker-daemon"
 
 
 def _render_vm_init_python_and_services(ctx: _VmInitRenderContext) -> str:
-    work_dir = ctx.work_dir
-    env_file = ctx.env_file
-    node_service = ctx.node_service
-    storage_backend_service = ctx.storage_backend_service
-    direct_agent_command = ctx.direct_agent_command
-    node_service_user = ctx.node_service_user
-    node_service_group = ctx.node_service_group
-    node_service_supplementary_groups = ctx.node_service_supplementary_groups
-    node_service_exec_start_pre = ctx.node_service_exec_start_pre
-    node_service_wants = ctx.node_service_wants
-    node_service_after = ctx.node_service_after
-    node_service_requires = ctx.node_service_requires
-    noded_setup = ctx.noded_setup
-    noded_start = ctx.noded_start
-    dedicated_host_cpus_setup = ctx.dedicated_host_cpus_setup
-    dedicated_allowed_cpus_line = ctx.dedicated_allowed_cpus_line
-    environment_setup = ctx.environment_setup
-    environment_start = ctx.environment_start
-    chunk_store_environment = ctx.chunk_store_environment
-    buildkit_setup = ctx.buildkit_setup
-    buildkit_service_environment = ctx.buildkit_service_environment
     standalone_rust = ctx.options.role == "sandbox"
     node_unit_block = (
         ""
         if standalone_rust
         else f"""echo "Writing node-agent systemd service"
-$SUDO tee {shlex.quote(node_service)} >/dev/null <<NODE_SERVICE
+$SUDO tee {shlex.quote(_NODE_SERVICE)} >/dev/null <<NODE_SERVICE
 [Unit]
 Description=UCloud sandbox node agent
-Wants={node_service_wants}
-After={node_service_after}
-Requires={node_service_requires}
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+Requires=docker.service
 
 [Service]
 Type=simple
-User={node_service_user}
-Group={node_service_group}
-{node_service_supplementary_groups}
-EnvironmentFile={env_file}
-{chunk_store_environment}
-{buildkit_service_environment}
-WorkingDirectory={work_dir}
-{node_service_exec_start_pre}
-ExecStart={direct_agent_command}
+User={ctx.node_service_user}
+Group={ctx.node_service_group}
+SupplementaryGroups=docker
+EnvironmentFile={_NODE_ENV_FILE}
+{ctx.chunk_store_environment}
+{ctx.buildkit_service_environment}
+WorkingDirectory={ctx.work_dir}
+ExecStart={ctx.direct_agent_command}
 LimitNOFILE=65536
 Restart=always
 RestartSec=5
@@ -2193,7 +1934,7 @@ NODE_SERVICE
     )
     health_failed_unit = "ucloud-sandbox-noded.service" if standalone_rust else "ucloud-sandbox-node.service"
     return f"""
-{buildkit_setup}
+{ctx.buildkit_setup}
 
 echo "Activating bundled sandboxes runtime"
 UCLOUD_AGENT_RUNTIME_DIR="$UCLOUD_CACHED_AGENT_RUNTIME_DIR"
@@ -2247,9 +1988,9 @@ if [ "$UCLOUD_STATIC_RUNTIME_READY" -eq 0 ]; then
 fi
 log_init_phase "python-package"
 
-{environment_setup}
+{ctx.environment_setup}
 echo "Writing node environment"
-$SUDO tee {shlex.quote(env_file)} >/dev/null <<NODE_ENV
+$SUDO tee {shlex.quote(_NODE_ENV_FILE)} >/dev/null <<NODE_ENV
 UCLOUD_JOB_ID=$UCLOUD_JOB_ID
 UCLOUD_NODE_ID=$UCLOUD_NODE_ID
 UCLOUD_HEARTBEAT_URL=$UCLOUD_HEARTBEAT_URL
@@ -2273,8 +2014,6 @@ UCLOUD_TELEMETRY_EXPORT_INTERVAL_MS=$UCLOUD_TELEMETRY_EXPORT_INTERVAL_MS
 UCLOUD_TELEMETRY_EXPORT_TIMEOUT_MS=$UCLOUD_TELEMETRY_EXPORT_TIMEOUT_MS
 UCLOUD_TELEMETRY_MAX_QUEUE_SIZE=$UCLOUD_TELEMETRY_MAX_QUEUE_SIZE
 UCLOUD_TELEMETRY_MAX_EXPORT_BATCH_SIZE=$UCLOUD_TELEMETRY_MAX_EXPORT_BATCH_SIZE
-UCLOUD_SSH_PORT_START=$UCLOUD_SSH_PORT_START
-UCLOUD_SSH_PORT_END=$UCLOUD_SSH_PORT_END
 UCLOUD_TOTAL_VCPU=$UCLOUD_TOTAL_VCPU
 UCLOUD_TOTAL_MEMORY_MB=$UCLOUD_TOTAL_MEMORY_MB
 UCLOUD_TOTAL_DISK_MB=$UCLOUD_TOTAL_DISK_MB
@@ -2309,19 +2048,14 @@ UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES=$UCLOUD_STORAGE_NATIVE_MAX_UBLK_DEVICES
 UCLOUD_STORAGE_NATIVE_REGISTRY_URL=$UCLOUD_STORAGE_NATIVE_REGISTRY_URL
 UCLOUD_STORAGE_NATIVE_REPOSITORY=$UCLOUD_STORAGE_NATIVE_REPOSITORY
 UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND=$UCLOUD_STORAGE_NATIVE_SNAPSHOT_BACKEND
-UCLOUD_STORAGE_NATIVE_S3_ENDPOINT=$UCLOUD_STORAGE_NATIVE_S3_ENDPOINT
-UCLOUD_STORAGE_NATIVE_S3_BUCKET=$UCLOUD_STORAGE_NATIVE_S3_BUCKET
-UCLOUD_STORAGE_NATIVE_S3_REGION=$UCLOUD_STORAGE_NATIVE_S3_REGION
-UCLOUD_STORAGE_NATIVE_S3_PREFIX=$UCLOUD_STORAGE_NATIVE_S3_PREFIX
-UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS=$UCLOUD_STORAGE_NATIVE_S3_CREDENTIAL_PROCESS
 UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES=$UCLOUD_STORAGE_NATIVE_HARD_CAPACITY_BYTES
 UCLOUD_APPLICATION_MEMORY_ROOT=$UCLOUD_APPLICATION_MEMORY_ROOT
 UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES=$UCLOUD_APPLICATION_MEMORY_CAPACITY_BYTES
 NODE_ENV
 
-{dedicated_host_cpus_setup}if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
+{ctx.dedicated_host_cpus_setup}if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   echo "Writing storage-native backend unit"
-  $SUDO tee {shlex.quote(storage_backend_service)} >/dev/null <<STORAGE_BACKEND_SERVICE
+  $SUDO tee {shlex.quote(_STORAGE_BACKEND_SERVICE)} >/dev/null <<STORAGE_BACKEND_SERVICE
 [Unit]
 Description=UCloud storage-native ublk backend
 Wants=network-online.target
@@ -2333,7 +2067,7 @@ User=root
 Group=root
 RuntimeDirectory=ucloud-sandboxes/storage-native
 RuntimeDirectoryMode=0700
-{dedicated_allowed_cpus_line}ExecStartPre=/usr/sbin/modprobe ublk_drv
+{ctx.dedicated_allowed_cpus_line}ExecStartPre=/usr/sbin/modprobe ublk_drv
 ExecStart=${{UCLOUD_STORAGE_NATIVE_BACKEND}} --socket-path ${{UCLOUD_STORAGE_NATIVE_BACKEND_SOCKET}} --global-config ${{UCLOUD_STORAGE_NATIVE_BACKEND_CONFIG}} --resize-global-config ${{UCLOUD_STORAGE_NATIVE_RESIZE_BACKEND_CONFIG}} --metrics-listen-addr "127.0.0.1:9103" --enable-pool --pool-low-watermark ${{UCLOUD_STORAGE_NATIVE_POOL_LOW_WATERMARK}} --pool-high-watermark ${{UCLOUD_STORAGE_NATIVE_POOL_HIGH_WATERMARK}} --pool-startup-prewarm true
 Restart=always
 RestartSec=2
@@ -2343,15 +2077,15 @@ WantedBy=multi-user.target
 STORAGE_BACKEND_SERVICE
 fi
 
-{noded_setup}{node_unit_block}
+{ctx.noded_setup}{node_unit_block}
 $SUDO systemctl daemon-reload
-{environment_start}
+{ctx.environment_start}
 if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   $SUDO systemctl reset-failed ucloud-storage-native-backend.service || true
   $SUDO systemctl enable ucloud-storage-native-backend.service
   $SUDO systemctl restart ucloud-storage-native-backend.service
 fi
-{noded_start}{node_start_block}NODE_AGENT_READY=0
+{ctx.noded_start}{node_start_block}NODE_AGENT_READY=0
 for _ in $(seq 1 100); do
   if curl -fsS "http://127.0.0.1:${{UCLOUD_NODE_AGENT_PORT}}/healthz" >/dev/null; then
     NODE_AGENT_READY=1
@@ -2392,8 +2126,6 @@ _NO_NEWLINE_STR_FIELDS = (
     "node_id", "node_agent_host", "deployment_id", "work_dir", "state_dir",
     "package_spec", "package_sha256", "storage_native_registry_url",
     "storage_native_repository", "storage_native_snapshot_backend",
-    "storage_native_s3_endpoint", "storage_native_s3_bucket",
-    "storage_native_s3_region", "storage_native_s3_prefix",
     "buildx_cache_ref", "buildx_cache_registry_url",
 )
 _REQUIRED_BOOTSTRAP_FIELDS = (
@@ -2414,8 +2146,6 @@ class _VmInitOptionsSchema(BaseModel):
 
     role: Literal["sandbox", "builder", "store"]
     node_agent_port: PortInt
-    ssh_port_start: PortInt
-    ssh_port_end: PortInt
     heartbeat_interval_seconds: PosInt
     docker_quota_image_gb: NonNegInt
     swap_gb: NonNegInt
@@ -2443,8 +2173,6 @@ class _VmInitOptionsSchema(BaseModel):
 
     @model_validator(mode="after")
     def _validate_cross_fields(self) -> "_VmInitOptionsSchema":
-        if self.ssh_port_start > self.ssh_port_end:
-            raise ValueError("ssh port start must be <= ssh port end.")
         if self.role != "sandbox" and self.direct_ram_memory_backing:
             raise ValueError("split memory backing is only supported by sandbox workers")
         if self.role != "sandbox" and self.dedicated_enabled:
