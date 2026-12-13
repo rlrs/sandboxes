@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11.11 - 2026-12-13 (gateway, workers, builders)
+
+- **Gateway HTTP, model relay, and schema modernization:**
+  - Migrate the gateway HTTP server, node proxy, model relay, lifecycle dispatcher, and placement queue off custom `http.server` / `aiohttp` onto FastAPI, uvicorn, and httpx.
+  - Migrate sandbox specs (`sandbox.py`), GPU job specs (`gpu_jobs.py`), image/build records (`images.py`), and `VmInitOptions` (`vm_init.py`) onto Pydantic v2 validation; drop the unused in-memory GPU job store and protocol.
+- **Unify toolkits onto RAFS v6 and remove Python EROFS/NBD read stack:**
+  - Unify toolkit components onto whole-image `RafsEnvironmentComponent` (`convert-environment --layout image --attach-tag` + `toolkit-register`) and delete `environment_builder.py`, `environment_nbd.py`, `environment_cache.py`, `publish-environment`, and the Python `RafsImage` reader.
+  - Slim `environment_backend.py` to nydusd-only while retaining the `ENVIRONMENT_IO_METRICS` heartbeat contract and `serve-environment-io` flags.
+- **Consolidate gateway SQLite stores onto PostgreSQL:**
+  - Move `ControlStateStore`, `MetricsStore`, and `AutoscalerStateStore` into additive tables (`control_records`, `metric_events`, `provider_operations`, `operation_slots`, `pending_delete_attempts`, `stuck_start_sightings`, `drain_intents`) in the shared PostgreSQL routing schema (`control_state_schema.sql`), sharing the existing `PostgresRoutingStore` pool and removing `sqlite_pool.py`.
+  - Run `sandboxes.shared_control migrate` automatically during Ansible gateway upgrades before restarting services.
+- **Remove duplicate and retired subsystems (~16k+ net lines removed since 0.11.10):**
+  - Remove duplicate `sandbox_builds` + `commit-export` (Python & Rust `commit_export.rs`), benchmark Dockerfile rewriter (`prepared_images.py`, `image_foundations.py`), unused S3 snapshot GC, write-only `BuildHistoryStore`, `DockerOverlay2RootfsStore` / `mount_status.py`, dead `git_proxy.py` and worker `managed_process` client, legacy EROFS v2/commit schemas, and unused CLI subcommands.
+
 ## 0.11.10 - 2026-12-12 (gateway)
 
 - **Fix unbound `UCLOUD_STORAGE_AGENT_BIN` variable in `sandboxes/vm_init.py`:**
