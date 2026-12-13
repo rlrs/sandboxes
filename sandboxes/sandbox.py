@@ -2,31 +2,36 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
-import ipaddress
 import subprocess
 import tempfile
-from typing import Any, Protocol
+from typing import Annotated, Any, Protocol
 
-from .network_policy import SandboxNetworkPolicy
-from .hibernation import hibernation_disk_reservation_mb
+from pydantic import AfterValidator, ConfigDict, StrictBool, StrictInt, StrictStr
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+
 from .guest_paths import (
     validate_guest_path,
     validate_setup_path,
     validate_workspace_path,
 )
+from .hibernation import hibernation_disk_reservation_mb
 from .models import GpuSpec, ResourceQuantity
-
+from .network_policy import SandboxNetworkPolicy
+from .validation import STRICT_CONFIG, StrictFiniteFloat, validate_dict
 
 SANDBOX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 ENVIRONMENT_ROOT_RE = re.compile(r"sha256:[0-9a-f]{64}")
 # A toolkit (docs/images.md): files under /opt/ucloud/toolkits/<name>,
 # named by tag in a request and pinned by root digest by the gateway.
 TOOLKIT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
-TOOLKIT_REF_RE = re.compile(r"([a-z0-9][a-z0-9-]{0,62})(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})|@(sha256:[0-9a-f]{64}))")
+TOOLKIT_REF_RE = re.compile(
+    r"([a-z0-9][a-z0-9-]{0,62})(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})|@(sha256:[0-9a-f]{64}))"
+)
 MAX_TOOLKITS = 4
 OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -37,34 +42,19 @@ SECURITY_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:@/-]+$")
 SANDBOX_PROFILES = {"container", "linux_host", "linux_session"}
 SANDBOX_RESOURCE_CLASSES = {"shared", "dedicated"}
 DEFAULT_LINUX_HOST_WRITABLE_PATHS = (
-    "/run",
-    "/run/lock",
-    "/run/sshd",
-    "/tmp",
-    "/var/tmp",
-    "/var/run",
-    "/var/lock",
-    "/var/spool/cron",
-    "/var/spool/cron/crontabs",
-    "/etc/cron.d",
-    "/logs",
-    "/logs/agent",
-    "/logs/verifier",
-    "/tests",
-    "/task",
-    "/oracle",
-    "/workspace",
+    "/run", "/run/lock", "/run/sshd", "/tmp", "/var/tmp", "/var/run", "/var/lock",
+    "/var/spool/cron", "/var/spool/cron/crontabs", "/etc/cron.d",
+    "/logs", "/logs/agent", "/logs/verifier", "/tests", "/task", "/oracle", "/workspace",
 )
+
+_StrictStrList = Annotated[list[StrictStr] | tuple[StrictStr, ...], AfterValidator(tuple)]
+_OptionalNonEmptyUser = Annotated[StrictStr | None, AfterValidator(lambda v: v or None)]
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Durably replace a JSON file using a process-unique sibling temporary."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, raw_tmp_path = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=path.parent,
-    )
+    descriptor, raw_tmp_path = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(raw_tmp_path)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -84,10 +74,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         finally:
             os.close(directory_fd)
     finally:
-        try:
-            tmp_path.unlink()
-        except FileNotFoundError:
-            pass
+        tmp_path.unlink(missing_ok=True)
 
 
 class SandboxConflictError(ValueError):
@@ -102,56 +89,22 @@ class SandboxFileTooLargeError(ValueError):
     """A sandbox file exceeded the configured download response limit."""
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_CONFIG)
 class SandboxSecuritySpec:
-    user: str | None = DEFAULT_SANDBOX_USER
-    cap_drop: tuple[str, ...] = ("ALL",)
-    cap_add: tuple[str, ...] = ()
-    supplementary_groups: tuple[str, ...] = ()
-    no_new_privileges: bool = True
-    pids_limit: int | None = DEFAULT_PIDS_LIMIT
-    read_only_rootfs: bool = False
-    init: bool = True
+    user: _OptionalNonEmptyUser = DEFAULT_SANDBOX_USER
+    cap_drop: _StrictStrList = ("ALL",)
+    cap_add: _StrictStrList = ()
+    supplementary_groups: _StrictStrList = ()
+    no_new_privileges: StrictBool = True
+    pids_limit: StrictInt | None = DEFAULT_PIDS_LIMIT
+    read_only_rootfs: StrictBool = False
+    init: StrictBool = True
 
     @classmethod
     def from_dict(cls, raw: object) -> "SandboxSecuritySpec":
         if raw is None:
             return cls()
-        raw = _json_object(
-            raw,
-            "security",
-            {
-                "supplementary_groups",
-                "cap_add",
-                "cap_drop",
-                "init",
-                "no_new_privileges",
-                "pids_limit",
-                "read_only_rootfs",
-                "user",
-            },
-        )
-        user = raw.get("user", DEFAULT_SANDBOX_USER)
-        if user is not None and not isinstance(user, str):
-            raise ValueError("security user must be a string or null")
-        return cls(
-            user=user or None,
-            cap_drop=_json_string_list(raw.get("cap_drop", ["ALL"]), "cap_drop"),
-            cap_add=_json_string_list(raw.get("cap_add", []), "cap_add"),
-            supplementary_groups=_json_string_list(
-                raw.get("supplementary_groups", []), "supplementary_groups"
-            ),
-            no_new_privileges=_json_bool(
-                raw.get("no_new_privileges", True), "no_new_privileges"
-            ),
-            pids_limit=_json_optional_int(
-                raw.get("pids_limit", DEFAULT_PIDS_LIMIT), "pids_limit"
-            ),
-            read_only_rootfs=_json_bool(
-                raw.get("read_only_rootfs", False), "read_only_rootfs"
-            ),
-            init=_json_bool(raw.get("init", True), "init"),
-        )
+        return validate_dict(cls, raw, label="security")
 
     def validate(self) -> None:
         if self.user is not None:
@@ -168,68 +121,35 @@ class SandboxSecuritySpec:
             raise ValueError("pids_limit must be positive.")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "user": self.user,
             "cap_drop": list(self.cap_drop),
             "cap_add": list(self.cap_add),
-            **(
-                {"supplementary_groups": list(self.supplementary_groups)}
-                if self.supplementary_groups
-                else {}
-            ),
             "no_new_privileges": self.no_new_privileges,
             "pids_limit": self.pids_limit,
             "read_only_rootfs": self.read_only_rootfs,
             "init": self.init,
         }
+        if self.supplementary_groups:
+            out["supplementary_groups"] = list(self.supplementary_groups)
+        return out
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_CONFIG)
 class SandboxFilesystemSpec:
-    enforce_disk_quota: bool = False
-    workspace_path: str = "/workspace"
-    tmpfs_mb: int = 64
-    run_tmpfs_mb: int = 16
-    shm_mb: int = 64
-    workspace_storage: str | None = None
-    management_helper: str = "shell"
+    enforce_disk_quota: StrictBool = False
+    workspace_path: StrictStr = "/workspace"
+    tmpfs_mb: StrictInt = 64
+    run_tmpfs_mb: StrictInt = 16
+    shm_mb: StrictInt = 64
+    workspace_storage: StrictStr | None = None
+    management_helper: StrictStr = "shell"
 
     @classmethod
     def from_dict(cls, raw: object) -> "SandboxFilesystemSpec":
         if raw is None:
             return cls()
-        raw = _json_object(
-            raw,
-            "filesystem",
-            {
-                "enforce_disk_quota",
-                "run_tmpfs_mb",
-                "tmpfs_mb",
-                "workspace_path",
-                "shm_mb",
-                "workspace_storage",
-                "management_helper",
-            },
-        )
-        return cls(
-            enforce_disk_quota=_json_bool(
-                raw.get("enforce_disk_quota", False), "enforce_disk_quota"
-            ),
-            workspace_path=_json_string(
-                raw.get("workspace_path", "/workspace"), "workspace_path"
-            ),
-            tmpfs_mb=_json_int(raw.get("tmpfs_mb", 64), "tmpfs_mb"),
-            run_tmpfs_mb=_json_int(raw.get("run_tmpfs_mb", 16), "run_tmpfs_mb"),
-            shm_mb=_json_int(raw.get("shm_mb", 64), "shm_mb"),
-            management_helper=_json_string(
-                raw.get("management_helper", "shell"), "management_helper"
-            ),
-            workspace_storage=(
-                _json_string(raw["workspace_storage"], "workspace_storage")
-                if raw.get("workspace_storage") is not None
-                else None
-            ),
-        )
+        return validate_dict(cls, raw, label="filesystem")
 
     def validate(self) -> None:
         validate_workspace_path(self.workspace_path)
@@ -238,9 +158,7 @@ class SandboxFilesystemSpec:
         if self.workspace_storage not in {None, "image", "tmpfs"}:
             raise ValueError("workspace_storage must be image or tmpfs")
         if self.enforce_disk_quota and self.workspace_storage == "image":
-            raise ValueError(
-                "legacy enforce_disk_quota conflicts with workspace_storage=image"
-            )
+            raise ValueError("legacy enforce_disk_quota conflicts with workspace_storage=image")
         if self.shm_mb <= 0:
             raise ValueError("shm_mb must be positive")
         if self.tmpfs_mb <= 0:
@@ -249,54 +167,37 @@ class SandboxFilesystemSpec:
             raise ValueError("run_tmpfs_mb must be positive.")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "enforce_disk_quota": self.enforce_disk_quota,
             "workspace_path": self.workspace_path,
-            **(
-                {"management_helper": self.management_helper}
-                if self.management_helper != "shell"
-                else {}
-            ),
             "tmpfs_mb": self.tmpfs_mb,
             "run_tmpfs_mb": self.run_tmpfs_mb,
-            **({"shm_mb": self.shm_mb} if self.shm_mb != 64 else {}),
-            **(
-                {"workspace_storage": self.workspace_storage}
-                if self.workspace_storage is not None
-                else {}
-            ),
         }
+        if self.management_helper != "shell":
+            out["management_helper"] = self.management_helper
+        if self.shm_mb != 64:
+            out["shm_mb"] = self.shm_mb
+        if self.workspace_storage is not None:
+            out["workspace_storage"] = self.workspace_storage
+        return out
 
     @property
     def workspace_is_tmpfs(self) -> bool:
         return self.workspace_storage == "tmpfs" or self.enforce_disk_quota
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_CONFIG)
 class SandboxLinuxHostSpec:
-    enable_cron: bool = False
-    enable_sshd: bool = False
-    keep_alive: bool = True
-    writable_paths: tuple[str, ...] = DEFAULT_LINUX_HOST_WRITABLE_PATHS
+    enable_cron: StrictBool = False
+    enable_sshd: StrictBool = False
+    keep_alive: StrictBool = True
+    writable_paths: _StrictStrList = DEFAULT_LINUX_HOST_WRITABLE_PATHS
 
     @classmethod
     def from_dict(cls, raw: object) -> "SandboxLinuxHostSpec":
         if raw is None:
             return cls()
-        raw = _json_object(
-            raw,
-            "linux_host",
-            {"enable_cron", "enable_sshd", "keep_alive", "writable_paths"},
-        )
-        return cls(
-            enable_cron=_json_bool(raw.get("enable_cron", False), "enable_cron"),
-            enable_sshd=_json_bool(raw.get("enable_sshd", False), "enable_sshd"),
-            keep_alive=_json_bool(raw.get("keep_alive", True), "keep_alive"),
-            writable_paths=_json_string_list(
-                raw.get("writable_paths", list(DEFAULT_LINUX_HOST_WRITABLE_PATHS)),
-                "writable_paths",
-            ),
-        )
+        return validate_dict(cls, raw, label="linux_host")
 
     def validate(self) -> None:
         for path in self.writable_paths:
@@ -311,56 +212,64 @@ class SandboxLinuxHostSpec:
         }
 
 
-@dataclass(frozen=True)
+@pydantic_dataclass(frozen=True, config=STRICT_CONFIG)
 class SandboxSshSpec:
-    enabled: bool = False
-    user: str = "root"
-    host: str = "127.0.0.1"
-    host_port: int | None = None
-    container_port: int = 22
-    authorized_keys: tuple[str, ...] = ()
+    enabled: StrictBool = False
+    user: StrictStr = "root"
+    host: StrictStr = "127.0.0.1"
+    host_port: StrictInt | None = None
+    container_port: StrictInt = 22
+    authorized_keys: _StrictStrList = ()
 
     @classmethod
     def from_dict(cls, raw: object) -> "SandboxSshSpec":
         if raw is None:
             return cls()
-        raw = _json_object(
-            raw,
-            "ssh",
-            {
-                "authorized_keys",
-                "container_port",
-                "enabled",
-                "host",
-                "host_port",
-                "user",
-            },
-        )
-        return cls(
-            enabled=_json_bool(raw.get("enabled", False), "enabled"),
-            user=_json_string(raw.get("user", "root"), "user"),
-            host=_json_string(raw.get("host", "127.0.0.1"), "host"),
-            host_port=_json_optional_int(raw.get("host_port"), "host_port"),
-            container_port=_json_int(raw.get("container_port", 22), "container_port"),
-            authorized_keys=_json_string_list(
-                raw.get("authorized_keys", []), "authorized_keys"
-            ),
-        )
+        return validate_dict(cls, raw, label="ssh")
 
     def validate(self) -> None:
         if not self.enabled:
             return
         if not self.user.strip():
             raise ValueError("ssh user cannot be empty.")
-        if self.host_port is not None and not _valid_port(self.host_port):
+        if self.host_port is not None and not 1 <= self.host_port <= 65535:
             raise ValueError("ssh host_port must be in [1, 65535].")
-        if not _valid_port(self.container_port):
+        if not 1 <= self.container_port <= 65535:
             raise ValueError("ssh container_port must be in [1, 65535].")
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
         raw["authorized_keys"] = list(self.authorized_keys)
         return raw
+
+
+@pydantic_dataclass(frozen=True, config=ConfigDict(extra="forbid"))
+class _SandboxSpecPayload:
+    id: StrictStr = ""
+    image: StrictStr = ""
+    profile: StrictStr = "container"
+    resource_class: StrictStr = "shared"
+    gpu: Any = None
+    required_features: _StrictStrList = ()
+    command: _StrictStrList = ()
+    env: dict[StrictStr, StrictStr] = field(default_factory=dict)
+    working_dir: StrictStr | None = None
+    memory_mb: StrictInt | None = None
+    cpus: StrictFiniteFloat | None = None
+    disk_mb: StrictInt | None = None
+    network: StrictStr = "bridge"
+    dns_servers: _StrictStrList = ()
+    network_policy: Any = field(default_factory=dict)
+    ttl_seconds: StrictInt | None = None
+    parkable: StrictBool = False
+    managed_process: StrictBool = False
+    ssh: Any = None
+    security: Any = None
+    filesystem: Any = None
+    linux_host: Any = None
+    labels: dict[StrictStr, StrictStr] = field(default_factory=dict)
+    environment_root: StrictStr | None = None
+    toolkits: _StrictStrList = ()
 
 
 @dataclass(frozen=True)
@@ -379,9 +288,7 @@ class SandboxSpec:
     disk_mb: int | None = None
     network: str = "bridge"
     dns_servers: tuple[str, ...] = ()
-    network_policy: SandboxNetworkPolicy = field(
-        default_factory=SandboxNetworkPolicy, kw_only=True
-    )
+    network_policy: SandboxNetworkPolicy = field(default_factory=SandboxNetworkPolicy, kw_only=True)
     ttl_seconds: int | None = None
     parkable: bool = False
     managed_process: bool = False
@@ -390,12 +297,7 @@ class SandboxSpec:
     filesystem: SandboxFilesystemSpec | None = None
     linux_host: SandboxLinuxHostSpec | None = None
     labels: dict[str, str] = field(default_factory=dict)
-    # The signed environment root the gateway dispatched (chunk store M2): set
-    # by the gateway only, it pins a sandbox's root for its whole life, moves
-    # included. Absent, the worker reads the image's annotation.
     environment_root: str | None = None
-    # Toolkits stacked on the image (docs/images.md): `name:tag` in a
-    # request, `name@sha256:<root>` once the gateway pinned them.
     toolkits: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -403,9 +305,7 @@ class SandboxSpec:
             object.__setattr__(
                 self,
                 "security",
-                linux_host_default_security()
-                if self.profile == "linux_host"
-                else SandboxSecuritySpec(),
+                linux_host_default_security() if self.profile == "linux_host" else SandboxSecuritySpec(),
             )
         if self.filesystem is None:
             object.__setattr__(
@@ -426,124 +326,42 @@ class SandboxSpec:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "SandboxSpec":
-        if not isinstance(raw, dict):
-            raise ValueError("sandbox must be a JSON object")
-        allowed = {
-            "command",
-            "cpus",
-            "disk_mb",
-            "env",
-            "filesystem",
-            "gpu",
-            "id",
-            "image",
-            "labels",
-            "linux_host",
-            "managed_process",
-            "memory_mb",
-            "network",
-            "dns_servers",
-            "environment_root",
-            "network_policy",
-            "parkable",
-            "profile",
-            "required_features",
-            "resource_class",
-            "security",
-            "ssh",
-            "toolkits",
-            "ttl_seconds",
-            "working_dir",
-        }
-        unsupported = sorted(set(raw) - allowed)
-        if unsupported:
-            raise ValueError("unsupported sandbox fields: " + ", ".join(unsupported))
-        profile = _json_string(raw.get("profile", "container"), "profile")
-        resource_class = _json_string(raw.get("resource_class", "shared"), "resource_class")
-        command_items = _json_string_list(raw.get("command", []), "command")
-        env = _json_string_map(raw.get("env", {}), "env")
-        labels = _json_string_map(raw.get("labels", {}), "labels")
-        security_raw = raw.get("security")
-        filesystem_raw = raw.get("filesystem")
-        if profile == "linux_host":
-            if security_raw is None or isinstance(security_raw, dict):
-                security_raw = {
-                    **linux_host_default_security().to_dict(),
-                    **(security_raw or {}),
-                }
-        if profile in {"linux_host", "linux_session"}:
-            if filesystem_raw is None or isinstance(filesystem_raw, dict):
-                filesystem_raw = {
-                    **linux_host_default_filesystem().to_dict(),
-                    **(filesystem_raw or {}),
-                }
-        security = SandboxSecuritySpec.from_dict(security_raw)
-        filesystem = SandboxFilesystemSpec.from_dict(filesystem_raw)
-        linux_host_raw = raw.get("linux_host")
-        if profile == "linux_session" and (
-            linux_host_raw is None or isinstance(linux_host_raw, dict)
-        ):
-            linux_host_raw = {"writable_paths": [], **(linux_host_raw or {})}
+        p = validate_dict(_SandboxSpecPayload, raw, label="sandbox")
+        sec_raw = p.security
+        if p.profile == "linux_host" and (sec_raw is None or isinstance(sec_raw, dict)):
+            sec_raw = {**linux_host_default_security().to_dict(), **(sec_raw or {})}
+        fs_raw = p.filesystem
+        if p.profile in {"linux_host", "linux_session"} and (fs_raw is None or isinstance(fs_raw, dict)):
+            fs_raw = {**linux_host_default_filesystem().to_dict(), **(fs_raw or {})}
+        lh_raw = p.linux_host
+        if p.profile == "linux_session" and (lh_raw is None or isinstance(lh_raw, dict)):
+            lh_raw = {"writable_paths": [], **(lh_raw or {})}
         return cls(
-            id=_json_string(raw.get("id", ""), "id"),
-            image=_json_string(raw.get("image", ""), "image"),
-            profile=profile,
-            resource_class=resource_class,
-            gpu=(
-                GpuSpec.from_dict(raw["gpu"])
-                if raw.get("gpu") is not None
-                else None
-            ),
-            required_features=_json_string_list(
-                raw.get("required_features", []), "required_features"
-            ),
-            command=command_items,
-            env=env,
-            working_dir=(
-                _json_string(raw["working_dir"], "working_dir")
-                if raw.get("working_dir") is not None
-                else None
-            ),
-            memory_mb=(
-                _json_int(raw["memory_mb"], "memory_mb")
-                if raw.get("memory_mb") is not None
-                else None
-            ),
-            cpus=(
-                _json_number(raw["cpus"], "cpus")
-                if raw.get("cpus") is not None
-                else None
-            ),
-            disk_mb=(
-                _json_int(raw["disk_mb"], "disk_mb")
-                if raw.get("disk_mb") is not None
-                else None
-            ),
-            network=_json_string(raw.get("network", "bridge"), "network"),
-            dns_servers=_json_string_list(raw.get("dns_servers", []), "dns_servers"),
-            network_policy=SandboxNetworkPolicy.from_dict(
-                raw.get("network_policy", {})
-            ),
-            ttl_seconds=(
-                _json_int(raw["ttl_seconds"], "ttl_seconds")
-                if raw.get("ttl_seconds") is not None
-                else None
-            ),
-            parkable=_json_bool(raw.get("parkable", False), "parkable"),
-            managed_process=_json_bool(
-                raw.get("managed_process", False), "managed_process"
-            ),
-            ssh=SandboxSshSpec.from_dict(raw.get("ssh")),
-            security=security,
-            filesystem=filesystem,
-            linux_host=SandboxLinuxHostSpec.from_dict(linux_host_raw),
-            labels=labels,
-            environment_root=(
-                _json_string(raw["environment_root"], "environment_root")
-                if raw.get("environment_root") is not None
-                else None
-            ),
-            toolkits=_json_string_list(raw.get("toolkits", []), "toolkits"),
+            id=p.id,
+            image=p.image,
+            profile=p.profile,
+            resource_class=p.resource_class,
+            gpu=GpuSpec.from_dict(p.gpu) if p.gpu is not None else None,
+            required_features=p.required_features,
+            command=p.command,
+            env=dict(p.env),
+            working_dir=p.working_dir,
+            memory_mb=p.memory_mb,
+            cpus=p.cpus,
+            disk_mb=p.disk_mb,
+            network=p.network,
+            dns_servers=p.dns_servers,
+            network_policy=SandboxNetworkPolicy.from_dict(p.network_policy),
+            ttl_seconds=p.ttl_seconds,
+            parkable=p.parkable,
+            managed_process=p.managed_process,
+            ssh=SandboxSshSpec.from_dict(p.ssh),
+            security=SandboxSecuritySpec.from_dict(sec_raw),
+            filesystem=SandboxFilesystemSpec.from_dict(fs_raw),
+            linux_host=SandboxLinuxHostSpec.from_dict(lh_raw),
+            labels=dict(p.labels),
+            environment_root=p.environment_root,
+            toolkits=p.toolkits,
         )
 
     def _validate_identity_and_env(self) -> None:
@@ -554,38 +372,28 @@ class SandboxSpec:
             )
         if not self.image.strip() or "\0" in self.image:
             raise ValueError("sandbox image is required.")
-        if self.environment_root is not None and not ENVIRONMENT_ROOT_RE.fullmatch(
-            self.environment_root
-        ):
+        if self.environment_root is not None and not ENVIRONMENT_ROOT_RE.fullmatch(self.environment_root):
             raise ValueError("environment_root must be a sha256 digest.")
         if len(self.toolkits) > MAX_TOOLKITS:
             raise ValueError(f"at most {MAX_TOOLKITS} toolkits are supported.")
-        names = [
-            match[1] if (match := TOOLKIT_REF_RE.fullmatch(ref)) else None
-            for ref in self.toolkits
-        ]
+        names = [m[1] if (m := TOOLKIT_REF_RE.fullmatch(ref)) else None for ref in self.toolkits]
         if None in names:
             raise ValueError("toolkits must be name:tag or name@sha256:<digest>.")
         if len(set(names)) != len(names):
             raise ValueError("each toolkit may appear once.")
-        if any("\0" in argument for argument in self.command):
+        if any("\0" in arg for arg in self.command):
             raise ValueError("sandbox command cannot contain NUL.")
         for key, value in self.env.items():
             if not ENV_KEY_RE.match(key):
                 raise ValueError(f"invalid environment variable name: {key!r}")
             if "\0" in value:
                 raise ValueError("sandbox environment values cannot contain NUL.")
-        if any("\0" in key or "\0" in value for key, value in self.labels.items()):
+        if any("\0" in k or "\0" in v for k, v in self.labels.items()):
             raise ValueError("sandbox labels cannot contain NUL.")
-        reserved_labels = sorted(
-            key
-            for key in self.labels
-            if key.lower().startswith(SANDBOX_RESERVED_LABEL_PREFIX)
-        )
-        if reserved_labels:
+        reserved = sorted(k for k in self.labels if k.lower().startswith(SANDBOX_RESERVED_LABEL_PREFIX))
+        if reserved:
             raise ValueError(
-                "sandbox labels must not use the reserved "
-                f"{SANDBOX_RESERVED_LABEL_PREFIX!r} prefix: {reserved_labels[0]!r}"
+                f"sandbox labels must not use the reserved {SANDBOX_RESERVED_LABEL_PREFIX!r} prefix: {reserved[0]!r}"
             )
 
     def _validate_resources_and_lifecycle(self) -> None:
@@ -599,60 +407,41 @@ class SandboxSpec:
             raise ValueError("sandbox resources are required.")
         if self.ttl_seconds is not None and self.ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive.")
-        if self.parkable and self.memory_mb is None:
-            raise ValueError("parkable sandboxes require an explicit memory_mb limit.")
-        if self.parkable and self.disk_mb is None:
-            raise ValueError("parkable sandboxes require an explicit disk_mb limit.")
-        if self.parkable and self.ssh.enabled:
-            raise ValueError(
-                "parkable sandboxes cannot expose SSH because direct host-port "
-                "sessions bypass the hibernation lifecycle barrier."
-            )
-        if self.managed_process and self.profile != "container":
-            raise ValueError(
-                "managed_process currently requires the container profile."
-            )
-        if self.managed_process and self.command:
-            raise ValueError(
-                "managed_process sandboxes start their primary command through the job API."
-            )
-        if self.managed_process and self.security.read_only_rootfs:
-            raise ValueError(
-                "managed_process requires a writable rootfs for its checkpointed ledger."
-            )
+        if self.parkable:
+            if self.memory_mb is None:
+                raise ValueError("parkable sandboxes require an explicit memory_mb limit.")
+            if self.disk_mb is None:
+                raise ValueError("parkable sandboxes require an explicit disk_mb limit.")
+            if self.ssh.enabled:
+                raise ValueError(
+                    "parkable sandboxes cannot expose SSH because direct host-port "
+                    "sessions bypass the hibernation lifecycle barrier."
+                )
+        if self.managed_process:
+            if self.profile != "container":
+                raise ValueError("managed_process currently requires the container profile.")
+            if self.command:
+                raise ValueError("managed_process sandboxes start their primary command through the job API.")
+            if self.security.read_only_rootfs:
+                raise ValueError("managed_process requires a writable rootfs for its checkpointed ledger.")
+            if self.security.supplementary_groups:
+                raise ValueError("managed_process does not yet support supplementary groups")
         if self.profile not in SANDBOX_PROFILES:
-            raise ValueError(
-                "profile must be one of: " + ", ".join(sorted(SANDBOX_PROFILES))
-            )
+            raise ValueError("profile must be one of: " + ", ".join(sorted(SANDBOX_PROFILES)))
         if self.resource_class not in SANDBOX_RESOURCE_CLASSES:
-            raise ValueError(
-                "resource_class must be one of: "
-                + ", ".join(sorted(SANDBOX_RESOURCE_CLASSES))
-            )
+            raise ValueError("resource_class must be one of: " + ", ".join(sorted(SANDBOX_RESOURCE_CLASSES)))
         if self.resource_class == "dedicated":
             if self.cpus is None or self.cpus < 1 or self.cpus != int(self.cpus):
-                raise ValueError(
-                    "dedicated sandboxes require a positive integer cpus limit."
-                )
+                raise ValueError("dedicated sandboxes require a positive integer cpus limit.")
             if self.memory_mb is None:
-                raise ValueError(
-                    "dedicated sandboxes require an explicit memory_mb limit."
-                )
+                raise ValueError("dedicated sandboxes require an explicit memory_mb limit.")
             if self.parkable:
-                raise ValueError(
-                    "dedicated sandboxes do not support parkable lifecycle yet."
-                )
+                raise ValueError("dedicated sandboxes do not support parkable lifecycle yet.")
         if self.gpu is not None:
             if not isinstance(self.gpu, GpuSpec):
                 raise ValueError("gpu must be a GpuSpec")
             if self.parkable:
-                raise ValueError(
-                    "GPU sandboxes do not support parkable lifecycle yet."
-                )
-        if self.managed_process and self.security.supplementary_groups:
-            raise ValueError(
-                "managed_process does not yet support supplementary groups"
-            )
+                raise ValueError("GPU sandboxes do not support parkable lifecycle yet.")
 
     def _validate_networking_and_subspecs(self) -> None:
         if not isinstance(self.network_policy, SandboxNetworkPolicy):
@@ -661,9 +450,7 @@ class SandboxSpec:
             if self.network != "bridge":
                 raise ValueError("relay egress requires bridge networking")
             if self.dns_servers or self.ssh.enabled:
-                raise ValueError(
-                    "relay egress does not allow custom DNS or inbound SSH"
-                )
+                raise ValueError("relay egress does not allow custom DNS or inbound SSH")
         if self.network not in {"none", "bridge"}:
             raise ValueError("network must be either 'none' or 'bridge'.")
         from .environment_contract import validate_requirements
@@ -700,29 +487,22 @@ class SandboxSpec:
             raw.pop("network_policy")
         else:
             raw["network_policy"] = self.network_policy.to_dict()
-        if self.required_features:
-            raw["required_features"] = list(self.required_features)
-        else:
-            raw.pop("required_features")
-        if self.dns_servers:
-            raw["dns_servers"] = list(self.dns_servers)
-        else:
-            raw.pop("dns_servers")
+        for key, value in (("required_features", self.required_features), ("dns_servers", self.dns_servers), ("toolkits", self.toolkits)):
+            if value:
+                raw[key] = list(value)
+            else:
+                raw.pop(key)
         raw["command"] = list(self.command)
         raw["ssh"] = self.ssh.to_dict()
         raw["security"] = self.security.to_dict()
         raw["filesystem"] = self.filesystem.to_dict()
         raw["linux_host"] = self.linux_host.to_dict()
         if self.environment_root is None:
-            raw.pop("environment_root")  # Specs without it keep their fingerprints.
-        if self.toolkits:
-            raw["toolkits"] = list(self.toolkits)
-        else:
-            raw.pop("toolkits")  # As environment_root: fingerprints stay unchanged.
+            raw.pop("environment_root")
         if self.resource_class == "shared":
-            raw.pop("resource_class")  # Specs without it keep their fingerprints.
+            raw.pop("resource_class")
         if self.gpu is None:
-            raw.pop("gpu")  # Specs without it keep their fingerprints.
+            raw.pop("gpu")
         else:
             raw["gpu"] = self.gpu.to_dict()
         return raw
@@ -730,21 +510,10 @@ class SandboxSpec:
     def requested_resources(self) -> ResourceQuantity:
         disk_mb = self.disk_mb or 0
         if self.parkable:
-            # Validation requires both bounds. Keep this defensive so resource
-            # accounting never silently falls back to sparse allocated blocks.
             if self.memory_mb is None or self.disk_mb is None:
-                raise ValueError(
-                    "parkable sandbox resources require memory_mb and disk_mb"
-                )
-            disk_mb = hibernation_disk_reservation_mb(
-                memory_mb=self.memory_mb,
-                writable_disk_mb=self.disk_mb,
-            )
-        return ResourceQuantity(
-            vcpu=self.cpus or 0.0,
-            memory_mb=self.memory_mb or 0,
-            disk_mb=disk_mb,
-        )
+                raise ValueError("parkable sandbox resources require memory_mb and disk_mb")
+            disk_mb = hibernation_disk_reservation_mb(memory_mb=self.memory_mb, writable_disk_mb=self.disk_mb)
+        return ResourceQuantity(vcpu=self.cpus or 0.0, memory_mb=self.memory_mb or 0, disk_mb=disk_mb)
 
 
 @dataclass(frozen=True)
@@ -761,27 +530,17 @@ class NodeDrainState:
         draining = bool(raw.get("draining", False))
         token = str(raw.get("token") or "").strip()
         try:
-            drain_activity_epoch = int(raw.get("drain_activity_epoch", 0))
+            epoch = int(raw.get("drain_activity_epoch", 0))
         except (TypeError, ValueError) as exc:
             raise ValueError("drain activity epoch must be an integer") from exc
-        if drain_activity_epoch < 0:
+        if epoch < 0:
             raise ValueError("drain activity epoch cannot be negative")
         if draining and not token:
             raise ValueError("persisted draining state requires a token")
-        return cls(
-            draining=draining,
-            token=token,
-            drain_activity_epoch=drain_activity_epoch,
-            admission_open=not draining,
-        )
+        return cls(draining=draining, token=token, drain_activity_epoch=epoch, admission_open=not draining)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "draining": self.draining,
-            "token": self.token,
-            "drain_activity_epoch": self.drain_activity_epoch,
-            "admission_open": self.admission_open,
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -825,21 +584,12 @@ class CommandResult:
 
 
 class CommandExecutor(Protocol):
-    def run(
-        self, argv: tuple[str, ...], *, input: bytes | None = None
-    ) -> CommandResult: ...
+    def run(self, argv: tuple[str, ...], *, input: bytes | None = None) -> CommandResult: ...
 
 
 class SubprocessExecutor:
-    def run(
-        self, argv: tuple[str, ...], *, input: bytes | None = None
-    ) -> CommandResult:
-        completed = subprocess.run(
-            list(argv),
-            input=input,
-            check=False,
-            capture_output=True,
-        )
+    def run(self, argv: tuple[str, ...], *, input: bytes | None = None) -> CommandResult:
+        completed = subprocess.run(list(argv), input=input, check=False, capture_output=True)
         stdout = completed.stdout or b""
         stderr = completed.stderr or b""
         return CommandResult(
@@ -854,22 +604,14 @@ class SubprocessExecutor:
 
 def linux_host_default_security() -> SandboxSecuritySpec:
     return SandboxSecuritySpec(
-        user=None,
-        cap_drop=(),
-        cap_add=(),
-        no_new_privileges=False,
-        pids_limit=None,
-        read_only_rootfs=False,
-        init=True,
+        user=None, cap_drop=(), cap_add=(), no_new_privileges=False,
+        pids_limit=None, read_only_rootfs=False, init=True,
     )
 
 
 def linux_host_default_filesystem() -> SandboxFilesystemSpec:
     return SandboxFilesystemSpec(
-        enforce_disk_quota=False,
-        workspace_path="/workspace",
-        tmpfs_mb=256,
-        run_tmpfs_mb=64,
+        enforce_disk_quota=False, workspace_path="/workspace", tmpfs_mb=256, run_tmpfs_mb=64,
     )
 
 
@@ -880,66 +622,6 @@ def sandbox_spec_fingerprint(spec: SandboxSpec) -> str:
 
 def sandbox_specs_match(existing: SandboxSpec, requested: SandboxSpec) -> bool:
     return existing == requested
-
-
-def _json_object(
-    raw: object,
-    name: str,
-    fields: set[str],
-) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise ValueError(f"{name} must be a JSON object")
-    unsupported = sorted(set(raw) - fields)
-    if unsupported:
-        raise ValueError(f"unsupported {name} fields: " + ", ".join(unsupported))
-    return raw
-
-
-def _json_bool(raw: object, name: str) -> bool:
-    if type(raw) is not bool:
-        raise ValueError(f"{name} must be a boolean")
-    return raw
-
-
-def _json_int(raw: object, name: str) -> int:
-    if type(raw) is not int:
-        raise ValueError(f"{name} must be an integer")
-    return raw
-
-
-def _json_optional_int(raw: object, name: str) -> int | None:
-    return None if raw is None else _json_int(raw, name)
-
-
-def _json_number(raw: object, name: str) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise ValueError(f"{name} must be a number")
-    return float(raw)
-
-
-def _json_string(raw: object, name: str) -> str:
-    if not isinstance(raw, str):
-        raise ValueError(f"{name} must be a string")
-    return raw
-
-
-def _json_string_list(raw: object, name: str) -> tuple[str, ...]:
-    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
-        raise ValueError(f"{name} must be a list of strings")
-    return tuple(raw)
-
-
-def _json_string_map(raw: object, name: str) -> dict[str, str]:
-    if not isinstance(raw, dict) or any(
-        not isinstance(key, str) or not isinstance(value, str)
-        for key, value in raw.items()
-    ):
-        raise ValueError(f"{name} must be an object of string values")
-    return dict(raw)
-
-
-def _valid_port(value: int) -> bool:
-    return 1 <= value <= 65535
 
 
 def validate_security_value(name: str, value: str) -> None:
