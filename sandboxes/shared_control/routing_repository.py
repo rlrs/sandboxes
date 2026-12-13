@@ -314,7 +314,6 @@ class PostgresRoutingStore(RoutingStore):
     def upsert_program_request_transition_with_change(self, route, **kwargs):
         with self._transaction() as conn:
             previous = self.program_request_readonly(kwargs["request_id"].strip())
-            kwargs["_connection"] = conn
             current, changed = super().upsert_program_request_transition_with_change(
                 route, **kwargs
             )

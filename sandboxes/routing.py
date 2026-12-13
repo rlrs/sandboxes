@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -9,7 +8,7 @@ import os
 from pathlib import Path
 import re
 from threading import Lock
-from typing import Any, Iterable, Mapping, Protocol
+from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
 from .models import (
@@ -52,12 +51,6 @@ _UNINITIALISED = (
 
 class RoutingUnavailable(RuntimeError):
     """The routing authority cannot answer now; the gateway answers 503, retryable."""
-
-
-class RoutingConnection(Protocol):
-    """A routing transaction's PostgreSQL connection."""
-
-    def execute(self, query: str, parameters: Any = ()) -> Any: ...
 
 
 def open_routing_store(path: Path):
@@ -765,10 +758,7 @@ class RoutingStore:
                 "managed process does not belong to the routed sandbox generation"
             )
         record.validate()
-        # Status polls refresh updated_at even when the managed process has not
-        # changed. Read both generation and cached record in one SQL snapshot;
-        # unchanged polls need no write transaction.
-        with self._connect() as conn:
+        with self._transaction() as conn:
             row = conn.execute(
                 """
                 SELECT s.generation, m.record_json FROM sandboxes AS s
@@ -777,33 +767,16 @@ class RoutingStore:
                 """,
                 (route.sandbox_id,),
             ).fetchone()
-        if row is None or int(row["generation"]) != route.generation:
-            raise SandboxRouteConflictError(
-                "managed process route generation is no longer current"
-            )
-        if row["record_json"] is not None:
-            cached = ManagedProcessRecord.from_dict(json.loads(row["record_json"]))
-            if replace(cached, updated_at=record.updated_at) == record:
-                return cached
-        # Changed records retain generation and sequence checks in the write
-        # transaction.
-        with self._transaction() as conn:
-            current_route = self._get_sandbox_unlocked(conn, route.sandbox_id)
-            if (
-                current_route is None
-                or current_route.generation != route.generation
-            ):
+            if row is None or int(row["generation"]) != route.generation:
                 raise SandboxRouteConflictError(
                     "managed process route generation is no longer current"
                 )
-            existing_row = conn.execute(
-                "SELECT record_json FROM managed_processes WHERE sandbox_id = %s",
-                (route.sandbox_id,),
-            ).fetchone()
-            if existing_row is not None:
+            if row["record_json"] is not None:
                 existing = ManagedProcessRecord.from_dict(
-                    json.loads(existing_row["record_json"])
+                    json.loads(row["record_json"])
                 )
+                if replace(existing, updated_at=record.updated_at) == record:
+                    return existing
                 if existing.sandbox_generation > record.sandbox_generation:
                     raise SandboxRouteConflictError(
                         "managed process generation is fenced by newer state"
@@ -985,15 +958,28 @@ class RoutingStore:
         wake_started_at: str | None = None,
         last_error: str = "",
         clear_error: bool = False,
-        _connection=None,
     ) -> tuple[ProgramRequestState, bool]:
         request_id, rollout_id = validate_program_transition_args(
             request_id=request_id, rollout_id=rollout_id, state=state
         )
         transition_at = transition_at or utc_now().isoformat()
-
-        def project(existing):
-            return project_program_request_transition(
+        with self._transaction() as conn:
+            snapshot = conn.execute(
+                """SELECT s.generation AS current_generation, p.*
+                FROM sandboxes s LEFT JOIN program_requests p ON p.request_id = %s
+                WHERE s.sandbox_id = %s""",
+                (request_id, route.sandbox_id),
+            ).fetchone()
+            if snapshot is None or snapshot["current_generation"] != route.generation:
+                raise SandboxRouteConflictError(
+                    "program transition does not own the current sandbox generation"
+                )
+            existing = (
+                _program_request_from_row(snapshot)
+                if snapshot["request_id"] is not None
+                else None
+            )
+            outcome = project_program_request_transition(
                 existing,
                 route,
                 request_id=request_id,
@@ -1009,37 +995,6 @@ class RoutingStore:
                 state_cls=ProgramRequestState,
                 conflict_error_cls=SandboxRouteConflictError,
             )
-
-        def read_current(conn):
-            snapshot = conn.execute(
-                """SELECT s.generation AS current_generation, p.*
-                FROM sandboxes s LEFT JOIN program_requests p ON p.request_id = %s
-                WHERE s.sandbox_id = %s""",
-                (request_id, route.sandbox_id),
-            ).fetchone()
-            if snapshot is None or snapshot["current_generation"] != route.generation:
-                raise SandboxRouteConflictError(
-                    "program transition does not own the current sandbox generation"
-                )
-            return (
-                _program_request_from_row(snapshot)
-                if snapshot["request_id"] is not None
-                else None
-            )
-
-        # Retries are observational. Changed projections recheck both request
-        # identity and generation in one joined read inside the transaction.
-        with (
-            self._connect() if _connection is None else nullcontext(_connection)
-        ) as conn:
-            previous = read_current(conn)
-        if previous is not None and not project(previous).changed:
-            return previous, False
-        with (
-            self._transaction() if _connection is None else nullcontext(_connection)
-        ) as conn:
-            existing = read_current(conn) if _connection is None else previous
-            outcome = project(existing)
             if not outcome.changed:
                 return existing, False
             projected = outcome.state
@@ -1123,7 +1078,6 @@ class RoutingStore:
         snapshot_repository: str | None = None,
         snapshot_tag: str | None = None,
         storage_snapshot: dict[str, Any] | None = None,
-        _connection=None,
     ) -> SandboxRoute | None:
         """Change only the state of the exact routed sandbox incarnation.
 
@@ -1140,7 +1094,7 @@ class RoutingStore:
         )
         # The transaction serializes this database-only mutation. Inventory
         # projection must not block lifecycle progress.
-        with (self._transaction() if _connection is None else nullcontext(_connection)) as conn:
+        with self._transaction() as conn:
             current = self._get_sandbox_unlocked(conn, route.sandbox_id)
             stored = plan_sandbox_state_transition(
                 current,
@@ -1165,17 +1119,16 @@ class RoutingStore:
     ):
         """Confirm ownership and its program outcome in one FULL commit."""
         program = (None, False)
-        with self._transaction() as conn:
+        with self._transaction():
             updated = self.set_sandbox_state_if_current(
                 route, expected_states={"parked", "waking", "running"}, state="running",
                 node_epoch=node_epoch, activity_epoch=activity_epoch,
                 storage_schema=route.storage_schema, snapshot_manifest_digest="",
                 snapshot_repository="", snapshot_tag="", storage_snapshot={},
-                _connection=conn,
             )
             if updated is not None and program_transition is not None:
                 program = self.upsert_program_request_transition_with_change(
-                    updated, **program_transition, _connection=conn,
+                    updated, **program_transition,
                 )
         return updated, program
 
@@ -1307,19 +1260,18 @@ class RoutingStore:
             current=self._get_sandbox_unlocked(conn,route.sandbox_id)
             if current is None or current.delete_operation_id or not _same_sandbox_route_incarnation(current,route):
                 return None
-            return self.upsert_sandbox(route,allow_node_epoch_adoption=allow_node_epoch_adoption,_connection=conn)
+            return self.upsert_sandbox(route,allow_node_epoch_adoption=allow_node_epoch_adoption)
 
     def upsert_sandbox(
         self,
         route: SandboxRoute,
         *,
         allow_node_epoch_adoption: bool = True,
-        _connection=None,
     ) -> SandboxRoute:
         now = utc_now().isoformat()
-        with (self._transaction() if _connection is None else nullcontext(_connection)) as conn:
+        with self._transaction() as conn:
             existing = self._get_sandbox_unlocked(conn, route.sandbox_id)
-            if existing is not None and not _route_update_is_current(
+            if existing is not None and not route_update_is_current(
                 existing,
                 route,
                 allow_node_epoch_adoption=allow_node_epoch_adoption,
@@ -1349,7 +1301,7 @@ class RoutingStore:
 
     def _claim_prepared_capacity_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         route: SandboxRoute,
     ) -> PreparedCapacityDemand | None:
         route_image = str(route.spec.get("image") or "").strip()
@@ -1564,7 +1516,7 @@ class RoutingStore:
                         current, route):
                     confirmed.append(None)
                     continue
-                confirmed.append(self.upsert_sandbox(route, _connection=conn))
+                confirmed.append(self.upsert_sandbox(route))
                 if group_id:
                     conn.execute(
                         """INSERT INTO sandbox_group_members(sandbox_id, group_id, generation)
@@ -1817,39 +1769,24 @@ class RoutingStore:
                 node_epoch=node_epoch,
                 activity_epoch=activity_epoch,
                 route_with_inventory_snapshot=route_with_inventory_snapshot,
-                route_update_is_current=_route_update_is_current,
+                route_update_is_current=route_update_is_current,
             )
             for candidate in updates.writes:
                 self._write_sandbox(conn, candidate)
             if updates.storage_dependencies:
+                dep_rows = [
+                    [
+                        dep.sandbox_id,
+                        dep.generation,
+                        _object_json({"publication": dep.publication}) if dep.publication else "{}",
+                    ]
+                    for dep in updates.storage_dependencies
+                ]
                 if updates.unique_observations:
-                    self._write_storage_dependencies(
-                        conn,
-                        [
-                            [
-                                dep.sandbox_id,
-                                dep.generation,
-                                _object_json({"publication": dep.publication})
-                                if dep.publication
-                                else "{}",
-                            ]
-                            for dep in updates.storage_dependencies
-                        ],
-                    )
+                    self._write_storage_dependencies(conn, dep_rows)
                 else:
-                    for dep in updates.storage_dependencies:
-                        self._write_storage_dependencies(
-                            conn,
-                            [
-                                [
-                                    dep.sandbox_id,
-                                    dep.generation,
-                                    _object_json({"publication": dep.publication})
-                                    if dep.publication
-                                    else "{}",
-                                ]
-                            ],
-                        )
+                    for row in dep_rows:
+                        self._write_storage_dependencies(conn, [row])
             if updates.accepted_ids:
                 conn.execute(
                     "DELETE FROM pending WHERE sandbox_id = ANY(%s)",
@@ -1963,54 +1900,43 @@ class RoutingStore:
             ).fetchall()
         return wanted & {(str(row[0]), int(row[1])) for row in rows}
 
+    def _retire_lost_routes_unlocked(
+        self, conn: Any, routes: Iterable[SandboxRoute], *, terminal_error: str,
+    ) -> list[SandboxRoute]:
+        removed: list[SandboxRoute] = []
+        preserved: list[SandboxRoute] = []
+        for route in routes:
+            if sandbox_owner_loss_disposition(route) is SandboxOwnerLossDisposition.RECOVER_DETACHED:
+                preserved.append(route)
+            else:
+                removed.append(route)
+        detached_at = utc_now().isoformat()
+        for route in preserved:
+            self._detach_owner_lost_route_unlocked(conn, route, updated_at=detached_at)
+        for route in removed:
+            self._delete_sandbox_unlocked(conn, route, terminal_error=terminal_error)
+        return removed
+
     def delete_sandboxes_for_jobs_with_error(
         self,
         job_ids: Iterable[str],
         *,
         terminal_error: str = "",
     ) -> list[SandboxRoute]:
-        """Forget non-portable sandboxes owned by terminated VM jobs.
-
-        A fully published storage-native parked route is intentionally retained:
-        it is content-addressed remote state and can be adopted by another node
-        after complete source-node loss.  Every live exec session still belongs
-        to the lost process incarnation and is removed.
-        """
-
+        """Forget non-portable sandboxes owned by terminated VM jobs."""
         target_ids = tuple(sorted({str(job_id) for job_id in job_ids if str(job_id)}))
         if not target_ids:
             return []
-        removed: list[SandboxRoute] = []
-        preserved: list[SandboxRoute] = []
         with self._transaction() as conn:
-            for job_id in target_ids:
+            routes = [
+                route
+                for job_id in target_ids
                 for row in conn.execute(
                     "SELECT * FROM sandboxes WHERE job_id = %s ORDER BY sandbox_id", (job_id,),
-                ).fetchall():
-                    route = _sandbox_route_from_row(row)
-                    if route is not None:
-                        if (
-                            sandbox_owner_loss_disposition(route)
-                            is SandboxOwnerLossDisposition.RECOVER_DETACHED
-                        ):
-                            preserved.append(route)
-                        else:
-                            removed.append(route)
-            for route in preserved:
-                self._detach_owner_lost_route_unlocked(
-                    conn,
-                    route,
-                    updated_at=utc_now().isoformat(),
-                )
-            for route in removed:
-                self._delete_sandbox_unlocked(
-                    conn,
-                    route,
-                    terminal_error=terminal_error,
-                )
-        if not removed and not preserved:
-            return []
-        return removed
+                ).fetchall()
+                if (route := _sandbox_route_from_row(row)) is not None
+            ]
+            return self._retire_lost_routes_unlocked(conn, routes, terminal_error=terminal_error)
 
     def delete_stale_sandboxes(
         self,
@@ -2021,46 +1947,22 @@ class RoutingStore:
     ) -> list[SandboxRoute]:
         keep_jobs = {str(job_id) for job_id in active_job_ids if str(job_id)}
         keep_nodes = {str(node_id) for node_id in active_node_ids if str(node_id)}
-        removed: list[SandboxRoute] = []
-        preserved: list[SandboxRoute] = []
         with self._transaction() as conn:
             rows = conn.execute(f"{_SANDBOX_SELECT_SQL} ORDER BY sandbox_id").fetchall()
+            stale: list[SandboxRoute] = []
             for row in rows:
                 route = _sandbox_route_from_row(row)
-                if route is None:
+                if route is None or route.job_id in keep_jobs or route.node_id in keep_nodes:
                     continue
-                if route.job_id in keep_jobs or route.node_id in keep_nodes:
-                    continue
-                reference = parse_iso_datetime(
-                    route.updated_at
-                ) or parse_iso_datetime(route.created_at)
-                if reference is None or reference > older_than:
-                    continue
-                if (
-                    sandbox_owner_loss_disposition(route)
-                    is SandboxOwnerLossDisposition.RECOVER_DETACHED
-                ):
-                    preserved.append(route)
-                else:
-                    removed.append(route)
-            detached_at = utc_now().isoformat()
-            for route in preserved:
-                self._detach_owner_lost_route_unlocked(
-                    conn,
-                    route,
-                    updated_at=detached_at,
-                )
-            # The owner job is gone from the provider: the same loss as a
-            # proven reboot, so clients see 410 node_lost, never a 404.
-            for route in removed:
-                self._delete_sandbox_unlocked(conn, route, terminal_error="node_lost")
-        if not removed and not preserved:
-            return []
-        return removed
+                reference = parse_iso_datetime(route.updated_at) or parse_iso_datetime(route.created_at)
+                if reference is not None and reference <= older_than:
+                    stale.append(route)
+            # The owner job is gone from the provider: clients see 410 node_lost, never 404.
+            return self._retire_lost_routes_unlocked(conn, stale, terminal_error="node_lost")
 
     def _detach_owner_lost_route_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         route: SandboxRoute,
         *,
         updated_at: str,
@@ -2080,7 +1982,7 @@ class RoutingStore:
 
     def _delete_sandbox_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         route: SandboxRoute | str,
         *,
         terminal_error: str = "",
@@ -2140,7 +2042,7 @@ class RoutingStore:
 
     @staticmethod
     def _terminalize_program_requests_unlocked(
-        conn: RoutingConnection,
+        conn: Any,
         sandbox_id: str,
         *,
         generation: int | None = None,
@@ -2205,7 +2107,7 @@ class RoutingStore:
             True,
         )
 
-    def _get_demand_unlocked(self, conn: RoutingConnection, kind: str, key: str) -> Any:
+    def _get_demand_unlocked(self, conn: Any, kind: str, key: str) -> Any:
         table, pk, cols, loader, _ = self._demand_spec(kind)
         row = conn.execute(
             f"SELECT {', '.join(cols)} FROM {table} WHERE {pk} = %s",
@@ -2213,7 +2115,7 @@ class RoutingStore:
         ).fetchone()
         return loader(row) if row is not None else None
 
-    def _write_demand_row(self, conn: RoutingConnection, kind: str, values: tuple[Any, ...]) -> None:
+    def _write_demand_row(self, conn: Any, kind: str, values: tuple[Any, ...]) -> None:
         table, pk, cols, _, _ = self._demand_spec(kind)
         placeholders = ", ".join("%s" for _ in cols)
         updates = ", ".join(f"{col} = excluded.{col}" for col in cols[1:])
@@ -2266,60 +2168,18 @@ class RoutingStore:
             return self._get_demand_unlocked(conn, "pending", sandbox_id)
 
     def upsert_pending(
-        self,
-        sandbox_id: str,
-        resources: ResourceQuantity,
-        *,
-        generation: int = 0,
-        operation_id: str = "",
-        spec_hash: str = "",
-        failure_reason: str = "",
-        resource_class: str = "shared",
-        gpu: GpuSpec | None = None,
+        self, sandbox_id: str, resources: ResourceQuantity, **kwargs: Any,
     ) -> None:
-        now = utc_now()
         with self._transaction() as conn:
-            self._upsert_pending_unlocked(
-                conn,
-                sandbox_id,
-                resources,
-                now=now,
-                generation=generation,
-                operation_id=operation_id,
-                spec_hash=spec_hash,
-                failure_reason=failure_reason,
-                resource_class=resource_class,
-                gpu=gpu,
-            )
+            self._upsert_pending_unlocked(conn, sandbox_id, resources, now=utc_now(), **kwargs)
 
     def upsert_pending_with_demand(
-        self,
-        sandbox_id: str,
-        resources: ResourceQuantity,
-        *,
-        generation: int = 0,
-        operation_id: str = "",
-        spec_hash: str = "",
-        failure_reason: str = "",
-        resource_class: str = "shared",
-        gpu: GpuSpec | None = None,
+        self, sandbox_id: str, resources: ResourceQuantity, **kwargs: Any,
     ) -> tuple[PendingSandboxDemand, SandboxDemand]:
         """Persist pending demand and return aggregate demand in one transaction."""
-
         now_datetime = utc_now()
         with self._transaction() as conn:
-            stored = self._upsert_pending_unlocked(
-                conn,
-                sandbox_id,
-                resources,
-                now=now_datetime,
-                generation=generation,
-                operation_id=operation_id,
-                spec_hash=spec_hash,
-                failure_reason=failure_reason,
-                resource_class=resource_class,
-                gpu=gpu,
-            )
+            stored = self._upsert_pending_unlocked(conn, sandbox_id, resources, now=now_datetime, **kwargs)
             self._prune_expired_unlocked(conn, now_datetime)
             return stored, self._sandbox_demand_unlocked(conn, now_datetime)
 
@@ -2368,13 +2228,6 @@ class RoutingStore:
         ttl_seconds: int,
         image: str = "",
     ) -> PreparedCapacityDemand:
-        if isinstance(count, bool) or not isinstance(count, int):
-            raise ValueError("prepared capacity count must be an integer")
-        if not 1 <= count <= MAX_PREPARED_CAPACITY_COUNT:
-            raise ValueError(
-                "prepared capacity count must be between 1 and "
-                f"{MAX_PREPARED_CAPACITY_COUNT}"
-            )
         now = utc_now()
         with self._transaction() as conn:
             existing = self._get_demand_unlocked(conn, "prepared_capacity", prepare_id)
@@ -2458,7 +2311,7 @@ class RoutingStore:
 
     def _prune_expired_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         now: datetime,
     ) -> None:
         pending_cutoff = (
@@ -2489,7 +2342,7 @@ class RoutingStore:
             (terminal_cutoff,),
         )
 
-    def _load_demand_table_unlocked(self, conn: RoutingConnection, kind: str) -> dict[str, Any]:
+    def _load_demand_table_unlocked(self, conn: Any, kind: str) -> dict[str, Any]:
         table, pk, cols, loader, _ = self._demand_spec(kind)
         return {
             getattr(item, pk): item
@@ -2499,7 +2352,7 @@ class RoutingStore:
 
     def _sandbox_demand_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         now: datetime,
     ) -> SandboxDemand:
         return _build_sandbox_demand(
@@ -2510,7 +2363,7 @@ class RoutingStore:
             include_owner_image=False,
         )
 
-    def _load_unlocked(self, conn: RoutingConnection) -> RoutingState:
+    def _load_unlocked(self, conn: Any) -> RoutingState:
         return RoutingState(
             sandboxes={
                 route.sandbox_id: route
@@ -2525,7 +2378,7 @@ class RoutingStore:
 
     def _sandbox_routes_for_node_url_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         node_url: str,
         *,
         excluded_ids: Iterable[str] = (),
@@ -2541,7 +2394,7 @@ class RoutingStore:
 
     def _get_sandbox_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         sandbox_id: str,
     ) -> SandboxRoute | None:
         row = conn.execute(
@@ -2552,15 +2405,15 @@ class RoutingStore:
 
     def _upsert_pending_unlocked(
         self,
-        conn: RoutingConnection,
+        conn: Any,
         sandbox_id: str,
         resources: ResourceQuantity,
         *,
         now: datetime,
-        generation: int,
-        operation_id: str,
-        spec_hash: str,
-        failure_reason: str,
+        generation: int = 0,
+        operation_id: str = "",
+        spec_hash: str = "",
+        failure_reason: str = "",
         resource_class: str = "shared",
         gpu: GpuSpec | None = None,
     ) -> PendingSandboxDemand:
@@ -2606,6 +2459,9 @@ class RoutingStore:
              route.snapshot_tag, _object_json(route.storage_snapshot), route.updated_at,
              route.sandbox_id),
         )
+        self._upsert_storage_dependency(conn, route)
+
+    def _upsert_storage_dependency(self, conn: Any, route: SandboxRoute) -> None:
         if route.storage_snapshot:
             conn.execute(
                 """INSERT INTO sandbox_storage_dependencies VALUES (%s, %s, %s)
@@ -2614,7 +2470,7 @@ class RoutingStore:
                 (route.sandbox_id, route.generation, _object_json(route.storage_snapshot)),
             )
 
-    def _write_sandbox(self, conn: RoutingConnection, route: SandboxRoute) -> None:
+    def _write_sandbox(self, conn: Any, route: SandboxRoute) -> None:
         conn.execute(
             _SANDBOX_UPSERT_SQL,
             (
@@ -2633,14 +2489,7 @@ class RoutingStore:
             "DELETE FROM sandbox_storage_dependencies WHERE sandbox_id = %s AND generation != %s",
             (route.sandbox_id, route.generation),
         )
-        if route.storage_snapshot:
-            conn.execute(
-                """INSERT INTO sandbox_storage_dependencies VALUES (%s, %s, %s)
-                ON CONFLICT(sandbox_id) DO UPDATE SET
-                    generation = excluded.generation,
-                    storage_snapshot_json = excluded.storage_snapshot_json""",
-                (route.sandbox_id, route.generation, _object_json(route.storage_snapshot)),
-            )
+        self._upsert_storage_dependency(conn, route)
         conn.execute(
             """INSERT INTO sandbox_generation_hwm (sandbox_id, generation) VALUES (%s, %s)
             ON CONFLICT(sandbox_id) DO UPDATE SET generation =
@@ -2648,7 +2497,7 @@ class RoutingStore:
             (route.sandbox_id, route.generation),
         )
 
-    def _write_pending(self, conn: RoutingConnection, item: PendingSandboxDemand) -> None:
+    def _write_pending(self, conn: Any, item: PendingSandboxDemand) -> None:
         self._write_demand_row(
             conn,
             "pending",
@@ -2667,14 +2516,14 @@ class RoutingStore:
             ),
         )
 
-    def _write_image_build(self, conn: RoutingConnection, item: PendingImageBuildDemand) -> None:
+    def _write_image_build(self, conn: Any, item: PendingImageBuildDemand) -> None:
         self._write_demand_row(
             conn,
             "image_builds",
             (item.image_id, item.tag, item.created_at, item.updated_at, item.attempts),
         )
 
-    def _write_prepared(self, conn: RoutingConnection, item: PreparedCapacityDemand) -> None:
+    def _write_prepared(self, conn: Any, item: PreparedCapacityDemand) -> None:
         self._write_demand_row(
             conn,
             "prepared_capacity",
@@ -2689,26 +2538,12 @@ class RoutingStore:
             ),
         )
 
-    def _write_prepared_builder(self, conn: RoutingConnection, item: PreparedBuilderDemand) -> None:
+    def _write_prepared_builder(self, conn: Any, item: PreparedBuilderDemand) -> None:
         self._write_demand_row(
             conn,
             "prepared_builders",
             (item.prepare_id, item.count, item.created_at, item.updated_at, item.expires_at),
         )
-
-def _string(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip()
-    return stripped or None
-
-
-def _nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
 
 def route_update_is_current(
     existing: SandboxRoute,
@@ -2737,9 +2572,6 @@ def route_update_is_current(
         ):
             return False
     return True
-
-
-_route_update_is_current = route_update_is_current
 
 
 def _same_sandbox_route_incarnation(
