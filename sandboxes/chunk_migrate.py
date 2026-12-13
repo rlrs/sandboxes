@@ -5,7 +5,6 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
-import sqlite3
 
 DURABLE_OWNERS = ("image-pool:", "image-foundation:", "shared-task:", "shared-source:")
 CLI = "import sys; from sandboxes.cli import main; sys.exit(main(sys.argv[1:]))"
@@ -14,48 +13,6 @@ CLI = "import sys; from sandboxes.cli import main; sys.exit(main(sys.argv[1:]))"
 # carry the dispatched root). Any other owner (a build's FROM, an image pull,
 # one unknown) keeps the manifest.
 OCI_FREE_OWNERS = DURABLE_OWNERS + ("sandbox-route:", "create-image-pull:", "image-recipe-pinned:")
-
-
-def pinned_references(values):
-    """(repository, digest) for every pinned image reference found in nested values."""
-    from .managed_registry import manifest_digest_from_image_ref, registry_repository_tag_from_image_ref
-    found, stack = set(), list(values)
-    while stack:
-        value = stack.pop()
-        if isinstance(value, dict):
-            stack.extend(value.values())
-        elif isinstance(value, (list, tuple)):
-            stack.extend(value)
-        elif isinstance(value, str) and "@sha256:" in value:
-            if value.lstrip().startswith(("{", "[")):
-                try:
-                    stack.append(json.loads(value))
-                except ValueError:
-                    pass
-                continue
-            coordinates, digest = registry_repository_tag_from_image_ref(value), manifest_digest_from_image_ref(value)
-            if coordinates and digest:
-                found.add((coordinates[0], digest))
-    return found
-
-
-def build_inputs(catalog_file):
-    """Images a build names (prepared sources, foundations, decisions): their
-    OCI manifests stay byte-identical (plan §5). Also family by foundation."""
-    inputs, families = set(), {}
-    if not Path(catalog_file).exists():
-        return inputs, families
-    db = sqlite3.connect(f"file:{catalog_file}?mode=ro", uri=True)
-    try:
-        for table in ("prepared_sources", "prepared_foundations", "prepared_decisions"):
-            for row in db.execute(f"SELECT * FROM {table}"):  # noqa: S608 - fixed table names
-                inputs |= pinned_references(row)
-        for family, payload in db.execute("SELECT family, payload FROM prepared_foundations"):
-            for key in pinned_references([payload]):
-                families.setdefault(key, f"foundation:{family}")
-    finally:
-        db.close()
-    return inputs, families
 
 
 def manifest_readers(routing_store):
@@ -82,7 +39,7 @@ def receipt_binds(row, receipt):
         return False
 
 
-def release_oci(roots, client, usage, wave, *, catalog_file, routing_store, keys=None, execute=False,
+def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute=False,
                 include_build_inputs=False, receipts=None):
     """Delete the OCI manifest of each released image that is not a build input,
     after remembering its tags, so its tag and digest references resolve from
@@ -90,7 +47,7 @@ def release_oci(roots, client, usage, wave, *, catalog_file, routing_store, keys
     from datetime import datetime, timezone
     from .managed_registry import RegistryRequestError, is_digest_protection_tag
     from .registry_retention import REFERENCE_PRUNE_BATCH, list_repository_tags
-    inputs, readers, done = build_inputs(catalog_file)[0], manifest_readers(routing_store), roots.oci_released()
+    readers, done = manifest_readers(routing_store), roots.oci_released()
     regenerable, receipts = roots.regenerable(), receipts or {}
     summary = {"wave": wave, "execute": execute, "images": 0, "build_inputs": 0, "gone": 0, "read_by_routes": 0,
                "leased": {}, "released": 0, "layer_bytes": 0, "unique_layer_bytes": 0, "errors": {},
@@ -103,7 +60,7 @@ def release_oci(roots, client, usage, wave, *, catalog_file, routing_store, keys
         summary["images"] += 1
         if key in receipts and receipt_binds(row, receipts[key]):
             receipted[key] = receipts[key]
-        if row["build_input"] or key in inputs:  # The catalog is reread: a decision may name it since.
+        if row["build_input"]:
             summary["build_inputs"] += 1
             if not include_build_inputs:
                 continue

@@ -1,7 +1,6 @@
 """Chunk store M2 OCI release (plan §5.4): a released image keeps resolving,
 by tag and by digest, after ``chunk-migrate release-oci`` deletes its OCI
 manifest, and the release deletes nothing a lease, route or build still needs."""
-import sqlite3
 from types import SimpleNamespace
 import unittest
 
@@ -93,17 +92,10 @@ class OciReleaseTests(unittest.TestCase):
         client, images = RegistryClient(self.oci.url), {}
         for name in "abcdefg":
             images[name] = self.oci.push(f"ucloud-managed/{name}", "v1", self.source, ((D["9"], 100), (D[str(ord(name) % 7 + 1)], 10)))
-            self.released(roots, f"ucloud-managed/{name}", images[name], build_input=name == "b",
+            self.released(roots, f"ucloud-managed/{name}", images[name], build_input=name in {"b", "c"},
                           state="switched" if name == "g" else "released")
         self.oci.tags[("ucloud-managed/a", "latest")] = images["a"]
         client.ensure_digest_protection_tag("ucloud-managed/a", images["a"])
-        catalog = self.root / "prepared-images.sqlite3"
-        db = sqlite3.connect(catalog)
-        for table in ("prepared_sources", "prepared_foundations", "prepared_decisions"):
-            db.execute(f"CREATE TABLE {table} (payload TEXT, family TEXT)")
-        db.execute("INSERT INTO prepared_decisions VALUES (?, '')", (f"r:5000/ucloud-managed/c:v1@{images['c']}",))
-        db.commit()
-        db.close()
         for owner, name in (("image-pool:a", "a"), ("sandbox-route:v1:x", "a"), ("prepared-build:v1:y", "d")):
             usage.acquire_reference(f"ucloud-managed/{name}", "v1", owner, digest=images[name])
         state = SimpleNamespace(prepared={"p": SimpleNamespace(image="r:5000/ucloud-managed/f:v1")},
@@ -113,7 +105,7 @@ class OciReleaseTests(unittest.TestCase):
         routes = SimpleNamespace(load=lambda: state)
 
         def release(execute):
-            return release_oci(roots, client, usage, "3", catalog_file=catalog, routing_store=routes, execute=execute)
+            return release_oci(roots, client, usage, "3", routing_store=routes, execute=execute)
         dry = release(False)
         self.assertEqual({key: dry[key] for key in ("images", "build_inputs", "read_by_routes", "leased", "released",
                                                     "layer_bytes", "unique_layer_bytes", "gone", "errors")},
@@ -183,8 +175,7 @@ class OciReleaseTests(unittest.TestCase):
             roots.transition(repository, digest, "switched")
             roots.transition(repository, digest, "released")
             summary = release_oci(roots, RegistryClient(oci.url), RegistryUsageStore(self.root / "usage.sqlite"),
-                                  "3", catalog_file=self.root / "none.sqlite3",
-                                  routing_store=open_routing_store(fleet.routing_file), execute=True)
+                                  "3", routing_store=open_routing_store(fleet.routing_file), execute=True)
             self.assertEqual((summary["released"], (repository, digest) in oci.manifests), (1, False), summary)
             pulls_before = sum(1 for method, path in node.requests if method == "POST" and path == "/v1/images/pull")
             for sandbox_id, image in (("by-tag", tag_ref), ("by-digest", digest_ref)):

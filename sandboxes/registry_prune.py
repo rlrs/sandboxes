@@ -414,7 +414,6 @@ def run_rafs_oci_release(
         return {"skipped": "repository_prefix_outside_managed"}, set(), 0
 
     from .chunk_migrate import (
-        build_inputs,
         linked_revisions,
         release_oci,
         release_originals,
@@ -426,7 +425,6 @@ def run_rafs_oci_release(
     )
     from .environment_config import load_trusted_keys
     from .gateway.image_roots import ImageRootsStore, roots_path
-    from .prepared_images import catalog_path
 
     try:
         trusted_keys = load_trusted_keys(environments_cfg.trusted_keys_file)
@@ -455,17 +453,11 @@ def run_rafs_oci_release(
             continue
         by_key.setdefault((record.repository, record.digest), []).append(record)
 
-    catalog = catalog_path(config.image_file())
-    inputs, _ = build_inputs(catalog)
     eligible: list[tuple[str, str, str, str]] = []
     skipped_recent = 0
     skipped_non_rafs = 0
-    skipped_build_input = 0
     errors: dict[str, str] = {}
     for (repo, digest), aliases in sorted(by_key.items()):
-        if (repo, digest) in inputs:
-            skipped_build_input += 1
-            continue
         times = [tag_time(alias) for alias in aliases]
         if any(ts is None or ts >= cutoff for ts in times):
             skipped_recent += 1
@@ -490,7 +482,6 @@ def run_rafs_oci_release(
         "candidates": len(eligible),
         "skipped_recent": skipped_recent,
         "skipped_non_rafs": skipped_non_rafs,
-        "skipped_build_input": skipped_build_input,
         "released_manifests": 0,
         "released_originals": 0,
         "errors": errors,
@@ -536,7 +527,6 @@ def run_rafs_oci_release(
                 client,
                 usage_store,
                 wave,
-                catalog_file=catalog,
                 routing_store=routing_store,
                 keys=wave_keys,
                 execute=True,

@@ -450,7 +450,7 @@ class ImageBuilds:
         self,
         ex: Any,
         raw: dict[str, Any],
-    ) -> tuple[bytes, Any, bool, tuple[str, int] | None, Any]:
+    ) -> tuple[bytes, Any, bool, tuple[str, int] | None]:
         context_reference = uploaded_build_context_reference(raw, ex.build_context_store)
         if context_reference is not None:
             ex.build_context_store.touch(context_reference[0])
@@ -459,28 +459,8 @@ class ImageBuilds:
             registry_url=self.registry_refs.registry_url,
             registry_worker_url=self.registry_refs.registry_worker_url,
         )
-        prepared_resolution = None
-        prepared_catalog = getattr(ex, "prepared_image_catalog", None)
-        if prepared_catalog is not None:
-            from ..prepared_images import resolve_build
-
-            raw, prepared_resolution = resolve_build(
-                prepared_catalog,
-                ex.build_context_store,
-                raw,
-                spec,
-                protect=lambda reference: self.registry_refs.ensure_image_lease(
-                    reference,
-                    registry_operation_lease_owner(
-                        "prepared-build",
-                        {"id": spec.id, "context": raw["context_archive_digest"]},
-                    ),
-                    touch=True,
-                ),
-            )
-            context_reference = uploaded_build_context_reference(raw, ex.build_context_store)
         body = json.dumps(raw, separators=(",", ":")).encode("utf-8")
-        return body, spec, push, context_reference, prepared_resolution
+        return body, spec, push, context_reference
 
     def _finalize_build_response(
         self,
@@ -488,12 +468,8 @@ class ImageBuilds:
         response: ProxiedResponse,
         *,
         spec: Any,
-        prepared_resolution: Any,
     ) -> dict[str, Any]:
         response_payload = response.json()
-        if prepared_resolution and 200 <= response.status < 300:
-            response_payload["prepared"] = prepared_resolution
-            response.body = json.dumps(response_payload).encode("utf-8")
         raw_image = response_payload.get("image")
         if isinstance(raw_image, dict) and image_record_available_to_sandboxes(raw_image):
             raw_image = self.images.record_with_digest(raw_image)
@@ -524,7 +500,6 @@ class ImageBuilds:
         spec: Any,
         push: bool,
         context_reference: tuple[str, int] | None,
-        prepared_resolution: Any,
     ) -> tuple[BuildDispatch, str]:
         telemetry = self._telemetry(ex)
         routing = self._routing(ex)
@@ -599,7 +574,6 @@ class ImageBuilds:
                         ex,
                         response,
                         spec=spec,
-                        prepared_resolution=prepared_resolution,
                     )
                     node_timings = response_payload.get("timings")
                     if isinstance(node_timings, dict):
@@ -628,16 +602,13 @@ class ImageBuilds:
                         "X-UCloud-Sandbox-Retryable": "true",
                     },
                 )
-            body, spec, push, context_reference, prepared_resolution = (
-                self._prepare_build_payload(ex, raw)
-            )
+            body, spec, push, context_reference = self._prepare_build_payload(ex, raw)
             result, reserved_job_id = self._dispatch_to_builder(
                 ex,
                 body=body,
                 spec=spec,
                 push=push,
                 context_reference=context_reference,
-                prepared_resolution=prepared_resolution,
             )
             return result
         except (json.JSONDecodeError, ValueError) as exc:

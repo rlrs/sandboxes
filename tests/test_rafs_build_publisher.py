@@ -61,7 +61,7 @@ class RecipeReleaseTests(unittest.TestCase):
                                                                                   image_roots=roots),
                                               usage_store=object()),
                 images=SimpleNamespace(registry_url="http://10.0.0.1:5000")),
-            prepared_image_catalog=SimpleNamespace(path=Path(fixture.root) / "prepared.sqlite3"), routing_store=None)
+            routing_store=None)
         calls = []
 
         def release_oci(roots_, client, usage, wave, *, keys, execute, **kwargs):
