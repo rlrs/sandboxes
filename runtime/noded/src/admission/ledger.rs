@@ -237,14 +237,6 @@ impl Ledger {
         self.growth.get(owner)
     }
 
-    pub fn growth_forecasts(&self) -> impl Iterator<Item = (&Owner, &Cost)> {
-        self.growth.iter()
-    }
-
-    pub fn growth_total(&self, resource: Resource) -> u64 {
-        self.growth_totals[resource.index()]
-    }
-
     /// Forecasts whose memory cost is unknown.
     pub fn growth_unknown(&self) -> u64 {
         self.growth_unknown
@@ -298,10 +290,6 @@ impl Ledger {
             }
         }
         owners
-    }
-
-    pub fn foreground_waiting(&self) -> bool {
-        [Kind::Startup, Kind::Restore].into_iter().any(|kind| !self.pending(kind).is_empty())
     }
 
     fn next_pending(&self, kind: Kind, capacity: usize) -> Option<&Claim> {

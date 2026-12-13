@@ -389,39 +389,17 @@ impl StorageEngine {
         };
 
         let work = (|| -> Result<VolumeRecord, StorageError> {
-            mkdir_700_new(&volume_root)?;
             let runtime_dir = PathBuf::from(&record.runtime_dir);
             let mount_path = PathBuf::from(&record.mount_path);
-            mkdir_700_new(&mount_path)?;
             let source = PathBuf::from(&record.source_image_config);
-            write_runtime_source_config(&source, &json!({"lowers": [], "resultFile": "", "upper": {}}))?;
-            let device = self.acquire_runtime_device(
+            self.format_and_mount_fresh_volume(
+                &mut record,
+                &volume_root,
+                &mount_path,
                 &source,
                 &runtime_dir,
-                virtual_size,
-                &record.device_owner_id,
-                slot.as_mut(),
-            )?;
-            if device.virtual_size != virtual_size {
-                return Err(StorageError::Terminal(
-                    "block backend changed the requested virtual size".into(),
-                ));
-            }
-            record.device_id = Some(device.device_id);
-            record.device_path = device.device_path.to_string_lossy().into_owned();
-            record.runtime_image_config = device.image_config_path.to_string_lossy().into_owned();
-            record.updated_ns = now_ns();
-            self.journal.update_pending(record.clone())?;
-            if record.granted_size < record.virtual_size {
-                self.host.format_xfs(&device.device_path, Some(record.granted_size))?;
-            } else {
-                self.host.format_xfs(&device.device_path, None)?;
-            }
-            self.host.mount(&device.device_path, &mount_path)?;
-            record.state = VolumeState::Mounted;
-            record.updated_ns = now_ns();
-            self.journal.finish(record.clone())?;
-            Ok(record.clone())
+                &mut slot,
+            )
         })();
 
         match work {
@@ -432,6 +410,80 @@ impl StorageEngine {
                 Err(err)
             }
         }
+    }
+
+    fn attach_record_device(
+        &self,
+        record: &mut VolumeRecord,
+        source: &Path,
+        runtime_dir: &Path,
+        slot: &mut Option<DeviceSlotGuard<'_>>,
+    ) -> Result<PathBuf, StorageError> {
+        let device = self.acquire_runtime_device(
+            source,
+            runtime_dir,
+            record.virtual_size,
+            &record.device_owner_id,
+            slot.as_mut(),
+        )?;
+        if device.virtual_size != record.virtual_size {
+            return Err(StorageError::Terminal(
+                "block backend changed the requested virtual size".into(),
+            ));
+        }
+        record.device_id = Some(device.device_id);
+        record.device_path = device.device_path.to_string_lossy().into_owned();
+        record.runtime_image_config = device.image_config_path.to_string_lossy().into_owned();
+        record.updated_ns = now_ns();
+        self.journal.update_pending(record.clone())?;
+        Ok(device.device_path)
+    }
+
+    fn format_and_mount_fresh_volume(
+        &self,
+        record: &mut VolumeRecord,
+        volume_root: &Path,
+        mount_path: &Path,
+        source: &Path,
+        runtime_dir: &Path,
+        slot: &mut Option<DeviceSlotGuard<'_>>,
+    ) -> Result<VolumeRecord, StorageError> {
+        mkdir_700_new(volume_root)?;
+        mkdir_700_new(mount_path)?;
+        write_runtime_source_config(source, &json!({"lowers": [], "resultFile": "", "upper": {}}))?;
+        let device_path = self.attach_record_device(record, source, runtime_dir, slot)?;
+        let granted = (record.granted_size < record.virtual_size).then_some(record.granted_size);
+        self.host.format_xfs(&device_path, granted)?;
+        self.host.mount(&device_path, mount_path)?;
+        record.state = VolumeState::Mounted;
+        record.updated_ns = now_ns();
+        self.journal.finish(record.clone())?;
+        Ok(record.clone())
+    }
+
+    fn unmount_and_clear_device(
+        &self,
+        pending: &mut VolumeRecord,
+        recover_mount: bool,
+        next_state: VolumeState,
+    ) -> Result<(), StorageError> {
+        let mount_path = Path::new(&pending.mount_path);
+        if self.host.is_mounted(mount_path) {
+            self.host.unmount(mount_path)?;
+        }
+        if recover_mount {
+            self.best_effort_release(pending, true)
+                .map_err(|e| StorageError::Pending(e.0))?;
+        } else if let Some(dev_id) = pending.device_id {
+            self.release_backend_device(dev_id)?;
+        }
+        pending.state = next_state;
+        pending.device_owner_id.clear();
+        pending.device_id = None;
+        pending.device_path.clear();
+        pending.runtime_image_config.clear();
+        pending.updated_ns = now_ns();
+        self.journal.finish(pending.clone())
     }
 
     fn recover_interrupted_create_locked(
@@ -477,36 +529,14 @@ impl StorageEngine {
             if mount_path.exists() {
                 let _ = fs::remove_dir(&mount_path);
             }
-            mkdir_700_new(&volume_root)?;
-            mkdir_700_new(&mount_path)?;
-            write_runtime_source_config(&source, &json!({"lowers": [], "resultFile": "", "upper": {}}))?;
-            let device = self.acquire_runtime_device(
+            self.format_and_mount_fresh_volume(
+                &mut record,
+                &volume_root,
+                &mount_path,
                 &source,
                 &runtime_dir,
-                record.virtual_size,
-                &record.device_owner_id,
-                slot.as_mut(),
-            )?;
-            if device.virtual_size != record.virtual_size {
-                return Err(StorageError::Terminal(
-                    "block backend changed the requested virtual size".into(),
-                ));
-            }
-            record.device_id = Some(device.device_id);
-            record.device_path = device.device_path.to_string_lossy().into_owned();
-            record.runtime_image_config = device.image_config_path.to_string_lossy().into_owned();
-            record.updated_ns = now_ns();
-            self.journal.update_pending(record.clone())?;
-            if record.granted_size < record.virtual_size {
-                self.host.format_xfs(&device.device_path, Some(record.granted_size))?;
-            } else {
-                self.host.format_xfs(&device.device_path, None)?;
-            }
-            self.host.mount(&device.device_path, &mount_path)?;
-            record.state = VolumeState::Mounted;
-            record.updated_ns = now_ns();
-            self.journal.finish(record.clone())?;
-            Ok(record.clone())
+                &mut slot,
+            )
         })();
 
         match work {
@@ -812,16 +842,6 @@ impl StorageEngine {
         Ok(record)
     }
 
-    pub fn mount_snapshot_cow(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: i64,
-    ) -> Result<VolumeRecord, StorageError> {
-        let _gate = self.ops_gate.read().unwrap();
-        self.mount_snapshot_cow_locked(owner, operation_id, expected_revision)
-    }
-
     fn mount_snapshot_cow_locked(
         &self,
         owner: &VolumeOwner,
@@ -888,26 +908,9 @@ impl StorageEngine {
             }
             write_runtime_source_config(&source, &Value::Object(source_cfg))?;
 
-            let device = self.acquire_runtime_device(
-                &source,
-                &runtime_dir,
-                pending.virtual_size,
-                &pending.device_owner_id,
-                slot.as_mut(),
-            )?;
-            if device.virtual_size != pending.virtual_size {
-                return Err(StorageError::Terminal(
-                    "block backend changed the requested virtual size".into(),
-                ));
-            }
-            pending.device_id = Some(device.device_id);
-            pending.device_path = device.device_path.to_string_lossy().into_owned();
-            pending.runtime_image_config = device.image_config_path.to_string_lossy().into_owned();
-            pending.updated_ns = now_ns();
-            self.journal.update_pending(pending.clone())?;
-
+            let device_path = self.attach_record_device(&mut pending, &source, &runtime_dir, &mut slot)?;
             let mount_path = Path::new(&pending.mount_path);
-            self.host.mount(&device.device_path, mount_path)?;
+            self.host.mount(&device_path, mount_path)?;
             let granted = match self.host.filesystem_bytes(mount_path) {
                 Ok(b) => b,
                 Err(_) => pending.granted_size,
@@ -933,16 +936,6 @@ impl StorageEngine {
                 Err(err)
             }
         }
-    }
-
-    pub fn discard_mounted_cow(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: i64,
-    ) -> Result<VolumeRecord, StorageError> {
-        let _gate = self.ops_gate.read().unwrap();
-        self.discard_mounted_cow_locked(owner, operation_id, expected_revision)
     }
 
     fn discard_mounted_cow_locked(
@@ -979,23 +972,8 @@ impl StorageEngine {
         }
 
         let work = (|| -> Result<VolumeRecord, StorageError> {
-            let mount_path = Path::new(&pending.mount_path);
-            if self.host.is_mounted(mount_path) {
-                self.host.unmount(mount_path)?;
-            }
-            if recover_mount {
-                self.best_effort_release(&pending, true)
-                    .map_err(|e| StorageError::Pending(e.0))?;
-            } else if let Some(dev_id) = pending.device_id {
-                self.release_backend_device(dev_id)?;
-            }
-            pending.state = kind.success_state(!pending.published_layers.is_empty());
-            pending.device_owner_id.clear();
-            pending.device_id = None;
-            pending.device_path.clear();
-            pending.runtime_image_config.clear();
-            pending.updated_ns = now_ns();
-            self.journal.finish(pending.clone())?;
+            let next_state = kind.success_state(!pending.published_layers.is_empty());
+            self.unmount_and_clear_device(&mut pending, recover_mount, next_state)?;
             Ok(pending.clone())
         })();
 
@@ -1035,20 +1013,7 @@ impl StorageEngine {
         };
 
         let work = (|| -> Result<VolumeRecord, StorageError> {
-            let mount_path = Path::new(&pending.mount_path);
-            if self.host.is_mounted(mount_path) {
-                self.host.unmount(mount_path)?;
-            }
-            if let Some(dev_id) = pending.device_id {
-                self.release_backend_device(dev_id)?;
-            }
-            pending.state = VolumeState::Released;
-            pending.device_owner_id.clear();
-            pending.device_id = None;
-            pending.device_path.clear();
-            pending.runtime_image_config.clear();
-            pending.updated_ns = now_ns();
-            self.journal.finish(pending.clone())?;
+            self.unmount_and_clear_device(&mut pending, false, VolumeState::Released)?;
             if let Some(compactor) = &self.compactor {
                 compactor.submit(pending.clone());
             }
@@ -1069,16 +1034,6 @@ impl StorageEngine {
                 Err(err)
             }
         }
-    }
-
-    pub fn publish_snapshot(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: i64,
-    ) -> Result<VolumeRecord, StorageError> {
-        let _gate = self.ops_gate.read().unwrap();
-        self.publish_snapshot_locked(owner, operation_id, expected_revision)
     }
 
     fn publish_snapshot_locked(

@@ -689,190 +689,66 @@ impl SandboxSpec {
         Ok(Value::Object(out))
     }
 
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub fn image(&self) -> &str {
-        &self.image
-    }
-
-    pub fn labels(&self) -> &BTreeMap<String, String> {
-        &self.labels
-    }
-
-    pub fn ttl_seconds(&self) -> Option<i64> {
-        self.ttl_seconds
-    }
-
-    pub fn ssh_info(&self) -> Option<(&str, i64, &str)> {
-        if self.ssh.enabled {
-            self.ssh.host_port.map(|port| (self.ssh.host.as_str(), port, self.ssh.user.as_str()))
-        } else {
-            None
-        }
-    }
-
-    pub fn memory_mb(&self) -> Option<i64> {
-        self.memory_mb
-    }
-
-    pub fn disk_mb(&self) -> Option<i64> {
-        self.disk_mb
-    }
-
-    pub fn parkable(&self) -> bool {
-        self.parkable
-    }
-
-    pub fn managed_process(&self) -> bool {
-        self.managed_process
-    }
-
-    pub fn profile(&self) -> &str {
-        &self.profile
-    }
-
-    pub fn resource_class(&self) -> &str {
-        &self.resource_class
-    }
-
-    pub fn required_features(&self) -> &[String] {
-        &self.required_features
-    }
-
-    pub fn working_dir(&self) -> Option<&str> {
-        self.working_dir.as_deref()
-    }
-
-    pub fn security_user(&self) -> Option<&str> {
-        self.security.user.as_deref()
-    }
-
-    pub fn supplementary_groups(&self) -> &[String] {
-        &self.security.supplementary_groups
-    }
-
-    pub fn workspace_path(&self) -> &str {
-        &self.filesystem.workspace_path
-    }
-
-    pub fn management_helper(&self) -> &str {
-        &self.filesystem.management_helper
-    }
-
-    pub fn workspace_is_tmpfs(&self) -> bool {
-        self.filesystem.workspace_storage.as_deref() == Some("tmpfs") || self.filesystem.enforce_disk_quota
-    }
-
-    pub fn enforce_disk_quota(&self) -> bool {
-        self.filesystem.enforce_disk_quota
-    }
-
-    pub fn tmpfs_mb(&self) -> i64 {
-        self.filesystem.tmpfs_mb
-    }
-
-    pub fn run_tmpfs_mb(&self) -> i64 {
-        self.filesystem.run_tmpfs_mb
-    }
-
-    pub fn shm_mb(&self) -> i64 {
-        self.filesystem.shm_mb
-    }
-
-    pub fn cpus(&self) -> Option<f64> {
-        self.cpus
-    }
-
-    pub fn command(&self) -> &[String] {
-        &self.command
-    }
-
-    pub fn env(&self) -> &BTreeMap<String, String> {
-        &self.env
-    }
-
-    pub fn cap_drop(&self) -> &[String] {
-        &self.security.cap_drop
-    }
-
-    pub fn cap_add(&self) -> &[String] {
-        &self.security.cap_add
-    }
-
-    pub fn no_new_privileges(&self) -> bool {
-        self.security.no_new_privileges
-    }
-
-    pub fn pids_limit(&self) -> Option<i64> {
-        self.security.pids_limit
-    }
-
-    pub fn read_only_rootfs(&self) -> bool {
-        self.security.read_only_rootfs
-    }
-
-    pub fn security_init(&self) -> bool {
-        self.security.init
-    }
-
-    pub fn ssh_enabled(&self) -> bool {
-        self.ssh.enabled
-    }
-
-    pub fn ssh_user(&self) -> &str {
-        &self.ssh.user
-    }
-
-    pub fn ssh_container_port(&self) -> i64 {
-        self.ssh.container_port
-    }
-
-    pub fn ssh_authorized_keys(&self) -> &[String] {
-        &self.ssh.authorized_keys
-    }
-
-    pub fn enable_cron(&self) -> bool {
-        self.linux_host.enable_cron
-    }
-
-    pub fn enable_sshd(&self) -> bool {
-        self.linux_host.enable_sshd
-    }
-
-    pub fn keep_alive(&self) -> bool {
-        self.linux_host.keep_alive
-    }
-
-    pub fn writable_paths(&self) -> &[String] {
-        &self.linux_host.writable_paths
-    }
-
-    pub fn validate_filesystem(&self) -> SpecResult<()> {
-        self.filesystem.validate()
-    }
-
-    pub fn network(&self) -> &str {
-        &self.network
-    }
-
+    pub fn id(&self) -> &str { &self.id }
+    pub fn image(&self) -> &str { &self.image }
+    pub fn labels(&self) -> &BTreeMap<String, String> { &self.labels }
+    pub fn ttl_seconds(&self) -> Option<i64> { self.ttl_seconds }
+    pub fn memory_mb(&self) -> Option<i64> { self.memory_mb }
+    pub fn disk_mb(&self) -> Option<i64> { self.disk_mb }
+    pub fn cpus(&self) -> Option<f64> { self.cpus }
+    pub fn parkable(&self) -> bool { self.parkable }
+    pub fn managed_process(&self) -> bool { self.managed_process }
+    pub fn profile(&self) -> &str { &self.profile }
+    pub fn resource_class(&self) -> &str { &self.resource_class }
+    pub fn required_features(&self) -> &[String] { &self.required_features }
+    pub fn working_dir(&self) -> Option<&str> { self.working_dir.as_deref() }
+    pub fn command(&self) -> &[String] { &self.command }
+    pub fn env(&self) -> &BTreeMap<String, String> { &self.env }
+    pub fn network(&self) -> &str { &self.network }
+    pub fn dns_servers(&self) -> &[String] { &self.dns_servers }
     pub fn network_egress(&self) -> &str {
         if self.network_policy.relay.is_some() { "relay" } else { "direct" }
     }
+    pub fn network_relay(&self) -> Option<&str> { self.network_policy.relay.as_deref() }
 
-    pub fn network_relay(&self) -> Option<&str> {
-        self.network_policy.relay.as_deref()
+    pub fn security_user(&self) -> Option<&str> { self.security.user.as_deref() }
+    pub fn supplementary_groups(&self) -> &[String] { &self.security.supplementary_groups }
+    pub fn cap_drop(&self) -> &[String] { &self.security.cap_drop }
+    pub fn cap_add(&self) -> &[String] { &self.security.cap_add }
+    pub fn no_new_privileges(&self) -> bool { self.security.no_new_privileges }
+    pub fn pids_limit(&self) -> Option<i64> { self.security.pids_limit }
+    pub fn read_only_rootfs(&self) -> bool { self.security.read_only_rootfs }
+    pub fn security_init(&self) -> bool { self.security.init }
+
+    pub fn workspace_path(&self) -> &str { &self.filesystem.workspace_path }
+    pub fn management_helper(&self) -> &str { &self.filesystem.management_helper }
+    pub fn workspace_is_tmpfs(&self) -> bool {
+        self.filesystem.workspace_storage.as_deref() == Some("tmpfs") || self.filesystem.enforce_disk_quota
+    }
+    pub fn enforce_disk_quota(&self) -> bool { self.filesystem.enforce_disk_quota }
+    pub fn tmpfs_mb(&self) -> i64 { self.filesystem.tmpfs_mb }
+    pub fn run_tmpfs_mb(&self) -> i64 { self.filesystem.run_tmpfs_mb }
+    pub fn shm_mb(&self) -> i64 { self.filesystem.shm_mb }
+    pub fn validate_filesystem(&self) -> SpecResult<()> { self.filesystem.validate() }
+
+    pub fn ssh_enabled(&self) -> bool { self.ssh.enabled }
+    pub fn ssh_user(&self) -> &str { &self.ssh.user }
+    pub fn ssh_container_port(&self) -> i64 { self.ssh.container_port }
+    pub fn ssh_authorized_keys(&self) -> &[String] { &self.ssh.authorized_keys }
+    pub fn ssh_info(&self) -> Option<(&str, i64, &str)> {
+        self.ssh
+            .enabled
+            .then_some(())
+            .and_then(|()| self.ssh.host_port.map(|port| (self.ssh.host.as_str(), port, self.ssh.user.as_str())))
     }
 
-    pub fn dns_servers(&self) -> &[String] {
-        &self.dns_servers
-    }
+    pub fn enable_cron(&self) -> bool { self.linux_host.enable_cron }
+    pub fn enable_sshd(&self) -> bool { self.linux_host.enable_sshd }
+    pub fn keep_alive(&self) -> bool { self.linux_host.keep_alive }
+    pub fn writable_paths(&self) -> &[String] { &self.linux_host.writable_paths }
 
     /// `to_dict()`.
-    pub fn to_dict(&self) -> &Value {
-        &self.dict
-    }
+    pub fn to_dict(&self) -> &Value { &self.dict }
 
     /// The canonical JSON of `to_dict()`: the bytes `spec_sha256` hashes.
     pub fn canonical_json(&self) -> &str {

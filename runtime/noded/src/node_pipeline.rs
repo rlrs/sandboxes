@@ -1031,7 +1031,7 @@ impl NodePipeline {
                 let discard = sandbox.clone();
                 warden.discard_unjournaled(&discard).await?;
                 let started = timings.start();
-                let mode = self.memory_mode(registration)?;
+                let mode = self.memory_mode_for(registration);
                 let memory = self.memory.clone();
                 let reference = registration.memory_reference();
                 let (id, operation) = (sandbox.sandbox_id.clone(), registration.operation_id.clone());
@@ -1057,20 +1057,6 @@ impl NodePipeline {
         blocking(move || Ok(registry.commit_owned(&id, revision).map(|_| ())?)).await?;
         timings.add("registry_commit", started);
         Ok(started_runtime)
-    }
-
-    /// S12.3: the allocation's recorded mode, else RAM when the node has a RAM root.
-    fn memory_mode(&self, registration: &Registration) -> Result<MemoryMode, CreateError> {
-        let recorded = self
-            .memory
-            .as_ref()
-            .and_then(|memory| memory.active_mode(registration.sandbox_id(), registration.sandbox_generation as u64));
-        Ok(match recorded {
-            Some(ActiveMode::Ram) => MemoryMode::Ram,
-            Some(ActiveMode::File) => MemoryMode::File,
-            None if self.config.application_memory_root.is_some() => MemoryMode::Ram,
-            None => MemoryMode::File,
-        })
     }
 }
 

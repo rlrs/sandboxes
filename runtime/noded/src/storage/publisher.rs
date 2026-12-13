@@ -559,6 +559,178 @@ struct PublisherCounters {
     queue_wait_ms_max: u64,
 }
 
+impl PublisherCounters {
+    fn record_publication(&mut self, compacted: bool, uploaded_bytes: u64, elapsed_ms: u64) {
+        self.publications += 1;
+        self.compactions += u64::from(compacted);
+        self.uploaded_bytes += uploaded_bytes;
+        self.duration_ms_total += elapsed_ms;
+        self.duration_ms_max = self.duration_ms_max.max(elapsed_ms);
+    }
+
+    fn insert_base_metrics(&self, out: &mut Map<String, Value>) {
+        out.insert("snapshot_publications".into(), Value::from(self.publications));
+        out.insert("snapshot_compactions".into(), Value::from(self.compactions));
+        out.insert("snapshot_uploaded_bytes".into(), Value::from(self.uploaded_bytes));
+        out.insert("snapshot_publication_duration_ms_total".into(), Value::from(self.duration_ms_total));
+        out.insert("snapshot_publication_duration_ms_max".into(), Value::from(self.duration_ms_max));
+    }
+}
+
+struct ActivePubGuard<'a> {
+    metrics: Option<&'a Mutex<PublisherCounters>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for ActivePubGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.metrics {
+            let mut g = m.lock().unwrap();
+            g.active = g.active.saturating_sub(1);
+        }
+    }
+}
+
+fn acquire_publish_slot<'a>(
+    pub_sem: &Arc<tokio::sync::Semaphore>,
+    metrics: Option<&'a Mutex<PublisherCounters>>,
+    check_current: &(dyn Fn() -> Result<(), StorageError> + Send + Sync),
+) -> Result<(Instant, ActivePubGuard<'a>), StorageError> {
+    let started = Instant::now();
+    if let Some(m) = metrics {
+        m.lock().unwrap().waiting += 1;
+    }
+    let permit = loop {
+        if let Err(err) = check_current() {
+            if let Some(m) = metrics {
+                let mut g = m.lock().unwrap();
+                g.waiting = g.waiting.saturating_sub(1);
+            }
+            return Err(err);
+        }
+        if let Ok(p) = pub_sem.clone().try_acquire_owned() {
+            break p;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(m) = metrics {
+        let wait_ms = started.elapsed().as_millis() as u64;
+        let mut g = m.lock().unwrap();
+        g.waiting = g.waiting.saturating_sub(1);
+        g.active += 1;
+        g.queue_wait_ms_total += wait_ms;
+        g.queue_wait_ms_max = g.queue_wait_ms_max.max(wait_ms);
+    }
+    Ok((started, ActivePubGuard { metrics, _permit: permit }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_layers_with<HasRemote, Upload>(
+    completed: &CompletedUploads,
+    stream_socket_root: &Path,
+    repo_blob_url: &str,
+    compact_after_layers: usize,
+    compact_after_bytes: u64,
+    cache_compacted: bool,
+    backend: Arc<dyn UblkBackend>,
+    source_layer_paths: &[PathBuf],
+    existing_layers: &[PublishedLayer],
+    existing_repo_blob_url: &str,
+    global_config_path: Option<&Path>,
+    check_current: &(dyn Fn() -> Result<(), StorageError> + Send + Sync),
+    has_remote: HasRemote,
+    mut upload_stream: Upload,
+) -> Result<(Vec<PublishedLayer>, bool, u64), StorageError>
+where
+    HasRemote: Fn(&PublishedLayer) -> Result<bool, StorageError>,
+    Upload: FnMut(
+        Box<dyn FnOnce(&Path) -> Result<SealedLayerDescriptor, StorageError> + Send>,
+    ) -> Result<PublishedLayer, StorageError>,
+{
+    let mut layer_sizes: Vec<u64> = existing_layers.iter().map(|l| l.size).collect();
+    for p in source_layer_paths {
+        layer_sizes.push(local_layer_data_bytes(p)?);
+    }
+    let origin_changed = !existing_layers.is_empty()
+        && !existing_repo_blob_url.is_empty()
+        && existing_repo_blob_url.trim_end_matches('/') != repo_blob_url.trim_end_matches('/');
+    let compact_start = snapshot_compaction_start(
+        &layer_sizes,
+        compact_after_layers,
+        compact_after_bytes,
+        !existing_layers.is_empty(),
+        origin_changed,
+    );
+    let mut uploaded_bytes = 0u64;
+    let mut reuse_or_upload = |id_key: Option<String>,
+                               do_upload: &mut dyn FnMut() -> Result<PublishedLayer, StorageError>|
+     -> Result<PublishedLayer, StorageError> {
+        if let Some(ref key) = id_key
+            && let Some(cached) = completed.get(key)
+        {
+            if has_remote(&cached)? {
+                check_current()?;
+                completed.note_reuse(key, cached.size);
+                return Ok(cached);
+            }
+            completed.remove(key);
+        }
+        let layer = do_upload()?;
+        uploaded_bytes += layer.size;
+        if let Some(key) = id_key {
+            completed.insert(key, layer.clone());
+        }
+        Ok(layer)
+    };
+
+    if let Some(cs) = compact_start {
+        let cs = cs.min(existing_layers.len());
+        let gcfg = global_config_path
+            .ok_or_else(|| StorageError::Node("compacted publication requires global config".into()))?;
+        let id_key = if cache_compacted {
+            Some(format!(
+                "compact:{existing_repo_blob_url}:{:?}:{:?}:{:?}",
+                &existing_layers[cs..],
+                local_layer_identity(gcfg)?,
+                source_layer_paths.iter().map(|p| local_layer_identity(p)).collect::<Result<Vec<_>, _>>()?
+            ))
+        } else {
+            None
+        };
+        let source_repo = if existing_repo_blob_url.is_empty() {
+            repo_blob_url
+        } else {
+            existing_repo_blob_url
+        };
+        let merged = reuse_or_upload(id_key, &mut || {
+            publish_compacted_via(
+                stream_socket_root,
+                &existing_layers[cs..],
+                source_repo,
+                source_layer_paths,
+                gcfg,
+                backend.clone(),
+                |f| upload_stream(Box::new(f)),
+            )
+        })?;
+        let mut out = existing_layers[..cs].to_vec();
+        out.push(merged);
+        Ok((out, true, uploaded_bytes))
+    } else {
+        let mut out = existing_layers.to_vec();
+        for p in source_layer_paths {
+            let id_key = Some(format!("dense:{:?}", local_layer_identity(p)?));
+            let layer = reuse_or_upload(id_key, &mut || {
+                let src = p.clone();
+                let b = backend.clone();
+                upload_stream(Box::new(move |sock| b.export_dense_layer(&src, sock)))
+            })?;
+            out.push(layer);
+        }
+        Ok((out, false, uploaded_bytes))
+    }
+}
+
 impl S3SnapshotPublisher {
     pub fn new(mut cfg: S3PublisherConfig, rt: tokio::runtime::Handle) -> Result<Self, StorageError> {
         cfg.prefix = cfg.prefix.trim_matches('/').to_string();
@@ -973,129 +1145,24 @@ impl SnapshotPublisher for S3SnapshotPublisher {
         global_config_path: Option<&Path>,
         check_current: &(dyn Fn() -> Result<(), StorageError> + Send + Sync),
     ) -> Result<SnapshotPublication, StorageError> {
-        let started = Instant::now();
-        {
-            self.metrics.lock().unwrap().waiting += 1;
-        }
-        let permit = loop {
-            check_current()?;
-            if let Ok(p) = self.pub_sem.clone().try_acquire_owned() {
-                break p;
-            }
-            thread::sleep(Duration::from_millis(50));
-        };
-        let wait_ms = started.elapsed().as_millis() as u64;
-        {
-            let mut m = self.metrics.lock().unwrap();
-            m.waiting = m.waiting.saturating_sub(1);
-            m.active += 1;
-            m.queue_wait_ms_total += wait_ms;
-            m.queue_wait_ms_max = m.queue_wait_ms_max.max(wait_ms);
-        }
-        struct ActiveGuard<'a>(&'a Mutex<PublisherCounters>, #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit);
-        impl Drop for ActiveGuard<'_> {
-            fn drop(&mut self) {
-                let mut m = self.0.lock().unwrap();
-                m.active = m.active.saturating_sub(1);
-            }
-        }
-        let _guard = ActiveGuard(&self.metrics, permit);
-
+        let (started, _guard) = acquire_publish_slot(&self.pub_sem, Some(&self.metrics), check_current)?;
         let creds = resolve_credential_process(&self.cfg.credential_process)?;
-        let mut layer_sizes: Vec<u64> = existing_layers.iter().map(|l| l.size).collect();
-        for p in source_layer_paths {
-            layer_sizes.push(local_layer_data_bytes(p)?);
-        }
-        let origin_changed = !existing_layers.is_empty()
-            && !existing_repo_blob_url.is_empty()
-            && existing_repo_blob_url.trim_end_matches('/') != self.repo_blob_url.trim_end_matches('/');
-        let compact_start = snapshot_compaction_start(
-            &layer_sizes,
+        let (layers, should_compact, uploaded_bytes) = publish_layers_with(
+            &self.completed,
+            &self.cfg.stream_socket_root,
+            &self.repo_blob_url,
             self.cfg.compact_after_layers,
             self.cfg.compact_after_bytes,
-            !existing_layers.is_empty(),
-            origin_changed,
-        );
-        let should_compact = compact_start.is_some();
-        let mut uploaded_bytes = 0u64;
-
-        let layers: Vec<PublishedLayer> = if let Some(cs) = compact_start {
-            let cs = cs.min(existing_layers.len());
-            let retained = &existing_layers[..cs];
-            let gcfg = global_config_path.ok_or_else(|| StorageError::Node("compacted publication requires global config".into()))?;
-            let id_key = format!(
-                "compact:{existing_repo_blob_url}:{:?}:{:?}:{:?}",
-                &existing_layers[cs..],
-                local_layer_identity(gcfg)?,
-                source_layer_paths.iter().map(|p| local_layer_identity(p)).collect::<Result<Vec<_>, _>>()?
-            );
-            let merged = if let Some(cached) = self.completed.get(&id_key) {
-                if self.stat(&creds, &self.layer_key(&cached.digest))? == Some(cached.size) {
-                    check_current()?;
-                    self.completed.note_reuse(&id_key, cached.size);
-                    cached
-                } else {
-                    self.completed.remove(&id_key);
-                    let layer = publish_compacted_via(
-                        &self.cfg.stream_socket_root,
-                        &existing_layers[cs..],
-                        if existing_repo_blob_url.is_empty() { &self.repo_blob_url } else { existing_repo_blob_url },
-                        source_layer_paths,
-                        gcfg,
-                        backend.clone(),
-                        |f| self.publish_stream(&creds, f, check_current),
-                    )?;
-                    uploaded_bytes += layer.size;
-                    self.completed.insert(id_key, layer.clone());
-                    layer
-                }
-            } else {
-                let layer = publish_compacted_via(
-                    &self.cfg.stream_socket_root,
-                    &existing_layers[cs..],
-                    if existing_repo_blob_url.is_empty() { &self.repo_blob_url } else { existing_repo_blob_url },
-                    source_layer_paths,
-                    gcfg,
-                    backend.clone(),
-                    |f| self.publish_stream(&creds, f, check_current),
-                )?;
-                uploaded_bytes += layer.size;
-                self.completed.insert(id_key, layer.clone());
-                layer
-            };
-            let mut out = retained.to_vec();
-            out.push(merged);
-            out
-        } else {
-            let mut out = existing_layers.to_vec();
-            for p in source_layer_paths {
-                let id_key = format!("dense:{:?}", local_layer_identity(p)?);
-                let layer = if let Some(cached) = self.completed.get(&id_key) {
-                    if self.stat(&creds, &self.layer_key(&cached.digest))? == Some(cached.size) {
-                        check_current()?;
-                        self.completed.note_reuse(&id_key, cached.size);
-                        cached
-                    } else {
-                        self.completed.remove(&id_key);
-                        let src = p.clone();
-                        let b = backend.clone();
-                        let l = self.publish_stream(&creds, move |sock| b.export_dense_layer(&src, sock), check_current)?;
-                        uploaded_bytes += l.size;
-                        self.completed.insert(id_key, l.clone());
-                        l
-                    }
-                } else {
-                    let src = p.clone();
-                    let b = backend.clone();
-                    let l = self.publish_stream(&creds, move |sock| b.export_dense_layer(&src, sock), check_current)?;
-                    uploaded_bytes += l.size;
-                    self.completed.insert(id_key, l.clone());
-                    l
-                };
-                out.push(layer);
-            }
-            out
-        };
+            true,
+            backend,
+            source_layer_paths,
+            existing_layers,
+            existing_repo_blob_url,
+            global_config_path,
+            check_current,
+            |c| Ok(self.stat(&creds, &self.layer_key(&c.digest))? == Some(c.size)),
+            |f| self.publish_stream(&creds, f, check_current),
+        )?;
 
         check_current()?;
         let config = snapshot_config_bytes(virtual_size, &layers);
@@ -1107,15 +1174,11 @@ impl SnapshotPublisher for S3SnapshotPublisher {
         check_current()?;
         self.put_content_addressed(&creds, &self.manifest_key(&manifest_digest), &manifest)?;
 
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        {
-            let mut m = self.metrics.lock().unwrap();
-            m.publications += 1;
-            m.compactions += u64::from(should_compact);
-            m.uploaded_bytes += uploaded_bytes;
-            m.duration_ms_total += elapsed_ms;
-            m.duration_ms_max = m.duration_ms_max.max(elapsed_ms);
-        }
+        self.metrics.lock().unwrap().record_publication(
+            should_compact,
+            uploaded_bytes,
+            started.elapsed().as_millis() as u64,
+        );
         Ok(SnapshotPublication {
             manifest_digest,
             tag,
@@ -1165,11 +1228,7 @@ impl SnapshotPublisher for S3SnapshotPublisher {
     fn metrics(&self) -> Map<String, Value> {
         let m = self.metrics.lock().unwrap();
         let mut out = self.completed.metrics();
-        out.insert("snapshot_publications".into(), Value::from(m.publications));
-        out.insert("snapshot_compactions".into(), Value::from(m.compactions));
-        out.insert("snapshot_uploaded_bytes".into(), Value::from(m.uploaded_bytes));
-        out.insert("snapshot_publication_duration_ms_total".into(), Value::from(m.duration_ms_total));
-        out.insert("snapshot_publication_duration_ms_max".into(), Value::from(m.duration_ms_max));
+        m.insert_base_metrics(&mut out);
         out.insert("snapshot_compact_after_layers".into(), Value::from(self.cfg.compact_after_layers as u64));
         out.insert("snapshot_compact_after_bytes".into(), Value::from(self.cfg.compact_after_bytes));
         out.insert("snapshot_publication_limit".into(), Value::from(self.cfg.max_concurrent_publications as u64));
@@ -1360,75 +1419,23 @@ impl SnapshotPublisher for RegistrySnapshotPublisher {
         global_config_path: Option<&Path>,
         check_current: &(dyn Fn() -> Result<(), StorageError> + Send + Sync),
     ) -> Result<SnapshotPublication, StorageError> {
-        let started = Instant::now();
-        let _permit = loop {
-            check_current()?;
-            if let Ok(p) = self.pub_sem.clone().try_acquire_owned() {
-                break p;
-            }
-            thread::sleep(Duration::from_millis(50));
-        };
-        let mut sizes: Vec<u64> = existing_layers.iter().map(|l| l.size).collect();
-        for p in source_layer_paths {
-            sizes.push(local_layer_data_bytes(p)?);
-        }
-        let origin_changed = !existing_layers.is_empty()
-            && !existing_repo_blob_url.is_empty()
-            && existing_repo_blob_url.trim_end_matches('/') != self.repo_blob_url.trim_end_matches('/');
-        let compact_start = snapshot_compaction_start(
-            &sizes,
+        let (started, _guard) = acquire_publish_slot(&self.pub_sem, None, check_current)?;
+        let (layers, should_compact, uploaded) = publish_layers_with(
+            &self.completed,
+            &self.cfg.stream_socket_root,
+            &self.repo_blob_url,
             self.cfg.compact_after_layers,
             self.cfg.compact_after_bytes,
-            !existing_layers.is_empty(),
-            origin_changed,
-        );
-        let should_compact = compact_start.is_some();
-        let mut uploaded = 0u64;
-        let layers = if let Some(cs) = compact_start {
-            let cs = cs.min(existing_layers.len());
-            let gcfg = global_config_path.ok_or_else(|| StorageError::Node("compacted publication requires global config".into()))?;
-            let merged = publish_compacted_via(
-                &self.cfg.stream_socket_root,
-                &existing_layers[cs..],
-                if existing_repo_blob_url.is_empty() { &self.repo_blob_url } else { existing_repo_blob_url },
-                source_layer_paths,
-                gcfg,
-                backend.clone(),
-                |f| self.publish_stream(f, check_current),
-            )?;
-            uploaded += merged.size;
-            let mut out = existing_layers[..cs].to_vec();
-            out.push(merged);
-            out
-        } else {
-            let mut out = existing_layers.to_vec();
-            for p in source_layer_paths {
-                let id_key = format!("dense:{:?}", local_layer_identity(p)?);
-                let l = if let Some(c) = self.completed.get(&id_key) {
-                    if self.blob_exists(&c.digest)? {
-                        self.completed.note_reuse(&id_key, c.size);
-                        c
-                    } else {
-                        self.completed.remove(&id_key);
-                        let src = p.clone();
-                        let b = backend.clone();
-                        let nl = self.publish_stream(move |sock| b.export_dense_layer(&src, sock), check_current)?;
-                        uploaded += nl.size;
-                        self.completed.insert(id_key, nl.clone());
-                        nl
-                    }
-                } else {
-                    let src = p.clone();
-                    let b = backend.clone();
-                    let nl = self.publish_stream(move |sock| b.export_dense_layer(&src, sock), check_current)?;
-                    uploaded += nl.size;
-                    self.completed.insert(id_key, nl.clone());
-                    nl
-                };
-                out.push(l);
-            }
-            out
-        };
+            false,
+            backend,
+            source_layer_paths,
+            existing_layers,
+            existing_repo_blob_url,
+            global_config_path,
+            check_current,
+            |c| self.blob_exists(&c.digest),
+            |f| self.publish_stream(f, check_current),
+        )?;
         check_current()?;
         let config = snapshot_config_bytes(virtual_size, &layers);
         let cfg_digest = self.upload_bytes(&config)?;
@@ -1450,15 +1457,11 @@ impl SnapshotPublisher for RegistrySnapshotPublisher {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
             .unwrap_or(expected_digest);
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        {
-            let mut m = self.metrics.lock().unwrap();
-            m.publications += 1;
-            m.compactions += u64::from(should_compact);
-            m.uploaded_bytes += uploaded;
-            m.duration_ms_total += elapsed_ms;
-            m.duration_ms_max = m.duration_ms_max.max(elapsed_ms);
-        }
+        self.metrics.lock().unwrap().record_publication(
+            should_compact,
+            uploaded,
+            started.elapsed().as_millis() as u64,
+        );
         Ok(SnapshotPublication {
             manifest_digest,
             tag,
@@ -1508,11 +1511,7 @@ impl SnapshotPublisher for RegistrySnapshotPublisher {
     fn metrics(&self) -> Map<String, Value> {
         let m = self.metrics.lock().unwrap();
         let mut out = self.completed.metrics();
-        out.insert("snapshot_publications".into(), Value::from(m.publications));
-        out.insert("snapshot_compactions".into(), Value::from(m.compactions));
-        out.insert("snapshot_uploaded_bytes".into(), Value::from(m.uploaded_bytes));
-        out.insert("snapshot_publication_duration_ms_total".into(), Value::from(m.duration_ms_total));
-        out.insert("snapshot_publication_duration_ms_max".into(), Value::from(m.duration_ms_max));
+        m.insert_base_metrics(&mut out);
         out
     }
 }

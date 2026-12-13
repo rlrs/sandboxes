@@ -598,12 +598,7 @@ impl FilesFront {
                 json!({"error": format!("sandbox file read failed with exit {}", res.exit_code)}),
                 &[],
             ),
-            Err(FileExecError::Forward(_)) => not_found(),
-            Err(FileExecError::Conflict(msg)) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
-            Err(FileExecError::OutputTooLarge(msg)) => {
-                json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[])
-            }
-            Err(FileExecError::Failed(msg)) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
+            Err(err) => file_exec_error_response(err, true),
         }
     }
 
@@ -653,39 +648,17 @@ impl FilesFront {
             }
         }
 
-        let small_bytes: Option<Bytes>;
-        let staged_input;
-
-        if size <= TRANSFER_CHUNK_BYTES as u64 {
+        let (small_bytes, staged_input) = if size <= TRANSFER_CHUNK_BYTES as u64 {
             let mut collected = Vec::with_capacity(size as usize);
-            while let Some(frame) = body.frame().await {
-                let Ok(frame) = frame else {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({"error": "request body ended before Content-Length bytes were read"}),
-                        &[],
-                    );
-                };
-                if let Ok(data) = frame.into_data() {
-                    if collected.len() + data.len() > size as usize {
-                        return json_response(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            json!({"error": "request body exceeds maximum allowed size"}),
-                            &[],
-                        );
-                    }
-                    collected.extend_from_slice(&data);
-                }
+            if let Err(resp) = read_exact_body(&mut body, size, |data| {
+                collected.extend_from_slice(data);
+                Ok(())
+            })
+            .await
+            {
+                return resp;
             }
-            if collected.len() as u64 != size {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": "request body ended before Content-Length bytes were read"}),
-                    &[],
-                );
-            }
-            small_bytes = Some(Bytes::from(collected));
-            staged_input = None;
+            (Some(Bytes::from(collected)), None)
         } else {
             let Some(spool) = self.node.upload_spool() else {
                 return retryable_503("upload staging is unavailable", "node_startup_busy");
@@ -693,70 +666,27 @@ impl FilesFront {
             let mut staged = match spool.staging(size) {
                 Ok(staged) => staged,
                 Err(ArchiveError::SpoolSpace(msg)) => {
-                    // Drain bounded body before answering 503 so clients do not see a reset.
                     while let Some(Ok(_)) = body.frame().await {}
                     return retryable_503(&msg, "node_startup_busy");
                 }
                 Err(err) => {
-                    return json_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error": err.to_string()}),
-                        &[],
-                    );
+                    return json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": err.to_string()}), &[]);
                 }
             };
-            let mut written_total: u64 = 0;
-            while let Some(frame) = body.frame().await {
-                let Ok(frame) = frame else {
-                    return json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({"error": "request body ended before Content-Length bytes were read"}),
-                        &[],
-                    );
-                };
-                if let Ok(data) = frame.into_data() {
-                    if written_total + data.len() as u64 > size {
-                        return json_response(
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            json!({"error": "request body exceeds maximum allowed size"}),
-                            &[],
-                        );
-                    }
-                    if let Err(err) = staged.file.write_all(&data) {
-                        if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
-                            while let Some(Ok(_)) = body.frame().await {}
-                            return retryable_503(
-                                "node upload staging is waiting for disk space",
-                                "node_startup_busy",
-                            );
-                        }
-                        return json_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            json!({"error": err.to_string()}),
-                            &[],
-                        );
-                    }
-                    staged.consume_reservation(data.len() as u64);
-                    written_total += data.len() as u64;
-                }
-            }
-            if written_total != size {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": "request body ended before Content-Length bytes were read"}),
-                    &[],
-                );
+            if let Err(resp) = read_exact_body(&mut body, size, |data| {
+                staged.file.write_all(data)?;
+                staged.consume_reservation(data.len() as u64);
+                Ok(())
+            })
+            .await
+            {
+                return resp;
             }
             if let Err(err) = staged.file.seek(SeekFrom::Start(0)) {
-                return json_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"error": err.to_string()}),
-                    &[],
-                );
+                return json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": err.to_string()}), &[]);
             }
-            small_bytes = None;
-            staged_input = Some(staged);
-        }
+            (None, Some(staged))
+        };
 
         if archive {
             self.finish_archive_upload(&target, &container_path, size, max_bytes, small_bytes, staged_input)
@@ -825,18 +755,7 @@ impl FilesFront {
                 json!({"error": format!("sandbox file write failed with exit {}", res.exit_code)}),
                 &[],
             ),
-            Err(FileExecError::Forward(_)) => {
-                if has_small {
-                    not_found()
-                } else {
-                    retryable_503("direct sandbox is unavailable", "node_active_exec_deferred")
-                }
-            }
-            Err(FileExecError::Conflict(msg)) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
-            Err(FileExecError::OutputTooLarge(msg)) => {
-                json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[])
-            }
-            Err(FileExecError::Failed(msg)) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
+            Err(err) => file_exec_error_response(err, has_small),
         }
     }
 
@@ -855,18 +774,13 @@ impl FilesFront {
         let has_small = small_bytes.is_some();
         let spool = self.node.upload_spool();
         let planned = tokio::task::spawn_blocking(move || {
-            let source = match (&small_bytes, &staged_input) {
+            let as_source = || match (&small_bytes, &staged_input) {
                 (Some(bytes), None) => ArchiveSource::Bytes(bytes.as_ref()),
                 (None, Some(staged)) => ArchiveSource::File(&staged.file),
                 _ => unreachable!(),
             };
-            let plan = plan_archive(source, max_bytes)?;
-            let source2 = match (&small_bytes, &staged_input) {
-                (Some(bytes), None) => ArchiveSource::Bytes(bytes.as_ref()),
-                (None, Some(staged)) => ArchiveSource::File(&staged.file),
-                _ => unreachable!(),
-            };
-            let normalized = normalized_archive(source2, &plan, spool.as_ref(), max_bytes)?;
+            let plan = plan_archive(as_source(), max_bytes)?;
+            let normalized = normalized_archive(as_source(), &plan, spool.as_ref(), max_bytes)?;
             Ok::<_, ArchiveError>((plan, normalized))
         })
         .await;
@@ -978,20 +892,68 @@ impl FilesFront {
                     &[],
                 )
             }
-            Err(FileExecError::Forward(_)) => {
-                if has_small {
-                    not_found()
-                } else {
-                    retryable_503("direct sandbox is unavailable", "node_active_exec_deferred")
-                }
-            }
-            Err(FileExecError::Conflict(msg)) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
-            Err(FileExecError::OutputTooLarge(msg)) => {
-                json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[])
-            }
-            Err(FileExecError::Failed(msg)) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
+            Err(err) => file_exec_error_response(err, has_small),
         }
     }
+}
+
+fn file_exec_error_response(err: FileExecError, forward_is_404: bool) -> Response<Body> {
+    match err {
+        FileExecError::Forward(_) if forward_is_404 => not_found(),
+        FileExecError::Forward(_) => retryable_503("direct sandbox is unavailable", "node_active_exec_deferred"),
+        FileExecError::Conflict(msg) => json_response(StatusCode::CONFLICT, json!({"error": msg}), &[]),
+        FileExecError::OutputTooLarge(msg) => json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": msg}), &[]),
+        FileExecError::Failed(msg) => json_response(StatusCode::SERVICE_UNAVAILABLE, json!({"error": msg}), &[]),
+    }
+}
+
+async fn read_exact_body(
+    body: &mut Body,
+    expected: u64,
+    mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<(), Response<Body>> {
+    let mut read_total: u64 = 0;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            return Err(json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "request body ended before Content-Length bytes were read"}),
+                &[],
+            ));
+        };
+        if let Ok(data) = frame.into_data() {
+            if read_total + data.len() as u64 > expected {
+                return Err(json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error": "request body exceeds maximum allowed size"}),
+                    &[],
+                ));
+            }
+            if let Err(err) = sink(&data) {
+                if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+                    while let Some(Ok(_)) = body.frame().await {}
+                    return Err(retryable_503(
+                        "node upload staging is waiting for disk space",
+                        "node_startup_busy",
+                    ));
+                }
+                return Err(json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": err.to_string()}),
+                    &[],
+                ));
+            }
+            read_total += data.len() as u64;
+        }
+    }
+    if read_total != expected {
+        return Err(json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "request body ended before Content-Length bytes were read"}),
+            &[],
+        ));
+    }
+    Ok(())
 }
 
 fn parse_content_length(headers: &HeaderMap, max_bytes: u64) -> Result<u64, (StatusCode, &'static str)> {
