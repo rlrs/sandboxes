@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.5 - 2026-12-13 (workers)
+
+- **Fix `Checkpoint.FetchSpec` read-only container caching for `--hibernate` on gVisor `release-20261207.4`:**
+  - Pass `container.LoadOpts{ReadOnly: !c.hibernate}` in `Checkpoint.FetchSpec` (`runtime/gvisor/20261207/0001-ucloud-hibernation.patch`) as well as `Execute`, because `containerLoader.loadContainer` caches the container from `FetchSpec`.
+
 ## 0.12.4 - 2026-12-13 (workers)
 
 - **Fix `runsc checkpoint --hibernate` read-only container load on gVisor `release-20261207.4`:**

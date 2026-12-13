@@ -795,7 +795,7 @@ index a015da4d..000a7cec 100644
          "spec_test.go",
          "statefile_fixture_test.go",
 diff --git a/runsc/cmd/checkpoint.go b/runsc/cmd/checkpoint.go
-index ec8d9319..b0e9acc9 100644
+index ec8d9319..061409af 100644
 --- a/runsc/cmd/checkpoint.go
 +++ b/runsc/cmd/checkpoint.go
 @@ -45,6 +45,7 @@ type Checkpoint struct {
@@ -814,6 +814,15 @@ index ec8d9319..b0e9acc9 100644
  
  	// Unimplemented flags necessary for compatibility with docker.
  	var wp string
+@@ -92,7 +94,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
+ 
+ // FetchSpec implements util.SubCommand.FetchSpec.
+ func (c *Checkpoint) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
+-	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
++	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: !c.hibernate})
+ 	if err != nil {
+ 		return "", nil, fmt.Errorf("loading container: %w", err)
+ 	}
 @@ -108,7 +110,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
  
  	conf := args[0].(*config.Config)
