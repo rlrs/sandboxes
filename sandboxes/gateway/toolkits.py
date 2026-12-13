@@ -18,8 +18,8 @@ import time
 from ..environment_artifact import (RafsEnvironmentComponent, load_environment,
                                      publish_environment, rafs_base_components, require_digest)
 from ..environment_manifest import EnvironmentManifest
+from ..routing import open_routing_store
 from ..sandbox import TOOLKIT_REF_RE
-from ..sqlite_store import SqliteFileStore
 
 MAX_COMPONENTS = 33  # The base and at most 32 more: the mount option bound.
 
@@ -28,22 +28,10 @@ class ToolkitError(ValueError):
     """A toolkit request this deployment cannot satisfy (unknown, malformed)."""
 
 
-def toolkits_path(image_file):
-    return Path(image_file).with_name("toolkits.sqlite3")
-
-
-class ToolkitStore(SqliteFileStore):
-    def __init__(self, path):
-        super().__init__(path, """
-            CREATE TABLE IF NOT EXISTS toolkits (
-                name TEXT NOT NULL, tag TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL,
-                PRIMARY KEY (name, tag));
-            CREATE TABLE IF NOT EXISTS toolkit_roots (
-                name TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL, PRIMARY KEY (name, root));
-            CREATE TABLE IF NOT EXISTS toolkit_compositions (
-                image_root TEXT NOT NULL, toolkits TEXT NOT NULL, root TEXT NOT NULL, recorded REAL NOT NULL,
-                PRIMARY KEY (image_root, toolkits));
-        """)
+class ToolkitStore:
+    def __init__(self, source):
+        self._routing = open_routing_store(Path(source)) if isinstance(source, (str, Path)) else source
+        self.path = Path(self._routing.path)
 
     def register(self, name, tag, root):
         """Point ``name:tag`` at ``root``; every root a name ever had stays pinnable."""
@@ -51,42 +39,53 @@ class ToolkitStore(SqliteFileStore):
             raise ToolkitError("toolkit name or tag is invalid")
         require_digest(root)
         now = time.time()
-        with self._db() as db:
-            db.execute("INSERT OR REPLACE INTO toolkits VALUES (?, ?, ?, ?)", (name, tag, root, now))
-            db.execute("INSERT OR IGNORE INTO toolkit_roots VALUES (?, ?, ?)", (name, root, now))
+        with self._routing.advisory_transaction("toolkits") as db:
+            db.execute(
+                "INSERT INTO toolkits (name, tag, root, recorded) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (name, tag) DO UPDATE SET root = EXCLUDED.root, recorded = EXCLUDED.recorded",
+                (name, tag, root, now),
+            )
+            db.execute(
+                "INSERT INTO toolkit_roots (name, root, recorded) VALUES (%s, %s, %s) "
+                "ON CONFLICT (name, root) DO NOTHING",
+                (name, root, now),
+            )
 
     def resolve(self, name, tag):
-        with self._db() as db:
-            row = db.execute("SELECT root FROM toolkits WHERE name = ? AND tag = ?", (name, tag)).fetchone()
+        with self._routing.read_connection() as db:
+            row = db.execute("SELECT root FROM toolkits WHERE name = %s AND tag = %s", (name, tag)).fetchone()
         return None if row is None else row[0]
 
     def known(self, name, root):
-        with self._db() as db:
-            return db.execute("SELECT 1 FROM toolkit_roots WHERE name = ? AND root = ?",
+        with self._routing.read_connection() as db:
+            return db.execute("SELECT 1 FROM toolkit_roots WHERE name = %s AND root = %s",
                               (name, root)).fetchone() is not None
 
     def listing(self):
-        with self._db() as db:
+        with self._routing.read_connection() as db:
             return [{"name": name, "tag": tag, "root": root, "recorded": recorded} for name, tag, root, recorded in
-                    db.execute("SELECT name, tag, root, recorded FROM toolkits ORDER BY name, tag")]
+                    db.execute("SELECT name, tag, root, recorded FROM toolkits ORDER BY name, tag").fetchall()]
 
     def composition(self, image_root, toolkits):
-        with self._db() as db:
-            row = db.execute("SELECT root FROM toolkit_compositions WHERE image_root = ? AND toolkits = ?",
+        with self._routing.read_connection() as db:
+            row = db.execute("SELECT root FROM toolkit_compositions WHERE image_root = %s AND toolkits = %s",
                              (image_root, toolkits)).fetchone()
         return None if row is None else row[0]
 
     def record_composition(self, image_root, toolkits, root):
-        with self._db() as db:
-            db.execute("INSERT OR REPLACE INTO toolkit_compositions VALUES (?, ?, ?, ?)",
-                       (image_root, toolkits, root, time.time()))
+        with self._routing.advisory_transaction("toolkits") as db:
+            db.execute(
+                "INSERT INTO toolkit_compositions (image_root, toolkits, root, recorded) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (image_root, toolkits) DO UPDATE SET root = EXCLUDED.root, recorded = EXCLUDED.recorded",
+                (image_root, toolkits, root, time.time()),
+            )
 
     def live_roots(self):
         """Roots retention keeps for their rows alone: every registered toolkit
         root and every composition (a route may pin one at any time)."""
-        with self._db() as db:
-            return ({row[0] for row in db.execute("SELECT root FROM toolkit_roots")}
-                    | {row[0] for row in db.execute("SELECT root FROM toolkit_compositions")})
+        with self._routing.read_connection() as db:
+            return ({row[0] for row in db.execute("SELECT root FROM toolkit_roots").fetchall()}
+                    | {row[0] for row in db.execute("SELECT root FROM toolkit_compositions").fetchall()})
 
 
 class ToolkitComposer:

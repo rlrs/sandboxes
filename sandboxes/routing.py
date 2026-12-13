@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 from threading import Lock
 from typing import Any, Iterable, Mapping, Protocol
 from uuid import uuid4
@@ -51,12 +50,8 @@ _UNINITIALISED = (
 )
 
 
-class RoutingUnavailable(sqlite3.DatabaseError):
-    """The routing authority cannot answer now; the gateway answers 503, retryable.
-
-    It subclasses sqlite3.DatabaseError, the contract before routing moved to
-    PostgreSQL, for one release so handlers that still catch that keep working.
-    """
+class RoutingUnavailable(RuntimeError):
+    """The routing authority cannot answer now; the gateway answers 503, retryable."""
 
 
 class RoutingConnection(Protocol):

@@ -415,7 +415,7 @@ class LruEvictionTests(unittest.TestCase):
 class ExecuteReferencePruneTests(unittest.TestCase):
     def test_leases_touches_and_revalidation_fence_each_delete(self) -> None:
         with TemporaryDirectory() as raw:
-            store = RegistryUsageStore(Path(raw) / "usage.sqlite")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw) / "routes.sqlite"))
             store.acquire_lease(
                 "ucloud-managed/leased", "latest", "sandbox:1", ttl_seconds=60,
                 digest=digest("2"),
@@ -496,7 +496,7 @@ class RunRegistryPruneTests(unittest.TestCase):
                 link.write_text(tags[tag])
                 stamp = (datetime.now(timezone.utc) - timedelta(hours=age_hours)).timestamp()
                 os.utime(link, (stamp, stamp))
-            RegistryUsageStore(config.registry_usage_file()).acquire_reference(
+            RegistryUsageStore(config.routing_file()).acquire_reference(
                 SNAPSHOTS, "old-leased", "route:sandbox", digest=digest("2"),
             )
             self.Client.tags_by_repository = {SNAPSHOTS: tags, "ucloud-managed/a": {}}
@@ -523,7 +523,8 @@ class RunRegistryPruneTests(unittest.TestCase):
     def test_pressure_eviction_removes_lru_images_and_their_gateway_records(self) -> None:
         from sandboxes import cli
         from sandboxes.config import DeploymentConfig
-        from sandboxes.images import ImageRecord, ImageStore
+        from sandboxes.gateway.image_resolution import GatewayImageStore
+        from sandboxes.images import ImageRecord
         from sandboxes.registry_disk import measure_registry_disk
         from unittest.mock import patch
 
@@ -564,7 +565,7 @@ class RunRegistryPruneTests(unittest.TestCase):
                                 "size": 300 * 1024**3}],
                 }
             now = datetime.now(timezone.utc)
-            store = ImageStore(config.image_file())
+            store = GatewayImageStore(config.routing_file())
             for name in images:
                 store.upsert(ImageRecord(
                     id=f"task-{name}", tag=f"registry:5000/ucloud-managed/{name}:latest",
@@ -591,7 +592,7 @@ class RunRegistryPruneTests(unittest.TestCase):
                 patch.object(cli, "registry_disk_usage", return_value=usage),
             ):
                 result = cli.run_registry_prune(config, execute=True, evict_lru=True)
-            remaining = {record.id for record in ImageStore(config.image_file()).load().values()}
+            remaining = {record.id for record in GatewayImageStore(config.routing_file()).load().values()}
             state = json.loads(config.registry_maintenance_state_file().read_text())
 
         self.assertEqual(result["lru_eviction"]["evicted_images"], 1)

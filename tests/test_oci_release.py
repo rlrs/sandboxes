@@ -8,6 +8,7 @@ import unittest
 from tests import test_environment_artifact as artifact_fixtures
 from tests.harness import LocalFleet
 from tests.harness.environments import FakeOciRegistry
+from tests.support import postgres_routing_file
 from sandboxes.chunk_migrate import release_oci, release_originals
 from sandboxes.environment_artifact import publish_environment
 from sandboxes.environment_dependencies import EnvironmentDependencyResolver
@@ -42,7 +43,8 @@ class OciReleaseTests(unittest.TestCase):
             roots.transition(repository, digest, step)
 
     def test_readers_answer_from_image_roots_once_a_released_manifest_is_gone(self):
-        roots = ImageRootsStore(self.root / "image-roots.sqlite3")
+        routing_file = postgres_routing_file(self, self.root / "routes.sqlite")
+        roots = ImageRootsStore(routing_file)
         digest, other = self.oci.push("ucloud-managed/a", "v1", self.source), self.oci.push("ucloud-managed/b", "v1", D["8"])
         switched = self.oci.push("ucloud-managed/c", "v1", self.source)
         self.released(roots, "ucloud-managed/a", digest)
@@ -74,10 +76,10 @@ class OciReleaseTests(unittest.TestCase):
         kept = resolution.enrich_records(({**record, "manifest_digest": digest}, record, missing))
         self.assertEqual([(item["id"], item["manifest_digest"]) for item in kept], [("a", digest)] * 2)
         self.assertEqual(deleted, [missing["tag"]])  # An unmapped missing image is still forgotten.
-        released = released_lookup(self.root / "images.sqlite")  # The hourly prune's stale-record check.
+        released = released_lookup(routing_file)  # The hourly prune's stale-record check.
         self.assertEqual([released("ucloud-managed/a", "v1"), released("ucloud-managed/a", "v2", digest),
                           released("ucloud-managed/b", "v1", other)], [True, True, False])
-        self.assertFalse(released_lookup(self.root / "none" / "images.sqlite")("ucloud-managed/a", "v1"))
+        self.assertFalse(released_lookup(self.root / "none" / "routes.sqlite")("ucloud-managed/a", "v1"))
 
         # The gateway's dependency resolver: a digest dispatches its row, a tag its remembered digest.
         resolver = EnvironmentDependencyResolver(self.registry, image_roots=roots)  # No OCI manifests in it.
@@ -89,7 +91,8 @@ class OciReleaseTests(unittest.TestCase):
             roots.mark_oci_released("ucloud-managed/c", switched, layer_bytes=1)
 
     def test_release_oci_remembers_tags_then_deletes_only_what_nothing_needs(self):
-        roots, usage = ImageRootsStore(self.root / "image-roots.sqlite3"), RegistryUsageStore(self.root / "usage.sqlite")
+        routing_file = postgres_routing_file(self, self.root / "routes.sqlite")
+        roots, usage = ImageRootsStore(routing_file), RegistryUsageStore(routing_file)
         client, images = RegistryClient(self.oci.url), {}
         for name in "abcdefg":
             images[name] = self.oci.push(f"ucloud-managed/{name}", "v1", self.source, ((D["9"], 100), (D[str(ord(name) % 7 + 1)], 10)))
@@ -127,7 +130,8 @@ class OciReleaseTests(unittest.TestCase):
         self.assertIn(("ucloud-managed/e", images["e"]), roots.oci_released())
 
     def test_release_originals_deletes_untagged_same_config_manifests_only(self):
-        roots, usage = ImageRootsStore(self.root / "image-roots.sqlite3"), RegistryUsageStore(self.root / "usage.sqlite")
+        routing_file = postgres_routing_file(self, self.root / "routes.sqlite")
+        roots, usage = ImageRootsStore(routing_file), RegistryUsageStore(routing_file)
         client, repo = RegistryClient(self.oci.url), "ucloud-managed/a"
         released = self.oci.push(repo, "v1", self.source, ((D["1"], 100),))
         original, leased, other, tagged = (self.oci.push(repo, tag, config, ((D[digit], size),)) for tag, config, digit, size
@@ -166,7 +170,7 @@ class OciReleaseTests(unittest.TestCase):
             fleet.gateway.RequestHandlerClass.services.images.registry_url = oci.url
             fleet.gateway.RequestHandlerClass.services.registry_refs.registry_url = oci.url
             fleet.heartbeat()
-            roots = ImageRootsStore(fleet.root / "gateway" / "image-roots.sqlite3")
+            roots = ImageRootsStore(fleet.routing_file)
             refs = fleet.gateway.RequestHandlerClass.services.registry_refs
             refs.dependency_resolver = EnvironmentDependencyResolver(
                 fleet.publisher.environments, image_roots=roots
@@ -175,7 +179,7 @@ class OciReleaseTests(unittest.TestCase):
                                    new_root=released_root, wave="3", build_input=False)
             roots.transition(repository, digest, "switched")
             roots.transition(repository, digest, "released")
-            summary = release_oci(roots, RegistryClient(oci.url), RegistryUsageStore(self.root / "usage.sqlite"),
+            summary = release_oci(roots, RegistryClient(oci.url), RegistryUsageStore(fleet.routing_file),
                                   "3", routing_store=open_routing_store(fleet.routing_file), execute=True)
             self.assertEqual((summary["released"], (repository, digest) in oci.manifests), (1, False), summary)
             pulls_before = sum(1 for method, path in node.requests if method == "POST" and path == "/v1/images/pull")

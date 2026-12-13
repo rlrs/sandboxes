@@ -5,19 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from http import HTTPStatus
 import json
-import sqlite3
 from threading import RLock
 import time
 from typing import Any, Callable
 from urllib.parse import quote
 
 from ..host_locks import HOST_LOCKS
-from ..images import ImageManager, ImageRecord, image_id_from_tag, uploaded_build_context_reference
+from ..images import ImageRecord, image_id_from_tag, uploaded_build_context_reference
 from ..metrics import MetricsStore
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..registry import heartbeat_from_dict
 from ..registry_disk import REGISTRY_DISK_RETRY_AFTER_SECONDS, registry_disk_pressure_payload
-from ..routing import RoutingStore
+from ..routing import RoutingStore, RoutingUnavailable
 from ..telemetry import Telemetry
 from .builds import (
     build_terminal_metrics_summary,
@@ -162,7 +161,7 @@ class ImageBuilds:
         fleet: FleetView,
         registry_refs: RegistryReferences,
         images: ImageResolution,
-        image_manager: ImageManager | None,
+        image_manager: Any = None,
         metrics_store: MetricsStore | None,
         telemetry: Telemetry,
         dispatch_tracker: BuilderDispatchTracker | None = None,
@@ -183,7 +182,7 @@ class ImageBuilds:
     def _routing(self, ex: Any) -> RoutingStore:
         return self.routing_store if self.routing_store is not None else ex.routing_store
 
-    def _image_manager(self, ex: Any) -> ImageManager:
+    def _image_manager(self, ex: Any) -> Any:
         return self.image_manager if self.image_manager is not None else ex.image_manager
 
     def _metrics_store(self, ex: Any) -> MetricsStore | None:
@@ -416,7 +415,7 @@ class ImageBuilds:
             ex.runtime_state.builds.record_metric_once(
                 key, lambda: store.append("image_build_completed", summary)
             )
-        except (OSError, sqlite3.Error, ValueError):
+        except (OSError, RoutingUnavailable, ValueError):
             return
 
     def record_successful_image(

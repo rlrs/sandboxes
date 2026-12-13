@@ -683,7 +683,7 @@ def cmd_sample_config(_args: argparse.Namespace) -> int:
 def cmd_toolkit_register(args: argparse.Namespace) -> int:
     from .environment_artifact import load_image_environment
     from .environment_config import environment_registry_from_deployment
-    from .gateway.toolkits import ToolkitComposer, ToolkitStore, toolkits_path
+    from .gateway.toolkits import ToolkitComposer, ToolkitStore
     from .managed_registry import manifest_digest_from_image_ref
     config = load_config(args)
     registry = environment_registry_from_deployment(config)
@@ -693,7 +693,7 @@ def cmd_toolkit_register(args: argparse.Namespace) -> int:
     repository, tag = coordinates
     root, _environment = load_image_environment(
         registry, repository, manifest_digest_from_image_ref(args.image_ref) or tag)
-    store = ToolkitStore(toolkits_path(config.image_file()))
+    store = ToolkitStore(config.routing_file())
     component = ToolkitComposer(registry, store, signing_key=None).validate_toolkit(args.name, root)
     store.register(args.name, args.tag, root)
     print(json.dumps({"name": args.name, "tag": args.tag, "root": root, "component": component}, sort_keys=True))
@@ -701,8 +701,8 @@ def cmd_toolkit_register(args: argparse.Namespace) -> int:
 
 
 def cmd_toolkit_list(args: argparse.Namespace) -> int:
-    from .gateway.toolkits import ToolkitStore, toolkits_path
-    print(json.dumps(ToolkitStore(toolkits_path(load_config(args).image_file())).listing(), indent=2))
+    from .gateway.toolkits import ToolkitStore
+    print(json.dumps(ToolkitStore(load_config(args).routing_file()).listing(), indent=2))
     return 0
 
 
@@ -1381,7 +1381,7 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
         else None
     )
     registry_usage_store = (
-        RegistryUsageStore(config.registry_usage_file())
+        RegistryUsageStore(route_file)
         if execution_requested
         else None
     )

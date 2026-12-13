@@ -158,9 +158,6 @@
   "clock": 2,
   "sleep": 1
  },
- "test_managed_registry.py": {
-  "private_patch": 1
- },
  "test_memory_filesystem.py": {
   "private_patch": 6
  },

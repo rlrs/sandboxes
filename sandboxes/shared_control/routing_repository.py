@@ -551,6 +551,7 @@ class PostgresRoutingStore(RoutingStore):
             conn.execute(
                 files(__package__).joinpath("control_state_schema.sql").read_text()
             )
+            _import_legacy_gateway_sqlite(conn, self.path.parent)
         self.check_schema()
 
     def check_schema(self):
@@ -754,6 +755,91 @@ class PostgresRoutingStore(RoutingStore):
             WHERE excluded.storage_snapshot_json!='{}' """,
             (json.dumps(dependencies),),
         )
+
+
+_LEGACY_SQLITE_COPIES = (
+    ("registry-usage.sqlite", (
+        ("registry_images", "registry_images",
+         ("image_ref", "repository", "tag", "last_used_at")),
+        ("registry_leases", "registry_leases",
+         ("repository", "tag", "owner", "acquired_at", "renewed_at", "expires_at", "digest")),
+    )),
+    ("image-roots.sqlite3", (
+        ("image_roots", "image_roots",
+         ("repository", "manifest_digest", "config_digest", "old_root", "new_root", "wave", "state", "build_input", "updated")),
+        ("image_tags", "image_tags", ("repository", "tag", "manifest_digest", "recorded")),
+        ("image_oci_releases", "image_oci_releases", ("repository", "manifest_digest", "layer_bytes", "released")),
+    )),
+    ("toolkits.sqlite3", (
+        ("toolkits", "toolkits", ("name", "tag", "root", "recorded")),
+        ("toolkit_roots", "toolkit_roots", ("name", "root", "recorded")),
+        ("toolkit_compositions", "toolkit_compositions", ("image_root", "toolkits", "root", "recorded")),
+    )),
+    ("image-recipes.sqlite3", (
+        ("recipes", "recipes", ("name", "image_id", "retention", "registered", "environment", "source")),
+        ("recipe_images", "recipe_images",
+         ("image_id", "recipe_sha256", "recipe", "state", "build_id", "error", "attempts", "changed", "oci", "kind", "base")),
+        ("name_tasks", "name_tasks", ("environment", "task_id", "name")),
+    )),
+    ("images.sqlite", (
+        ("image_state_v1_images", "gateway_images", ("record_id", "record_json")),
+    )),
+)
+
+
+def _import_legacy_gateway_sqlite(conn, state_dir: Path) -> None:
+    """Idempotently copy rows from legacy sibling SQLite files during upgrade."""
+    import sqlite3
+
+    for filename, copies in _LEGACY_SQLITE_COPIES:
+        path = state_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as stream:
+                if not stream.read(16).startswith(b"SQLite format 3\x00"):
+                    continue
+        except OSError:
+            continue
+        db = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=5)
+        try:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if filename == "registry-usage.sqlite" and "registry_meta" in tables:
+                row = db.execute("SELECT generation FROM registry_meta LIMIT 1").fetchone()
+                if row is not None and isinstance(row[0], int) and row[0] > 0:
+                    conn.execute(
+                        "UPDATE registry_meta SET generation = GREATEST(generation, %s) WHERE singleton",
+                        (row[0],),
+                    )
+            for src_table, dst_table, cols in copies:
+                if src_table not in tables:
+                    continue
+                src_cols = {row[1] for row in db.execute(f"PRAGMA table_info({src_table})")}
+                if not set(cols).issubset(src_cols):
+                    continue
+                col_list = ", ".join(cols)
+                rows = db.execute(f"SELECT {col_list} FROM {src_table}").fetchall()
+                if rows:
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            f"INSERT INTO {dst_table} ({col_list}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+                            rows,
+                        )
+            if filename == "image-roots.sqlite3" and "image_roots_journal" in tables:
+                existing = conn.execute("SELECT 1 FROM image_roots_journal LIMIT 1").fetchone()
+                if existing is None:
+                    jcols = ("at", "repository", "manifest_digest", "from_state", "to_state", "new_root", "detail")
+                    rows = db.execute(f"SELECT {', '.join(jcols)} FROM image_roots_journal ORDER BY seq").fetchall()
+                    if rows:
+                        with conn.cursor() as cur:
+                            cur.executemany(
+                                f"INSERT INTO image_roots_journal ({', '.join(jcols)}) "
+                                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                rows,
+                            )
+        finally:
+            db.close()
 
 
 def init_routing_authority(path: Path, *, dsn_file: Path, schema: str) -> dict:

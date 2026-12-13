@@ -25,8 +25,10 @@ from sandboxes.environment_artifact import (
     sign_rafs_component,
 )
 from sandboxes.environment_manifest import EnvironmentManifest
-from sandboxes.gateway.image_roots import ImageRootsStore, roots_path
+from sandboxes.gateway.image_roots import ImageRootsStore
 from sandboxes.managed_registry import RegistryRequestError, RegistryTag, RegistryUsageStore
+from sandboxes.routing import open_routing_store
+from tests.support import postgres_routing_file
 from sandboxes.registry_disk import RegistryDiskUsage, record_registry_prune
 from sandboxes.registry_prune import (
     run_registry_prune,
@@ -34,7 +36,7 @@ from sandboxes.registry_prune import (
 )
 from sandboxes.systemd import cluster_is_idle_for_registry_gc, main as systemd_main
 
-TEST_TIER = "unit"
+TEST_TIER = "contract"
 
 
 class _FakeRegistryClient:
@@ -330,42 +332,25 @@ class PreAnnotationAndAutoReleaseTests(unittest.TestCase):
             config = DeploymentConfig.from_dict(cfg_dict)
             Path(config.data_root).mkdir(parents=True, exist_ok=True)
             config.registry_data_dir().mkdir(parents=True, exist_ok=True)
-            RegistryUsageStore(config.registry_usage_file()).snapshot()
-
-            from types import SimpleNamespace
-
-            # Simulate process-cached PostgresRoutingStore: closing it breaks
-            # subsequent reads in run_reference_retention.
-            closed = {"value": False}
-
-            def _read_when_open(result):
-                if closed["value"]:
-                    raise RuntimeError("routing store pool was closed prematurely")
-                return result
-
-            empty_routing = SimpleNamespace(
-                load=lambda: _read_when_open(SimpleNamespace(sandboxes={}, prepared={})),
-                sandbox_routes_readonly=lambda: _read_when_open(()),
-                storage_snapshot_dependencies_readonly=lambda **_kw: _read_when_open(()),
-                close=lambda: closed.__setitem__("value", True),
-            )
+            routing_file = postgres_routing_file(self, config.routing_file())
+            RegistryUsageStore(routing_file).snapshot()
             # Also add a snapshot repo so run_reference_retention exercises routing reads.
             client.tags_map.setdefault("ucloud-sandbox-snapshots", {})
-            with patch("sandboxes.registry_prune.open_routing_store", return_value=empty_routing):
-                plan = run_registry_prune(
-                    config,
-                    execute=True,
-                    client_factory=lambda _url: client,
-                    disk_usage_fn=lambda _cfg: None,
-                )
-            self.assertFalse(closed["value"])
+            plan = run_registry_prune(
+                config,
+                execute=True,
+                client_factory=lambda _url: client,
+                disk_usage_fn=lambda _cfg: None,
+            )
+            # Process-cached PostgresRoutingStore must still be open after prune.
+            self.assertEqual(open_routing_store(routing_file).sandbox_routes_readonly(), [])
             rafs = plan["rafs_oci_release"]
             self.assertEqual(rafs["released_manifests"], 1)
             self.assertEqual(rafs["skipped_recent"], 1)
             self.assertGreaterEqual(plan["deleted_manifest_count"], 1)
             # Old RAFS image OCI manifest is deleted, but its image_roots + tag remain intact.
             self.assertNotIn(("ucloud-managed/import-old", old_digest), client.manifests)
-            roots = ImageRootsStore(roots_path(config.image_file()))
+            roots = ImageRootsStore(routing_file)
             self.assertEqual(roots.dispatch_root("ucloud-managed/import-old", old_digest), old_root)
             self.assertEqual(roots.released_digest("ucloud-managed/import-old", "latest"), old_digest)
             # Recent image stays untouched during the grace period.

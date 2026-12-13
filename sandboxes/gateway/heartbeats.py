@@ -7,7 +7,6 @@ from hashlib import sha256
 from http import HTTPStatus
 from http.client import HTTPException
 import logging
-import sqlite3
 from threading import Event, Lock, Thread
 import time
 from typing import Any, Callable
@@ -281,18 +280,6 @@ class HeartbeatIngest:
                  "error_code": "heartbeat_storage_busy", "retryable": True},
                 {"Retry-After": "1", "X-UCloud-Retryable": "true"},
             )
-        except ValueError as exc:
-            cause = exc.__cause__
-            if not isinstance(cause, sqlite3.OperationalError) or not str(cause).startswith(
-                ("database is locked", "database table is locked")
-            ):
-                raise
-            return HeartbeatOutcome(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"error": "heartbeat storage is temporarily busy",
-                 "error_code": "heartbeat_storage_busy", "retryable": True},
-                {"Retry-After": "1", "X-UCloud-Retryable": "true"},
-            )
         stored = receipt.stored
         if receipt.accepted:
             self._apply(stored, first=receipt.previous is None)
@@ -411,7 +398,7 @@ class HeartbeatIngest:
                     self.routing_store.upsert_managed_process(route, record)
                 except SandboxRouteConflictError:
                     continue
-        except sqlite3.DatabaseError as exc:
+        except RoutingUnavailable as exc:
             # The cache is read evidence; the heartbeat itself is committed.
             self.metrics_store.append("managed_process_inventory_error", {
                 "job_id": heartbeat.job_id, "error": str(exc),

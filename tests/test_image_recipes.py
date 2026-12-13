@@ -8,7 +8,9 @@ from sandboxes.gateway.image_recipes import (FAILURE_ATTEMPTS, FAILURE_BACKOFF_S
                                                     INFRASTRUCTURE_BACKOFF_SECONDS, LOST_BUILD_SECONDS,
                                                     SETTLE_INTERVAL_SECONDS, ImageRecipeStore, RecipeEnsurer,
                                                     RecipeError, Submission, build_payload, validate_recipe)
+from tests.support import postgres_routing_file
 
+TEST_TIER = "contract"
 DIGEST = "sha256:" + "a" * 64
 
 
@@ -47,7 +49,7 @@ class ImageRecipeTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.store = ImageRecipeStore(Path(self.temp.name) / "image-recipes.sqlite3")
+        self.store = ImageRecipeStore(postgres_routing_file(self, Path(self.temp.name) / "routes.sqlite"))
         self.builders, self.clock = Builders(), [1000.0]
         self.ensurer = RecipeEnsurer(self.store, resolve=self.builders.resolve, build_status=self.builders.build_status,
                                      adopt=self.builders.adopt, submit=self.builders.submit,
@@ -227,7 +229,7 @@ class ImageRecipeReleaseTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.store = ImageRecipeStore(Path(self.temp.name) / "image-recipes.sqlite3")
+        self.store = ImageRecipeStore(postgres_routing_file(self, Path(self.temp.name) / "routes.sqlite"))
         self.builders, self.calls, self.answers = Builders(), [], {}
         self.ensurer = RecipeEnsurer(self.store, resolve=self.builders.resolve, build_status=self.builders.build_status,
                                      adopt=self.builders.adopt, submit=self.builders.submit, release=self.release)
@@ -277,7 +279,7 @@ class ImageIndexTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.store = ImageRecipeStore(Path(self.temp.name) / "image-recipes.sqlite3")
+        self.store = ImageRecipeStore(postgres_routing_file(self, Path(self.temp.name) / "routes.sqlite"))
         self.builders, self.present = Builders(), {PREPARED}
         self.ensurer = RecipeEnsurer(self.store, resolve=self.builders.resolve, build_status=self.builders.build_status,
                                      adopt=self.builders.adopt, submit=self.builders.submit,
@@ -359,7 +361,7 @@ class PinnedReferenceTests(unittest.TestCase):
         from sandboxes.gateway.registry_refs import RegistryReferences
         from sandboxes.managed_registry import RegistryUsageStore
         with TemporaryDirectory() as directory:
-            store = RegistryUsageStore(Path(directory) / "usage.sqlite")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(directory) / "routes.sqlite"))
             refs = RegistryReferences(registry_url="http://10.0.0.1:5000", registry_worker_url="http://10.0.0.1:5000",
                                       usage_store=store, deployment_id="d", dependency_resolver=None)
             tag = "10.0.0.1:5000/ucloud-managed/recipe-x-abc:latest"

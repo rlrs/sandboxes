@@ -15,7 +15,8 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .config import DeploymentConfig
-from .images import ImageRecord, ImageStore
+from .gateway.image_resolution import GatewayImageStore
+from .images import ImageRecord
 from .managed_registry import (
     RegistryClient,
     RegistryRequestError,
@@ -104,12 +105,12 @@ def dedupe_image_records(records: list[ImageRecord]) -> list[ImageRecord]:
 
 
 def remove_image_records_for_registry_tags(
-    image_file: Path,
+    routing_source: Path | Any,
     registry_tags: set[tuple[str, str]],
 ) -> list[ImageRecord]:
     if not registry_tags:
         return []
-    store = ImageStore(image_file)
+    store = GatewayImageStore(routing_source)
     records = store.load()
     tags_to_remove = [
         record.tag
@@ -120,15 +121,15 @@ def remove_image_records_for_registry_tags(
 
 
 def remove_stale_private_build_image_records(
-    image_file: Path,
+    routing_source: Path | Any,
     client: RegistryClient,
 ) -> list[ImageRecord]:
     from .gateway.image_roots import released_lookup
 
-    store = ImageStore(image_file)
+    store = GatewayImageStore(routing_source)
     records = store.load()
     tags_to_remove: list[str] = []
-    released = released_lookup(image_file)
+    released = released_lookup(routing_source)
     for record in records.values():
         if not image_record_is_pushed_private_build(record, client.base_url):
             continue
@@ -171,7 +172,7 @@ def run_lru_eviction(
 
     from .gateway.image_roots import retention_view
 
-    _mapped_roots, dispatched = retention_view(config.image_file())
+    _mapped_roots, dispatched = retention_view(routing_store)
     now = utc_now()
     plan = select_lru_evictions(
         managed_images(
@@ -208,7 +209,7 @@ def run_lru_eviction(
         unused_since=now - timedelta(seconds=grace),
     )
     removed = remove_image_records_for_registry_tags(
-        config.image_file(),
+        routing_store,
         {(record.repository, record.tag) for record in evicted},
     )
     if evicted:
@@ -304,7 +305,7 @@ def run_reference_retention(
         index = ImageEnvironmentIndex(client)
         from .gateway.image_roots import retention_view
 
-        mapped_roots, dispatched = retention_view(config.image_file())
+        mapped_roots, dispatched = retention_view(config.routing_file())
         if repository_prefix:
             decision = skip(
                 ENVIRONMENT_REASON,
@@ -341,7 +342,7 @@ def run_reference_retention(
                 )
         deleted_environments: list[RegistryTag] = []
         if execute and decision.delete:
-            mapped_roots, dispatched = retention_view(config.image_file())
+            mapped_roots, dispatched = retention_view(config.routing_file())
             fresh = environment_live_identities(
                 client,
                 environment_repository,
@@ -408,7 +409,7 @@ def run_rafs_oci_release(
         load_image_environment,
     )
     from .environment_config import load_trusted_keys
-    from .gateway.image_roots import ImageRootsStore, roots_path
+    from .gateway.image_roots import ImageRootsStore
 
     try:
         trusted_keys = load_trusted_keys(environments_cfg.trusted_keys_file)
@@ -418,7 +419,7 @@ def run_rafs_oci_release(
     environments = EnvironmentArtifactRegistry(
         client, environments_cfg.repository, trusted_keys
     )
-    roots = ImageRootsStore(roots_path(config.image_file()))
+    roots = ImageRootsStore(config.routing_file())
     usage_snapshot = usage_store.snapshot()
     data_dir = (
         config.registry_data_dir()
@@ -575,7 +576,8 @@ def run_registry_prune(
     """Age retention for image repositories, reference retention for the rest."""
 
     client = client_factory(config.registry_url)
-    usage_store = RegistryUsageStore(config.registry_usage_file())
+    routing_store = open_routing_store(config.routing_file())
+    usage_store = RegistryUsageStore(routing_store)
     usage_snapshot = usage_store.snapshot()
     usage_records = usage_snapshot.records
     reference_repositories = reference_retained_repositories(config)
@@ -634,11 +636,11 @@ def run_registry_prune(
         plan["usage_generation"] = usage_snapshot.generation
         plan["active_lease_count"] = len(usage_snapshot.leases)
         removed = remove_image_records_for_registry_tags(
-            config.image_file(),
+            routing_store,
             {(record.repository, record.tag) for record in deleted},
         )
         removed.extend(
-            remove_stale_private_build_image_records(config.image_file(), client)
+            remove_stale_private_build_image_records(routing_store, client)
         )
         plan["removed_image_records"] = [
             item.to_dict() for item in dedupe_image_records(removed)

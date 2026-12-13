@@ -10,7 +10,6 @@ import math
 import os
 from pathlib import Path
 import re
-import sqlite3
 import time
 from threading import RLock
 from typing import Any, Callable, Iterable, Iterator, Mapping
@@ -19,6 +18,7 @@ from urllib.parse import quote, unquote, urlencode, urljoin, urlparse, urlunpars
 
 from .models import parse_iso_datetime
 from .build_deadline import remaining_build_execution_seconds
+from .routing import RoutingUnavailable, open_routing_store
 
 
 MANIFEST_ACCEPT = ", ".join(
@@ -703,135 +703,52 @@ def _read_response_bytes(response, limit: int, *, deadline: float | None) -> byt
 
 
 class RegistryUsageStore:
-    _COLUMNS = {
-        "registry_meta": "singleton generation",
-        "registry_images": "image_ref repository tag last_used_at",
-        "registry_leases": "repository tag owner acquired_at renewed_at expires_at digest",
-    }
-    _USAGE_UPSERT = "INSERT OR REPLACE INTO registry_images VALUES (?, ?, ?, ?)"
+    _USAGE_UPSERT = (
+        "INSERT INTO registry_images (image_ref, repository, tag, last_used_at) "
+        "VALUES (%s, %s, %s, %s) "
+        "ON CONFLICT (repository, tag) DO UPDATE "
+        "SET image_ref = EXCLUDED.image_ref, last_used_at = EXCLUDED.last_used_at"
+    )
+    _LEASE_UPSERT = (
+        "INSERT INTO registry_leases "
+        "(repository, tag, owner, acquired_at, renewed_at, expires_at, digest) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+        "ON CONFLICT (repository, tag, owner) DO UPDATE "
+        "SET acquired_at = EXCLUDED.acquired_at, renewed_at = EXCLUDED.renewed_at, "
+        "expires_at = EXCLUDED.expires_at, digest = EXCLUDED.digest"
+    )
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = self._connect()
+    def __init__(self, source: Path | Any) -> None:
         try:
-            # Version and schema must come from one snapshot. Without this
-            # lock, two first-openers can observe user_version=0 before the
-            # other process commits, then observe its newly committed tables
-            # and misclassify a valid database as an unversioned legacy file.
-            conn.execute("BEGIN IMMEDIATE")
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            tables = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-                )
-            }
-            if version == 0 and tables:
-                raise sqlite3.DatabaseError(
-                    "unsupported registry usage schema version 0"
-                )
-            if version == 0:
-                conn.execute(
-                    "CREATE TABLE registry_meta "
-                    "(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), "
-                    "generation INTEGER NOT NULL CHECK (generation >= 0)) STRICT"
-                )
-                conn.execute(
-                    "CREATE TABLE registry_images "
-                    "(image_ref TEXT NOT NULL, repository TEXT NOT NULL, "
-                    "tag TEXT NOT NULL, last_used_at TEXT NOT NULL, "
-                    "PRIMARY KEY (repository, tag)) STRICT"
-                )
-                conn.execute(
-                    "CREATE TABLE registry_leases "
-                    "(repository TEXT NOT NULL, tag TEXT NOT NULL, "
-                    "owner TEXT NOT NULL, acquired_at TEXT NOT NULL, "
-                    "renewed_at TEXT NOT NULL, expires_at TEXT NOT NULL, "
-                    "digest TEXT NOT NULL, "
-                    "PRIMARY KEY (repository, tag, owner)) STRICT"
-                )
-                conn.execute("INSERT INTO registry_meta VALUES (1, 0)")
-                conn.execute("PRAGMA user_version = 1")
-                tables = set(self._COLUMNS)
-            elif version != 1:
-                raise sqlite3.DatabaseError(
-                    f"unsupported registry usage schema version {version}"
-                )
-            if tables != set(self._COLUMNS):
-                raise sqlite3.DatabaseError("invalid registry usage database schema")
-            for table, expected in self._COLUMNS.items():
-                columns = " ".join(
-                    row[1] for row in conn.execute(f"PRAGMA table_info({table})")
-                )
-                strict = conn.execute(
-                    "SELECT strict FROM pragma_table_list WHERE name = ?", (table,)
-                ).fetchone()
-                if columns != expected or strict is None or strict[0] != 1:
-                    raise sqlite3.DatabaseError(
-                        f"invalid registry usage table: {table}"
-                    )
-            journal = conn.execute("PRAGMA journal_mode").fetchone()
-            if journal is None or str(journal[0]).lower() != "delete":
-                raise sqlite3.DatabaseError(
-                    "registry usage database requires DELETE journal mode"
-                )
-            conn.commit()
-        except sqlite3.Error as exc:
-            if conn.in_transaction:
-                conn.rollback()
+            self._routing = (
+                open_routing_store(Path(source))
+                if isinstance(source, (str, Path))
+                else source
+            )
+        except RoutingUnavailable as exc:
             raise RegistryUsageStateError(_REGISTRY_USAGE_ERROR) from exc
-        finally:
-            conn.close()
-        os.chmod(self.path, 0o600)
-        with self.path.open("rb") as database:
-            _adopt_shared_state_owner(database.fileno(), self.path.parent)
+        self.path = Path(self._routing.path)
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _read(self) -> Iterator[Any]:
         try:
-            return sqlite3.connect(self.path, timeout=60, isolation_level=None)
-        except sqlite3.Error as exc:
+            with self._routing.read_connection() as conn:
+                yield conn
+        except RoutingUnavailable as exc:
             raise RegistryUsageStateError(_REGISTRY_USAGE_ERROR) from exc
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+    def _transaction(self) -> Iterator[Any]:
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.commit()
-        except BaseException as exc:
-            if conn.in_transaction:
-                conn.rollback()
-            if isinstance(exc, sqlite3.Error):
-                raise RegistryUsageStateError(_REGISTRY_USAGE_ERROR) from exc
-            raise
-        finally:
-            conn.close()
+            with self._routing.advisory_transaction("registry-usage") as conn:
+                yield conn
+        except RoutingUnavailable as exc:
+            raise RegistryUsageStateError(_REGISTRY_USAGE_ERROR) from exc
 
     def check_readable(self) -> None:
-        """Check availability without taking the maintenance writer lock.
-
-        Health polling must not enumerate every lease or prune the registry.
-        Full row validation and expiry cleanup remain in maintenance snapshots.
-        Opening read-only also avoids recreating a missing state file.
-        """
-        try:
-            conn = sqlite3.connect(
-                self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1,
-            )
-            try:
-                conn.execute("BEGIN")
-                if conn.execute("PRAGMA user_version").fetchone()[0] != 1:
-                    raise ValueError("unsupported registry usage schema")
-                self._generation_unlocked(conn)
-                for table, columns in self._COLUMNS.items():
-                    conn.execute(f"SELECT {', '.join(columns.split())} FROM {table} LIMIT 0")
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
-            raise RegistryUsageStateError(_REGISTRY_USAGE_ERROR) from exc
+        """Check availability without taking the maintenance writer lock."""
+        with self._read() as conn:
+            self._generation_unlocked(conn)
 
     def load(self) -> dict[tuple[str, str], RegistryImageUsage]:
         return self.snapshot().records
@@ -844,27 +761,16 @@ class RegistryUsageStore:
         *,
         now: datetime | None = None,
     ) -> RegistryImageLease | None:
-        """Read one active identity without scanning or pruning other leases.
-
-        Acquisition still rechecks the identity in its write transaction. This
-        read only lets callers avoid renewing an already sufficient lease.
-        """
+        """Read one active identity without scanning or pruning other leases."""
         key = _validate_lease_identity(repository, tag, owner)
         timestamp = _as_utc(now or datetime.now(timezone.utc))
-        try:
-            conn = sqlite3.connect(
-                self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=60,
-            )
-            try:
-                row = conn.execute(
-                    "SELECT repository, tag, owner, acquired_at, renewed_at, "
-                    "expires_at, digest FROM registry_leases "
-                    "WHERE repository = ? AND tag = ? AND owner = ?", key,
-                ).fetchone()
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
-            raise RegistryUsageStateError(_REGISTRY_USAGE_ERROR) from exc
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT repository, tag, owner, acquired_at, renewed_at, "
+                "expires_at, digest FROM registry_leases "
+                "WHERE repository = %s AND tag = %s AND owner = %s",
+                key,
+            ).fetchone()
         lease = self._lease_from_row(row) if row is not None else None
         return lease if lease is not None and lease.is_active(timestamp) else None
 
@@ -894,7 +800,9 @@ class RegistryUsageStore:
                     "registry usage changed while maintenance was planned"
                 )
             conn.execute("DELETE FROM registry_images")
-            conn.executemany(self._USAGE_UPSERT, map(astuple, records.values()))
+            if records:
+                with conn.cursor() as cur:
+                    cur.executemany(self._USAGE_UPSERT, list(map(astuple, records.values())))
             return self._advance_generation_unlocked(conn)
 
     def touch_image(
@@ -920,9 +828,8 @@ class RegistryUsageStore:
         if not records:
             return ()
         with self._transaction() as conn:
-            # Expiry is maintenance work; touching one image must not decode
-            # every image and lease under the registry writer lock.
-            conn.executemany(self._USAGE_UPSERT, map(astuple, records))
+            with conn.cursor() as cur:
+                cur.executemany(self._USAGE_UPSERT, list(map(astuple, records)))
             self._advance_generation_unlocked(conn)
         return tuple(records)
 
@@ -988,13 +895,15 @@ class RegistryUsageStore:
             row = conn.execute(
                 "SELECT repository, tag, owner, acquired_at, renewed_at, "
                 "expires_at, digest FROM registry_leases "
-                "WHERE repository = ? AND tag = ? AND owner = ?", key,
+                "WHERE repository = %s AND tag = %s AND owner = %s",
+                key,
             ).fetchone()
             previous = self._lease_from_row(row) if row is not None else None
             if previous is not None and not previous.is_active(timestamp):
                 conn.execute(
                     "DELETE FROM registry_leases "
-                    "WHERE repository = ? AND tag = ? AND owner = ?", key,
+                    "WHERE repository = %s AND tag = %s AND owner = %s",
+                    key,
                 )
                 if not preserve_permanent:
                     self._advance_generation_unlocked(conn)
@@ -1014,10 +923,7 @@ class RegistryUsageStore:
                     expires_at,
                     digest,
                 )
-                conn.execute(
-                    "INSERT OR REPLACE INTO registry_leases VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    astuple(lease),
-                )
+                conn.execute(self._LEASE_UPSERT, astuple(lease))
                 self._advance_generation_unlocked(conn)
         if lease is None:
             raise RegistryImageLeaseNotFound(key)
@@ -1037,7 +943,7 @@ class RegistryUsageStore:
             row = conn.execute(
                 "SELECT repository, tag, owner, acquired_at, renewed_at, "
                 "expires_at, digest FROM registry_leases "
-                "WHERE repository = ? AND tag = ? AND owner = ?",
+                "WHERE repository = %s AND tag = %s AND owner = %s",
                 key,
             ).fetchone()
             if row is None:
@@ -1045,7 +951,7 @@ class RegistryUsageStore:
             lease = self._lease_from_row(row)
             conn.execute(
                 "DELETE FROM registry_leases "
-                "WHERE repository = ? AND tag = ? AND owner = ?",
+                "WHERE repository = %s AND tag = %s AND owner = %s",
                 key,
             )
             self._advance_generation_unlocked(conn)
@@ -1056,7 +962,7 @@ class RegistryUsageStore:
         if not isinstance(owner, str) or not owner or len(owner) > 256 or owner != owner.strip():
             raise ValueError("invalid registry reference owner")
         with self._transaction() as conn:
-            result = conn.execute("DELETE FROM registry_leases WHERE owner = ?", (owner,))
+            result = conn.execute("DELETE FROM registry_leases WHERE owner = %s", (owner,))
             if result.rowcount:
                 self._advance_generation_unlocked(conn)
             return result.rowcount
@@ -1083,63 +989,65 @@ class RegistryUsageStore:
             yield snapshot
 
     @staticmethod
-    def _generation_unlocked(conn: sqlite3.Connection) -> int:
-        row = conn.execute("SELECT generation FROM registry_meta").fetchone()
+    def _generation_unlocked(conn: Any) -> int:
+        row = conn.execute("SELECT generation FROM registry_meta WHERE singleton").fetchone()
         if row is None or type(row[0]) is not int or row[0] < 0:
             raise ValueError("registry usage generation must be a nonnegative integer")
         return int(row[0])
 
     @classmethod
-    def _advance_generation_unlocked(cls, conn: sqlite3.Connection) -> int:
-        conn.execute(
+    def _advance_generation_unlocked(cls, conn: Any) -> int:
+        row = conn.execute(
             "UPDATE registry_meta SET generation = generation + 1 "
-            "WHERE singleton = 1"
-        )
-        return cls._generation_unlocked(conn)
+            "WHERE singleton RETURNING generation"
+        ).fetchone()
+        if row is None or type(row[0]) is not int or row[0] < 0:
+            raise ValueError("registry usage generation must be a nonnegative integer")
+        return int(row[0])
 
-    def _snapshot_unlocked(
-        self,
-        conn: sqlite3.Connection,
-    ) -> RegistryUsageSnapshot:
+    def _snapshot_unlocked(self, conn: Any) -> RegistryUsageSnapshot:
         records = {}
         for row in conn.execute(
             "SELECT image_ref, repository, tag, last_used_at FROM registry_images"
-        ):
+        ).fetchall():
+            values = tuple(row)
             if (
-                any(type(value) is not str or not value for value in row)
-                or parse_iso_datetime(row[3]) is None
+                any(type(value) is not str or not value for value in values)
+                or parse_iso_datetime(values[3]) is None
             ):
                 raise ValueError("registry usage database contains an invalid image")
-            record = RegistryImageUsage(*row)
+            record = RegistryImageUsage(*values)
             records[(record.repository, record.tag)] = record
         leases = {}
         for row in conn.execute(
             "SELECT repository, tag, owner, acquired_at, renewed_at, "
             "expires_at, digest FROM registry_leases"
-        ):
+        ).fetchall():
             lease = self._lease_from_row(row)
             leases[lease.key] = lease
         return RegistryUsageSnapshot(self._generation_unlocked(conn), records, leases)
 
     @staticmethod
     def _lease_from_row(row: object) -> RegistryImageLease:
+        if not isinstance(row, (tuple, dict)):
+            raise ValueError("registry usage database contains an invalid lease")
+        values = tuple(row.values()) if isinstance(row, dict) else row
         if (
-            not isinstance(row, (tuple, sqlite3.Row))
-            or len(row) != 7
-            or any(type(value) is not str for value in row)
-            or any(not value for value in row[:5])
-            or parse_iso_datetime(row[3]) is None
-            or parse_iso_datetime(row[4]) is None
-            or (row[5] and parse_iso_datetime(row[5]) is None)
-            or not row[6]
-            or normalize_manifest_digest(row[6]) != row[6]
+            len(values) != 7
+            or any(type(value) is not str for value in values)
+            or any(not value for value in values[:5])
+            or parse_iso_datetime(values[3]) is None
+            or parse_iso_datetime(values[4]) is None
+            or (values[5] and parse_iso_datetime(values[5]) is None)
+            or not values[6]
+            or normalize_manifest_digest(values[6]) != values[6]
         ):
             raise ValueError("registry usage database contains an invalid lease")
-        return RegistryImageLease(*row)
+        return RegistryImageLease(*values)
 
     def _prune_expired_unlocked(
         self,
-        conn: sqlite3.Connection,
+        conn: Any,
         *,
         now: datetime,
     ) -> RegistryUsageSnapshot:
@@ -1149,11 +1057,12 @@ class RegistryUsageStore:
         ]
         if not expired:
             return snapshot
-        conn.executemany(
-            "DELETE FROM registry_leases "
-            "WHERE repository = ? AND tag = ? AND owner = ?",
-            expired,
-        )
+        with conn.cursor() as cur:
+            cur.executemany(
+                "DELETE FROM registry_leases "
+                "WHERE repository = %s AND tag = %s AND owner = %s",
+                expired,
+            )
         active = dict(snapshot.leases)
         for key in expired:
             active.pop(key)

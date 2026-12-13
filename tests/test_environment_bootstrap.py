@@ -151,9 +151,9 @@ class EnvironmentBootstrapTests(unittest.TestCase):
                 **common, **chunk, environment_chunk_store_url="http://10.42.0.200:5091"))
             self.assertIn("--chunk-concurrent-misses 32 --chunk-store-url http://10.42.0.200:5091", node)
             # The node daemon advertises RAFS (M2 dispatch) only with a store node behind it.
-            self.assertIn(" --environment-backend-socket /run/ucloud-environment/io.sock ", node)
-            self.assertIn(" --environment-rafs", node)
-            self.assertNotIn("--environment-rafs", reader)
+            self.assertIn('"environment_backend_socket": "/run/ucloud-environment/io.sock"', node)
+            self.assertIn('"environment_rafs": true', node)
+            self.assertNotIn('"environment_rafs"', reader)
             nydusd = {"environment_chunk_nydusd": "/usr/local/libexec/nydusd", "environment_chunk_nydusd_sha256": "9" * 64}
             self.assertIn("--chunk-store-url http://10.42.0.200:5091 --nydusd /usr/local/libexec/nydusd --nydusd-sha256 "
                           + "9" * 64, render_vm_init_script(vm_fixtures.VmInitTests._options(

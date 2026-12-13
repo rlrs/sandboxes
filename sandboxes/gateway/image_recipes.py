@@ -40,7 +40,7 @@ import threading
 import time
 
 from ..chunk_index import DEADLINE_EXCEEDED, TRANSPORT_FAILURE
-from ..sqlite_store import SqliteFileStore
+from ..routing import open_routing_store
 
 _LOG = logging.getLogger(__name__)
 
@@ -64,7 +64,7 @@ INFRASTRUCTURE_ERROR = "sandbox build infrastructure:"
 # Builder builds report the chunk store client's own transport failures as they
 # read (a timeout reaching the chunk index or S3): infrastructure too.
 INFRASTRUCTURE_PREFIXES = (INFRASTRUCTURE_ERROR, TRANSPORT_FAILURE, DEADLINE_EXCEEDED)
-_INFRASTRUCTURE_SQL = "(" + " OR ".join(["COALESCE(i.error, '') LIKE ? || '%'"] * len(INFRASTRUCTURE_PREFIXES)) + ")"
+_INFRASTRUCTURE_SQL = "(" + " OR ".join(["starts_with(COALESCE(i.error, ''), %s)"] * len(INFRASTRUCTURE_PREFIXES)) + ")"
 INFRASTRUCTURE_BACKOFF_SECONDS = 30
 INFRASTRUCTURE_ATTEMPTS = 6
 # The index's reads settle builds that finished since their last ensure, at most
@@ -90,10 +90,6 @@ NAME_STATES = ("ready", "building", "not_built", "retrying", "failed")
 
 class RecipeError(ValueError):
     """A recipe registration or ensure request this gateway refuses."""
-
-
-def recipes_path(image_file):
-    return Path(image_file).with_name("image-recipes.sqlite3")
 
 
 def recipe_identity(recipe):
@@ -220,24 +216,10 @@ def build_payload(recipe):
             "push": True, "wait": False}  # Submit and return: ensure polls; never hold a request for a build.
 
 
-class ImageRecipeStore(SqliteFileStore):
-    def __init__(self, path):
-        super().__init__(path, """
-            CREATE TABLE IF NOT EXISTS recipes (
-                name TEXT PRIMARY KEY, image_id TEXT NOT NULL, retention TEXT NOT NULL,
-                registered REAL NOT NULL, environment TEXT, source TEXT NOT NULL DEFAULT '{}');
-            CREATE TABLE IF NOT EXISTS recipe_images (
-                image_id TEXT PRIMARY KEY, recipe_sha256 TEXT NOT NULL, recipe TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'absent', build_id TEXT, error TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0, changed REAL NOT NULL,
-                oci TEXT NOT NULL DEFAULT 'present', kind TEXT NOT NULL DEFAULT 'build', base TEXT);
-            CREATE INDEX IF NOT EXISTS recipes_by_image ON recipes (image_id);
-            CREATE TABLE IF NOT EXISTS name_tasks (
-                environment TEXT NOT NULL, task_id TEXT NOT NULL, name TEXT NOT NULL,
-                PRIMARY KEY (environment, task_id));
-            CREATE INDEX IF NOT EXISTS name_tasks_by_name ON name_tasks (name);
-            CREATE INDEX IF NOT EXISTS recipes_by_environment ON recipes (environment, name);
-        """, wal=True)
+class ImageRecipeStore:
+    def __init__(self, source):
+        self._routing = open_routing_store(Path(source)) if isinstance(source, (str, Path)) else source
+        self.path = Path(self._routing.path)
 
     def register(self, recipes, *, now=None):
         """Upsert validated recipes; returns [{name, image_id, changed}]. A name
@@ -246,7 +228,7 @@ class ImageRecipeStore(SqliteFileStore):
         a task moves to the name that registered it last."""
         now = time.time() if now is None else now
         out = []
-        with self._db() as db:
+        with self._routing.advisory_transaction("image-recipes") as db:
             for recipe in recipes:
                 sha, image_id = recipe_identity(recipe)
                 if recipe.get("prepared_reference"):
@@ -255,41 +237,57 @@ class ImageRecipeStore(SqliteFileStore):
                     kind, state = "build", "absent"
                     stored = {key: recipe[key] for key in ("context_archive_digest", "context_archive_size",
                                                              "dockerfile", "build_args")}
-                db.execute("INSERT OR IGNORE INTO recipe_images (image_id, recipe_sha256, recipe, state, changed, kind) "
-                           "VALUES (?, ?, ?, ?, ?, ?)",
-                           (image_id, sha, json.dumps(stored, sort_keys=True), state, now, kind))
+                db.execute(
+                    "INSERT INTO recipe_images (image_id, recipe_sha256, recipe, state, changed, kind) "
+                    "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (image_id) DO NOTHING",
+                    (image_id, sha, json.dumps(stored, sort_keys=True), state, now, kind),
+                )
                 if recipe.get("base"):
-                    db.execute("UPDATE recipe_images SET base = ? WHERE image_id = ?",
+                    db.execute("UPDATE recipe_images SET base = %s WHERE image_id = %s",
                                (json.dumps(recipe["base"], sort_keys=True), image_id))
                 environment, source = recipe.get("environment"), json.dumps(recipe.get("source") or {}, sort_keys=True)
                 row = db.execute("SELECT image_id, retention, environment, source, registered FROM recipes "
-                                 "WHERE name = ?", (recipe["name"],)).fetchone()
-                changed = row is None or row[:2] != (image_id, recipe["retention"])
-                if changed or row[2:4] != (environment, source):
-                    db.execute("INSERT OR REPLACE INTO recipes (name, image_id, retention, registered, environment, "
-                               "source) VALUES (?, ?, ?, ?, ?, ?)",
-                               (recipe["name"], image_id, recipe["retention"], now if changed else row[4],
-                                environment, source))
+                                 "WHERE name = %s", (recipe["name"],)).fetchone()
+                changed = row is None or (row[0], row[1]) != (image_id, recipe["retention"])
+                if changed or (row[2], row[3]) != (environment, source):
+                    db.execute(
+                        "INSERT INTO recipes (name, image_id, retention, registered, environment, source) "
+                        "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (name) DO UPDATE SET "
+                        "image_id = EXCLUDED.image_id, retention = EXCLUDED.retention, "
+                        "registered = EXCLUDED.registered, environment = EXCLUDED.environment, "
+                        "source = EXCLUDED.source",
+                        (recipe["name"], image_id, recipe["retention"], now if changed else row[4],
+                         environment, source),
+                    )
                 tasks = recipe.get("tasks") or []
                 if tasks or row is not None:
-                    db.execute("DELETE FROM name_tasks WHERE name = ?", (recipe["name"],))
-                    db.executemany("INSERT OR REPLACE INTO name_tasks VALUES (?, ?, ?)",
-                                   [(environment, task, recipe["name"]) for task in tasks])
+                    db.execute("DELETE FROM name_tasks WHERE name = %s", (recipe["name"],))
+                    if tasks:
+                        with db.cursor() as cur:
+                            cur.executemany(
+                                "INSERT INTO name_tasks (environment, task_id, name) VALUES (%s, %s, %s) "
+                                "ON CONFLICT (environment, task_id) DO UPDATE SET name = EXCLUDED.name",
+                                [(environment, task, recipe["name"]) for task in tasks],
+                            )
                 out.append({"name": recipe["name"], "image_id": image_id, "changed": changed})
         return out
 
     def lookup(self, names):
         """{name: recipe} for the registered names among ``names``."""
         names = list(dict.fromkeys(names))
+        if not names:
+            return {}
         found = {}
-        with self._db(write=False) as db:
+        with self._routing.read_connection() as db:
             for start in range(0, len(names), 500):
                 chunk = names[start:start + 500]
                 rows = db.execute(
                     "SELECT r.name, r.image_id, r.retention, i.recipe_sha256, i.recipe, i.state, i.build_id, "
                     "i.error, i.attempts, i.changed, i.oci, i.kind, r.environment, r.source, i.base "
                     "FROM recipes r JOIN recipe_images i USING (image_id) "
-                    f"WHERE r.name IN ({','.join('?' * len(chunk))})", chunk)
+                    "WHERE r.name = ANY(%s)",
+                    (chunk,),
+                ).fetchall()
                 for (name, image_id, retention, sha, recipe, state, build_id, error, attempts, changed, oci, kind,
                      environment, source, base) in rows:
                     found[name] = {**json.loads(recipe), "name": name, "image_id": image_id, "retention": retention,
@@ -300,15 +298,15 @@ class ImageRecipeStore(SqliteFileStore):
         return found
 
     def has(self, name):
-        with self._db(write=False) as db:
-            return db.execute("SELECT 1 FROM recipes WHERE name = ?", (name,)).fetchone() is not None
+        with self._routing.read_connection() as db:
+            return db.execute("SELECT 1 FROM recipes WHERE name = %s", (name,)).fetchone() is not None
 
     def claim(self, image_id, *, now=None):
         """Take the right to submit ``image_id``'s build; False when another
         process holds it, it is still backing off, or it failed for good."""
         now = time.time() if now is None else now
-        with self._db() as db:
-            row = db.execute("SELECT state, attempts, changed, error FROM recipe_images WHERE image_id = ?",
+        with self._routing.advisory_transaction("image-recipes") as db:
+            row = db.execute("SELECT state, attempts, changed, error FROM recipe_images WHERE image_id = %s",
                              (image_id,)).fetchone()
             if row is None:
                 return False
@@ -321,38 +319,41 @@ class ImageRecipeStore(SqliteFileStore):
                 limit, backoff = retry_policy(error, attempts)
                 if attempts >= limit or now - changed < backoff:
                     return False
-            db.execute("UPDATE recipe_images SET state = 'submitting', changed = ? WHERE image_id = ?",
+            db.execute("UPDATE recipe_images SET state = 'submitting', changed = %s WHERE image_id = %s",
                        (now, image_id))
             return True
 
     def record(self, image_id, state, *, build_id=None, error=None, attempt=False, now=None):
         now = time.time() if now is None else now
-        with self._db() as db:
-            db.execute("UPDATE recipe_images SET state = ?, build_id = COALESCE(?, build_id), error = ?, "
-                       "attempts = attempts + ?, changed = ? WHERE image_id = ?",
+        with self._routing.advisory_transaction("image-recipes") as db:
+            db.execute("UPDATE recipe_images SET state = %s, build_id = COALESCE(%s, build_id), error = %s, "
+                       "attempts = attempts + %s, changed = %s WHERE image_id = %s",
                        (state, build_id, error, int(attempt), now, image_id))
 
     def touch(self, image_id, *, now=None):
         """A build seen alive on its builder: not lost."""
-        with self._db() as db:
-            db.execute("UPDATE recipe_images SET changed = ? WHERE image_id = ? AND state = 'building'",
+        with self._routing.advisory_transaction("image-recipes") as db:
+            db.execute("UPDATE recipe_images SET changed = %s WHERE image_id = %s AND state = 'building'",
                        (time.time() if now is None else now, image_id))
 
     def mark_oci(self, image_id, oci):
-        with self._db() as db:
-            db.execute("UPDATE recipe_images SET oci = ? WHERE image_id = ?", (oci, image_id))
+        with self._routing.advisory_transaction("image-recipes") as db:
+            db.execute("UPDATE recipe_images SET oci = %s WHERE image_id = %s", (oci, image_id))
 
     def building_names(self, limit=500):
         """One name per image whose row says its build is running."""
-        with self._db(write=False) as db:
+        with self._routing.read_connection() as db:
             return [row[0] for row in db.execute(
                 "SELECT MIN(r.name) FROM recipes r JOIN recipe_images i USING (image_id) "
-                "WHERE i.state = 'building' AND i.build_id IS NOT NULL GROUP BY i.image_id LIMIT ?", (limit,))]
+                "WHERE i.state = 'building' AND i.build_id IS NOT NULL GROUP BY i.image_id LIMIT %s",
+                (limit,),
+            ).fetchall()]
 
     def counts(self):
-        with self._db(write=False) as db:
+        with self._routing.read_connection() as db:
             return {"names": db.execute("SELECT COUNT(*) FROM recipes").fetchone()[0],
-                    "images": dict(db.execute("SELECT state, COUNT(*) FROM recipe_images GROUP BY state").fetchall())}
+                    "images": {row[0]: row[1] for row in db.execute(
+                        "SELECT state, COUNT(*) FROM recipe_images GROUP BY state").fetchall()}}
 
     # --- The index's views (docs/images.md) ---
 
@@ -360,18 +361,19 @@ class ImageRecipeStore(SqliteFileStore):
         """{environment: {names, tasks, prepared, recipes, states: {state: names}}};
         names registered without an environment count under "(none)"."""
         out = {}
-        with self._db(write=False) as db:
+        with self._routing.read_connection() as db:
             for environment, kind, state, attempts, infrastructure, names in db.execute(
                     "SELECT r.environment, i.kind, i.state, i.attempts, "
-                    f"{_INFRASTRUCTURE_SQL}, COUNT(*) FROM recipes r JOIN recipe_images i USING (image_id) GROUP BY 1, 2, 3, 4, 5",
-                    INFRASTRUCTURE_PREFIXES):
+                    f"{_INFRASTRUCTURE_SQL}, COUNT(*) FROM recipes r JOIN recipe_images i USING (image_id) "
+                    "GROUP BY 1, 2, 3, 4, 5",
+                    INFRASTRUCTURE_PREFIXES).fetchall():
                 row = out.setdefault(environment or "(none)", {"names": 0, "tasks": 0, "prepared": 0, "recipes": 0,
                                                                "states": dict.fromkeys(NAME_STATES, 0)})
                 row["names"] += names
                 row["prepared" if kind == "prepared" else "recipes"] += names
                 error = INFRASTRUCTURE_ERROR if infrastructure else None
                 row["states"][name_state(kind, state, attempts, error)] += names
-            for environment, tasks in db.execute("SELECT environment, COUNT(*) FROM name_tasks GROUP BY 1"):
+            for environment, tasks in db.execute("SELECT environment, COUNT(*) FROM name_tasks GROUP BY 1").fetchall():
                 if environment in out:
                     out[environment]["tasks"] = tasks
         return dict(sorted(out.items()))
@@ -383,15 +385,15 @@ class ImageRecipeStore(SqliteFileStore):
             raise RecipeError(f"state must be one of {NAME_STATES}")
         limit = max(1, min(int(limit), 5000))
         query = ("SELECT r.name, r.environment, i.kind, i.state, i.attempts, i.error FROM recipes r "
-                 "JOIN recipe_images i USING (image_id) WHERE r.name > ?")
+                 "JOIN recipe_images i USING (image_id) WHERE r.name > %s")
         args = [after or ""]
         if environment is not None:
-            query += " AND r.environment = ?"
+            query += " AND r.environment = %s"
             args.append(environment)
         query += " ORDER BY r.name"
         rows, cursor = [], None
-        with self._db(write=False) as db:
-            for name, env, kind, image_state, attempts, error in db.execute(query, args):
+        with self._routing.read_connection() as db:
+            for name, env, kind, image_state, attempts, error in db.execute(query, args).fetchall():
                 current = name_state(kind, image_state, attempts, error)
                 if state is not None and current != state:
                     continue
@@ -406,12 +408,13 @@ class ImageRecipeStore(SqliteFileStore):
         recipe = self.lookup([name]).get(name)
         if recipe is None:
             return None
-        with self._db(write=False) as db:
-            tasks = [row[0] for row in db.execute("SELECT task_id FROM name_tasks WHERE name = ? ORDER BY task_id "
-                                                  "LIMIT 101", (name,))]
-            total = db.execute("SELECT COUNT(*) FROM name_tasks WHERE name = ?", (name,)).fetchone()[0]
-            aliases = [row[0] for row in db.execute("SELECT name FROM recipes WHERE image_id = ? AND name != ? "
-                                                    "ORDER BY name LIMIT 20", (recipe["image_id"], name))]
+        with self._routing.read_connection() as db:
+            tasks = [row[0] for row in db.execute(
+                "SELECT task_id FROM name_tasks WHERE name = %s ORDER BY task_id LIMIT 101", (name,)).fetchall()]
+            total = db.execute("SELECT COUNT(*) FROM name_tasks WHERE name = %s", (name,)).fetchone()[0]
+            aliases = [row[0] for row in db.execute(
+                "SELECT name FROM recipes WHERE image_id = %s AND name != %s ORDER BY name LIMIT 20",
+                (recipe["image_id"], name)).fetchall()]
         made = ({"prepared_reference": recipe["reference"]} if recipe["kind"] == "prepared" else
                 {"base": recipe["base"], **{key: recipe[key] for key in ("context_archive_digest",
                                                                          "context_archive_size", "dockerfile",
@@ -427,11 +430,11 @@ class ImageRecipeStore(SqliteFileStore):
         name is prepared or buildable, i.e. not failed for good. Returns
         (task ids, {excluded state: tasks})."""
         keep, excluded = [], {}
-        with self._db(write=False) as db:
+        with self._routing.read_connection() as db:
             for task, kind, state, attempts, error in db.execute(
                     "SELECT t.task_id, i.kind, i.state, i.attempts, i.error FROM name_tasks t JOIN recipes r USING (name) "
-                    "JOIN recipe_images i USING (image_id) WHERE t.environment = ? ORDER BY t.task_id",
-                    (environment,)):
+                    "JOIN recipe_images i USING (image_id) WHERE t.environment = %s ORDER BY t.task_id",
+                    (environment,)).fetchall():
                 current = name_state(kind, state, attempts, error)
                 if current == "failed":
                     excluded[current] = excluded.get(current, 0) + 1

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..control_state import ControlStateStore
-from ..images import ImageManager
 from ..managed_registry import RegistryUsageStore
 from ..metrics import MetricsStore
 from ..registry_disk import RegistryDiskMonitor
@@ -51,7 +50,7 @@ def build_services(
     *, store: ControlStateStore, routing_store: RoutingStore, metrics_store: MetricsStore,
     telemetry: Telemetry, heartbeat_ttl_seconds: int, registry_url: str | None,
     registry_worker_url: str | None, registry_usage_store: RegistryUsageStore | None,
-    registry_disk_monitor: RegistryDiskMonitor | None, image_manager: ImageManager,
+    registry_disk_monitor: RegistryDiskMonitor | None, image_manager: Any,
     deployment_id: str, dependency_resolver: Any, create_target_concurrency_per_node: int,
     delete_on_worker: WorkerDelete | None, api_processes: int = 1,
 ) -> GatewayServices:

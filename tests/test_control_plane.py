@@ -10,7 +10,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import hashlib
 from pathlib import Path
-import sqlite3
 import tarfile
 from urllib import error, request
 import unittest
@@ -32,7 +31,6 @@ from sandboxes.control_plane import (
 from sandboxes.images import (
     DockerImageRuntime,
     ImageRecord,
-    ImageStore,
 )
 from sandboxes.managed_registry import (
     RegistryClient,
@@ -53,6 +51,7 @@ from sandboxes.builder_agent import (
 )
 from sandboxes.routing import (
     RoutingStore,
+    RoutingUnavailable,
     SandboxRoute,
     SandboxRouteConflictError,
 )
@@ -543,9 +542,7 @@ class ControlPlaneTests(unittest.TestCase):
             )
 
             def busy(_heartbeat):
-                raise ValueError("control state is unreadable") from sqlite3.OperationalError(
-                    "database is locked"
-                )
+                raise RoutingUnavailable("PostgreSQL control-state transaction failed")
 
             with _running_server(server) as server_url:
                 endpoint = f"{server_url}/v1/nodes/heartbeat"
@@ -679,8 +676,12 @@ class ControlPlaneTests(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 del format, args
 
+        from sandboxes.gateway.image_resolution import GatewayImageStore
+        from tests.support import postgres_routing_file
+
         with _temporary_root() as raw_path:
             image_file = raw_path / "images.json"
+            routing_file = postgres_routing_file(self, raw_path / "routes.sqlite")
             registry = ThreadingHTTPServer(
                 ("127.0.0.1", 0),
                 MissingManifestRegistryHandler,
@@ -688,7 +689,7 @@ class ControlPlaneTests(unittest.TestCase):
             with _running_server(registry):
                 registry_host, registry_port = registry.server_address
                 now = utc_now()
-                ImageStore(image_file).upsert(
+                GatewayImageStore(routing_file).upsert(
                     ImageRecord(
                         id="missing",
                         tag=(
@@ -703,7 +704,7 @@ class ControlPlaneTests(unittest.TestCase):
                 )
                 gateway = _gateway_server(self,
                     raw_path,
-                    routing_file=raw_path / "routes.sqlite",
+                    routing_file=routing_file,
                     image_file=image_file,
                     registry_url=f"http://{registry_host}:{registry_port}",
                 )
@@ -711,7 +712,7 @@ class ControlPlaneTests(unittest.TestCase):
                     images = self._json_request(f"{gateway_url}/v1/images")
 
             self.assertEqual(images["images"], [])
-            self.assertEqual(ImageStore(image_file).load(), {})
+            self.assertEqual(GatewayImageStore(routing_file).load(), {})
 
     def test_gateway_lists_sandboxes_from_cache_unless_refresh_requested(
         self,
@@ -818,19 +819,6 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(refreshed["sandboxes"][0]["spec"]["id"], "cached-one")
         self.assertEqual(malformed["sandboxes"], [])
         self.assertEqual(stored.state if stored is not None else None, "running")
-
-    def test_gateway_rejects_unavailable_registry_usage_state(self) -> None:
-        with _temporary_root() as raw_path:
-            usage_path = raw_path / "registry-usage.json"
-            usage_path.mkdir()
-            with self.assertRaisesRegex(
-                ValueError,
-                "registry usage database is invalid or unavailable",
-            ):
-                _gateway_server(self,
-                    raw_path,
-                    registry_usage_file=usage_path,
-                )
 
     def test_gateway_sdk_and_heartbeat_tokens_are_channel_scoped(self) -> None:
         with _temporary_root() as root:

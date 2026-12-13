@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from http import HTTPStatus
 import json
-import sqlite3
 import time
 from typing import Any, Callable
 from urllib.parse import quote
@@ -16,6 +15,7 @@ from ..lifecycle_commit import route_with_snapshot_payload
 from ..models import NodeHeartbeat, ResourceQuantity, utc_now
 from ..routing import (
     RoutingStore,
+    RoutingUnavailable,
     SandboxRoute,
     SandboxRouteConflictError,
     cold_offload_fence,
@@ -542,7 +542,7 @@ class SandboxMigrations:
         except (SandboxRouteConflictError, ValueError) as exc:
             ex._write_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
             return
-        except sqlite3.DatabaseError as exc:
+        except RoutingUnavailable as exc:
             ex._write_routing_store_unavailable(exc)
             return
         ex._write_json(

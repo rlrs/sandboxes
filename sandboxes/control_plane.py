@@ -8,7 +8,6 @@ from http import HTTPStatus
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 from threading import RLock, Thread
 from typing import Any, Callable
 from urllib import error, request
@@ -76,6 +75,7 @@ from .gateway.request_parsing import (
     validate_prepared_resources,
 )
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
+from .gateway.image_resolution import GatewayImageStore
 from .gateway.services import GatewayServices, build_services
 from .gateway.state import GatewayRuntimeState
 from .http_server import DEFAULT_MAX_JSON_BODY_BYTES
@@ -85,10 +85,7 @@ from .http_contract import (
     match_sandbox_http_route,
 )
 from .images import (
-    DockerImageRuntime,
-    ImageManager,
     ImageRecord,
-    ImageStore,
     uploaded_build_context_reference,
 )
 from .managed_registry import (
@@ -118,6 +115,7 @@ from .exec_session_routes import ExecSessionRoutes
 from .routing import (
     open_routing_store,
     ExecRoute,
+    RoutingUnavailable,
     MAX_PREPARED_CAPACITY_COUNT,
     PendingSandboxDemand,
     RoutingStore,
@@ -246,7 +244,7 @@ class ControlPlaneHandler(GatewayExchange):
     sandbox_api_token: str
     heartbeat_bearer_token: str
     node_control_bearer_token: str
-    image_manager: ImageManager
+    image_manager: Any
     build_context_store: BuildContextBlobStore
     metrics_store: MetricsStore
     runtime_state: GatewayRuntimeState
@@ -281,7 +279,7 @@ class ControlPlaneHandler(GatewayExchange):
                 {"error": str(exc), "error_code": "placement_command_rejected", "retryable": False},
                 status=409,
             )
-        except sqlite3.DatabaseError as exc:
+        except RoutingUnavailable as exc:
             self._write_routing_store_unavailable(exc)
         except RegistryImageReferenceUnavailable as exc:
             self._write_registry_lease_unavailable(exc)
@@ -362,7 +360,7 @@ class ControlPlaneHandler(GatewayExchange):
         else:
             self._list_sandboxes_from_cache()
 
-    def _write_routing_store_unavailable(self, _exc: sqlite3.DatabaseError) -> None:
+    def _write_routing_store_unavailable(self, _exc: RoutingUnavailable) -> None:
         self._write_json(
             {
                 "error": "routing state unavailable",
@@ -1994,15 +1992,11 @@ def build_server(
     store.load_heartbeats()
     metrics_store = MetricsStore(routing_store)
     registry_usage_store = (
-        RegistryUsageStore(registry_usage_file)
+        RegistryUsageStore(routing_store)
         if registry_usage_file is not None
         else None
     )
-    image_manager = ImageManager(
-        ImageStore(image_file),
-        DockerImageRuntime(dry_run=True),
-        telemetry=resolved_telemetry,
-    )
+    image_manager = GatewayImageStore(routing_store)
     build_context_store = BuildContextBlobStore(
         build_context_store_dir or image_file.parent / f"{image_file.stem}-contexts",
         max_blob_bytes=DEFAULT_MAX_PROXY_BODY_BYTES,
@@ -2069,21 +2063,21 @@ def build_server(
     dependency_resolver = None
     if environment_registry is not None:
         from .environment_dependencies import EnvironmentDependencyResolver
-        from .gateway.image_roots import ImageRootsStore, roots_path
+        from .gateway.image_roots import ImageRootsStore
         dependency_resolver = EnvironmentDependencyResolver(
-            environment_registry, image_roots=ImageRootsStore(roots_path(image_file)))
+            environment_registry, image_roots=ImageRootsStore(routing_store))
     BoundHandler.dispatch_environment_roots = bool(dispatch_environment_roots and dependency_resolver is not None)
-    from .gateway.image_recipes import ImageRecipeStore, recipes_path
-    BoundHandler.image_recipes = ImageRecipeStore(recipes_path(image_file))
+    from .gateway.image_recipes import ImageRecipeStore
+    BoundHandler.image_recipes = ImageRecipeStore(routing_store)
     BoundHandler.image_recipe_contexts = BuildContextBlobStore(
         image_file.parent / f"{image_file.stem}-recipe-contexts", max_blob_bytes=DEFAULT_MAX_PROXY_BODY_BYTES)
     BoundHandler.toolkit_composer = None
     if dependency_resolver is not None and environment_signing_key_file:
         from .environment_config import load_signing_key
-        from .gateway.toolkits import ToolkitComposer, ToolkitStore, toolkits_path
+        from .gateway.toolkits import ToolkitComposer, ToolkitStore
         try:
             BoundHandler.toolkit_composer = ToolkitComposer(
-                environment_registry, ToolkitStore(toolkits_path(image_file)),
+                environment_registry, ToolkitStore(routing_store),
                 load_signing_key(environment_signing_key_file))
         except (OSError, ValueError) as exc:
             # Toolkit requests are refused; the gateway serves everything else.

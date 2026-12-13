@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from typing import Any
 from urllib.parse import urlparse
 
@@ -16,7 +15,7 @@ from ..managed_registry import (
     registry_host_from_image_ref, registry_repository_tag_from_image_ref,
 )
 from ..models import parse_iso_datetime, utc_now
-from ..routing import SandboxRoute, is_portable_parked_route
+from ..routing import RoutingUnavailable, SandboxRoute, is_portable_parked_route
 from ..sandbox import sandbox_spec_fingerprint
 from ..storage_native_migration import StorageNativeMigration
 
@@ -52,7 +51,7 @@ class RegistryReferences:
             return ""
         try:
             store.check_readable()
-        except (OSError, sqlite3.DatabaseError, RegistryUsageStateError, ValueError):
+        except (OSError, RoutingUnavailable, RegistryUsageStateError, ValueError):
             return "state file is unavailable"
         return ""
 

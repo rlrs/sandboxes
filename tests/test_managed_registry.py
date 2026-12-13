@@ -2,7 +2,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import multiprocessing
 from pathlib import Path
-import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
@@ -23,6 +22,8 @@ from sandboxes.managed_registry import (
     registry_summary,
     select_prune_candidates,
 )
+from sandboxes.routing import close_routing_store, open_routing_store
+from tests.support import postgres_routing_file
 
 TEST_TIER = "contract"
 
@@ -48,14 +49,17 @@ def _acquire_lease_in_process(
 ) -> None:
     if start_event is not None:
         start_event.wait()  # type: ignore[attr-defined]
-    lease = RegistryUsageStore(Path(path)).acquire_lease(
-        repository,
-        tag,
-        owner,
-        ttl_seconds=60,
-        digest=LEASE_DIGEST,
-    )
-    result_queue.put(lease.owner)  # type: ignore[attr-defined]
+    try:
+        lease = RegistryUsageStore(Path(path)).acquire_lease(
+            repository,
+            tag,
+            owner,
+            ttl_seconds=60,
+            digest=LEASE_DIGEST,
+        )
+        result_queue.put(lease.owner)  # type: ignore[attr-defined]
+    finally:
+        close_routing_store(Path(path))
 
 
 class ManagedRegistryTests(unittest.TestCase):
@@ -132,7 +136,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_registry_usage_generation_detects_stale_maintenance_snapshot(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             original = store.snapshot()
             store.touch_image(
                 "localhost:5000/repo/image:v1",
@@ -145,7 +149,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_registry_leases_acquire_renew_release_and_expire(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             started = datetime(2026, 7, 9, 10, 0, tzinfo=timezone.utc)
             identity = ("repo/a", "v1", "sandbox:one")
 
@@ -194,7 +198,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_registry_reference_does_not_expire_without_renewal(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             started = datetime(2026, 7, 9, 10, 0, tzinfo=timezone.utc)
 
             reference = store.acquire_reference(
@@ -217,7 +221,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_reobserving_registry_reference_is_write_free(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             started = datetime(2026, 7, 9, 10, 0, tzinfo=timezone.utc)
             first = store.acquire_reference(
                 "repo/a",
@@ -244,7 +248,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_registry_lease_digest_is_required_and_immutable(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             with self.assertRaisesRegex(ValueError, "digest is required"):
                 store.acquire_reference(
                     "repo/a",
@@ -266,9 +270,11 @@ class ManagedRegistryTests(unittest.TestCase):
                     digest="sha256:" + "e" * 64,
                 )
 
-    def test_usage_store_rejects_legacy_and_incompatible_schemas(self) -> None:
+    def test_usage_store_rejects_missing_or_invalid_routing_authority(self) -> None:
         with TemporaryDirectory() as raw_dir:
             root = Path(raw_dir)
+            with self.assertRaises(RegistryUsageStateError):
+                RegistryUsageStore(root / "missing.sqlite")
             legacy = root / "usage.json"
             legacy.write_text(
                 '{"generation": 1, "images": [], "leases": []}',
@@ -277,31 +283,9 @@ class ManagedRegistryTests(unittest.TestCase):
             with self.assertRaises(RegistryUsageStateError):
                 RegistryUsageStore(legacy)
 
-            cases = (
-                ("unversioned", False, "CREATE TABLE obsolete_state (value TEXT)"),
-                ("wrong-version", False, "PRAGMA user_version = 2"),
-                (
-                    "wrong-columns",
-                    True,
-                    "ALTER TABLE registry_images "
-                    "RENAME COLUMN last_used_at TO lastUsedAt",
-                ),
-            )
-            for name, initialize, mutation in cases:
-                with self.subTest(name=name):
-                    path = root / f"{name}.sqlite"
-                    if initialize:
-                        RegistryUsageStore(path)
-                    with sqlite3.connect(path) as conn:
-                        conn.executescript(mutation)
-                    with self.assertRaisesRegex(
-                        RegistryUsageStateError, "invalid or unavailable"
-                    ):
-                        RegistryUsageStore(path)
-
     def test_usage_updates_preserve_active_leases(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             store.acquire_lease(
                 "repo/a",
                 "v1",
@@ -320,7 +304,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_registry_lease_ttl_must_be_positive_finite_and_bounded(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
 
             for ttl in (0, -1, float("nan"), float("inf"), 100_000):
                 with self.subTest(ttl=ttl), self.assertRaises(ValueError):
@@ -332,46 +316,23 @@ class ManagedRegistryTests(unittest.TestCase):
                         digest=LEASE_DIGEST,
                     )
 
-    def test_sqlite_busy_error_uses_registry_state_contract(self) -> None:
+    def test_malformed_rows_fail_closed(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "usage.sqlite"
+            path = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
             store = RegistryUsageStore(path)
-            blocker = sqlite3.connect(path, isolation_level=None)
-            blocker.execute("BEGIN EXCLUSIVE")
-            try:
-                with (
-                    patch.object(
-                        store,
-                        "_connect",
-                        side_effect=lambda: sqlite3.connect(
-                            path,
-                            timeout=0,
-                            isolation_level=None,
-                        ),
-                    ),
-                    self.assertRaises(RegistryUsageStateError),
-                ):
-                    store.touch_image("localhost:5000/repo/a:v1")
-            finally:
-                blocker.rollback()
-                blocker.close()
-
-    def test_malformed_sqlite_rows_fail_closed(self) -> None:
-        with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "usage.sqlite"
-            store = RegistryUsageStore(path)
-            with sqlite3.connect(path) as conn:
+            routing = open_routing_store(path)
+            with routing.advisory_transaction("registry-usage") as conn:
                 conn.execute(
-                    "INSERT INTO registry_images VALUES (?, ?, ?, ?)",
+                    "INSERT INTO registry_images VALUES (%s, %s, %s, %s)",
                     ("registry/repo/a:v1", "repo/a", "v1", "not-a-timestamp"),
                 )
             with self.assertRaisesRegex(ValueError, "invalid image"):
                 store.snapshot()
 
-            with sqlite3.connect(path) as conn:
+            with routing.advisory_transaction("registry-usage") as conn:
                 conn.execute("DELETE FROM registry_images")
                 conn.execute(
-                    "INSERT INTO registry_leases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO registry_leases VALUES (%s, %s, %s, %s, %s, %s, %s)",
                     (
                         "repo/a",
                         "v1",
@@ -387,7 +348,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_concurrent_process_lease_acquisition_loses_no_owner(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            path = str(Path(raw_dir) / "usage.json")
+            path = str(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             context = multiprocessing.get_context("spawn")
             results = context.Queue()
             start = context.Event()
@@ -426,7 +387,7 @@ class ManagedRegistryTests(unittest.TestCase):
                 self.deleted.append((repository, digest))
 
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "usage.json"
+            path = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
             store = RegistryUsageStore(path)
             records = [RegistryTag("repo/a", "v1", LEASE_DIGEST)]
             planned = select_prune_candidates(records, keep_per_repository=0)
@@ -470,7 +431,7 @@ class ManagedRegistryTests(unittest.TestCase):
                     raise TimeoutError("test did not release remote delete")
 
         with TemporaryDirectory() as raw_dir:
-            path = Path(raw_dir) / "usage.sqlite"
+            path = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
             store = RegistryUsageStore(path)
             records = [RegistryTag("repo/a", "v1", LEASE_DIGEST)]
 
@@ -539,7 +500,7 @@ class ManagedRegistryTests(unittest.TestCase):
 
     def test_digest_lease_fences_all_aliases_in_plan_and_execution(self) -> None:
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             shared_digest = "sha256:" + "6" * 64
             store.acquire_lease(
                 "repo/a",
@@ -576,7 +537,7 @@ class ManagedRegistryTests(unittest.TestCase):
         moved_digest = "sha256:" + "4" * 64
         protection_tag = digest_protection_tag(protected_digest)
         with TemporaryDirectory() as raw_dir:
-            store = RegistryUsageStore(Path(raw_dir) / "usage.json")
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
             store.acquire_reference(
                 "repo/a",
                 "v1",

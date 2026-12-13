@@ -4,20 +4,22 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-import sqlite3
+import json
+from pathlib import Path
 from threading import RLock
 import time
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlparse
 
 from ..image_inventory_cache import ImageInventoryCache, ImageInventorySnapshot
-from ..images import ImageManager, ImageRecord
+from ..images import ImageRecord
 from ..managed_registry import (
     RegistryClient, RegistryRequestError, image_ref_with_manifest_digest, manifest_digest_from_image_ref,
     normalize_manifest_digest, registry_host_from_image_ref, registry_repository_tag_from_image_ref,
     registry_summary,
 )
 from ..registry_disk import RegistryDiskMonitor, RegistryDiskUsage
+from ..routing import RoutingUnavailable, open_routing_store
 from .fleet import FleetView, node_metadata
 from .node_rpc import header_value
 from .registry_refs import managed_registry_image_coordinates, managed_registry_worker_reference
@@ -95,6 +97,107 @@ class RegistryManifestResolutionCache:
                 self._records.popitem(last=False)
 
 
+class GatewayImageStore:
+    """PostgreSQL-backed gateway catalog of known pushed/built image records."""
+
+    def __init__(self, source: Path | Any) -> None:
+        self._routing = (
+            open_routing_store(Path(source))
+            if isinstance(source, (str, Path))
+            else source
+        )
+        self.path = Path(self._routing.path)
+
+    @property
+    def store(self) -> GatewayImageStore:
+        return self
+
+    def _decode_row(self, record_id: str, record_json: str) -> ImageRecord:
+        raw = json.loads(record_json)
+        record = ImageRecord.from_dict(raw) if isinstance(raw, dict) else None
+        if record is None or record.id != record_id:
+            raise ValueError("gateway image catalog contains an invalid record")
+        return record
+
+    def load(self) -> dict[str, ImageRecord]:
+        with self._routing.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT record_id, record_json FROM gateway_images ORDER BY record_id"
+            ).fetchall()
+        return {record_id: self._decode_row(record_id, payload) for record_id, payload in rows}
+
+    def list(self) -> list[ImageRecord]:
+        return list(self.load().values())
+
+    def get(self, image_id: str) -> ImageRecord | None:
+        with self._routing.read_connection() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM gateway_images WHERE record_id = %s",
+                (image_id,),
+            ).fetchone()
+        return None if row is None else self._decode_row(image_id, row[0])
+
+    def get_image(self, image_id: str) -> ImageRecord | None:
+        return self.get(image_id)
+
+    @staticmethod
+    def _encode(record: ImageRecord) -> str:
+        return json.dumps(record.to_dict(), separators=(",", ":"), sort_keys=True)
+
+    def upsert(self, record: ImageRecord) -> ImageRecord:
+        payload = self._encode(record)
+        with self._routing.advisory_transaction("gateway-images") as conn:
+            conn.execute(
+                "INSERT INTO gateway_images (record_id, record_json) VALUES (%s, %s) "
+                "ON CONFLICT (record_id) DO UPDATE SET record_json = EXCLUDED.record_json",
+                (record.id, payload),
+            )
+        return record
+
+    def upsert_if_changed(self, record: ImageRecord) -> bool:
+        payload = self._encode(record)
+        with self._routing.read_connection() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM gateway_images WHERE record_id = %s",
+                (record.id,),
+            ).fetchone()
+            if row is not None and row[0] == payload:
+                return False
+        with self._routing.advisory_transaction("gateway-images") as conn:
+            row = conn.execute(
+                "SELECT record_json FROM gateway_images WHERE record_id = %s",
+                (record.id,),
+            ).fetchone()
+            if row is not None and row[0] == payload:
+                return False
+            conn.execute(
+                "INSERT INTO gateway_images (record_id, record_json) VALUES (%s, %s) "
+                "ON CONFLICT (record_id) DO UPDATE SET record_json = EXCLUDED.record_json",
+                (record.id, payload),
+            )
+            return True
+
+    def delete_by_tags(self, tags: Iterable[str]) -> list[ImageRecord]:
+        tag_set = {tag for tag in tags if tag}
+        if not tag_set:
+            return []
+        with self._routing.advisory_transaction("gateway-images") as conn:
+            rows = conn.execute(
+                "SELECT record_id, record_json FROM gateway_images ORDER BY record_id"
+            ).fetchall()
+            removed = [
+                record
+                for record_id, payload in rows
+                if (record := self._decode_row(record_id, payload)).tag in tag_set
+            ]
+            if removed:
+                conn.execute(
+                    "DELETE FROM gateway_images WHERE record_id = ANY(%s)",
+                    ([record.id for record in removed],),
+                )
+            return removed
+
+
 class ImageResolution:
     """Turn image ids and tags into digest-pinned references workers can pull.
 
@@ -105,7 +208,7 @@ class ImageResolution:
     """
 
     def __init__(
-        self, *, image_manager: ImageManager, registry_url: str | None,
+        self, *, image_manager: Any, registry_url: str | None,
         registry_worker_url: str | None, disk_monitor: RegistryDiskMonitor | None,
         fleet: FleetView, image_roots: Any = None,
     ) -> None:
@@ -266,7 +369,7 @@ class ImageResolution:
             return ""
         try:
             return roots.released_digest(repository, reference)
-        except (OSError, sqlite3.Error):
+        except (OSError, RoutingUnavailable):
             return ""
 
     def record_with_digest(self, record: dict[str, Any]) -> dict[str, Any]:

@@ -102,7 +102,7 @@ class ImageRecipeGatewayTests(unittest.TestCase):
                                       build_context_store_dir=root / "gateway-contexts",
                                       registry_url="http://registry.example:5000",
                                       registry_worker_url="http://registry.example:5000")
-            roots = ImageRootsStore(root / "image-roots.sqlite3")
+            roots = ImageRootsStore(root / "routes.json")
             roots.record_converted(repository, digest, config_digest="sha256:" + "c" * 64,
                                    old_root="sha256:" + "e" * 64, new_root="sha256:" + "f" * 64, wave="m2",
                                    build_input=False)

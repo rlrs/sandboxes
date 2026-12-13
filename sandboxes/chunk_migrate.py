@@ -170,11 +170,11 @@ def release_originals(roots, client, usage, *, revisions, execute=False):
 def gateway_command(args):
     from .config import DeploymentConfig
     from .environment_config import environment_registry_from_deployment
-    from .gateway.image_roots import ImageRootsStore, roots_path
+    from .gateway.image_roots import ImageRootsStore
     config = DeploymentConfig.from_file(args.config)
     if environment_registry_from_deployment(config) is None:
         raise ValueError("the deployment has no immutable_environments block")
-    roots = ImageRootsStore(roots_path(config.image_file()))
+    roots = ImageRootsStore(config.routing_file())
     if args.out:
         args.out.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in roots.rows()))
     result, oci = {}, roots.oci_released()

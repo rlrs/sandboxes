@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from types import SimpleNamespace
 
 from tests.harness import LocalFleet
+from tests.support import postgres_routing_file
 from tests.test_environment_artifact import MemoryRegistry
 from sandboxes.environment_artifact import (EnvironmentArtifactRegistry, content_digest,
                                                    load_environment, publish_environment,
@@ -65,7 +66,7 @@ class ToolkitCompositionTests(unittest.TestCase):
         self.key = Ed25519PrivateKey.generate()
         public = self.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         self.registry = EnvironmentArtifactRegistry(MemoryRegistry(), "environments", {content_digest(public): public})
-        self.store = ToolkitStore(self.root / "toolkits.sqlite3")
+        self.store = ToolkitStore(postgres_routing_file(self, self.root / "routes.sqlite"))
         self.composer = ToolkitComposer(self.registry, self.store, self.key)
         self.toolkit_root, self.toolkit_component = self.rafs_root("toolkit", "9", layers=["sha256:" + "9" * 64])
         self.store.register("vf-harness", "v1", self.toolkit_root)
@@ -93,7 +94,7 @@ class ToolkitCompositionTests(unittest.TestCase):
                          ("sha256:" + "c" * 64, load_environment(self.registry, image_root).image_config))
         # Cached, and deterministic: a fresh gateway composes the same root.
         self.assertEqual(self.composer.compose(image_root, pinned), root)
-        fresh = ToolkitComposer(self.registry, ToolkitStore(self.root / "other.sqlite3"), self.key)
+        fresh = ToolkitComposer(self.registry, ToolkitStore(postgres_routing_file(self, self.root / "other.sqlite")), self.key)
         self.assertEqual(fresh.compose(image_root, pinned), root)
         self.assertIn(root, self.store.live_roots())
         self.assertIn(self.toolkit_root, self.store.live_roots())

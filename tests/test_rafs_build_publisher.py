@@ -3,9 +3,12 @@ from types import SimpleNamespace
 import unittest
 
 from tests.chunk_store_support import REPOSITORY, ChunkStoreFixture, fake_nydus, sample_images
+from tests.support import postgres_routing_file
 from sandboxes.build_deadline import publication_metrics
 from sandboxes.chunk_convert import rafs_build_publisher
 from sandboxes.environment_artifact import RafsEnvironmentComponent, load_environment, load_image_environment
+
+TEST_TIER = "contract"
 
 
 class RafsBuildPublisherTests(unittest.TestCase):
@@ -54,7 +57,7 @@ class RecipeReleaseTests(unittest.TestCase):
                                 mount_granularity="image", nydusd=None)
         digest = rafs_build_publisher(fixture.registry, store, fixture.index.writer, fixture.key,
                                       fixture.root / "work")(SimpleNamespace(tag=f"10.0.0.1:5000/{REPOSITORY}:a"))
-        roots = ImageRootsStore(Path(fixture.root) / "image-roots.sqlite3")
+        roots = ImageRootsStore(postgres_routing_file(self, Path(fixture.root) / "routes.sqlite"))
         handler = SimpleNamespace(
             services=SimpleNamespace(
                 registry_refs=SimpleNamespace(dependency_resolver=SimpleNamespace(registry=fixture.registry,

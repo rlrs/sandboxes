@@ -7,6 +7,7 @@ from unittest import mock
 # Import the module, not the TestCase: discovery would rerun it here.
 from tests import test_environment_artifact as artifact_fixtures
 from tests.harness import LocalFleet
+from tests.support import postgres_routing_file
 from sandboxes.capabilities import ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY
 from sandboxes.environment_artifact import OCI_IMAGE, attach_environment_to_image, canonical_bytes, publish_environment
 from sandboxes.environment_dependencies import EnvironmentDependencyResolver
@@ -21,7 +22,7 @@ D = {name: "sha256:" + name * 64 for name in "123456789"}
 
 class ImageRootsTests(artifact_fixtures.EnvironmentArtifactTests):
     def store(self):
-        return ImageRootsStore(self.root / "image-roots.sqlite3")
+        return ImageRootsStore(postgres_routing_file(self, self.root / "routes.sqlite"))
 
     def test_rows_move_converted_switched_released_and_journal_every_step(self):
         store = self.store()
@@ -44,14 +45,14 @@ class ImageRootsTests(artifact_fixtures.EnvironmentArtifactTests):
                          ["converted", "switched", "reverted", "switched", "released"])
         with self.assertRaises(KeyError):
             store.transition("managed/b", D["1"], "switched")
-        self.assertEqual(ImageRootsStore(self.root / "image-roots.sqlite3").get("managed/a", D["1"])["state"],
-                         "released")  # Reopening an existing file keeps it.
+        self.assertEqual(ImageRootsStore(self.root / "routes.sqlite").get("managed/a", D["1"])["state"],
+                         "released")  # Reopening an existing routing authority keeps it.
         # Retention keeps converted, switched and released roots, and stops counting
         # a dispatched image's annotation; it needs no table to exist.
         store.record_converted("managed/c", D["5"], config_digest=D["2"], old_root=D["6"], new_root=D["7"],
                                wave="1", build_input=True)
-        self.assertEqual(retention_view(self.root / "images.sqlite"), ({D["4"], D["7"]}, {("managed/a", D["1"])}))
-        self.assertEqual(retention_view(self.root / "elsewhere" / "images.sqlite"), (set(), set()))
+        self.assertEqual(retention_view(self.root / "routes.sqlite"), ({D["4"], D["7"]}, {("managed/a", D["1"])}))
+        self.assertEqual(retention_view(self.root / "elsewhere" / "routes.sqlite"), (set(), set()))
 
     def test_the_resolver_dispatches_a_switched_root_and_its_closure(self):
         manifest, source = EnvironmentManifest(self.digest), self.component.source_image
@@ -84,6 +85,84 @@ class ImageRootsTests(artifact_fixtures.EnvironmentArtifactTests):
         pinned = SandboxSpec(id="s", image="r/a@" + D["1"], cpus=1, memory_mb=512, environment_root=D["2"])
         self.assertEqual(sandbox_required_capabilities(pinned.to_dict()),
                          (ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY))
+
+    def test_migrate_imports_legacy_gateway_sqlite_stores_idempotently(self):
+        from contextlib import closing
+        import json
+        import sqlite3
+        from sandboxes.gateway.image_recipes import ImageRecipeStore
+        from sandboxes.gateway.image_resolution import GatewayImageStore
+        from sandboxes.gateway.toolkits import ToolkitStore
+        from sandboxes.images import ImageRecord
+        from sandboxes.managed_registry import RegistryUsageStore
+        from sandboxes.models import utc_now
+        from sandboxes.routing import open_routing_store
+
+        now = utc_now()
+        with closing(sqlite3.connect(self.root / "registry-usage.sqlite")) as db, db:
+            db.executescript("""
+                CREATE TABLE registry_meta (singleton INTEGER PRIMARY KEY, generation INTEGER NOT NULL);
+                CREATE TABLE registry_images (image_ref TEXT, repository TEXT, tag TEXT, last_used_at TEXT);
+                CREATE TABLE registry_leases (repository TEXT, tag TEXT, owner TEXT, acquired_at TEXT,
+                                              renewed_at TEXT, expires_at TEXT, digest TEXT);
+            """)
+            db.execute("INSERT INTO registry_meta VALUES (1, 7)")
+            db.execute("INSERT INTO registry_images VALUES (?, ?, ?, ?)",
+                       ("r/a:v1", "a", "v1", now.isoformat()))
+            db.execute("INSERT INTO registry_leases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       ("a", "v1", "owner:1", now.isoformat(), now.isoformat(), "", D["1"]))
+        with closing(sqlite3.connect(self.root / "image-roots.sqlite3")) as db, db:
+            db.executescript("""
+                CREATE TABLE image_roots (repository TEXT, manifest_digest TEXT, config_digest TEXT,
+                    old_root TEXT, new_root TEXT, wave TEXT, state TEXT, build_input INTEGER, updated REAL);
+                CREATE TABLE image_roots_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL,
+                    repository TEXT, manifest_digest TEXT, from_state TEXT, to_state TEXT, new_root TEXT, detail TEXT);
+                CREATE TABLE image_tags (repository TEXT, tag TEXT, manifest_digest TEXT, recorded REAL);
+                CREATE TABLE image_oci_releases (repository TEXT, manifest_digest TEXT, layer_bytes INTEGER, released REAL);
+            """)
+            db.execute("INSERT INTO image_roots VALUES (?, ?, ?, ?, ?, '1', 'released', 0, 1.0)",
+                       ("managed/a", D["1"], D["2"], D["3"], D["4"]))
+            db.execute("INSERT INTO image_tags VALUES ('managed/a', 'v1', ?, 1.0)", (D["1"],))
+            db.execute("INSERT INTO image_roots_journal (at, repository, manifest_digest, from_state, to_state, "
+                       "new_root, detail) VALUES (1.0, 'managed/a', ?, NULL, 'released', ?, 'seed')", (D["1"], D["4"]))
+        with closing(sqlite3.connect(self.root / "toolkits.sqlite3")) as db, db:
+            db.executescript("""
+                CREATE TABLE toolkits (name TEXT, tag TEXT, root TEXT, recorded REAL);
+                CREATE TABLE toolkit_roots (name TEXT, root TEXT, recorded REAL);
+                CREATE TABLE toolkit_compositions (image_root TEXT, toolkits TEXT, root TEXT, recorded REAL);
+            """)
+            db.execute("INSERT INTO toolkits VALUES ('vf-agents', 'latest', ?, 1.0)", (D["5"],))
+            db.execute("INSERT INTO toolkit_roots VALUES ('vf-agents', ?, 1.0)", (D["5"],))
+        with closing(sqlite3.connect(self.root / "image-recipes.sqlite3")) as db, db:
+            db.executescript("""
+                CREATE TABLE recipes (name TEXT, image_id TEXT, retention TEXT, registered REAL, environment TEXT, source TEXT);
+                CREATE TABLE recipe_images (image_id TEXT, recipe_sha256 TEXT, recipe TEXT, state TEXT, build_id TEXT,
+                    error TEXT, attempts INTEGER, changed REAL, oci TEXT, kind TEXT, base TEXT);
+                CREATE TABLE name_tasks (environment TEXT, task_id TEXT, name TEXT);
+            """)
+            db.execute("INSERT INTO recipe_images VALUES ('prepared-1', 'abc', '{\"reference\":\"m/a@sha256:1\"}', "
+                       "'ready', NULL, NULL, 0, 1.0, 'present', 'prepared', NULL)")
+            db.execute("INSERT INTO recipes VALUES ('demo:1', 'prepared-1', 'cached', 1.0, 'env1', '{}')")
+            db.execute("INSERT INTO name_tasks VALUES ('env1', 't1', 'demo:1')")
+        rec = ImageRecord(id="img-1", tag="r/a:v1", source="build:1", state="available",
+                          created_at=now, updated_at=now, pushed=True)
+        with closing(sqlite3.connect(self.root / "images.sqlite")) as db, db:
+            db.execute("CREATE TABLE image_state_v1_images (record_id TEXT PRIMARY KEY, record_json TEXT NOT NULL)")
+            db.execute("INSERT INTO image_state_v1_images VALUES (?, ?)", (rec.id, json.dumps(rec.to_dict())))
+
+        routing_file = postgres_routing_file(self, self.root / "routes.sqlite")
+        # Running migrate a second time stays idempotent (no duplicate journal rows).
+        open_routing_store(routing_file).migrate()
+        usage = RegistryUsageStore(routing_file).snapshot()
+        self.assertEqual(usage.generation, 7)
+        self.assertIn(("a", "v1", "owner:1"), usage.leases)
+        roots = ImageRootsStore(routing_file)
+        self.assertEqual(roots.dispatch_root("managed/a", D["1"]), D["4"])
+        self.assertEqual(roots.released_digest("managed/a", "v1"), D["1"])
+        self.assertEqual(len(roots.journal("managed/a")), 1)
+        self.assertEqual(ToolkitStore(routing_file).resolve("vf-agents", "latest"), D["5"])
+        self.assertEqual(ImageRecipeStore(routing_file).task_ids("env1"), (["t1"], {}))
+        self.assertEqual(GatewayImageStore(routing_file).get("img-1").tag, "r/a:v1")
 
 
 class GatewayDispatchTests(unittest.TestCase):

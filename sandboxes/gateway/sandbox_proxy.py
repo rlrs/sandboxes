@@ -15,7 +15,6 @@ from http import HTTPStatus
 import json
 import math
 from pathlib import Path
-import sqlite3
 from threading import RLock, Thread
 from typing import Any, Callable
 from urllib import error
@@ -52,6 +51,7 @@ from ..placement_accounting import node_available_resources, node_has_storage_de
 from ..routing import (
     ProgramRequestState,
     RoutingStore,
+    RoutingUnavailable,
     SandboxRoute,
     SandboxRouteConflictError,
 )
@@ -483,7 +483,7 @@ class SandboxProxy:
     def warm_wake_route(self, ex: Any, sandbox_id: str, generation: int) -> bool:
         try:
             route = self._routing(ex).get_sandbox_readonly(sandbox_id)
-        except sqlite3.DatabaseError:
+        except RoutingUnavailable:
             return False
         ex._prefetched_route = (sandbox_id, route)
         return is_warm_wake_route(route, generation)
@@ -1048,7 +1048,7 @@ class SandboxProxy:
                     response,
                     wait_ms=wait_ms,
                 )
-            except sqlite3.DatabaseError:
+            except RoutingUnavailable:
                 return (
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     {"Content-Type": "application/json"},
@@ -1439,7 +1439,7 @@ class SandboxProxy:
             program, changed = self._routing(
                 ex
             ).upsert_program_request_transition_with_change(route, **args)
-        except (OSError, sqlite3.Error, ValueError, SandboxRouteConflictError) as exc:
+        except (OSError, RoutingUnavailable, ValueError, SandboxRouteConflictError) as exc:
             metrics.append(
                 "program_state_projection_error",
                 {
