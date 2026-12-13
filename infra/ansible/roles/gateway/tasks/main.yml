@@ -157,24 +157,26 @@
         argv:
           - "{{ ucloud_venv_dir }}/bin/python"
           - -c
-          - >-
-            import json, pathlib, subprocess, sys;
-            cfg_path = pathlib.Path(sys.argv[1]);
-            routes_path = pathlib.Path(sys.argv[2]);
-            if not (cfg_path.exists() and routes_path.exists()): sys.exit(0);
-            cfg = json.loads(cfg_path.read_text());
-            routes = json.loads(routes_path.read_text());
-            relay = cfg.get("relay_postgres") or {};
-            dsn_file = routes.get("dsn_file") or relay.get("dsn_file");
-            if not dsn_file: sys.exit(0);
+          - |
+            import json, pathlib, subprocess, sys
+            cfg_path = pathlib.Path(sys.argv[1])
+            routes_path = pathlib.Path(sys.argv[2])
+            if not (cfg_path.exists() and routes_path.exists()):
+                sys.exit(0)
+            cfg = json.loads(cfg_path.read_text())
+            routes = json.loads(routes_path.read_text())
+            relay = cfg.get("relay_postgres") or {}
+            dsn_file = routes.get("dsn_file") or relay.get("dsn_file")
+            if not dsn_file:
+                sys.exit(0)
             cmd = [
-              sys.executable, "-m", "sandboxes.shared_control", "migrate",
-              "--dsn-file", str(dsn_file),
-              "--deployment-id", str(cfg["deployment_id"]),
-              "--schema", str(relay.get("schema", "ucloud_shared")),
-              "--routing-file", str(routes_path),
-              "--routing-schema", str(routes["schema"]),
-            ];
+                sys.executable, "-m", "sandboxes.shared_control", "migrate",
+                "--dsn-file", str(dsn_file),
+                "--deployment-id", str(cfg["deployment_id"]),
+                "--schema", str(relay.get("schema", "ucloud_shared")),
+                "--routing-file", str(routes_path),
+                "--routing-schema", str(routes["schema"]),
+            ]
             subprocess.run(cmd, check=True)
           - "{{ ucloud_etc_dir }}/deployment.json"
           - "{{ ucloud_data_root }}/routes.sqlite"
