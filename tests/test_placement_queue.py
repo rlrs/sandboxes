@@ -433,10 +433,10 @@ class PlacementDeferralTests(unittest.IsolatedAsyncioTestCase):
                    (429, b"busy"), (503, b'{"error_code":"node_active_admission_deferred","error":"waited 29.5 s for '
                                      b'memory"}'), (502, b'{"code":"node_transport_error"}'), (201, b"{}")]
         for status, body in answers:
-            response = AsyncMock(status=status, headers={})
-            response.content.iter_chunked = lambda _size, body=body: _chunks(body)
-            session = Mock(post=Mock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=response),
-                                                             __aexit__=AsyncMock(return_value=False))))
+            response = AsyncMock(status_code=status, headers={})
+            response.aiter_raw = lambda _size, body=body: _chunks(body)
+            session = Mock(stream=Mock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=response),
+                                                               __aexit__=AsyncMock(return_value=False))))
             command = {"command_id": uuid4(), "claim_token": uuid4(), "kind": "create", "path": "/v1/sandboxes",
                        "body": b"{}", "headers": {}, "attempts": 1, "generation": None,
                        "deadline": utc_now() + timedelta(seconds=60)}
@@ -455,10 +455,10 @@ class PlacementDeferralTests(unittest.IsolatedAsyncioTestCase):
         store = Mock(defer=AsyncMock(), complete=AsyncMock(), renew=AsyncMock(return_value=True))
         worker = PlacementQueueWorker(store, origin="http://gateway", token="t")
         for kind, delivered in (("group", "0"), ("group", "3"), ("create", "3")):
-            response = AsyncMock(status=503, headers={"x-ucloud-group-delivered": delivered})
-            response.content.iter_chunked = lambda _size: _chunks(b'{"error_code":"sandbox_group_incomplete"}')
-            session = Mock(post=Mock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=response),
-                                                             __aexit__=AsyncMock(return_value=False))))
+            response = AsyncMock(status_code=503, headers={"x-ucloud-group-delivered": delivered})
+            response.aiter_raw = lambda _size: _chunks(b'{"error_code":"sandbox_group_incomplete"}')
+            session = Mock(stream=Mock(return_value=AsyncMock(__aenter__=AsyncMock(return_value=response),
+                                                               __aexit__=AsyncMock(return_value=False))))
             command = {"command_id": uuid4(), "claim_token": uuid4(), "kind": kind, "path": "/v1/sandboxes:batch",
                        "body": b"{}", "headers": {}, "attempts": 1, "generation": None,
                        "deadline": utc_now() + timedelta(seconds=60)}
@@ -539,9 +539,8 @@ class PlacementLoopTerminationTests(unittest.IsolatedAsyncioTestCase):
         store = Mock()
         store.defer, store.complete = AsyncMock(), AsyncMock()
         session = MagicMock()
-        # aiohttp's total ClientTimeout raises asyncio.TimeoutError, which is
-        # not the builtin TimeoutError before Python 3.11.
-        session.post.return_value.__aenter__.side_effect = asyncio.TimeoutError
+        # Streaming timeout errors defer the command like other transport errors.
+        session.stream.return_value.__aenter__.side_effect = asyncio.TimeoutError
         command = {
             "command_id": uuid4(), "claim_token": uuid4(), "generation": 1,
             "path": "/v1/sandboxes/s/wake", "headers": {}, "body": b"{}",

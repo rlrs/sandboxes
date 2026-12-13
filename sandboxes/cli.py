@@ -100,11 +100,6 @@ from .metrics import (
     record_vm_observed,
     record_vm_submitted,
 )
-from .relay_lifecycle import RelayLifecycleDispatcher
-from .model_relay import (
-    RelayRequest,
-    create_model_relay_app,
-)
 from .models import (
     NodeHeartbeat,
     ResourceQuantity,
@@ -1165,12 +1160,20 @@ def raise_open_file_limit(target: int = NODE_AGENT_OPEN_FILES) -> int:
 
 
 def cmd_serve_model_relay(args: argparse.Namespace) -> int:
-    from aiohttp import web
-
     config = load_config(args)
     if config.relay_postgres is None:
         from .model_relay import RELAY_POSTGRES_REQUIRED
+
         raise ValueError(RELAY_POSTGRES_REQUIRED)
+    import uvicorn
+
+    from .model_relay import (
+        RelayRequest,
+        create_model_relay_app,
+        relay_uvicorn_config,
+    )
+    from .relay_lifecycle import RelayLifecycleDispatcher
+
     telemetry = telemetry_from_config(config, "ucloud-sandboxes-model-relay")
     gateway_url = f"http://127.0.0.1:{config.gateway_port}"
     gateway_token = read_required_token_file(
@@ -1179,21 +1182,32 @@ def cmd_serve_model_relay(args: argparse.Namespace) -> int:
     lifecycle = RelayLifecycleDispatcher(gateway_url, gateway_token)
     routes = open_routing_store(config.routing_file())
 
-    async def unavailable_callers(candidates: set[tuple[str, int]]) -> dict[tuple[str, int], str]:
+    async def unavailable_callers(
+        candidates: set[tuple[str, int]],
+    ) -> dict[tuple[str, int], str]:
         return await asyncio.to_thread(routes.terminal_sandbox_incarnations, candidates)
 
     async def result_notifier(relay_request: RelayRequest) -> str | None:
         return await lifecycle.notify(relay_request)
 
-    from .shared_control.database import PostgresDatabase
     from .shared_control.credentials import read_private_dsn
+    from .shared_control.database import (
+        PostgresDatabase,
+        postgres_transaction_observer,
+    )
+
     postgres_store = PostgresDatabase(
-        read_private_dsn(Path(config.relay_postgres.dsn_file)), config.deployment_id,
+        read_private_dsn(Path(config.relay_postgres.dsn_file)),
+        config.deployment_id,
         schema=config.relay_postgres.schema,
         max_connections=config.relay_postgres.max_connections,
     )
-    from .shared_control.database import postgres_transaction_observer
     postgres_store.observe = postgres_transaction_observer(telemetry)
+
+    async def shutdown_relay() -> None:
+        await lifecycle.close()
+        await asyncio.to_thread(telemetry.shutdown)
+
     app = create_model_relay_app(
         sandbox_bearer_token=read_required_token_file(
             config.relay_sandbox_token_file(), "sandbox bearer token"
@@ -1214,20 +1228,12 @@ def cmd_serve_model_relay(args: argparse.Namespace) -> int:
         result_notifier=result_notifier,
         unavailable_callers=unavailable_callers,
         telemetry=telemetry,
+        on_shutdown=shutdown_relay,
     )
-
-    async def shutdown_telemetry(_app: object) -> None:
-        await lifecycle.close()
-        await asyncio.to_thread(telemetry.shutdown)
-
-    async def observe_loop_lag(_app: object) -> None:
-        if telemetry.enabled:
-            telemetry.observe_event_loop_lag(asyncio.get_running_loop(), "relay")
-
-    app.on_startup.append(observe_loop_lag)
-    app.on_cleanup.append(shutdown_telemetry)
     print(f"Serving model relay on http://{args.host}:{config.relay_port}")
-    web.run_app(app, host=args.host, port=config.relay_port, print=None)
+    uvicorn.Server(
+        relay_uvicorn_config(app, host=args.host, port=config.relay_port)
+    ).run()
     return 0
 
 

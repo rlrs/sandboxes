@@ -11,7 +11,6 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = [
-    "aiohttp>=3.10,<4",
     "boto3>=1.35,<2",
     "cryptography>=43,<52",
     "opentelemetry-api>=1.30,<2",
@@ -39,6 +38,8 @@ gpu-run = "sandboxes.gpu_run_cli:main"
 
 [dependency-groups]
 dev = [
+    # Only needed to run cross-repo SDK async client contract tests.
+    "aiohttp>=3.10,<4",
     "hypothesis>=6.100,<7",
     "ruff>=0.12,<1",
 ]

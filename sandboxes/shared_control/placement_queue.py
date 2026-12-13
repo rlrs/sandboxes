@@ -20,7 +20,7 @@ import threading
 from uuid import UUID, uuid4
 from typing import NamedTuple
 
-import aiohttp
+import httpx
 from psycopg import AsyncConnection, sql
 from psycopg.types.json import Jsonb
 
@@ -658,7 +658,7 @@ class PlacementQueueWorker:
                     )
                     return
             await self._complete(command, status, headers, body)
-        except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
+        except (httpx.HTTPError, OSError, asyncio.TimeoutError):
             # Replay only these generation/operation-fenced lifecycle commands.
             # Exec, upload, model inference and arbitrary mutations never enter.
             if command["deadline"] <= utc_now():
@@ -680,9 +680,10 @@ class PlacementQueueWorker:
 
     async def _send(self, session, command):
         """Replay the command to this process's loopback listener."""
-        async with session.post(
+        async with session.stream(
+            "POST",
             self.origin + command["path"],
-            data=command["body"],
+            content=command["body"],
             headers={
                 **command["headers"],
                 "Authorization": "Bearer " + self.token,
@@ -690,14 +691,14 @@ class PlacementQueueWorker:
                 CLAIM_HEADER: str(command["claim_token"]),
                 "Content-Type": "application/json",
             },
-            allow_redirects=False,
+            follow_redirects=False,
         ) as response:
             body = bytearray()
-            async for part in response.content.iter_chunked(65536):
+            async for part in response.aiter_raw(65536):
                 body.extend(part)
                 if len(body) > 16 * 1024 * 1024:
                     raise RuntimeError("placement result exceeds metadata budget")
-            return response.status, dict(response.headers), bytes(body)
+            return response.status_code, dict(response.headers), bytes(body)
 
     async def run(self, stop):
         await self.store.open()
@@ -710,10 +711,11 @@ class PlacementQueueWorker:
         tasks = {kind: set() for kind in self.budgets}
         next_prune = next_deferral_log = 0
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=660, connect=10),
-                connector=aiohttp.TCPConnector(limit=0),
-                auto_decompress=False,
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(660.0, connect=10.0),
+                limits=httpx.Limits(max_connections=None, max_keepalive_connections=64),
+                follow_redirects=False,
+                trust_env=False,
             ) as session:
                 while not stop.is_set():
                     changed = False

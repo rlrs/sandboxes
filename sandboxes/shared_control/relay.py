@@ -19,7 +19,6 @@ from typing import NamedTuple
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from aiohttp import web
 from opentelemetry import trace
 from psycopg import AsyncConnection, sql
 from psycopg.types.json import Jsonb
@@ -400,11 +399,11 @@ class PostgresRelayState:
     @staticmethod
     def _validate_registration(record, token):
         if record is None or not record["enabled"]:
-            raise web.HTTPNotFound(text="rollout is not registered")
+            raise api.RelayHttpError(404, "rollout is not registered")
         if token is not None and not hmac.compare_digest(
             record["registration_token"], token
         ):
-            raise web.HTTPConflict(text="rollout registration is no longer current")
+            raise api.RelayHttpError(409, "rollout registration is no longer current")
 
     async def _poll_observation(self, conn, rollout_id, token, worker_id, heartbeat_seconds):
         """Read-only readiness/authentication, never a grant of inference work."""
@@ -483,7 +482,7 @@ class PostgresRelayState:
             if row is None or not row["enabled"]:
                 return False
             if not hmac.compare_digest(row["registration_token"], registration_token):
-                raise web.HTTPConflict(text="rollout registration is no longer current")
+                raise api.RelayHttpError(409, "rollout registration is no longer current")
             await self._retire_registration(
                 conn, rollout_id, registration_token, await self._now(conn)
             )
@@ -527,17 +526,19 @@ class PostgresRelayState:
     async def require_current_registration(self, rollout_id, registration_token):
         api.validate_rollout_id(rollout_id)
         if not api.REGISTRATION_TOKEN_RE.fullmatch(registration_token):
-            raise web.HTTPUnauthorized(text="invalid rollout registration token")
+            raise api.RelayHttpError(401, "invalid rollout registration token")
         try:
             async with self.store.transaction("relay_authorize") as conn:
                 # This precheck protects body admission, not subsequent work.
                 # Tuple locks here force WAL/COMMIT I/O but expire before the
                 # HTTP body is read. Enqueue checks the token under its lock.
                 await self._registration(conn, rollout_id, registration_token, lock=None)
-        except (web.HTTPNotFound, web.HTTPConflict) as exc:
-            raise web.HTTPUnauthorized(
-                text="invalid rollout registration token"
-            ) from exc
+        except api.RelayHttpError as exc:
+            if exc.status_code in {404, 409}:
+                raise api.RelayHttpError(
+                    401, "invalid rollout registration token"
+                ) from exc
+            raise
 
     async def list_rollouts(self):
         async with self.store.transaction("relay_rollouts") as conn:
@@ -596,14 +597,20 @@ class PostgresRelayState:
         api.validate_rollout_id(rollout_id)
         method = method.upper()
         if method not in api.TUNNEL_HTTP_METHODS:
-            raise web.HTTPMethodNotAllowed(method, sorted(api.TUNNEL_HTTP_METHODS))
+            raise api.RelayHttpError(
+                405,
+                f"method {method} not allowed",
+                headers={"Allow": ",".join(sorted(api.TUNNEL_HTTP_METHODS))},
+            )
         if not endpoint.startswith("/") or endpoint.startswith("//"):
-            raise web.HTTPBadRequest(text="relay endpoint must be an absolute path")
+            raise api.RelayHttpError(400, "relay endpoint must be an absolute path")
         encoded = api._encoded_body(body)
         raw = api._encoded_body_bytes(encoded)
         if len(raw) > api.MAX_RELAY_BODY_BYTES:
-            raise web.HTTPRequestEntityTooLarge(
-                max_size=api.MAX_RELAY_BODY_BYTES, actual_size=len(raw)
+            raise api.RelayHttpError(
+                413,
+                f"Maximum request body size {api.MAX_RELAY_BODY_BYTES} exceeded, "
+                f"actual body size {len(raw)}",
             )
         if idempotency_key is not None:
             api.validate_idempotency_key(idempotency_key)
@@ -635,8 +642,9 @@ class PostgresRelayState:
                 ).fetchone()
                 if existing:
                     if existing["request_digest"] != digest:
-                        raise web.HTTPConflict(
-                            text="idempotency key was already used for a different relay request"
+                        raise api.RelayHttpError(
+                            409,
+                            "idempotency key was already used for a different relay request",
                         )
                     return await self._load(conn, existing["request_id"])
             now = await self._now(conn)
@@ -683,8 +691,9 @@ class PostgresRelayState:
                 )
             ).fetchone()
             if admitted is None:
-                raise web.HTTPTooManyRequests(
-                    text="relay durable storage budget is exhausted",
+                raise api.RelayHttpError(
+                    429,
+                    "relay durable storage budget is exhausted",
                     headers={"Retry-After": "1"},
                 )
             return request
@@ -708,7 +717,7 @@ class PostgresRelayState:
             await conn.execute(query, (self.deployment, request_id))
         ).fetchone()
         if row is None:
-            raise web.HTTPNotFound(text="request not found")
+            raise api.RelayHttpError(404, "request not found")
         return self._loaded_request(row, bodies=bodies)
 
     def _loaded_request(self, row, *, bodies=True):
@@ -762,11 +771,11 @@ class PostgresRelayState:
                 )
             ).fetchone()
             if registration is None:
-                raise web.HTTPNotFound(text="request not found")
+                raise api.RelayHttpError(404, "request not found")
             if not registration["enabled"] or not hmac.compare_digest(
                 registration["registration_token"], token
             ):
-                raise web.HTTPConflict(text="rollout registration is no longer current")
+                raise api.RelayHttpError(409, "rollout registration is no longer current")
         row = await (
             await conn.execute(
                 "SELECT *,extract(epoch FROM clock_timestamp()) AS db_now FROM relay_requests WHERE deployment_id=%s AND request_id=%s FOR UPDATE",
@@ -774,9 +783,9 @@ class PostgresRelayState:
             )
         ).fetchone()
         if row is None:
-            raise web.HTTPNotFound(text="request not found")
+            raise api.RelayHttpError(404, "request not found")
         if token is not None and row["registration_token"] != token:
-            raise web.HTTPConflict(text="request registration is no longer current")
+            raise api.RelayHttpError(409, "request registration is no longer current")
         return row
 
     async def mark_caller_detached(self, request_id):
@@ -897,9 +906,9 @@ class PostgresRelayState:
     @staticmethod
     def _valid_lease(row, lease_id, now):
         if row["state"] != "leased" or not lease_id or row["lease_id"] != lease_id:
-            raise web.HTTPConflict(text="request lease is no longer active")
+            raise api.RelayHttpError(409, "request lease is no longer active")
         if row["lease_expires_at"] <= now or row["expires_at"] <= now:
-            raise web.HTTPConflict(text="request lease has expired")
+            raise api.RelayHttpError(409, "request lease has expired")
 
     async def renew_lease(
         self, *, request_id, registration_token, lease_id, lease_seconds, worker_id=None
@@ -910,7 +919,7 @@ class PostgresRelayState:
         async with self.store.transaction("relay_renew") as conn:
             row = await self._request_lock(conn, request_id, registration_token)
             if row["state"] == "completed":
-                raise web.HTTPGone(text="request is already completed")
+                raise api.RelayHttpError(410, "request is already completed")
             now = float(row["db_now"])
             self._valid_lease(row, lease_id, now)
             await conn.execute(
@@ -934,8 +943,10 @@ class PostgresRelayState:
             separators=(",", ":"),
         ).encode()
         if len(raw) > api.MAX_WORKER_RESPONSE_BYTES or len(metadata) > 65536:
-            raise web.HTTPRequestEntityTooLarge(
-                max_size=RESPONSE_RESERVATION, actual_size=len(raw) + len(metadata)
+            raise api.RelayHttpError(
+                413,
+                f"Maximum request body size {RESPONSE_RESERVATION} exceeded, "
+                f"actual body size {len(raw) + len(metadata)}",
             )
         digest = hashlib.sha256(
             len(metadata).to_bytes(4, "big") + metadata + raw
@@ -964,7 +975,7 @@ class PostgresRelayState:
                     )
                 ).fetchone()
                 if previous["digest"] != parts[2] or row["lease_id"] != lease_id:
-                    raise web.HTTPConflict(text="committed response or lease differs")
+                    raise api.RelayHttpError(409, "committed response or lease differs")
                 return api.RelayRespondResult(
                     self._request_value(row, response=response), duplicate=True
                 )
@@ -1120,7 +1131,7 @@ class PostgresRelayState:
                     for future in tuple(self._response_waiters.get(request_id, ())):
                         if not future.done():
                             future.set_exception(
-                                web.HTTPGone(text="relay result retention expired")
+                                api.RelayHttpError(410, "relay result retention expired")
                             )
                 ready = [
                     r

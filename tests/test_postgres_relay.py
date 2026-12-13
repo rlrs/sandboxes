@@ -1,17 +1,16 @@
 """Run against real PostgreSQL on Linux; HTTP tests use the production app."""
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import asyncio
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+import httpx
 from hypothesis import given, strategies as st
 
-from tests.support import wait_until_async
+from tests.support import uvicorn_test_server, wait_until_async
 from sandboxes import model_relay as api
 from sandboxes.shared_control import relay
 from sandboxes.shared_control.model import cancel_until_done
@@ -51,7 +50,7 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.schema = "ucloud_shared_relay_" + uuid4().hex
         self.states = []
-        self.clients = []
+        self.exit_stack = AsyncExitStack()
         admin = PostgresDatabase(DSN, "test", schema=self.schema)
         await admin.open()
         await admin.migrate()
@@ -73,8 +72,7 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         return state
 
     async def asyncTearDown(self):
-        for client in self.clients:
-            await client.close()
+        await self.exit_stack.aclose()
         for state in self.states:
             await state.aclose()
         async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as conn:
@@ -256,8 +254,9 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         for request in (first, second):
             response = await state.wait_for_response(request, timeout_seconds=1)
             self.assertEqual(response.status, 410)
-        with self.assertRaises(web.HTTPConflict):
+        with self.assertRaises(api.RelayHttpError) as caught:
             await self.respond(leased, state)
+        self.assertEqual(caught.exception.status_code, 409)
         self.assertEqual(await state.pending_caller_incarnations(), set())
 
     async def test_registration_metadata_rejects_aliases_and_generation_coercion(self):
@@ -267,8 +266,10 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
                      api.AGENT_LIFECYCLE_METADATA_KEY: api.MANAGED_AGENT_LIFECYCLE}
                     for value in (True, 1.0, "1", 0, -1)]
         for metadata in invalid:
-            with self.subTest(metadata=metadata), self.assertRaises(web.HTTPBadRequest):
-                await self.state.register_rollout("invalid", metadata)
+            with self.subTest(metadata=metadata):
+                with self.assertRaises(api.RelayHttpError) as caught:
+                    await self.state.register_rollout("invalid", metadata)
+                self.assertEqual(caught.exception.status_code, 400)
         self.assertEqual([row["rollout_id"] for row in await self.state.list_rollouts()], ["agent"])
 
     async def test_pending_delivery_cannot_expire_from_retention_gc(self):
@@ -414,8 +415,9 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
     async def test_poll_with_stale_registration_does_not_write_worker_heartbeat(self):
         await self.enqueue()
         await self.state.register_rollout("agent")
-        with self.assertRaises(web.HTTPConflict):
+        with self.assertRaises(api.RelayHttpError) as caught:
             await self.poll(worker_id="stale-worker")
+        self.assertEqual(caught.exception.status_code, 409)
         async with self.state.store.transaction("test_no_stale_heartbeat") as conn:
             count = await (await conn.execute(
                 "SELECT count(*) AS n FROM relay_workers WHERE worker_id='stale-worker'",
@@ -440,8 +442,9 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_budget_is_admission_only_and_completed_result_survives(self):
         state = await self.new_state(storage_budget_bytes=RESPONSE_RESERVATION + 1000)
         await self.enqueue(state)
-        with self.assertRaises(web.HTTPTooManyRequests):
+        with self.assertRaises(api.RelayHttpError) as caught:
             await self.enqueue(state)
+        self.assertEqual(caught.exception.status_code, 429)
         (req,) = await self.poll(state)
         await self.respond(req, state)
         self.assertEqual(
@@ -790,6 +793,14 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             b"answer",
         )
 
+    async def _start_app_client(self, app):
+        base_url, _port = await self.exit_stack.enter_async_context(
+            uvicorn_test_server(app)
+        )
+        return await self.exit_stack.enter_async_context(
+            httpx.AsyncClient(base_url=base_url, timeout=30.0)
+        )
+
     async def completion_client(self, wake, *, deployment="http-acceptance",
                                 request_timeout_seconds=30):
         # The server's maintenance loop completes requests past their deadline
@@ -801,10 +812,8 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             result_notifier=wake,
             worker_bearer_token="worker",
         )
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        self.clients.append(client)
-        return client, app[api.STATE_KEY]
+        client = await self._start_app_client(app)
+        return client, app.state.relay_state
 
     async def test_pool_exhaustion_is_predispatch_503_and_retry_commits_once(self):
         store = PostgresDatabase(
@@ -815,10 +824,8 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             postgres_store=store, worker_bearer_token="worker",
             maintenance_interval_seconds=60,
         )
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        self.clients.append(client)
-        state = app[api.STATE_KEY]
+        client = await self._start_app_client(app)
+        state = app.state.relay_state
         # Exercise short acquisition failure after initialization, not a race
         # between a cold PostgreSQL connection and a 100 ms startup deadline.
         store.pool.timeout = 0.1
@@ -829,43 +836,50 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(DatabaseAdmissionUnavailable):
                 async with store.transaction("must_not_enter"):
                     self.fail("pool exhaustion entered transaction body")
-            async with client.get(
-                "/worker/poll", params={"rollout_id": "agent",
-                                       "registration_token": payload["registration_token"],
-                                       "timeout_seconds": "0"},
+            response = await client.get(
+                "/worker/poll",
+                params={
+                    "rollout_id": "agent",
+                    "registration_token": payload["registration_token"],
+                    "timeout_seconds": "0",
+                },
                 headers={"Authorization": "Bearer worker"},
-            ) as response:
-                self.assertEqual(response.status, 503, await response.text())
-                self.assertTrue((await response.json())["retryable"])
-            async with client.post(
-                "/worker/respond", json=payload,
+            )
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertTrue(response.json()["retryable"])
+            response = await client.post(
+                "/worker/respond",
+                json=payload,
                 headers={"Authorization": "Bearer worker"},
-            ) as response:
-                self.assertEqual(response.status, 503, await response.text())
-                self.assertEqual((await response.json())["error_code"], "relay_database_busy")
-                self.assertEqual(response.headers["Retry-After"], "1")
-            async with client.post(
-                "/worker/renew", json=payload,
+            )
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertEqual(response.json()["error_code"], "relay_database_busy")
+            self.assertEqual(response.headers["Retry-After"], "1")
+            response = await client.post(
+                "/worker/renew",
+                json=payload,
                 headers={"Authorization": "Bearer worker"},
-            ) as response:
-                self.assertEqual(response.status, 503, await response.text())
-                self.assertEqual(response.headers["X-UCloud-Retryable"], "true")
-            async with client.delete(
+            )
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertEqual(response.headers["X-UCloud-Retryable"], "true")
+            response = await client.request(
+                "DELETE",
                 "/v1/relay/rollouts/agent",
                 json={"registration_token": payload["registration_token"]},
                 headers={"Authorization": "Bearer worker"},
-            ) as response:
-                self.assertEqual(response.status, 503, await response.text())
-                self.assertEqual((await response.json())["error_code"], "relay_database_busy")
+            )
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertEqual(response.json()["error_code"], "relay_database_busy")
         failed = [sample for sample in samples if not sample.succeeded]
         self.assertTrue(failed)
         self.assertTrue(all(sample.transaction_seconds == 0 for sample in failed))
-        async with client.post(
-            "/worker/renew", json=payload,
+        response = await client.post(
+            "/worker/renew",
+            json=payload,
             headers={"Authorization": "Bearer worker"},
-        ) as response:
-            self.assertEqual(response.status, 200, await response.text())
-            self.assertEqual((await response.json())["request"]["lease_id"], payload["lease_id"])
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["request"]["lease_id"], payload["lease_id"])
         receipt = await self.post_completion(client, payload)
         self.assertTrue(receipt["committed"])
         self.assertFalse(receipt["duplicate"])
@@ -874,23 +888,26 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await state.wait_for_response(request, timeout_seconds=2)).body,
                          b"accepted-once")
         for existed in (True, False):
-            async with client.delete(
+            response = await client.request(
+                "DELETE",
                 "/v1/relay/rollouts/agent",
                 json={"registration_token": payload["registration_token"]},
                 headers={"Authorization": "Bearer worker"},
-            ) as response:
-                self.assertEqual(response.status, 200, await response.text())
-                self.assertEqual((await response.json())["existed"], existed)
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["existed"], existed)
 
     async def test_later_model_transaction_admission_does_not_claim_safe_http_retry(self):
         client, state = await self.completion_client(None)
         await state.register_rollout("model-caller")
         with patch.object(state, "wait_for_response", AsyncMock(side_effect=asyncio.TimeoutError)), \
              patch.object(state, "cancel_request", AsyncMock(side_effect=DatabaseAdmissionUnavailable)):
-            async with client.post("/rollouts/model-caller/v1/responses", json={"model": "test"}) as response:
-                self.assertEqual(response.status, 500)
-                self.assertNotIn("X-UCloud-Retryable", response.headers)
-                self.assertNotIn("relay_database_busy", await response.text())
+            response = await client.post(
+                "/rollouts/model-caller/v1/responses", json={"model": "test"}
+            )
+            self.assertEqual(response.status_code, 500)
+            self.assertNotIn("X-UCloud-Retryable", response.headers)
+            self.assertNotIn("relay_database_busy", response.text)
         # The enqueue already committed; retrying this entire model call cannot
         # be justified by the later cancellation transaction failing admission.
         self.assertEqual((await state.stats())["pending"], {"model-caller": 1})
@@ -945,9 +962,9 @@ class PostgresRelayTests(unittest.IsolatedAsyncioTestCase):
         }
 
     async def post_completion(self, client, payload, *, path="/worker/respond"):
-        async with client.post(
+        response = await client.post(
             path, json=payload, headers={"Authorization": "Bearer worker"}
-        ) as response:
-            self.assertEqual(response.status, 200, await response.text())
-            return await response.json()
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
 

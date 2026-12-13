@@ -204,7 +204,6 @@
   "test_import": 1
  },
  "test_model_relay.py": {
-  "private": 2,
   "private_patch": 1,
   "sleep": 1
  },
@@ -261,9 +260,6 @@
  "test_registry_writer_fence.py": {
   "clock": 1,
   "test_import": 2
- },
- "test_relay_keepalive.py": {
-  "private": 1
  },
  "test_relay_lifecycle_dispatch.py": {
   "private": 13,

@@ -5,12 +5,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from aiohttp import web
-from aiohttp import ClientSession
-from aiohttp.test_utils import TestServer
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+import httpx
 
 from sandboxes import relay_lifecycle as lifecycle
 from sandboxes.model_relay import RelayLifecycleDeferred
+from tests.support import uvicorn_test_server
 
 TEST_TIER = "contract"
 
@@ -29,17 +30,20 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
         }
         seen = []
 
-        async def reply(request):
-            name = request.match_info["sandbox"]
-            seen.append(name)
-            status, body, _error = cases[name]
-            return web.json_response(
-                body, status=status, headers={"Location": "/unexpected"}
+        app = FastAPI()
+
+        @app.post("/v1/sandboxes/{sandbox}/wake")
+        async def reply(sandbox: str):
+            seen.append(sandbox)
+            status, body, _error = cases[sandbox]
+            return JSONResponse(
+                body, status_code=status, headers={"Location": "/unexpected"}
             )
 
-        app = web.Application()
-        app.router.add_post("/v1/sandboxes/{sandbox}/wake", reply)
-        async with TestServer(app) as server, ClientSession() as session:
+        async with (
+            uvicorn_test_server(app) as (base_url, _port),
+            httpx.AsyncClient(follow_redirects=False, trust_env=False) as session,
+        ):
             for name, (_status, _body, error) in cases.items():
                 request = SimpleNamespace(
                     sandbox_id=name,
@@ -51,7 +55,7 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(name=name), self.assertRaises(error):
                     await lifecycle._post_lifecycle_attempt(
                         session,
-                        str(server.make_url("/")),
+                        base_url,
                         "token",
                         request,
                         attempt=0,
@@ -64,22 +68,24 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
     ):
         release = asyncio.Event()
 
-        async def reply(request):
-            if request.match_info["sandbox"] == "slow":
-                await release.wait()
-                return web.json_response({})
-            response = web.StreamResponse()
-            await response.prepare(request)
-            try:
-                for _ in range(18):
-                    await response.write(b"x" * 65536)
-            except ConnectionResetError:
-                pass
-            return response
+        app = FastAPI()
 
-        app = web.Application()
-        app.router.add_post("/v1/sandboxes/{sandbox}/wake", reply)
-        async with TestServer(app) as server, ClientSession() as session:
+        @app.post("/v1/sandboxes/{sandbox}/wake")
+        async def reply(sandbox: str):
+            if sandbox == "slow":
+                await release.wait()
+                return JSONResponse({})
+
+            async def chunks():
+                for _ in range(18):
+                    yield b"x" * 65536
+
+            return StreamingResponse(chunks())
+
+        async with (
+            uvicorn_test_server(app) as (base_url, _port),
+            httpx.AsyncClient(follow_redirects=False, trust_env=False) as session,
+        ):
             try:
                 for name, error, seconds in [
                     ("large", ValueError, 5),
@@ -95,7 +101,7 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(name=name), self.assertRaises(error):
                         await lifecycle._post_lifecycle_attempt(
                             session,
-                            str(server.make_url("/")),
+                            base_url,
                             "token",
                             request,
                             attempt=0,
@@ -157,7 +163,7 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 await dispatcher.close()
         self.assertIsInstance(results[0], asyncio.CancelledError)
         self.assertEqual(results[1:], ["epoch"] * 255)
-        self.assertTrue(dispatcher._wake_session.closed)
+        self.assertTrue(dispatcher._wake_session.is_closed)
         with self.assertRaisesRegex(RuntimeError, "closed"):
             await dispatcher.notify(SimpleNamespace())
 
@@ -252,7 +258,10 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
         blocked = asyncio.Event()
         calls = {}
 
-        async def wake(http_request):
+        app = FastAPI()
+
+        @app.post("/v1/sandboxes/{sandbox}/wake")
+        async def wake(http_request: Request):
             self.assertEqual(http_request.headers["Authorization"], "Bearer token")
             body = await http_request.json()
             request_id = body["request_id"]
@@ -261,12 +270,12 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
             if request_id != "ready" and len(previous) == 1:
                 if len(calls) == 2:
                     blocked.set()
-                return web.json_response(
+                return JSONResponse(
                     {"retryable": True, "error_code": "node_restore_busy"},
-                    status=503,
+                    status_code=503,
                     headers={"Retry-After": "1"},
                 )
-            return web.json_response(
+            return JSONResponse(
                 {},
                 headers={
                     "X-UCloud-Sandbox-Transport-Epoch": "epoch-restored",
@@ -282,12 +291,8 @@ class RelayLifecycleDispatchTests(unittest.IsolatedAsyncioTestCase):
                 created_at=1.0,
             )
 
-        app = web.Application()
-        app.router.add_post("/v1/sandboxes/{sandbox}/wake", wake)
-        async with TestServer(app) as server:
-            dispatcher = lifecycle.RelayLifecycleDispatcher(
-                str(server.make_url("/")), "token"
-            )
+        async with uvicorn_test_server(app) as (base_url, _port):
+            dispatcher = lifecycle.RelayLifecycleDispatcher(base_url, "token")
             tasks = [
                 asyncio.create_task(dispatcher.notify(request(str(index))))
                 for index in range(2)
@@ -357,24 +362,23 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_many_capacity_retries_keep_one_fenced_operation(self):
         calls = []
 
-        async def wake(request):
+        app = FastAPI()
+
+        @app.post("/v1/sandboxes/sandbox/wake")
+        async def wake(request: Request):
             calls.append(await request.json())
             if len(calls) <= 80:
-                return web.json_response(
+                return JSONResponse(
                     {"retryable": True, "error_code": "node_startup_busy"},
-                    status=503,
+                    status_code=503,
                     headers={"Retry-After": "1"},
                 )
-            return web.json_response(
+            return JSONResponse(
                 {}, headers={"X-UCloud-Sandbox-Transport-Epoch": "restored"}
             )
 
-        app = web.Application()
-        app.router.add_post("/v1/sandboxes/sandbox/wake", wake)
-        async with TestServer(app) as server:
-            dispatcher = lifecycle.RelayLifecycleDispatcher(
-                str(server.make_url("/")), "token"
-            )
+        async with uvicorn_test_server(app) as (base_url, _port):
+            dispatcher = lifecycle.RelayLifecycleDispatcher(base_url, "token")
             try:
                 request = SimpleNamespace(
                     sandbox_id="sandbox",
@@ -400,20 +404,19 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
         for retry_after in ("1", "invalid"):
             calls = []
 
-            async def reply(request):
+            app = FastAPI()
+
+            @app.post("/v1/sandboxes/sandbox/wake")
+            async def reply(request: Request):
                 calls.append(await request.json())
-                return web.json_response(
+                return JSONResponse(
                     {"retryable": True, "error_code": "node_startup_busy"},
-                    status=503,
+                    status_code=503,
                     headers={"Retry-After": retry_after},
                 )
 
-            app = web.Application()
-            app.router.add_post("/v1/sandboxes/sandbox/wake", reply)
-            async with TestServer(app) as server:
-                dispatcher = lifecycle.RelayLifecycleDispatcher(
-                    str(server.make_url("/")), "token"
-                )
+            async with uvicorn_test_server(app) as (base_url, _port):
+                dispatcher = lifecycle.RelayLifecycleDispatcher(base_url, "token")
                 try:
                     with self.assertRaisesRegex(
                         lifecycle.HTTPError, "node_startup_busy"
@@ -435,23 +438,22 @@ class CanonicalLifecycleProtocolTests(unittest.IsolatedAsyncioTestCase):
     async def test_wake_conflicts_retry_with_same_body_and_return_epoch(self):
         calls = []
 
-        async def wake(request):
+        app = FastAPI()
+
+        @app.post("/v1/sandboxes/sandbox/wake")
+        async def wake(request: Request):
             calls.append(await request.json())
             if len(calls) < 3:
-                return web.json_response(
+                return JSONResponse(
                     {"error": "lifecycle transition is in progress"},
-                    status=409,
+                    status_code=409,
                 )
-            return web.json_response(
+            return JSONResponse(
                 {}, headers={"X-UCloud-Sandbox-Transport-Epoch": "restored"}
             )
 
-        app = web.Application()
-        app.router.add_post("/v1/sandboxes/sandbox/wake", wake)
-        async with TestServer(app) as server:
-            dispatcher = lifecycle.RelayLifecycleDispatcher(
-                str(server.make_url("/")), "token"
-            )
+        async with uvicorn_test_server(app) as (base_url, _port):
+            dispatcher = lifecycle.RelayLifecycleDispatcher(base_url, "token")
             try:
                 request = SimpleNamespace(
                     sandbox_id="sandbox",

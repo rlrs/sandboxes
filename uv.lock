@@ -856,7 +856,6 @@ name = "sandboxes"
 version = "0.11.10"
 source = { editable = "." }
 dependencies = [
-    { name = "aiohttp" },
     { name = "boto3" },
     { name = "cryptography" },
     { name = "opentelemetry-api" },
@@ -876,13 +875,13 @@ postgres = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "aiohttp" },
     { name = "hypothesis" },
     { name = "ruff" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.10,<4" },
     { name = "boto3", specifier = ">=1.35,<2" },
     { name = "cryptography", specifier = ">=43,<52" },
     { name = "fastapi", marker = "extra == 'postgres'", specifier = ">=0.115,<1" },
@@ -899,6 +898,7 @@ provides-extras = ["postgres"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "aiohttp", specifier = ">=3.10,<4" },
     { name = "hypothesis", specifier = ">=6.100,<7" },
     { name = "ruff", specifier = ">=0.12,<1" },
 ]

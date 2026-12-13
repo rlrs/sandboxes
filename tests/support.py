@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import errno
 from functools import lru_cache
 from itertools import count
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -400,3 +402,30 @@ class FakeKernel:
         with self._guard:
             if path.exists():
                 self._drop_name(path)
+
+
+@asynccontextmanager
+async def uvicorn_test_server(app: Any, *, keepalive_timeout: int = 5):
+    """Serve an ASGI app on an ephemeral loopback port on the current event loop."""
+    import uvicorn
+    from sandboxes.model_relay import relay_uvicorn_config
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+    sock.setblocking(False)
+    port = sock.getsockname()[1]
+    config = relay_uvicorn_config(
+        app, host="127.0.0.1", port=port, keepalive_timeout=keepalive_timeout
+    )
+    config.load()
+    server = uvicorn.Server(config)
+    server.lifespan = config.lifespan_class(config)
+    await server.startup(sockets=[sock])
+    try:
+        yield f"http://127.0.0.1:{port}", port
+    finally:
+        if server.started:
+            await server.shutdown(sockets=[sock])
+        sock.close()

@@ -7,12 +7,11 @@ import os
 from typing import Awaitable, TypeVar
 import unittest
 
-from aiohttp import web
 from hypothesis import settings
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 from tests.postgres_fixture import postgres_database
-from sandboxes.model_relay import RelayWorkerResponse
+from sandboxes.model_relay import RelayHttpError, RelayWorkerResponse
 
 TEST_TIER = "contract"
 
@@ -65,8 +64,10 @@ class ModelRelayStateMachine(RuleBasedStateMachine):
     def _assert_conflict(self, awaitable):
         try:
             self._run(awaitable)
-        except web.HTTPConflict:
-            return
+        except RelayHttpError as exc:
+            if exc.status_code == 409:
+                return
+            raise
         raise AssertionError("stale or changed relay authority unexpectedly succeeded")
 
     def teardown(self):

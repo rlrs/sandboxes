@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
@@ -15,7 +16,6 @@ import struct
 import termios
 from typing import Any, Awaitable, Callable, TYPE_CHECKING, TypeVar
 
-from aiohttp import web
 from opentelemetry.trace import SpanKind
 
 from .deployment import service_health
@@ -24,7 +24,15 @@ from .telemetry import Telemetry, trace_id_hex
 
 
 if TYPE_CHECKING:
+    from fastapi import FastAPI
     from .shared_control.relay import PostgresRelayState
+
+try:
+    from fastapi import Request
+    from starlette.responses import Response
+except ImportError:  # pragma: no cover - bare-wheel worker/builder installs
+    Request = Any  # type: ignore[assignment,misc]
+    Response = Any  # type: ignore[assignment,misc]
 
 
 JsonObject = dict[str, Any]
@@ -45,29 +53,49 @@ DEFAULT_WORKER_RETENTION_SECONDS = 3600.0
 MAX_TRANSIENT_WORKER_DELIVERIES = 3
 MAX_RELAY_BODY_BYTES = 32 * 1024**2
 MAX_WORKER_RESPONSE_BYTES = 32 * 1024**2
+# Base64 expands worker response bodies by 4/3 inside the JSON control API.
+MAX_WORKER_CONTROL_BODY_BYTES = 48 * 1024**2
 RELAY_TOKEN_HEADER = "X-UCloud-Relay-Token"
 RELAY_REQUEST_ID_HEADER = "X-UCloud-Relay-Request-Id"
 TUNNEL_HTTP_METHODS = frozenset(
     {"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"}
 )
-SANDBOX_TOKEN_KEY = web.AppKey("model_relay_sandbox_token", str | None)
-WORKER_TOKEN_KEY = web.AppKey("model_relay_worker_token", str | None)
-POLL_TIMEOUT_KEY = web.AppKey("model_relay_poll_timeout", float)
-REQUEST_TIMEOUT_KEY = web.AppKey("model_relay_request_timeout", float)
-LEASE_SECONDS_KEY = web.AppKey("model_relay_worker_lease_seconds", float)
-RESULT_NOTIFIER_KEY = web.AppKey(
-    "model_relay_result_notifier",
-    Callable[["RelayRequest"], Awaitable[str | None]] | None,
-)
-TELEMETRY_KEY = web.AppKey("model_relay_telemetry", Telemetry)
 _DISABLED_TELEMETRY = Telemetry.disabled("model-relay")
 RELAY_POSTGRES_REQUIRED = (
-    "Model relay requires PostgreSQL; configure relay_postgres. "
-    "See docs/architecture.md."
+    "Model relay requires PostgreSQL; configure relay_postgres. See docs/architecture.md."
+)
+_BLOCKED_FORWARD_HEADERS = frozenset({
+    "connection", "content-length", "forwarded", "host", "job-id",
+    "proxy-authorization", "transfer-encoding", RELAY_TOKEN_HEADER.lower(),
+    RELAY_REQUEST_ID_HEADER.lower(), "x-real-ip", "x-ucloud-sandbox-token",
+})
+_BLOCKED_RESPONSE_HEADERS = frozenset({
+    "connection", "content-length", "proxy-authenticate",
+    "proxy-authorization", "transfer-encoding",
+})
+_RETRYABLE_ERROR_MARKERS = (
+    "server disconnected", "connection reset", "connection closed",
+    "connection refused", "temporarily unavailable", "timed out",
+    "timeout", "unexpected eof", "remote protocol error",
 )
 
-
 _TransitionResult = TypeVar("_TransitionResult")
+
+
+class RelayHttpError(Exception):
+    """HTTP error raised by relay validation or durable authority."""
+
+    def __init__(
+        self, status_code: int, text: str = "", *, headers: dict[str, str] | None = None
+    ) -> None:
+        super().__init__(text)
+        self.status_code = status_code
+        self.text = text
+        self.headers = dict(headers) if headers else {}
+
+
+class _CallerDisconnected(Exception):
+    """Raised when an HTTP caller drops its TCP connection during a model wait."""
 
 
 async def _finish_before_cancellation(
@@ -76,7 +104,6 @@ async def _finish_before_cancellation(
     publish: Callable[[_TransitionResult], None] | None = None,
 ) -> _TransitionResult:
     """Finish a transition and its publication before propagating cancellation."""
-
     transition = asyncio.ensure_future(awaitable)
     cancellation: asyncio.CancelledError | None = None
     while not transition.done():
@@ -154,27 +181,16 @@ class RelayRequest:
         if self.body is None:
             raise RuntimeError("completed relay requests cannot be delivered")
         return {
-            "request_id": self.request_id,
-            "rollout_id": self.rollout_id,
-            "registration_token": self.registration_token,
-            "endpoint": self.endpoint,
-            "method": self.method,
-            "headers": dict(self.headers),
-            "body": self.body,
-            "created_at": self.created_at,
-            "expires_at": self.expires_at,
-            "delivered_at": self.delivered_at,
-            "first_delivered_at": self.first_delivered_at,
-            "lease_id": self.lease_id,
-            "lease_expires_at": self.lease_expires_at,
-            "leased_by": self.leased_by,
-            "delivery_count": self.delivery_count,
-            "idempotency_key": self.idempotency_key,
-            "sandbox_id": self.sandbox_id,
-            "sandbox_generation": self.sandbox_generation,
-            "reattachable": self.reattachable,
-            "accepted_notified_at": None,
-            "parked_transport_epoch": None,
+            "request_id": self.request_id, "rollout_id": self.rollout_id,
+            "registration_token": self.registration_token, "endpoint": self.endpoint,
+            "method": self.method, "headers": dict(self.headers), "body": self.body,
+            "created_at": self.created_at, "expires_at": self.expires_at,
+            "delivered_at": self.delivered_at, "first_delivered_at": self.first_delivered_at,
+            "lease_id": self.lease_id, "lease_expires_at": self.lease_expires_at,
+            "leased_by": self.leased_by, "delivery_count": self.delivery_count,
+            "idempotency_key": self.idempotency_key, "sandbox_id": self.sandbox_id,
+            "sandbox_generation": self.sandbox_generation, "reattachable": self.reattachable,
+            "accepted_notified_at": None, "parked_transport_epoch": None,
         }
 
 
@@ -184,7 +200,87 @@ class RelayRespondResult:
     duplicate: bool = False
 
 
-STATE_KEY = web.AppKey("model_relay_state", object)
+@dataclass(frozen=True)
+class _RelayAppSettings:
+    state: PostgresRelayState
+    telemetry: Telemetry
+    sandbox_token: str | None
+    worker_token: str | None
+    poll_timeout: float
+    request_timeout: float
+    lease_seconds: float
+    defer_delivery: bool
+
+
+class _RelayTelemetryMiddleware:
+    """Record server request spans and propagate trace headers on ASGI responses."""
+
+    def __init__(self, app: Any, telemetry: Telemetry) -> None:
+        self.app, self.telemetry = app, telemetry
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        method, path = str(scope.get("method") or "GET"), str(scope.get("path") or "/")
+        req_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope.get("headers") or ()}
+        with self.telemetry.span(
+            f"{method} {path}",
+            kind=SpanKind.SERVER,
+            attributes={"http.request.method": method, "http.route": path, "url.path": path},
+            parent_context=self.telemetry.extracted_context(req_headers),
+            metric_operation="http.server.request",
+        ) as span:
+
+            async def send_with_telemetry(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    route_path = getattr(scope.get("route"), "path", None)
+                    if route_path:
+                        span.set_attribute("http.route", route_path)
+                    rollout_id = (scope.get("path_params") or {}).get("rollout_id")
+                    if rollout_id:
+                        span.set_attribute("relay.rollout.id", str(rollout_id)[:256])
+                    status = int(message["status"])
+                    span.set_attribute("http.response.status_code", status)
+                    if status >= 500:
+                        span.status = "error"
+                    injected: dict[str, str] = {}
+                    self.telemetry.inject(injected)
+                    if trace_id := trace_id_hex():
+                        injected["X-Trace-Id"] = trace_id
+                    if injected:
+                        raw_headers = list(message.get("headers") or ())
+                        raw_headers.extend((k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in injected.items())
+                        message = {**message, "headers": raw_headers}
+                await send(message)
+
+            await self.app(scope, receive, send_with_telemetry)
+
+
+def relay_uvicorn_config(
+    app: Any, *, host: str = "127.0.0.1", port: int = 0, keepalive_timeout: int = 5
+) -> Any:
+    """Build a uvicorn Config that exposes TCP transports for local-wait ACK probes."""
+    import uvicorn
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    class _RelayH11Protocol(H11Protocol):
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            super().connection_made(transport)
+            downstream = self.app
+
+            async def _with_transport(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                scope["transport"] = transport
+                await downstream(scope, receive, send)
+
+            self.app = _with_transport
+
+    # Repeated park/resume cycles must release ingress connection capacity;
+    # timeout_keep_alive only applies between requests, never to active calls.
+    return uvicorn.Config(
+        app, host=host, port=port, http=_RelayH11Protocol,
+        timeout_keep_alive=keepalive_timeout, access_log=False, log_config=None,
+    )
 
 
 def create_model_relay_app(
@@ -200,29 +296,19 @@ def create_model_relay_app(
     postgres_store=None,
     postgres_storage_budget_bytes: int = 64 * 1024**3,
     result_notifier: Callable[[RelayRequest], Awaitable[str | None]] | None = None,
-    unavailable_callers: Callable[
-        [set[tuple[str, int]]], Awaitable[dict[tuple[str, int], str]]
-    ]
-    | None = None,
+    unavailable_callers: Callable[[set[tuple[str, int]]], Awaitable[dict[tuple[str, int], str]]] | None = None,
     telemetry: Telemetry | None = None,
-) -> web.Application:
-    # Base64 expands worker response bodies by 4/3 inside the JSON control API.
-    resolved_telemetry = telemetry or Telemetry.disabled("model-relay")
-    app = web.Application(
-        client_max_size=48 * 1024**2,
-        # aiohttp otherwise retains idle HTTP connections for about an hour.
-        # Repeated park/resume cycles must release ingress connection capacity;
-        # this timeout only applies between requests, never to active model calls.
-        handler_args={"keepalive_timeout": 5.0},
-        middlewares=([_telemetry_middleware] if resolved_telemetry.enabled else [])
-        + [_database_admission_middleware],
-    )
-    app[TELEMETRY_KEY] = resolved_telemetry
+    on_shutdown: Callable[[], Awaitable[None]] | None = None,
+) -> FastAPI:
+    from fastapi import APIRouter, Depends, FastAPI
+    from fastapi.responses import JSONResponse, PlainTextResponse
+
     if postgres_store is None:
         raise ValueError(RELAY_POSTGRES_REQUIRED)
+    resolved_telemetry = telemetry or Telemetry.disabled("model-relay")
     from .shared_control.relay import PostgresRelayState
 
-    app[STATE_KEY] = PostgresRelayState(
+    state = PostgresRelayState(
         postgres_store,
         telemetry=resolved_telemetry,
         request_timeout_seconds=request_timeout_seconds,
@@ -231,78 +317,87 @@ def create_model_relay_app(
         storage_budget_bytes=postgres_storage_budget_bytes,
         result_notifier=result_notifier,
     )
-    app[SANDBOX_TOKEN_KEY] = sandbox_bearer_token
-    app[WORKER_TOKEN_KEY] = worker_bearer_token
-    app[POLL_TIMEOUT_KEY] = worker_poll_timeout_seconds
-    app[REQUEST_TIMEOUT_KEY] = request_timeout_seconds
-    app[LEASE_SECONDS_KEY] = worker_lease_seconds
-    app[RESULT_NOTIFIER_KEY] = result_notifier
 
-    async def maintain_state(_app: web.Application):
-        await _app[STATE_KEY].open()
-        interval = max(0.01, maintenance_interval_seconds)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if resolved_telemetry.enabled:
+            resolved_telemetry.observe_event_loop_lag(asyncio.get_running_loop(), "relay")
+        await state.open()
         task = asyncio.create_task(
-            _model_relay_maintenance_loop(
-                _app[STATE_KEY], interval, unavailable_callers
-            )
+            _model_relay_maintenance_loop(state, max(0.01, maintenance_interval_seconds), unavailable_callers)
         )
         try:
             yield
         finally:
-            # A consumed cancel would leave the loop sleeping between passes.
-            await cancel_until_done(task)
+            try:
+                # A consumed cancel would leave the loop sleeping between passes.
+                await cancel_until_done(task)
+            finally:
+                try:
+                    await state.aclose()
+                finally:
+                    if on_shutdown is not None:
+                        await on_shutdown()
 
-    app.cleanup_ctx.append(maintain_state)
-
-    async def close_state(_app: web.Application) -> None:
-        await _app[STATE_KEY].aclose()
-
-    app.on_cleanup.append(close_state)
-
-    app.router.add_get("/healthz", healthz)
-    app.router.add_get("/v1/relay/stats", relay_stats)
-    app.router.add_get("/v1/relay/rollouts", list_rollouts)
-    app.router.add_post("/v1/relay/rollouts", register_rollout)
-    app.router.add_delete(
-        "/v1/relay/rollouts/{rollout_id}",
-        unregister_rollout,
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
+    app.state.relay = _RelayAppSettings(
+        state=state, telemetry=resolved_telemetry,
+        sandbox_token=sandbox_bearer_token, worker_token=worker_bearer_token,
+        poll_timeout=worker_poll_timeout_seconds, request_timeout=request_timeout_seconds,
+        lease_seconds=worker_lease_seconds, defer_delivery=result_notifier is not None,
     )
-    app.router.add_post("/worker/heartbeat", worker_heartbeat)
-    app.router.add_get("/worker/poll", worker_poll)
-    app.router.add_post("/worker/renew", worker_renew)
-    app.router.add_post("/worker/respond", worker_respond)
-    app.router.add_post("/worker/error", worker_error)
-    app.router.add_post(
-        "/rollouts/{rollout_id}/v1/chat/completions",
-        openai_chat_completions,
-    )
-    app.router.add_post("/rollouts/{rollout_id}/v1/responses", openai_responses)
-    app.router.add_route(
-        "*",
+    app.state.relay_state = state
+    if resolved_telemetry.enabled:
+        app.add_middleware(_RelayTelemetryMiddleware, telemetry=resolved_telemetry)
+
+    @app.exception_handler(RelayHttpError)
+    async def _handle_relay_http_error(_request: Request, exc: RelayHttpError) -> PlainTextResponse:
+        return PlainTextResponse(exc.text, status_code=exc.status_code, headers=exc.headers)
+
+    @app.exception_handler(DatabaseAdmissionUnavailable)
+    async def _handle_database_admission(request: Request, exc: DatabaseAdmissionUnavailable) -> JSONResponse:
+        # These control operations either have not entered their transaction or retry
+        # an identical fenced response. A model/tunnel call can already have enqueued
+        # work before a later transaction fails; admission failure cannot prove retry safety.
+        if request.scope.get("endpoint") not in _ADMISSION_SAFE_HANDLERS:
+            raise exc
+        return JSONResponse(
+            {"error": "relay database admission is temporarily unavailable",
+             "error_code": "relay_database_busy", "retryable": True},
+            status_code=503,
+            headers={"Retry-After": "1", "X-UCloud-Retryable": "true"},
+        )
+
+    app.add_api_route("/healthz", healthz, methods=["GET"])
+    worker = APIRouter(dependencies=[Depends(_require_worker_token)])
+    worker.add_api_route("/v1/relay/stats", relay_stats, methods=["GET"])
+    worker.add_api_route("/v1/relay/rollouts", list_rollouts, methods=["GET"])
+    worker.add_api_route("/v1/relay/rollouts", register_rollout, methods=["POST"])
+    worker.add_api_route("/v1/relay/rollouts/{rollout_id}", unregister_rollout, methods=["DELETE"])
+    worker.add_api_route("/worker/heartbeat", worker_heartbeat, methods=["POST"])
+    worker.add_api_route("/worker/poll", worker_poll, methods=["GET"])
+    worker.add_api_route("/worker/renew", worker_renew, methods=["POST"])
+    worker.add_api_route("/worker/respond", worker_respond, methods=["POST"])
+    worker.add_api_route("/worker/error", worker_error, methods=["POST"])
+    app.include_router(worker)
+
+    app.add_api_route("/rollouts/{rollout_id}/v1/chat/completions", openai_chat_completions, methods=["POST"])
+    app.add_api_route("/rollouts/{rollout_id}/v1/responses", openai_responses, methods=["POST"])
+    tunnel_methods = sorted(TUNNEL_HTTP_METHODS)
+    for path in (
         "/tunnels/{rollout_id}/_relay/{registration_token}",
-        tunnel_http_proxy,
-    )
-    app.router.add_route(
-        "*",
-        "/tunnels/{rollout_id}/_relay/{registration_token}/{tunnel_path:.*}",
-        tunnel_http_proxy,
-    )
-    app.router.add_route("*", "/tunnels/{rollout_id}", tunnel_http_proxy)
-    app.router.add_route(
-        "*",
-        "/tunnels/{rollout_id}/{tunnel_path:.*}",
-        tunnel_http_proxy,
-    )
+        "/tunnels/{rollout_id}/_relay/{registration_token}/{tunnel_path:path}",
+        "/tunnels/{rollout_id}",
+        "/tunnels/{rollout_id}/{tunnel_path:path}",
+    ):
+        app.add_api_route(path, tunnel_http_proxy, methods=tunnel_methods)
     return app
 
 
 async def _model_relay_maintenance_loop(
     state: PostgresRelayState,
     interval_seconds: float,
-    unavailable_callers: Callable[
-        [set[tuple[str, int]]], Awaitable[dict[tuple[str, int], str]]
-    ]
-    | None = None,
+    unavailable_callers: Callable[[set[tuple[str, int]]], Awaitable[dict[tuple[str, int], str]]] | None = None,
 ) -> None:
     while True:
         try:
@@ -310,9 +405,7 @@ async def _model_relay_maintenance_loop(
             if unavailable_callers is not None:
                 candidates = await state.pending_caller_incarnations()
                 if candidates:
-                    await state.reconcile_unavailable_callers(
-                        await unavailable_callers(candidates)
-                    )
+                    await state.reconcile_unavailable_callers(await unavailable_callers(candidates))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -320,467 +413,285 @@ async def _model_relay_maintenance_loop(
         await asyncio.sleep(interval_seconds)
 
 
-@web.middleware
-async def _database_admission_middleware(request, handler):
-    try:
-        return await handler(request)
-    except DatabaseAdmissionUnavailable:
-        # These control operations either have not entered their transaction
-        # or retry an identical fenced response. Renewal and unregister each
-        # use one transaction, so admission failure cannot have changed a lease
-        # or retired a registration. A model/tunnel HTTP request can already
-        # have enqueued work before a later transaction fails; admission of that
-        # later transaction is not proof that replaying the HTTP call is safe.
-        if request.match_info.handler not in {
-            worker_poll, worker_respond, worker_renew, unregister_rollout,
-        }:
-            raise
-        return web.json_response(
-            {"error": "relay database admission is temporarily unavailable",
-             "error_code": "relay_database_busy", "retryable": True},
-            status=503,
-            headers={"Retry-After": "1", "X-UCloud-Retryable": "true"},
-        )
+async def healthz() -> JsonObject:
+    return service_health("model-relay")
 
 
-@web.middleware
-async def _telemetry_middleware(
-    request: web.Request,
-    handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-) -> web.StreamResponse:
-    telemetry = request.app[TELEMETRY_KEY]
-    route = getattr(request.match_info.route.resource, "canonical", request.path)
-    attributes: dict[str, Any] = {
-        "http.request.method": request.method,
-        "http.route": route,
-        "url.path": request.path,
-    }
-    for key, attribute in (("rollout_id", "relay.rollout.id"),):
-        value = request.match_info.get(key)
-        if value:
-            attributes[attribute] = value[:256]
-    parent_context = telemetry.extracted_context(dict(request.headers))
-    with telemetry.span(
-        f"{request.method} {route}",
-        kind=SpanKind.SERVER,
-        attributes=attributes,
-        parent_context=parent_context,
-        metric_operation="http.server.request",
-    ) as span:
-        try:
-            response = await handler(request)
-        except web.HTTPException as exc:
-            span.set_attribute("http.response.status_code", int(exc.status))
-            if exc.status >= 500:
-                span.status = "error"
-            headers: dict[str, str] = {}
-            telemetry.inject(headers)
-            exc.headers.update(headers)
-            trace_id = trace_id_hex()
-            if trace_id:
-                exc.headers["X-Trace-Id"] = trace_id
-            raise
-        status = int(response.status)
-        span.set_attribute("http.response.status_code", status)
-        if status >= 500:
-            span.status = "error"
-        headers: dict[str, str] = {}
-        telemetry.inject(headers)
-        response.headers.update(headers)
-        trace_id = trace_id_hex()
-        if trace_id:
-            response.headers["X-Trace-Id"] = trace_id
-        return response
+async def relay_stats(request: Request) -> JsonObject:
+    return await _state(request).stats()
 
 
-async def healthz(_request: web.Request) -> web.Response:
-    return web.json_response(service_health("model-relay"))
+async def list_rollouts(request: Request) -> JsonObject:
+    return {"rollouts": await _state(request).list_rollouts()}
 
 
-async def relay_stats(request: web.Request) -> web.Response:
-    _require_worker_token(request)
-    return web.json_response(await _state(request).stats())
+async def register_rollout(request: Request) -> Response:
+    from fastapi.responses import JSONResponse
 
-
-async def list_rollouts(request: web.Request) -> web.Response:
-    _require_worker_token(request)
-    return web.json_response({"rollouts": await _state(request).list_rollouts()})
-
-
-async def register_rollout(request: web.Request) -> web.Response:
-    _require_worker_token(request)
     payload = await _json_object(request)
-    rollout_id = str(payload.get("rollout_id") or "")
     metadata = payload.get("metadata")
     if metadata is not None and not isinstance(metadata, dict):
-        raise web.HTTPBadRequest(text="metadata must be a JSON object")
-    record = await _state(request).register_rollout(rollout_id, metadata)
-    return web.json_response({"ok": True, "rollout": record}, status=201)
+        raise RelayHttpError(400, "metadata must be a JSON object")
+    record = await _state(request).register_rollout(str(payload.get("rollout_id") or ""), metadata)
+    return JSONResponse({"ok": True, "rollout": record}, status_code=201)
 
 
-async def unregister_rollout(request: web.Request) -> web.Response:
-    _require_worker_token(request)
+async def unregister_rollout(request: Request) -> JsonObject:
     payload = await _json_object(request)
-    rollout_id = str(request.match_info.get("rollout_id") or "")
-    registration_token = _registration_token_from_payload(payload)
+    rollout_id = str(request.path_params.get("rollout_id") or "")
     existed = await _state(request).unregister_rollout(
-        rollout_id,
-        registration_token=registration_token,
+        rollout_id, registration_token=_require_registration_token(payload.get("registration_token"))
     )
-    return web.json_response(
-        {
-            "ok": True,
-            "rollout_id": rollout_id,
-            "existed": existed,
-        }
-    )
+    return {"ok": True, "rollout_id": rollout_id, "existed": existed}
 
 
-async def worker_poll(request: web.Request) -> web.Response:
-    _require_worker_token(request)
-    rollout_id = str(request.query.get("rollout_id") or "")
-    registration_token = _registration_token_from_request(request)
-    worker_id = _worker_id_from_request(request)
-    timeout_seconds = _float_query(
-        request,
-        "timeout_seconds",
-        default=request.app[POLL_TIMEOUT_KEY],
-    )
-    limit = _int_query(request, "limit", default=1, minimum=1, maximum=256)
-    lease_seconds = _float_query(
-        request,
-        "lease_seconds",
-        default=request.app[LEASE_SECONDS_KEY],
-    )
+async def worker_poll(request: Request) -> JsonObject:
+    settings = _settings(request)
+    worker_id = request.query_params.get("worker_id") or None
+    if worker_id is not None:
+        validate_worker_id(worker_id)
     relay_requests = await _state(request).poll(
-        rollout_id=rollout_id,
-        registration_token=registration_token,
-        timeout_seconds=timeout_seconds,
-        limit=limit,
-        lease_seconds=lease_seconds,
+        rollout_id=str(request.query_params.get("rollout_id") or ""),
+        registration_token=_require_registration_token(request.query_params.get("registration_token")),
+        timeout_seconds=_float_query(request, "timeout_seconds", default=settings.poll_timeout),
+        limit=_int_query(request, "limit", default=1, minimum=1, maximum=256),
+        lease_seconds=_float_query(request, "lease_seconds", default=settings.lease_seconds),
         worker_id=worker_id,
     )
-    envelopes = [relay_request.envelope() for relay_request in relay_requests]
-    return web.json_response({"requests": envelopes})
+    return {"requests": [relay_request.envelope() for relay_request in relay_requests]}
 
 
-async def worker_heartbeat(request: web.Request) -> web.Response:
-    _require_worker_token(request)
+async def worker_heartbeat(request: Request) -> JsonObject:
     payload = await _json_object(request)
-    rollout_id = str(payload.get("rollout_id") or "")
-    registration_token = _registration_token_from_payload(payload)
-    worker_id = str(payload.get("worker_id") or "")
     metadata = payload.get("metadata")
     if metadata is not None and not isinstance(metadata, dict):
-        raise web.HTTPBadRequest(text="metadata must be a JSON object")
+        raise RelayHttpError(400, "metadata must be a JSON object")
     record = await _state(request).record_worker_heartbeat(
-        rollout_id=rollout_id,
-        registration_token=registration_token,
-        worker_id=worker_id,
+        rollout_id=str(payload.get("rollout_id") or ""),
+        registration_token=_require_registration_token(payload.get("registration_token")),
+        worker_id=str(payload.get("worker_id") or ""),
         metadata=metadata,
     )
-    return web.json_response({"ok": True, "worker": record})
+    return {"ok": True, "worker": record}
 
 
-async def worker_renew(request: web.Request) -> web.Response:
-    _require_worker_token(request)
+async def worker_renew(request: Request) -> JsonObject:
     payload = await _json_object(request)
-    request_id = str(payload.get("request_id") or "")
-    registration_token = _registration_token_from_payload(payload)
-    lease_id = str(payload.get("lease_id") or "")
-    if not request_id:
-        raise web.HTTPBadRequest(text="request_id is required")
-    if not lease_id:
-        raise web.HTTPBadRequest(text="lease_id is required")
-    raw_lease_seconds = payload.get("lease_seconds")
+    request_id = _require_nonempty_field(payload, "request_id")
+    lease_id = _require_nonempty_field(payload, "lease_id")
+    registration_token = _require_registration_token(payload.get("registration_token"))
+    raw_lease = payload.get("lease_seconds")
     try:
-        lease_seconds = (
-            request.app[LEASE_SECONDS_KEY]
-            if raw_lease_seconds is None
-            else float(raw_lease_seconds)
-        )
+        lease_seconds = _settings(request).lease_seconds if raw_lease is None else float(raw_lease)
     except (TypeError, ValueError) as exc:
-        raise web.HTTPBadRequest(text="lease_seconds must be a number") from exc
+        raise RelayHttpError(400, "lease_seconds must be a number") from exc
     worker_id = payload.get("worker_id")
     renewed = await _state(request).renew_lease(
-        request_id=request_id,
-        registration_token=registration_token,
-        lease_id=lease_id,
-        lease_seconds=lease_seconds,
+        request_id=request_id, registration_token=registration_token,
+        lease_id=lease_id, lease_seconds=lease_seconds,
         worker_id=str(worker_id) if worker_id else None,
     )
-    return web.json_response({"ok": True, "request": renewed.envelope()})
+    return {"ok": True, "request": renewed.envelope()}
 
 
-async def worker_respond(request: web.Request) -> web.Response:
-    _require_worker_token(request)
-    payload = await _json_object(request)
-    request_id = str(payload.get("request_id") or "")
-    registration_token = _registration_token_from_payload(payload)
-    if not request_id:
-        raise web.HTTPBadRequest(text="request_id is required")
-    lease_id = str(payload.get("lease_id") or "")
+async def worker_respond(request: Request) -> JsonObject:
+    payload = await _json_object(request, max_bytes=MAX_WORKER_CONTROL_BODY_BYTES)
+    registration_token = _require_registration_token(payload.get("registration_token"))
+    request_id = _require_nonempty_field(payload, "request_id")
     try:
         body = _decoded_body(payload["body"])
     except (KeyError, ValueError) as exc:
-        raise web.HTTPBadRequest(text="worker response body is invalid") from exc
+        raise RelayHttpError(400, "worker response body is invalid") from exc
     if isinstance(body, bytes) and len(body) > MAX_WORKER_RESPONSE_BYTES:
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=MAX_WORKER_RESPONSE_BYTES,
-            actual_size=len(body),
+        raise RelayHttpError(
+            413, f"Maximum request body size {MAX_WORKER_RESPONSE_BYTES} exceeded, actual body size {len(body)}"
         )
-    status = _status_code(payload.get("status"), default=200)
-    headers = _string_mapping(payload.get("headers"))
     result = await _state(request).respond(
-        request_id=request_id,
-        registration_token=registration_token,
-        lease_id=lease_id,
-        response=RelayWorkerResponse(status=status, body=body, headers=headers),
-        defer_delivery=request.app[RESULT_NOTIFIER_KEY] is not None,
+        request_id=request_id, registration_token=registration_token,
+        lease_id=str(payload.get("lease_id") or ""),
+        response=RelayWorkerResponse(
+            status=_status_code(payload.get("status"), default=200),
+            body=body, headers=_string_mapping(payload.get("headers")),
+        ),
+        defer_delivery=_settings(request).defer_delivery,
     )
-    return await _worker_completion_response(request, result)
+    return _worker_completion_payload(result)
 
 
-async def worker_error(request: web.Request) -> web.Response:
-    _require_worker_token(request)
+async def worker_error(request: Request) -> JsonObject:
     payload = await _json_object(request)
-    request_id = str(payload.get("request_id") or "")
-    registration_token = _registration_token_from_payload(payload)
-    if not request_id:
-        raise web.HTTPBadRequest(text="request_id is required")
+    registration_token = _require_registration_token(payload.get("registration_token"))
+    request_id = _require_nonempty_field(payload, "request_id")
     lease_id = str(payload.get("lease_id") or "")
     status = _status_code(payload.get("status"), default=502)
     message = str(payload.get("error") or "worker error")
     explicit_retryable = payload.get("retryable")
-    retryable = (
-        explicit_retryable
-        if isinstance(explicit_retryable, bool)
-        else _worker_error_is_retryable(status, message)
-    )
+    retryable = explicit_retryable if isinstance(explicit_retryable, bool) else _worker_error_is_retryable(status, message)
     if retryable:
         retried = await _state(request).retry_worker_failure(
-            request_id=request_id,
-            registration_token=registration_token,
-            lease_id=lease_id,
+            request_id=request_id, registration_token=registration_token, lease_id=lease_id,
         )
         if retried is not None:
-            return web.json_response(
-                {
-                    "ok": True,
-                    "request_id": retried.request_id,
-                    "retried": True,
-                    "delivery_count": retried.delivery_count,
-                }
-            )
+            return {"ok": True, "request_id": retried.request_id, "retried": True, "delivery_count": retried.delivery_count}
     result = await _state(request).respond(
-        request_id=request_id,
-        registration_token=registration_token,
-        lease_id=lease_id,
-        response=RelayWorkerResponse(
-            status=status,
-            body=_openai_error(message, "relay_worker_error"),
-        ),
-        error=True,
-        defer_delivery=request.app[RESULT_NOTIFIER_KEY] is not None,
+        request_id=request_id, registration_token=registration_token, lease_id=lease_id,
+        response=RelayWorkerResponse(status=status, body=_openai_error(message, "relay_worker_error")),
+        error=True, defer_delivery=_settings(request).defer_delivery,
     )
-    return await _worker_completion_response(request, result)
+    return _worker_completion_payload(result)
 
 
-async def _worker_completion_response(
-    request: web.Request,
-    result: RelayRespondResult,
-) -> web.Response:
+def _worker_completion_payload(result: RelayRespondResult) -> JsonObject:
     # Result and delivery obligation already committed atomically. The durable
     # dispatcher owns wake retries independently of this inference-worker socket.
-    return web.json_response(
-        {
-            "ok": True,
-            "request_id": result.request.request_id,
-            "duplicate": result.duplicate,
-            "committed": True,
-            "delivery_status": "pending"
-            if result.request.delivery_pending
-            else "released",
-        }
-    )
+    return {
+        "ok": True, "request_id": result.request.request_id,
+        "duplicate": result.duplicate, "committed": True,
+        "delivery_status": "pending" if result.request.delivery_pending else "released",
+    }
 
 
 def _worker_error_is_retryable(status: int, message: str) -> bool:
     """Classify transport/provider failures that should release their lease."""
-
     if status in {408, 425, 429, 500, 502, 503, 504}:
         return True
     lowered = message.lower()
-    return any(
-        marker in lowered
-        for marker in (
-            "server disconnected",
-            "connection reset",
-            "connection closed",
-            "connection refused",
-            "temporarily unavailable",
-            "timed out",
-            "timeout",
-            "unexpected eof",
-            "remote protocol error",
-        )
-    )
+    return any(marker in lowered for marker in _RETRYABLE_ERROR_MARKERS)
 
 
-async def openai_chat_completions(request: web.Request) -> web.Response:
+async def openai_chat_completions(request: Request) -> Response:
     return await _openai_proxy(request, endpoint="/v1/chat/completions")
 
 
-async def openai_responses(request: web.Request) -> web.Response:
+async def openai_responses(request: Request) -> Response:
     return await _openai_proxy(request, endpoint="/v1/responses")
 
 
-async def tunnel_http_proxy(request: web.Request) -> web.Response:
-    if request.method not in TUNNEL_HTTP_METHODS:
-        raise web.HTTPMethodNotAllowed(request.method, sorted(TUNNEL_HTTP_METHODS))
-    rollout_id = str(request.match_info.get("rollout_id") or "")
-    validate_rollout_id(rollout_id)
-    registration_token = request.match_info.get("registration_token")
-    if registration_token is None:
-        _require_sandbox_token(request)
-    else:
-        await _state(request).require_current_registration(
-            rollout_id,
-            str(registration_token),
-        )
-    endpoint = _tunnel_endpoint(request)
-    body_bytes = await request.read()
-    if len(body_bytes) > MAX_RELAY_BODY_BYTES:
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=MAX_RELAY_BODY_BYTES,
-            actual_size=len(body_bytes),
-        )
+async def _enqueue_and_wait(
+    request: Request,
+    *,
+    rollout_id: str,
+    endpoint: str,
+    method: str,
+    body: Any,
+    body_bytes: bytes,
+    openai_errors: bool,
+    expected_registration_token: str | None = None,
+) -> tuple[RelayRequest, RelayWorkerResponse]:
     explicit_request_id = request.headers.get(RELAY_REQUEST_ID_HEADER)
     relay_request = await _state(request).enqueue(
-        rollout_id=rollout_id,
-        endpoint=endpoint,
-        method=request.method,
-        body=body_bytes,
-        headers=_forward_headers(request),
-        idempotency_key=(
-            explicit_request_id
-            or _implicit_idempotency_key(
-                request,
-                rollout_id=rollout_id,
-                endpoint=endpoint,
-                body_bytes=body_bytes,
-            )
+        rollout_id=rollout_id, endpoint=endpoint, method=method,
+        body=body, headers=_forward_headers(request),
+        idempotency_key=explicit_request_id or _implicit_idempotency_key(
+            request, rollout_id=rollout_id, endpoint=endpoint, body_bytes=body_bytes
         ),
         defer_idempotency_until_disconnect=explicit_request_id is None,
-        expected_registration_token=registration_token,
+        expected_registration_token=expected_registration_token,
         local_wait=_direct_caller(request),
     )
-    response = await _wait_for_worker_response(
-        request,
-        relay_request,
-        openai_errors=False,
-    )
+    response = await _wait_for_worker_response(request, relay_request, openai_errors=openai_errors)
+    return relay_request, response
+
+
+async def tunnel_http_proxy(request: Request) -> Response:
+    from starlette.responses import Response
+
+    if request.method not in TUNNEL_HTTP_METHODS:
+        raise RelayHttpError(405, f"method {request.method} not allowed", headers={"Allow": ",".join(sorted(TUNNEL_HTTP_METHODS))})
+    rollout_id = str(request.path_params.get("rollout_id") or "")
+    validate_rollout_id(rollout_id)
+    registration_token = request.path_params.get("registration_token")
+    if registration_token is None:
+        _require_bearer_token(request, _settings(request).sandbox_token)
+    else:
+        await _state(request).require_current_registration(rollout_id, str(registration_token))
+    endpoint = _tunnel_endpoint(request)
+    body_bytes = await _read_bounded_body(request, max_bytes=MAX_RELAY_BODY_BYTES)
+    try:
+        relay_request, response = await _enqueue_and_wait(
+            request, rollout_id=rollout_id, endpoint=endpoint, method=request.method,
+            body=body_bytes, body_bytes=body_bytes, openai_errors=False,
+            expected_registration_token=registration_token,
+        )
+    except _CallerDisconnected:
+        return Response(status_code=499)
+    status, headers, body = _generic_parts(request, response)
     if relay_request.local_wait:
-        return await _deliver_local_wait(request, relay_request, *_generic_parts(request, response))
-    return _generic_http_response(request, response)
+        return _deliver_local_wait(request, relay_request, status, headers, body)
+    return Response(content=body, status_code=status, headers=headers)
 
 
-async def _openai_proxy(request: web.Request, *, endpoint: str) -> web.Response:
-    _require_sandbox_token(request)
+async def _openai_proxy(request: Request, *, endpoint: str) -> Response:
+    from fastapi.responses import JSONResponse
+    from starlette.responses import Response
+
+    _require_bearer_token(request, _settings(request).sandbox_token)
     payload = await _json_object(request)
     if payload.get("stream"):
-        return web.json_response(
-            _openai_error(
-                "streaming model relay is not implemented yet",
-                "relay_streaming_unsupported",
-            ),
-            status=400,
+        return JSONResponse(
+            _openai_error("streaming model relay is not implemented yet", "relay_streaming_unsupported"),
+            status_code=400,
         )
-    rollout_id = _rollout_id_from_request(request)
-    body_bytes = json.dumps(
-        payload,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    explicit_request_id = request.headers.get(RELAY_REQUEST_ID_HEADER)
-    relay_request = await _state(request).enqueue(
-        rollout_id=rollout_id,
-        endpoint=endpoint,
-        body=payload,
-        headers=_forward_headers(request),
-        idempotency_key=(
-            explicit_request_id
-            or _implicit_idempotency_key(
-                request,
-                rollout_id=rollout_id,
-                endpoint=endpoint,
-                body_bytes=body_bytes,
-            )
-        ),
-        defer_idempotency_until_disconnect=explicit_request_id is None,
-        local_wait=_direct_caller(request),
-    )
-    response = await _wait_for_worker_response(
-        request,
-        relay_request,
-        openai_errors=True,
-    )
+    rollout_id = str(request.path_params.get("rollout_id") or "")
+    validate_rollout_id(rollout_id)
+    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        relay_request, response = await _enqueue_and_wait(
+            request, rollout_id=rollout_id, endpoint=endpoint, method="POST",
+            body=payload, body_bytes=body_bytes, openai_errors=True,
+        )
+    except _CallerDisconnected:
+        return Response(status_code=499)
     if isinstance(response.body, bytes):
         try:
             response_body = json.loads(response.body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            response_body = _openai_error(
-                "relay worker returned a non-JSON OpenAI response",
-                "relay_invalid_worker_response",
-            )
+            response_body = _openai_error("relay worker returned a non-JSON OpenAI response", "relay_invalid_worker_response")
             response = RelayWorkerResponse(502, response_body)
     else:
         response_body = response.body
     if relay_request.local_wait:
-        payload = json.dumps(response_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(response_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers = {**_safe_response_headers(response.headers), "Content-Type": "application/json"}
-        return await _deliver_local_wait(request, relay_request, response.status, headers, payload)
-    return web.json_response(
-        response_body,
-        status=response.status,
-        headers=_safe_response_headers(response.headers),
-    )
+        return _deliver_local_wait(request, relay_request, response.status, headers, encoded)
+    return JSONResponse(response_body, status_code=response.status, headers=_safe_response_headers(response.headers))
 
 
-def _direct_caller(request: web.Request) -> bool:
+def _direct_caller(request: Request) -> bool:
     """A sandbox on the private plaintext path, not the TLS ingress's loopback proxy."""
+    host = request.client.host if request.client is not None else "127.0.0.1"
     try:
-        return not ipaddress.ip_address(request.remote or "127.0.0.1").is_loopback
+        return not ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
 
 
-async def _deliver_local_wait(request, relay_request, status, headers, payload) -> web.StreamResponse:
-    """Answer a node-local wait, then wait for the guest's TCP acknowledgment.
+def _deliver_local_wait(
+    request: Request, relay_request: RelayRequest, status: int, headers: dict[str, str], payload: bytes
+) -> Response:
+    """Answer a node-local wait, then wait for the guest's TCP acknowledgment."""
+    from starlette.responses import Response
 
-    A paused guest is thawed by the answer's first packet and acknowledges it
-    within milliseconds (the 2026-10-03 node-local-wake run). One that
-    was hibernated while its call was out never does: its request becomes
-    reattachable before the delayed wake restores it, so the agent's retry
-    gets this answer instead of a second sample.
-    """
-    from .shared_control.relay import LOCAL_WAKE_GRACE
-    probe = _ack_probe(request.transport)
-    try:
-        stream = web.StreamResponse(status=status, headers=headers)
-        stream.content_length = len(payload)
-        await stream.prepare(request)
-        await stream.write(payload)
-        await stream.write_eof()
-        acknowledged = await _acknowledged(probe, request.transport, LOCAL_WAKE_GRACE - 1.0)
-    finally:
-        if probe is not None:
-            probe.close()
-    if acknowledged:
-        await _state(request).confirm_local_delivery(relay_request.request_id)
-    else:
-        await _state(request).mark_caller_detached(relay_request.request_id)
-    return stream
+    state, request_id = _state(request), relay_request.request_id
+
+    class _LocalWaitResponse(Response):
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            from .shared_control.relay import LOCAL_WAKE_GRACE
+
+            transport = scope.get("transport")
+            probe = _ack_probe(transport)
+            try:
+                await super().__call__(scope, receive, send)
+                acknowledged = await _acknowledged(probe, transport, LOCAL_WAKE_GRACE - 1.0)
+            finally:
+                if probe is not None:
+                    probe.close()
+            if acknowledged:
+                await state.confirm_local_delivery(request_id)
+            else:
+                await state.mark_caller_detached(request_id)
+
+    return _LocalWaitResponse(content=payload, status_code=status, headers=headers)
 
 
 def _ack_probe(transport) -> socket.socket | None:
@@ -812,176 +723,164 @@ async def _acknowledged(probe, transport, timeout: float) -> bool:
         await asyncio.sleep(0.005)
 
 
+async def _wait_until_disconnect(request: Request) -> None:
+    while (await request.receive()).get("type") != "http.disconnect":
+        pass
+
+
 async def _wait_for_worker_response(
-    request: web.Request,
-    relay_request: RelayRequest,
-    *,
-    openai_errors: bool,
+    request: Request, relay_request: RelayRequest, *, openai_errors: bool
 ) -> RelayWorkerResponse:
     with _telemetry(request).span(
         "relay.wait_for_worker",
-        attributes={
-            "relay.request.id": relay_request.request_id,
-            "relay.rollout.id": relay_request.rollout_id,
-        },
+        attributes={"relay.request.id": relay_request.request_id, "relay.rollout.id": relay_request.rollout_id},
     ) as span:
+        wait_task = asyncio.create_task(
+            _state(request).wait_for_response(relay_request, timeout_seconds=_settings(request).request_timeout)
+        )
+        disconnect_task = asyncio.create_task(_wait_until_disconnect(request))
         try:
-            response = await _state(request).wait_for_response(
-                relay_request,
-                timeout_seconds=request.app[REQUEST_TIMEOUT_KEY],
-            )
-        except asyncio.TimeoutError:
-            span.set_attribute("relay.outcome", "timeout")
-            timeout_response = RelayWorkerResponse(
-                504,
-                _relay_error(
-                    "relay request timed out",
-                    "relay_timeout",
-                    openai=openai_errors,
-                ),
-            )
-            persisted = await _state(request).cancel_request(
-                request_id=relay_request.request_id,
-                response=timeout_response,
-                reason="timeout",
-            )
-            response = persisted or timeout_response
+            done, pending = await asyncio.wait({wait_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if disconnect_task in done and wait_task not in done:
+                span.set_attribute("relay.outcome", "caller_detached")
+                await _state(request).mark_caller_detached(relay_request.request_id)
+                raise _CallerDisconnected()
+            try:
+                response = wait_task.result()
+            except asyncio.TimeoutError:
+                span.set_attribute("relay.outcome", "timeout")
+                timeout_response = RelayWorkerResponse(
+                    504, _relay_error("relay request timed out", "relay_timeout", openai=openai_errors)
+                )
+                persisted = await _state(request).cancel_request(
+                    request_id=relay_request.request_id, response=timeout_response, reason="timeout"
+                )
+                response = persisted or timeout_response
+            else:
+                span.set_attribute("relay.outcome", "completed")
+            return response
         except asyncio.CancelledError:
+            wait_task.cancel()
+            disconnect_task.cancel()
+            await asyncio.gather(wait_task, disconnect_task, return_exceptions=True)
             span.set_attribute("relay.outcome", "caller_detached")
-            # A parked or migrated sandbox necessarily loses this TCP connection.
-            # The durable request remains claimable and the next byte-identical
-            # retry reattaches to it instead of sampling again.
             await _state(request).mark_caller_detached(relay_request.request_id)
             raise
-        else:
-            span.set_attribute("relay.outcome", "completed")
-        return response
 
 
-def _state(request: web.Request) -> PostgresRelayState:
-    return request.app[STATE_KEY]
+_ADMISSION_SAFE_HANDLERS = frozenset({worker_poll, worker_respond, worker_renew, unregister_rollout})
 
 
-def _telemetry(request: web.Request) -> Telemetry:
-    return request.app.get(TELEMETRY_KEY, _DISABLED_TELEMETRY)
+def _settings(request: Request) -> _RelayAppSettings:
+    return request.app.state.relay
 
 
-async def _json_object(request: web.Request) -> JsonObject:
-    if (
-        request.content_length is not None
-        and request.content_length > MAX_RELAY_BODY_BYTES
-    ):
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=MAX_RELAY_BODY_BYTES,
-            actual_size=request.content_length,
-        )
-    try:
-        payload = await request.json()
-    except Exception as exc:  # aiohttp raises different JSON errors by version.
-        raise web.HTTPBadRequest(text=f"invalid JSON body: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise web.HTTPBadRequest(text="request body must be a JSON object")
-    return payload
+def _state(request: Request) -> PostgresRelayState:
+    return _settings(request).state
 
 
-def _rollout_id_from_request(request: web.Request) -> str:
-    rollout_id = str(request.match_info.get("rollout_id") or "")
-    validate_rollout_id(rollout_id)
-    return rollout_id
+def _telemetry(request: Request) -> Telemetry:
+    settings = getattr(request.app.state, "relay", None)
+    return settings.telemetry if settings is not None else _DISABLED_TELEMETRY
 
 
-def validate_rollout_id(value: str) -> None:
-    if not ROLLOUT_ID_RE.match(value):
-        raise web.HTTPBadRequest(
-            text=(
-                "rollout_id must be 1-128 characters of letters, digits, "
-                "_, ., : or - and start with a letter or digit"
-            )
-        )
+def _require_worker_token(request: Request) -> None:
+    _require_bearer_token(request, _settings(request).worker_token)
 
 
-def validate_worker_id(value: str) -> None:
-    if not WORKER_ID_RE.match(value):
-        raise web.HTTPBadRequest(
-            text=(
-                "worker_id must be 1-128 characters of letters, digits, "
-                "_, ., :, @ or - and start with a letter or digit"
-            )
-        )
-
-
-def validate_registration_token(value: str) -> None:
-    if not REGISTRATION_TOKEN_RE.fullmatch(value):
-        raise web.HTTPBadRequest(
-            text="registration_token must be the 32-character token returned by register_rollout"
-        )
-
-
-def _registration_token_from_payload(payload: JsonObject) -> str:
-    registration_token = str(payload.get("registration_token") or "")
-    validate_registration_token(registration_token)
-    return registration_token
-
-
-def _registration_token_from_request(request: web.Request) -> str:
-    registration_token = str(request.query.get("registration_token") or "")
-    validate_registration_token(registration_token)
-    return registration_token
-
-
-def _worker_id_from_request(request: web.Request) -> str | None:
-    raw = request.query.get("worker_id") or None
-    if raw is None:
-        return None
-    validate_worker_id(raw)
-    return raw
-
-
-def _require_sandbox_token(request: web.Request) -> None:
-    _require_bearer_token(request, request.app[SANDBOX_TOKEN_KEY])
-
-
-def _require_worker_token(request: web.Request) -> None:
-    _require_bearer_token(request, request.app[WORKER_TOKEN_KEY])
-
-
-def _require_bearer_token(request: web.Request, expected: str | None) -> None:
+def _require_bearer_token(request: Request, expected: str | None) -> None:
     if expected is None:
         return
     relay_token = request.headers.get(RELAY_TOKEN_HEADER) or ""
     if relay_token in {expected, f"Bearer {expected}"}:
         return
-    raw = request.headers.get("Authorization") or ""
-    if raw != f"Bearer {expected}":
-        raise web.HTTPUnauthorized(text="missing or invalid bearer token")
+    if (request.headers.get("Authorization") or "") != f"Bearer {expected}":
+        raise RelayHttpError(401, "missing or invalid bearer token")
 
 
-def _float_query(request: web.Request, name: str, *, default: float) -> float:
-    raw = request.query.get(name)
+async def _read_bounded_body(request: Request, *, max_bytes: int) -> bytes:
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        try:
+            content_length = int(raw_length)
+        except ValueError:
+            content_length = 0
+        if content_length > max_bytes:
+            raise RelayHttpError(413, f"Maximum request body size {max_bytes} exceeded, actual body size {content_length}")
+    chunks = bytearray()
+    async for chunk in request.stream():
+        chunks.extend(chunk)
+        if len(chunks) > max_bytes:
+            raise RelayHttpError(413, f"Maximum request body size {max_bytes} exceeded, actual body size {len(chunks)}")
+    return bytes(chunks)
+
+
+async def _json_object(request: Request, *, max_bytes: int = MAX_RELAY_BODY_BYTES) -> JsonObject:
+    raw = await _read_bounded_body(request, max_bytes=max_bytes)
+    try:
+        payload = json.loads(raw)
+    except Exception as exc:
+        raise RelayHttpError(400, f"invalid JSON body: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise RelayHttpError(400, "request body must be a JSON object")
+    return payload
+
+
+def _match_or_400(pattern: re.Pattern[str], value: str, message: str) -> None:
+    if not pattern.fullmatch(value):
+        raise RelayHttpError(400, message)
+
+
+def validate_rollout_id(value: str) -> None:
+    _match_or_400(ROLLOUT_ID_RE, value, "rollout_id must be 1-128 characters of letters, digits, _, ., : or - and start with a letter or digit")
+
+
+def validate_worker_id(value: str) -> None:
+    _match_or_400(WORKER_ID_RE, value, "worker_id must be 1-128 characters of letters, digits, _, ., :, @ or - and start with a letter or digit")
+
+
+def validate_registration_token(value: str) -> None:
+    _match_or_400(REGISTRATION_TOKEN_RE, value, "registration_token must be the 32-character token returned by register_rollout")
+
+
+def validate_idempotency_key(value: str) -> None:
+    _match_or_400(IDEMPOTENCY_KEY_RE, value, "relay request id must be 1-128 characters of letters, digits, _, ., :, @, / or - and start with a letter or digit")
+
+
+def _require_registration_token(raw: object) -> str:
+    token = str(raw or "")
+    validate_registration_token(token)
+    return token
+
+
+def _require_nonempty_field(payload: JsonObject, name: str) -> str:
+    value = str(payload.get(name) or "")
+    if not value:
+        raise RelayHttpError(400, f"{name} is required")
+    return value
+
+
+def _float_query(request: Request, name: str, *, default: float) -> float:
+    raw = request.query_params.get(name)
     if raw is None:
         return default
     try:
         return max(0.0, float(raw))
     except ValueError as exc:
-        raise web.HTTPBadRequest(text=f"{name} must be a number") from exc
+        raise RelayHttpError(400, f"{name} must be a number") from exc
 
 
-def _int_query(
-    request: web.Request,
-    name: str,
-    *,
-    default: int,
-    minimum: int,
-    maximum: int,
-) -> int:
-    raw = request.query.get(name)
+def _int_query(request: Request, name: str, *, default: int, minimum: int, maximum: int) -> int:
+    raw = request.query_params.get(name)
     if raw is None:
         return default
     try:
-        value = int(raw)
+        return max(minimum, min(maximum, int(raw)))
     except ValueError as exc:
-        raise web.HTTPBadRequest(text=f"{name} must be an integer") from exc
-    return max(minimum, min(maximum, value))
+        raise RelayHttpError(400, f"{name} must be an integer") from exc
 
 
 def _status_code(raw: object, *, default: int) -> int:
@@ -990,9 +889,9 @@ def _status_code(raw: object, *, default: int) -> int:
     try:
         value = int(raw)
     except (TypeError, ValueError) as exc:
-        raise web.HTTPBadRequest(text="status must be an integer") from exc
-    if value < 100 or value > 599:
-        raise web.HTTPBadRequest(text="status must be in [100, 599]")
+        raise RelayHttpError(400, "status must be an integer") from exc
+    if not 100 <= value <= 599:
+        raise RelayHttpError(400, "status must be in [100, 599]")
     return value
 
 
@@ -1000,57 +899,31 @@ def _string_mapping(raw: object) -> dict[str, str]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        raise web.HTTPBadRequest(text="headers must be a JSON object")
+        raise RelayHttpError(400, "headers must be a JSON object")
     return {str(key): str(value) for key, value in raw.items()}
 
 
-def _forward_headers(request: web.Request) -> dict[str, str]:
-    blocked = {
-        "connection",
-        "content-length",
-        "forwarded",
-        "host",
-        "job-id",
-        "proxy-authorization",
-        "transfer-encoding",
-        RELAY_TOKEN_HEADER.lower(),
-        RELAY_REQUEST_ID_HEADER.lower(),
-        "x-real-ip",
-        "x-ucloud-sandbox-token",
-    }
-    expected = request.app[SANDBOX_TOKEN_KEY]
+def _forward_headers(request: Request) -> dict[str, str]:
+    blocked = set(_BLOCKED_FORWARD_HEADERS)
+    expected = _settings(request).sandbox_token
     relay_header = request.headers.get(RELAY_TOKEN_HEADER) or ""
-    relay_header_authenticated = (
-        request.match_info.get("registration_token") is not None
+    relay_authenticated = (
+        request.path_params.get("registration_token") is not None
         or expected is None
         or relay_header in {expected, f"Bearer {expected}"}
     )
-    if not relay_header_authenticated:
-        # OpenAI clients carry relay authentication in Authorization; never
-        # leak that credential to the worker-local upstream.
+    if not relay_authenticated:
+        # OpenAI clients carry relay auth in Authorization; never leak it upstream.
         blocked.add("authorization")
     return {
-        key: value
-        for key, value in request.headers.items()
-        if (key.lower() not in blocked and not key.lower().startswith("x-forwarded-"))
+        k: v for k, v in request.headers.items()
+        if k.lower() not in blocked and not k.lower().startswith("x-forwarded-")
     }
 
 
-def _safe_response_headers(
-    headers: dict[str, str],
-    *,
-    preserve_content_type: bool = False,
-) -> dict[str, str]:
-    blocked = {
-        "connection",
-        "content-length",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "transfer-encoding",
-    }
-    if not preserve_content_type:
-        blocked.add("content-type")
-    return {key: value for key, value in headers.items() if key.lower() not in blocked}
+def _safe_response_headers(headers: dict[str, str], *, preserve_content_type: bool = False) -> dict[str, str]:
+    blocked = _BLOCKED_RESPONSE_HEADERS if preserve_content_type else (_BLOCKED_RESPONSE_HEADERS | {"content-type"})
+    return {k: v for k, v in headers.items() if k.lower() not in blocked}
 
 
 def _openai_error(message: str, error_type: str) -> JsonObject:
@@ -1058,103 +931,67 @@ def _openai_error(message: str, error_type: str) -> JsonObject:
 
 
 def _relay_error(message: str, error_type: str, *, openai: bool) -> JsonObject:
-    if openai:
-        return _openai_error(message, error_type)
-    return {"error": message, "code": error_type}
+    return _openai_error(message, error_type) if openai else {"error": message, "code": error_type}
 
 
-def _tunnel_endpoint(request: web.Request) -> str:
-    # Work from raw_path rather than match_info so percent-encoding, repeated
-    # query parameters, and literal '+' characters reach the upstream exactly.
-    raw_path, separator, raw_query = request.raw_path.partition("?")
-    if request.match_info.get("registration_token") is None:
-        path_parts = raw_path.split("/", 3)
-        tunnel_path = path_parts[3] if len(path_parts) == 4 else ""
-    else:
-        path_parts = raw_path.split("/", 5)
-        tunnel_path = path_parts[5] if len(path_parts) == 6 else ""
-    endpoint = f"/{tunnel_path}"
-    return f"{endpoint}?{raw_query}" if separator else endpoint
+def _tunnel_endpoint(request: Request) -> str:
+    # Work from raw_path so percent-encoding, repeated query params, and literal '+' survive.
+    raw_path_bytes = request.scope.get("raw_path")
+    raw_path = raw_path_bytes.decode("latin-1") if isinstance(raw_path_bytes, (bytes, bytearray)) else request.url.path
+    raw_query = (request.scope.get("query_string") or b"").decode("latin-1")
+    split_at = 3 if request.path_params.get("registration_token") is None else 5
+    parts = raw_path.split("/", split_at)
+    endpoint = f"/{parts[split_at] if len(parts) > split_at else ''}"
+    return f"{endpoint}?{raw_query}" if raw_query else endpoint
 
 
-def _generic_http_response(
-    request: web.Request,
-    response: RelayWorkerResponse,
-) -> web.Response:
-    status, headers, body = _generic_parts(request, response)
-    return web.Response(body=body, status=status, headers=headers)
-
-
-def _generic_parts(request: web.Request, response: RelayWorkerResponse) -> tuple[int, dict, bytes]:
-    headers = _safe_response_headers(
-        response.headers,
-        preserve_content_type=True,
-    )
+def _generic_parts(request: Request, response: RelayWorkerResponse) -> tuple[int, dict[str, str], bytes]:
+    headers = _safe_response_headers(response.headers, preserve_content_type=True)
+    has_ct = any(key.lower() == "content-type" for key in headers)
     if isinstance(response.body, bytes):
         body = response.body
-        if body and not any(key.lower() == "content-type" for key in headers):
+        if body and not has_ct:
             headers["Content-Type"] = "application/octet-stream"
     else:
-        body = json.dumps(
-            response.body,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        if not any(key.lower() == "content-type" for key in headers):
+        body = json.dumps(response.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if not has_ct:
             headers["Content-Type"] = "application/json"
     return response.status, headers, b"" if request.method == "HEAD" else body
 
 
-def validate_idempotency_key(value: str) -> None:
-    if not IDEMPOTENCY_KEY_RE.fullmatch(value):
-        raise web.HTTPBadRequest(
-            text=(
-                "relay request id must be 1-128 characters of letters, digits, "
-                "_, ., :, @, / or - and start with a letter or digit"
-            )
-        )
-
-
 def _implicit_idempotency_key(
-    request: web.Request,
-    *,
-    rollout_id: str,
-    endpoint: str,
-    body_bytes: bytes,
+    request: Request, *, rollout_id: str, endpoint: str, body_bytes: bytes
 ) -> str:
-    """Fingerprint a disconnected HTTP attempt without coalescing normal calls.
-
-    The state does not publish this fingerprint until its original handler is
-    cancelled. Thus two intentional, identical calls remain distinct, while a
-    retry after checkpoint-induced TCP loss can reattach.
-    """
-
-    authorization = request.headers.get("Authorization", "")
-    api_key = request.headers.get("X-Api-Key", "")
+    """Fingerprint a disconnected HTTP attempt without coalescing normal calls."""
     digest = hashlib.sha256(
-        b"\0".join(
-            (
-                rollout_id.encode("utf-8"),
-                request.method.encode("ascii"),
-                endpoint.encode("utf-8"),
-                authorization.encode("utf-8"),
-                api_key.encode("utf-8"),
-                body_bytes,
-            )
-        )
+        b"\0".join((
+            rollout_id.encode("utf-8"), request.method.encode("ascii"),
+            endpoint.encode("utf-8"), request.headers.get("Authorization", "").encode("utf-8"),
+            request.headers.get("X-Api-Key", "").encode("utf-8"), body_bytes,
+        ))
     ).hexdigest()
     return f"auto/{digest}"
 
 
 def _registration_sandbox_id(record: JsonObject) -> str | None:
     metadata = record.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
-    raw = metadata.get("sandbox_id")
+    raw = metadata.get("sandbox_id") if isinstance(metadata, dict) else None
     if raw is None:
         return None
     if not isinstance(raw, str) or SANDBOX_ID_RE.fullmatch(raw) is None:
-        raise web.HTTPBadRequest(text="sandbox_id registration metadata is invalid")
+        raise RelayHttpError(400, "sandbox_id registration metadata is invalid")
+    return raw
+
+
+def _registration_sandbox_generation(record: JsonObject) -> int | None:
+    metadata = record.get("metadata")
+    raw = metadata.get("sandbox_generation") if isinstance(metadata, dict) else None
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise RelayHttpError(400, "sandbox_generation registration metadata must be an integer")
+    if raw < 1:
+        raise RelayHttpError(400, "sandbox_generation registration metadata must be positive")
     return raw
 
 
@@ -1162,56 +999,23 @@ def _validate_registration_metadata(metadata: JsonObject | None) -> None:
     if metadata is None:
         return
     if "sandboxId" in metadata or "sandboxGeneration" in metadata:
-        raise web.HTTPBadRequest(text="registration metadata must use snake_case")
+        raise RelayHttpError(400, "registration metadata must use snake_case")
     record: JsonObject = {"metadata": metadata}
     sandbox_id = _registration_sandbox_id(record)
     generation = _registration_sandbox_generation(record)
     if (sandbox_id is None) != (generation is None):
-        raise web.HTTPBadRequest(
-            text="sandbox_id and sandbox_generation must be supplied together"
-        )
+        raise RelayHttpError(400, "sandbox_id and sandbox_generation must be supplied together")
     lifecycle = metadata.get(AGENT_LIFECYCLE_METADATA_KEY)
     if sandbox_id is not None and lifecycle != MANAGED_AGENT_LIFECYCLE:
-        raise web.HTTPBadRequest(
-            text=(
-                "sandbox-bound rollouts require the managed agent lifecycle; "
-                "use the SDK register_agent_rollout() API"
-            )
-        )
+        raise RelayHttpError(400, "sandbox-bound rollouts require the managed agent lifecycle; use the SDK register_agent_rollout() API")
     if sandbox_id is None and lifecycle is not None:
-        raise web.HTTPBadRequest(
-            text="managed agent lifecycle metadata requires a sandbox binding"
-        )
-
-
-def _registration_sandbox_generation(record: JsonObject) -> int | None:
-    metadata = record.get("metadata")
-    if not isinstance(metadata, dict):
-        return None
-    raw = metadata.get("sandbox_generation")
-    if raw is None:
-        return None
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise web.HTTPBadRequest(
-            text="sandbox_generation registration metadata must be an integer"
-        )
-    if raw < 1:
-        raise web.HTTPBadRequest(
-            text="sandbox_generation registration metadata must be positive"
-        )
-    return raw
+        raise RelayHttpError(400, "managed agent lifecycle metadata requires a sandbox binding")
 
 
 def _encoded_body(value: object) -> JsonObject:
     if isinstance(value, bytes):
-        return {
-            "encoding": "base64",
-            "value": base64.b64encode(value).decode("ascii"),
-        }
-    return {
-        "encoding": "json",
-        "value": json.loads(json.dumps(value, ensure_ascii=False)),
-    }
+        return {"encoding": "base64", "value": base64.b64encode(value).decode("ascii")}
+    return {"encoding": "json", "value": json.loads(json.dumps(value, ensure_ascii=False))}
 
 
 def _decoded_body(value: object) -> object:
@@ -1232,29 +1036,13 @@ def _encoded_body_bytes(value: JsonObject) -> bytes:
     decoded = _decoded_body(value)
     if isinstance(decoded, bytes):
         return decoded
-    return json.dumps(
-        decoded,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    return json.dumps(decoded, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _relay_response_retained_bytes(response: RelayWorkerResponse) -> int:
-    if isinstance(response.body, bytes):
-        body_bytes = len(response.body)
-    else:
-        body_bytes = len(
-            json.dumps(
-                response.body,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        )
-    header_bytes = len(
-        json.dumps(
-            response.headers,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+    body_bytes = (
+        len(response.body) if isinstance(response.body, bytes)
+        else len(json.dumps(response.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     )
+    header_bytes = len(json.dumps(response.headers, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     return body_bytes + header_bytes + 8

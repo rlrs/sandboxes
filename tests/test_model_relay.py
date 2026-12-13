@@ -8,12 +8,11 @@ from typing import Any, AsyncIterator
 import unittest
 from unittest.mock import patch
 
-from aiohttp import ClientSession, web
-
+import httpx
 
 from sandboxes.model_relay import create_model_relay_app
 from tests.postgres_fixture import postgres_database
-from tests.support import requires_sdk
+from tests.support import requires_sdk, uvicorn_test_server
 
 TEST_TIER = "contract"
 
@@ -22,7 +21,7 @@ class RelayHarness:
     def __init__(
         self,
         base_url: str,
-        client: ClientSession,
+        client: httpx.AsyncClient,
     ) -> None:
         self.base_url = base_url
         self.client = client
@@ -35,21 +34,23 @@ class RelayHarness:
         expected: int | None = None,
         **kwargs: Any,
     ) -> tuple[int, Any]:
-        async with self.client.request(
+        if "data" in kwargs:
+            kwargs["content"] = kwargs.pop("data")
+        response = await self.client.request(
             method,
             self.base_url + path,
             **kwargs,
-        ) as response:
-            try:
-                payload = await response.json(content_type=None)
-            except ValueError:
-                payload = await response.text()
-            if expected is not None and response.status != expected:
-                raise AssertionError(
-                    f"{method} {path} returned {response.status}, expected "
-                    f"{expected}: {payload!r}"
-                )
-            return response.status, payload
+        )
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = response.text
+        if expected is not None and response.status_code != expected:
+            raise AssertionError(
+                f"{method} {path} returned {response.status_code}, expected "
+                f"{expected}: {payload!r}"
+            )
+        return response.status_code, payload
 
     async def request_bytes(
         self,
@@ -59,18 +60,20 @@ class RelayHarness:
         expected: int | None = None,
         **kwargs: Any,
     ) -> tuple[int, bytes, dict[str, str]]:
-        async with self.client.request(
+        if "data" in kwargs:
+            kwargs["content"] = kwargs.pop("data")
+        response = await self.client.request(
             method,
             self.base_url + path,
             **kwargs,
-        ) as response:
-            payload = await response.read()
-            if expected is not None and response.status != expected:
-                raise AssertionError(
-                    f"{method} {path} returned {response.status}, expected "
-                    f"{expected}: {payload!r}"
-                )
-            return response.status, payload, dict(response.headers)
+        )
+        payload = response.content
+        if expected is not None and response.status_code != expected:
+            raise AssertionError(
+                f"{method} {path} returned {response.status_code}, expected "
+                f"{expected}: {payload!r}"
+            )
+        return response.status_code, payload, dict(response.headers)
 
     async def register(
         self,
@@ -183,19 +186,10 @@ class RelayHarness:
 @asynccontextmanager
 async def relay_app(**kwargs: Any) -> AsyncIterator[RelayHarness]:
     async with postgres_database() as database:
-        runner = web.AppRunner(
-            create_model_relay_app(postgres_store=database, **kwargs)
-        )
-        await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        await site.start()
-        sockets = site._server.sockets if site._server else []
-        base_url = f"http://127.0.0.1:{sockets[0].getsockname()[1]}"
-        try:
-            async with ClientSession() as client:
+        app = create_model_relay_app(postgres_store=database, **kwargs)
+        async with uvicorn_test_server(app) as (base_url, _port):
+            async with httpx.AsyncClient(timeout=30.0) as client:
                 yield RelayHarness(base_url, client)
-        finally:
-            await runner.cleanup()
 
 
 class ModelRelayTests(unittest.IsolatedAsyncioTestCase):
@@ -252,10 +246,10 @@ class ModelRelayTests(unittest.IsolatedAsyncioTestCase):
             app = create_model_relay_app(
                 postgres_store=object(), maintenance_interval_seconds=60
             )
-        runner = web.AppRunner(app)
-        await runner.setup()
+        lifespan = app.router.lifespan_context(app)
+        await lifespan.__aenter__()
         await asyncio.wait_for(entered.wait(), 1)
-        await asyncio.wait_for(runner.cleanup(), 2)
+        await asyncio.wait_for(lifespan.__aexit__(None, None, None), 2)
         self.assertEqual(consumed, [True])
 
     async def test_worker_routes_require_registration_token(self) -> None:

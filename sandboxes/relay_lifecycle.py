@@ -56,13 +56,15 @@ class RelayLifecycleDispatcher:
             raise RuntimeError("relay lifecycle dispatcher is closed")
         if deadline <= time.monotonic():
             raise TimeoutError("relay wake deadline exceeded")
-        from aiohttp import ClientSession, TCPConnector
+        import httpx
 
         if self._wake_session is None:
             # HTTP waits own no executor slots. Workers defer warm retention
             # and own checkpoint/restore admission against local pressure.
-            self._wake_session = ClientSession(
-                connector=TCPConnector(limit=0), trust_env=False
+            self._wake_session = httpx.AsyncClient(
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=None, max_keepalive_connections=64),
             )
         try:
             return await _post_lifecycle_attempt(
@@ -85,7 +87,7 @@ class RelayLifecycleDispatcher:
         # Finish already-dispatched operations before closing their transport.
         await asyncio.gather(*tuple(self._active), return_exceptions=True)
         if self._wake_session is not None:
-            await self._wake_session.close()
+            await self._wake_session.aclose()
 
 
 class _RelayLifecycleRetry(Exception):
@@ -114,7 +116,7 @@ async def _post_lifecycle_attempt(
     deadline: float,
 ) -> str | None:
     """One bounded HTTP wake attempt, without reserving a blocking worker thread."""
-    from aiohttp import ClientTimeout
+    import httpx
 
     if relay_request.sandbox_id is None:
         return None
@@ -142,39 +144,50 @@ async def _post_lifecycle_attempt(
         "durable_lifecycle": True,
     }
     url = f"{base}/v1/sandboxes/{quote(relay_request.sandbox_id, safe='')}/wake"
-    async with session.post(
-        url,
-        json=payload,
-        headers=headers,
-        allow_redirects=False,
-        timeout=ClientTimeout(total=remaining),
-    ) as response:
-        body = bytearray()
-        async for chunk in response.content.iter_chunked(65536):
-            body.extend(chunk)
-            if len(body) > _MAX_CONTROL_RESPONSE_BYTES:
-                # An oversized failure must not become a retryable JSON error.
-                break
-        if not 200 <= response.status < 300:
-            _raise_relay_lifecycle_http_error(
-                HTTPError(
-                    url,
-                    response.status,
-                    response.reason,
-                    response.headers,
-                    io.BytesIO(body),
-                ),
-                attempt=attempt,
-                deadline=deadline,
-            )
-        if len(body) > _MAX_CONTROL_RESPONSE_BYTES:
-            raise ValueError("gateway lifecycle response exceeds 1 MiB")
-        decoded = json.loads(body) if body else {}
-        if not isinstance(decoded, dict):
-            raise ValueError("gateway lifecycle response must be a JSON object")
-        return (
-            response.headers.get("X-UCloud-Sandbox-Transport-Epoch", "").strip() or None
+
+    async def _execute() -> tuple[int, str, Any, bytearray]:
+        async with session.stream(
+            "POST",
+            url,
+            json=payload,
+            headers=headers,
+            follow_redirects=False,
+            timeout=httpx.Timeout(remaining),
+        ) as response:
+            body = bytearray()
+            async for chunk in response.aiter_bytes(65536):
+                body.extend(chunk)
+                if len(body) > _MAX_CONTROL_RESPONSE_BYTES:
+                    # An oversized failure must not become a retryable JSON error.
+                    break
+            return response.status_code, response.reason_phrase, response.headers, body
+
+    try:
+        status_code, reason_phrase, response_headers, body = await asyncio.wait_for(
+            _execute(), timeout=remaining
         )
+    except httpx.TimeoutException as exc:
+        raise asyncio.TimeoutError("relay wake deadline exceeded") from exc
+    if not 200 <= status_code < 300:
+        _raise_relay_lifecycle_http_error(
+            HTTPError(
+                url,
+                status_code,
+                reason_phrase,
+                response_headers,
+                io.BytesIO(body),
+            ),
+            attempt=attempt,
+            deadline=deadline,
+        )
+    if len(body) > _MAX_CONTROL_RESPONSE_BYTES:
+        raise ValueError("gateway lifecycle response exceeds 1 MiB")
+    decoded = json.loads(body) if body else {}
+    if not isinstance(decoded, dict):
+        raise ValueError("gateway lifecycle response must be a JSON object")
+    return (
+        response_headers.get("X-UCloud-Sandbox-Transport-Epoch", "").strip() or None
+    )
 
 
 def _raise_relay_lifecycle_http_error(
