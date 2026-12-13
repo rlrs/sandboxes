@@ -203,79 +203,37 @@ class RegistryRequestError(ValueError):
         self.body = body
 
 
-class _CaseInsensitiveHeaders(dict[str, str]):
-    def __init__(self, items: Iterable[tuple[str, str]]) -> None:
-        values: dict[str, str] = {}
-        self._names: dict[str, str] = {}
-        for name, value in items:
-            folded = name.casefold()
-            previous = self._names.get(folded)
-            if previous is not None:
-                values.pop(previous, None)
-            self._names[folded] = name
-            values[name] = value
-        super().__init__(values)
-
-    def __getitem__(self, key: str) -> str:
-        return super().__getitem__(self._names.get(key.casefold(), key))
-
-    def __contains__(self, key: object) -> bool:
-        if isinstance(key, str):
-            return key.casefold() in self._names
-        return False
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return super().get(self._names.get(key.casefold(), key), default)
-
-
 class RegistryClient:
     def __init__(self, base_url: str, *, timeout_seconds: float = 30.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
 
-    def catalog(self) -> list[str]:
+    def _paginate(self, initial_path: str, field: str, label: str) -> list[str]:
         found: list[str] = []
-        path = "/v2/_catalog?" + urlencode({"n": 1000})
+        path = initial_path
         visited: set[str] = set()
         while path:
             if path in visited:
-                raise ValueError("registry catalog returned a repeated pagination link")
+                raise ValueError(f"registry {label} returned a repeated pagination link")
             if len(visited) >= MAX_REGISTRY_PAGINATION_PAGES:
-                raise ValueError("registry catalog exceeded the pagination page limit")
+                raise ValueError(f"registry {label} exceeded the pagination page limit")
             visited.add(path)
             payload, headers = self._json_request(path)
-            repositories = payload.get("repositories")
-            if isinstance(repositories, list):
-                found.extend(item for item in repositories if isinstance(item, str))
-            path = _next_link_path(
-                headers.get("Link"),
-                current_path=path,
-                base_url=self.base_url,
-            )
+            items = payload.get(field)
+            if isinstance(items, list):
+                found.extend(item for item in items if isinstance(item, str))
+            path = _next_link_path(headers.get("Link"), current_path=path, base_url=self.base_url)
         return list(dict.fromkeys(found))
 
+    def catalog(self) -> list[str]:
+        return self._paginate("/v2/_catalog?" + urlencode({"n": 1000}), "repositories", "catalog")
+
     def tags(self, repository: str) -> list[str]:
-        found: list[str] = []
-        path = f"/v2/{_quote_repository(repository)}/tags/list?" + urlencode(
-            {"n": 1000}
+        return self._paginate(
+            f"/v2/{_quote_repository(repository)}/tags/list?" + urlencode({"n": 1000}),
+            "tags",
+            "tags",
         )
-        visited: set[str] = set()
-        while path:
-            if path in visited:
-                raise ValueError("registry tags returned a repeated pagination link")
-            if len(visited) >= MAX_REGISTRY_PAGINATION_PAGES:
-                raise ValueError("registry tags exceeded the pagination page limit")
-            visited.add(path)
-            payload, headers = self._json_request(path)
-            tags = payload.get("tags")
-            if isinstance(tags, list):
-                found.extend(item for item in tags if isinstance(item, str))
-            path = _next_link_path(
-                headers.get("Link"),
-                current_path=path,
-                base_url=self.base_url,
-            )
-        return list(dict.fromkeys(found))
 
     def tag_record(self, repository: str, tag: str) -> RegistryTag | None:
         digest = self.manifest_digest(repository, tag)
@@ -349,7 +307,7 @@ class RegistryClient:
         headers: dict[str, str] | None = None,
         max_bytes: int,
         timeout_seconds: float | None = None,
-    ) -> tuple[int, _CaseInsensitiveHeaders, bytes]:
+    ) -> tuple[int, Any, bytes]:
         """Fetch a bounded immutable blob over a pooled HTTP/1.1 keep-alive connection."""
         import urllib3
 
@@ -373,30 +331,9 @@ class RegistryClient:
             complete = False
             try:
                 status = int(response.status)
-                response_headers = _CaseInsensitiveHeaders(response.headers.items())
+                response_headers = urllib3.HTTPHeaderDict(response.headers.items())
                 limit = MAX_REGISTRY_ERROR_PREVIEW_BYTES + 1 if status >= 400 else max_bytes + 1
-                chunks: list[bytes] = []
-                size = 0
-                while size < limit:
-                    remaining_build_execution_seconds()
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise TimeoutError("registry response read deadline exceeded")
-                    chunk = getattr(response, "read1", response.read)(min(64 * 1024, limit - size))
-                    remaining_build_execution_seconds()
-                    if not chunk:
-                        complete = True
-                        break
-                    chunks.append(chunk)
-                    size += len(chunk)
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise TimeoutError("registry response read deadline exceeded")
-                if not complete and size <= max_bytes:
-                    extra = getattr(response, "read1", response.read)(1)
-                    if not extra:
-                        complete = True
-                    else:
-                        chunks.append(extra)
-                payload = b"".join(chunks)
+                payload, complete = _read_response_bytes_eof(response, limit, deadline=deadline)
             finally:
                 if complete:
                     response.release_conn()
@@ -412,12 +349,7 @@ class RegistryClient:
         if status >= 400:
             if len(payload) > MAX_REGISTRY_ERROR_PREVIEW_BYTES:
                 payload = payload[:MAX_REGISTRY_ERROR_PREVIEW_BYTES] + b"...<truncated>"
-            raise RegistryRequestError(
-                status,
-                "GET",
-                path,
-                payload.decode("utf-8", errors="replace"),
-            )
+            raise RegistryRequestError(status, "GET", path, payload.decode("utf-8", errors="replace"))
         return status, response_headers, payload
 
     def blob_range(
@@ -673,58 +605,6 @@ class RegistryClient:
         finally:
             response.close()
 
-    def mount_blob(
-        self, repository: str, source_repository: str, digest: str, *,
-        timeout_seconds: float | None = None,
-    ) -> bool:
-        """Link an existing same-registry blob without transferring its payload.
-
-        A registry may decline mounting and create an upload instead. Cancel
-        only that returned target-repository session; the caller can then use
-        its ordinary upload path. This never publishes a manifest or an image.
-        """
-        part = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
-        for value in (repository, source_repository):
-            if not isinstance(value, str) or len(value) > 255 or not re.fullmatch(part + r"(?:/" + part + r")*", value):
-                raise ValueError("registry blob mount requires plain repository names")
-        normalized = _validate_lease_digest(digest)
-        if timeout_seconds is not None and (not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
-            raise ValueError("registry request timeout must be positive and finite")
-        budget = min(self.timeout_seconds, timeout_seconds) if timeout_seconds is not None else self.timeout_seconds
-        deadline = time.monotonic() + budget
-        prefix = f"/v2/{_quote_repository(repository)}/blobs/uploads/"
-        response = self._request(
-            prefix + "?" + urlencode({'mount': normalized, 'from': source_repository}),
-            method="POST", data=b"", timeout_seconds=budget,
-        )
-        try:
-            status = response.status
-            if status == 201:
-                stored = str(response.headers.get("Docker-Content-Digest") or "")
-                if stored and stored != normalized:
-                    raise ValueError("registry mounted blob under an unexpected digest")
-                return True
-            if status != 202:
-                raise ValueError("registry returned an unexpected blob mount status")
-            location = self._upload_location_path(response)
-            path = urlparse(location).path
-            session = path.removeprefix(prefix)
-            if not path.startswith(prefix) or not session or "/" in session:
-                raise ValueError("registry mount fallback Location names another upload")
-        finally:
-            response.close()
-        # Cleanup has a short independent allowance if the mount consumed the
-        # remaining optional budget, so a declined mount need not leak a session.
-        remaining = deadline - time.monotonic()
-        cleanup_timeout = min(1.0, self.timeout_seconds, remaining if remaining > 0 else 1.0)
-        try:
-            cancelled = self._request(location, method="DELETE", timeout_seconds=cleanup_timeout)
-            cancelled.close()
-        except RegistryRequestError as exc:
-            if exc.status_code != 404:
-                raise
-        return False
-
     def upload_blob_chunk(self, location: str, chunk: bytes) -> str:
         if not chunk:
             raise ValueError("registry upload chunk cannot be empty")
@@ -821,10 +701,12 @@ class RegistryClient:
         headers: dict[str, str] | None = None,
         timeout_seconds: float | None = None,
     ) -> tuple[dict[str, Any], Any]:
+        import urllib3
+
         response = self._request(path, headers=headers, timeout_seconds=timeout_seconds)
         try:
             body = _read_response_bytes(response, MAX_REGISTRY_JSON_RESPONSE_BYTES + 1, deadline=None)
-            response_headers = _CaseInsensitiveHeaders(response.headers.items())
+            response_headers = urllib3.HTTPHeaderDict(response.headers.items())
         finally:
             response.close()
         if len(body) > MAX_REGISTRY_JSON_RESPONSE_BYTES:
@@ -869,31 +751,31 @@ class RegistryClient:
             raise RegistryRequestError(exc.code, method, path, body) from exc
 
 
-def _read_response_bytes(response, limit: int, *, deadline: float | None) -> bytes:
-    """Bound reads by bytes and check a retry deadline between socket reads.
-
-    urllib's existing socket timeout still bounds an individual blocking read.
-    This is not a hard total network deadline: the final read can overshoot it
-    by one socket timeout. read1 prevents a slow body from extending it forever.
-    """
-    build_remaining = remaining_build_execution_seconds()
-    if deadline is None and build_remaining is None:
-        return response.read(limit)
-    chunks = []
+def _read_response_bytes_eof(response, limit: int, *, deadline: float | None) -> tuple[bytes, bool]:
+    """Read up to ``limit`` bytes, returning ``(data, reached_eof)``."""
+    chunks: list[bytes] = []
     size = 0
+    complete = False
     while size < limit:
         remaining_build_execution_seconds()
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("registry response read deadline exceeded")
         chunk = getattr(response, "read1", response.read)(min(64 * 1024, limit - size))
         remaining_build_execution_seconds()
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("registry response read deadline exceeded")
         if not chunk:
+            complete = True
             break
         chunks.append(chunk)
         size += len(chunk)
-    return b"".join(chunks)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("registry response read deadline exceeded")
+    return b"".join(chunks), complete
+
+
+def _read_response_bytes(response, limit: int, *, deadline: float | None) -> bytes:
+    if deadline is None and remaining_build_execution_seconds() is None:
+        return response.read(limit)
+    return _read_response_bytes_eof(response, limit, deadline=deadline)[0]
 
 
 def _upload_blocks(body):
@@ -911,15 +793,6 @@ class RegistryUsageStore:
         "registry_images": "image_ref repository tag last_used_at",
         "registry_leases": "repository tag owner acquired_at renewed_at expires_at digest",
     }
-    _SCHEMA = """
-        BEGIN IMMEDIATE;
-        CREATE TABLE IF NOT EXISTS registry_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation INTEGER NOT NULL CHECK (generation >= 0)) STRICT;
-        CREATE TABLE IF NOT EXISTS registry_images (image_ref TEXT NOT NULL, repository TEXT NOT NULL, tag TEXT NOT NULL, last_used_at TEXT NOT NULL, PRIMARY KEY (repository, tag)) STRICT;
-        CREATE TABLE IF NOT EXISTS registry_leases (repository TEXT NOT NULL, tag TEXT NOT NULL, owner TEXT NOT NULL, acquired_at TEXT NOT NULL, renewed_at TEXT NOT NULL, expires_at TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (repository, tag, owner)) STRICT;
-        INSERT OR IGNORE INTO registry_meta VALUES (1, 0);
-        PRAGMA user_version = 1;
-        COMMIT;
-    """
     _USAGE_UPSERT = "INSERT OR REPLACE INTO registry_images VALUES (?, ?, ?, ?)"
 
     def __init__(self, path: Path) -> None:
@@ -1159,46 +1032,7 @@ class RegistryUsageStore:
         digest: str,
         now: datetime | None = None,
     ) -> RegistryImageLease:
-        repository, tag, owner = _validate_lease_identity(repository, tag, owner)
-        digest = _validate_lease_digest(digest)
-        timestamp = _as_utc(now or datetime.now(timezone.utc))
-        key = (repository, tag, owner)
-        with self._transaction() as conn:
-            row = conn.execute(
-                "SELECT repository, tag, owner, acquired_at, renewed_at, "
-                "expires_at, digest FROM registry_leases "
-                "WHERE repository = ? AND tag = ? AND owner = ?",
-                key,
-            ).fetchone()
-            previous = self._lease_from_row(row) if row is not None else None
-            if previous is not None and not previous.is_active(timestamp):
-                conn.execute(
-                    "DELETE FROM registry_leases "
-                    "WHERE repository = ? AND tag = ? AND owner = ?",
-                    key,
-                )
-                previous = None
-            if previous is not None and previous.digest != digest:
-                raise ValueError("registry lease/reference digest is immutable")
-            if previous is not None and not previous.expires_at:
-                # Permanent references are identity fences, not heartbeats.
-                # Re-observing one must be an O(1), write-free operation.
-                return previous
-            reference = RegistryImageLease(
-                repository,
-                tag,
-                owner,
-                previous.acquired_at if previous else timestamp.isoformat(),
-                timestamp.isoformat(),
-                "",
-                digest,
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO registry_leases VALUES (?, ?, ?, ?, ?, ?, ?)",
-                astuple(reference),
-            )
-            self._advance_generation_unlocked(conn)
-            return reference
+        return self._put_lease(repository, tag, owner, None, digest, now, preserve_permanent=True)
 
     def renew_lease(
         self,
@@ -1210,7 +1044,7 @@ class RegistryUsageStore:
         digest: str,
         now: datetime | None = None,
     ) -> RegistryImageLease:
-        return self._put_lease(repository, tag, owner, ttl_seconds, digest, now, True)
+        return self._put_lease(repository, tag, owner, ttl_seconds, digest, now, require_existing=True)
 
     def _put_lease(
         self,
@@ -1221,6 +1055,7 @@ class RegistryUsageStore:
         digest: str,
         now: datetime | None,
         require_existing: bool = False,
+        preserve_permanent: bool = False,
     ) -> RegistryImageLease:
         repository, tag, owner = _validate_lease_identity(repository, tag, owner)
         digest = _validate_lease_digest(digest)
@@ -1246,10 +1081,14 @@ class RegistryUsageStore:
                     "DELETE FROM registry_leases "
                     "WHERE repository = ? AND tag = ? AND owner = ?", key,
                 )
-                self._advance_generation_unlocked(conn)
+                if not preserve_permanent:
+                    self._advance_generation_unlocked(conn)
                 previous = None
             if previous is not None and previous.digest != digest:
                 raise ValueError("registry lease/reference digest is immutable")
+            if preserve_permanent and previous is not None and not previous.expires_at:
+                # Permanent references are identity fences, not heartbeats: O(1), write-free.
+                return previous
             if previous is not None or not require_existing:
                 lease = RegistryImageLease(
                     repository,
