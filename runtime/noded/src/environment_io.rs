@@ -206,7 +206,7 @@ impl MountTable {
             && let Ok(meta) = fs::metadata(path)
         {
             let dev = meta.dev();
-            let key = format!("{}:{}", libc::major(dev), libc::minor(dev));
+            let key = format!("{}:{}", dev_major(dev), dev_minor(dev));
             if self.bound_elsewhere(&key, &path.to_string_lossy()) {
                 return true;
             }
@@ -221,6 +221,16 @@ impl MountTable {
         };
         self.bound_elsewhere(&device, &target) || self.is_lower(path)
     }
+}
+
+/// Linux `dev_t` major/minor decoding (same bit layout as glibc/musl `sys/sysmacros.h`),
+/// written in pure Rust so `build_pinned.sh`'s static `libc::*` symbol audit passes.
+fn dev_major(dev: u64) -> u32 {
+    (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0x0000_0fff)) as u32
+}
+
+fn dev_minor(dev: u64) -> u32 {
+    (((dev >> 12) & 0xffff_ff00) | (dev & 0x0000_00ff)) as u32
 }
 
 // ---------------------------------------------------------------------------
@@ -866,7 +876,7 @@ async fn start_nydusd_device(
         .map_err(|e| BindError::Other(format!("open {}: {e}", device.display())))?;
     let meta = file.metadata().map_err(|e| BindError::Other(e.to_string()))?;
     let rdev = meta.rdev();
-    if (meta.mode() & libc::S_IFMT) != libc::S_IFBLK || libc::major(rdev) != 43 {
+    if (meta.mode() & libc::S_IFMT) != libc::S_IFBLK || dev_major(rdev) != 43 {
         return Err(BindError::Other("nydusd export requires a real Linux NBD device".into()));
     }
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -876,7 +886,7 @@ async fn start_nydusd_device(
         }
         return Err(BindError::Other(format!("flock {}: {err}", device.display())));
     }
-    let sysfs = PathBuf::from("/sys/dev/block").join(format!("{}:{}", libc::major(rdev), libc::minor(rdev)));
+    let sysfs = PathBuf::from("/sys/dev/block").join(format!("{}:{}", dev_major(rdev), dev_minor(rdev)));
     if !NydusdDevice::owner_pid_at(&sysfs).is_empty() {
         return Err(BindError::Busy);
     }

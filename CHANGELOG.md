@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.1 - 2026-12-13 (workers)
+
+- **Fix static musl symbol audit in `runtime/noded` (`environment_io.rs`):**
+  - Replace inline `libc::major` / `libc::minor` calls with pure-Rust Linux `dev_t` decoding so `runtime/noded/build_pinned.sh`'s `nm` symbol verification passes cleanly on `x86_64-unknown-linux-musl`.
+
 ## 0.12.0 - 2026-12-13 (gateway, workers, builders)
 
 - **Zero-Python sandbox workers & `.sh` init templates:**
