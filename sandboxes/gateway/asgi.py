@@ -78,22 +78,16 @@ class _AsgiBodyReader:
     def read(self, size: int = -1) -> bytes:
         if size == 0:
             return b""
-        if size < 0:
-            while not self._eof:
-                chunk = anyio.from_thread.run(self._next_chunk)
-                if chunk is None:
-                    self._eof = True
-                else:
-                    self._buf.extend(chunk)
-            out = bytes(self._buf)
-            self._buf.clear()
-            return out
-        while len(self._buf) < size and not self._eof:
+        while not self._eof and (size < 0 or len(self._buf) < size):
             chunk = anyio.from_thread.run(self._next_chunk)
             if chunk is None:
                 self._eof = True
             else:
                 self._buf.extend(chunk)
+        if size < 0:
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
         out = bytes(self._buf[:size])
         del self._buf[:size]
         return out
@@ -112,20 +106,14 @@ class _DeferredNodeRpc:
     headers: dict[str, str]
     body: bytes | None = None
     timeout: float = DEFAULT_PROXY_TIMEOUT_SECONDS
-    event_poll: bool = False
-    held_read: bool = False
     release: Callable[[], None] | None = None
     project: Callable[[int, Any, bytes], tuple[int, Any, bytes]] | None = None
-    trace_headers: dict[str, str] | None = None
-    telemetry: Telemetry | None = None
 
 
 @dataclass
 class _DeferredProvider:
     provider: Callable[[], Awaitable[tuple[int, Any, bytes]]]
     release: Callable[[], None] | None = None
-    trace_headers: dict[str, str] | None = None
-    telemetry: Telemetry | None = None
 
 
 @dataclass
@@ -979,15 +967,9 @@ class UvicornGatewayServer:
         held_read: bool = False,
         project: Callable[[int, Any, bytes], tuple[int, Any, bytes]] | None = None,
     ) -> None:
+        del trace_headers, telemetry, event_poll, held_read
         if response_provider is not None:
-            exchange._defer_proxy(
-                _DeferredProvider(
-                    provider=response_provider,
-                    release=release,
-                    trace_headers=trace_headers,
-                    telemetry=telemetry,
-                )
-            )
+            exchange._defer_proxy(_DeferredProvider(provider=response_provider, release=release))
             return
         if not url:
             raise ValueError("deferred proxy response requires url or response_provider")
@@ -998,12 +980,8 @@ class UvicornGatewayServer:
                 headers=dict(headers or {}),
                 body=body,
                 timeout=DEFAULT_PROXY_TIMEOUT_SECONDS if timeout is None else float(timeout),
-                event_poll=event_poll,
-                held_read=held_read,
                 release=release,
                 project=project,
-                trace_headers=trace_headers,
-                telemetry=telemetry,
             )
         )
 
@@ -1051,11 +1029,7 @@ class UvicornGatewayServer:
             if self._closed:
                 return
             self._closed = True
-            self._should_exit = True
-            uv = self._uvicorn_server
-        if uv is not None:
-            uv.should_exit = True
-        self._stopped.wait(timeout=10.0)
+        self.shutdown()
         try:
             self._sock.close()
         except OSError:

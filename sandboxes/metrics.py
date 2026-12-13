@@ -666,11 +666,7 @@ def _sum_resources(items: list[Any], attr: str) -> ResourceQuantity:
 
 
 def _oldest_age_seconds(items: list[Any]) -> int:
-    now = utc_now()
-    return max(
-        (max(0, int((now - created).total_seconds())) for item in items if (created := parse_iso_datetime(getattr(item, "created_at", ""))) is not None),
-        default=0,
-    )
+    return _oldest_program_age_seconds((getattr(item, "created_at", "") for item in items), utc_now())
 
 
 def _oldest_program_age_seconds(timestamps: Any, now: Any) -> int:
@@ -705,9 +701,8 @@ def _scale_up_summary(values: list[int]) -> dict[str, Any]:
 
 
 def _percentile(sorted_values: list[int], quantile: float) -> int:
-    if not sorted_values:
-        return 0
-    return sorted_values[int(round((len(sorted_values) - 1) * max(0.0, min(1.0, quantile))))]
+    val = _percentile_float(sorted_values, quantile)
+    return 0 if val is None else int(val)
 
 
 def _duration_ms(start: object, end: object) -> int | None:

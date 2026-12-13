@@ -732,13 +732,7 @@ class AutoscalerStateStore:
 
         retain = max(0, int(keep))
         with self._transaction() as conn:
-            before = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM provider_operations "
-                    "WHERE state IN ('settled', 'failed')"
-                ).fetchone()[0]
-            )
-            conn.execute(
+            cur = conn.execute(
                 """
                 DELETE FROM provider_operations
                 WHERE operation_id IN (
@@ -750,13 +744,7 @@ class AutoscalerStateStore:
                 """,
                 (retain,),
             )
-            after = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM provider_operations "
-                    "WHERE state IN ('settled', 'failed')"
-                ).fetchone()[0]
-            )
-        return before - after
+            return max(0, int(cur.rowcount or 0))
 
     def _transition_operation(
         self,

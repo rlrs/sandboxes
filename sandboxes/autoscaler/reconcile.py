@@ -259,29 +259,25 @@ def _evaluate_with_counterfactual_drains(
     provider_state: AutoscalerStateStore | None,
     operation_deployment_id: str,
 ) -> _ScaleEvaluation:
-    decision = evaluate_scale(
-        sandbox_nodes,
-        sandbox_demand,
-        effective_policy,
-        live_signals=live_scale_signals,
-    )
-    dedicated_decision = (
-        evaluate_scale(
-            dedicated_sandbox_nodes,
-            dedicated_demand,
-            dedicated_policy,
-            live_signals=None,
+    def _eval(reopen: set[str] | None = None):
+        wrap = (lambda ns: nodes_with_drain_admission_reopened(ns, reopen)) if reopen else (lambda ns: ns)
+        return (
+            evaluate_scale(wrap(sandbox_nodes), sandbox_demand, effective_policy, live_signals=live_scale_signals),
+            (
+                evaluate_scale(wrap(dedicated_sandbox_nodes), dedicated_demand, dedicated_policy, live_signals=None)
+                if dedicated_policy is not None
+                else None
+            ),
+            evaluate_builder_scale(
+                wrap(builder_nodes),
+                pending_builds=builder_pending,
+                prepared_builders=builder_prepared,
+                policy=effective_policy,
+                max_builder_nodes=max_builder_nodes,
+            ),
         )
-        if dedicated_policy is not None
-        else None
-    )
-    builder_decision = evaluate_builder_scale(
-        builder_nodes,
-        pending_builds=builder_pending,
-        prepared_builders=builder_prepared,
-        policy=effective_policy,
-        max_builder_nodes=max_builder_nodes,
-    )
+
+    decision, dedicated_decision, builder_decision = _eval()
     pending_drain_intents: list[DrainIntent] = []
     irreversible_stop_job_ids: set[str] = set()
     if not drain_workflow_enabled or provider_state is None:
@@ -328,28 +324,7 @@ def _evaluate_with_counterfactual_drains(
         and node.heartbeat_fresh
     }
     if reopen_job_ids:
-        decision = evaluate_scale(
-            nodes_with_drain_admission_reopened(sandbox_nodes, reopen_job_ids),
-            sandbox_demand,
-            effective_policy,
-            live_signals=live_scale_signals,
-        )
-        if dedicated_policy is not None:
-            dedicated_decision = evaluate_scale(
-                nodes_with_drain_admission_reopened(
-                    dedicated_sandbox_nodes, reopen_job_ids
-                ),
-                dedicated_demand,
-                dedicated_policy,
-                live_signals=None,
-            )
-        builder_decision = evaluate_builder_scale(
-            nodes_with_drain_admission_reopened(builder_nodes, reopen_job_ids),
-            pending_builds=builder_pending,
-            prepared_builders=builder_prepared,
-            policy=effective_policy,
-            max_builder_nodes=max_builder_nodes,
-        )
+        decision, dedicated_decision, builder_decision = _eval(reopen_job_ids)
     return _ScaleEvaluation(
         decision=decision,
         builder_decision=builder_decision,

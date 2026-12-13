@@ -377,28 +377,19 @@ class Telemetry:
             export_interval_millis=settings.export_interval_ms,
             export_timeout_millis=settings.export_timeout_ms,
         )
+        duration_agg = ExplicitBucketHistogramAggregation(
+            boundaries=OPERATION_DURATION_BUCKET_BOUNDARIES_SECONDS
+        )
         meter_provider = MeterProvider(
             resource=resource,
             metric_readers=[metric_reader],
             views=[
-                View(
-                    instrument_name="ucloud.platform.operation.duration",
-                    aggregation=ExplicitBucketHistogramAggregation(
-                        boundaries=OPERATION_DURATION_BUCKET_BOUNDARIES_SECONDS
-                    ),
-                ),
-                View(
-                    instrument_name="ucloud.platform.postgres.duration",
-                    aggregation=ExplicitBucketHistogramAggregation(
-                        boundaries=OPERATION_DURATION_BUCKET_BOUNDARIES_SECONDS
-                    ),
-                ),
-                View(
-                    instrument_name="ucloud.platform.event_loop.lag",
-                    aggregation=ExplicitBucketHistogramAggregation(
-                        boundaries=OPERATION_DURATION_BUCKET_BOUNDARIES_SECONDS
-                    ),
-                ),
+                View(instrument_name=name, aggregation=duration_agg)
+                for name in (
+                    "ucloud.platform.operation.duration",
+                    "ucloud.platform.postgres.duration",
+                    "ucloud.platform.event_loop.lag",
+                )
             ],
         )
         return cls(
@@ -618,10 +609,6 @@ class ObservedSpan:
         attributes: Mapping[str, Any] | None = None,
     ) -> None:
         self._span.add_event(name, _flatten_attributes(attributes or {}))
-
-    def set_error(self, error: BaseException | str) -> None:
-        self._error = True
-        set_span_error(self._span, error)
 
 
 def set_span_error(span: trace.Span | ObservedSpan, error: BaseException | str) -> None:

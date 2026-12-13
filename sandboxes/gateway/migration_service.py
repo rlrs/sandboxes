@@ -472,38 +472,27 @@ class SandboxMigrations:
             if source is None:
                 sandbox_proxy.write_missing_sandbox_route(ex, sandbox_id)
                 return
-            if soft_drain and source.worker_state == "attached" and not is_portable_parked_route(source):
-                if source.state.lower() != "parked" or source.delete_operation_id:
-                    sandbox_proxy.write_wake_unavailable(
-                        ex,
-                        WakeUnavailable(
-                            "sandbox is no longer a parked sandbox",
-                            error_code="migration_source_not_parked",
-                            retry_after=1,
-                        ),
-                    )
-                    return
-                published, pub_err = self.publish_route_for_detach(ex, source)
-                if published is None:
-                    sandbox_proxy.write_wake_unavailable(
-                        ex,
-                        WakeUnavailable(
-                            pub_err or "sandbox is no longer a parked sandbox",
-                            error_code="migration_source_not_parked",
-                            retry_after=1,
-                        ),
-                    )
-                    return
-                source = published
-            if soft_drain and not is_portable_parked_route(source):
+            def _not_parked(message: str) -> None:
                 sandbox_proxy.write_wake_unavailable(
                     ex,
                     WakeUnavailable(
-                        "sandbox is no longer a published park",
+                        message,
                         error_code="migration_source_not_parked",
                         retry_after=1,
                     ),
                 )
+
+            if soft_drain and source.worker_state == "attached" and not is_portable_parked_route(source):
+                if source.state.lower() != "parked" or source.delete_operation_id:
+                    _not_parked("sandbox is no longer a parked sandbox")
+                    return
+                published, pub_err = self.publish_route_for_detach(ex, source)
+                if published is None:
+                    _not_parked(pub_err or "sandbox is no longer a parked sandbox")
+                    return
+                source = published
+            if soft_drain and not is_portable_parked_route(source):
+                _not_parked("sandbox is no longer a published park")
                 return
             destination = self.select_destination(ex, source, requested_node_id=requested_destination)
             if destination is None:

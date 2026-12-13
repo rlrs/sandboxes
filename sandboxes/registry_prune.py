@@ -148,6 +148,16 @@ def remove_stale_private_build_image_records(
     return store.delete_by_tags(tags_to_remove)
 
 
+def _tag_clock(config: DeploymentConfig, usage_store: RegistryUsageStore):
+    usage_snapshot = usage_store.snapshot()
+    data_dir = (
+        config.registry_data_dir()
+        if config.registry_store.kind == "filesystem" and config.registry_data_dir().is_dir()
+        else None
+    )
+    return usage_snapshot, data_dir, RegistryTagClock(data_dir, usage_snapshot.records)
+
+
 def run_lru_eviction(
     config: DeploymentConfig,
     client: RegistryClient,
@@ -160,13 +170,7 @@ def run_lru_eviction(
     """Evict managed images, oldest use first, down to the target usage."""
 
     grace = config.registry_reference_grace_seconds
-    usage_snapshot = usage_store.snapshot()
-    data_dir = (
-        config.registry_data_dir()
-        if config.registry_store.kind == "filesystem"
-        and config.registry_data_dir().is_dir()
-        else None
-    )
+    usage_snapshot, _data_dir, tag_time = _tag_clock(config, usage_store)
     routing_store = open_routing_store(config.routing_file())
 
     def blobs(repository: str, digest: str) -> dict[str, int]:
@@ -183,7 +187,7 @@ def run_lru_eviction(
                 for record in images
                 if (record.repository, record.digest) not in dispatched
             ],
-            tag_time=RegistryTagClock(data_dir, usage_snapshot.records),
+            tag_time=tag_time,
             blobs=blobs,
         ),
         used_bytes=usage.used_bytes,
@@ -249,15 +253,8 @@ def run_reference_retention(
     if not repositories:
         return result
     catalog = set(client.catalog())
-    usage_snapshot = usage_store.snapshot()
+    usage_snapshot, _data_dir, tag_time = _tag_clock(config, usage_store)
     leased = usage_snapshot.active_lease_digests()
-    data_dir = (
-        config.registry_data_dir()
-        if config.registry_store.kind == "filesystem"
-        and config.registry_data_dir().is_dir()
-        else None
-    )
-    tag_time = RegistryTagClock(data_dir, usage_snapshot.records)
     now = utc_now()
 
     def present(reason: str) -> bool:
@@ -422,14 +419,7 @@ def run_rafs_oci_release(
         client, environments_cfg.repository, trusted_keys
     )
     roots = ImageRootsStore(config.routing_file())
-    usage_snapshot = usage_store.snapshot()
-    data_dir = (
-        config.registry_data_dir()
-        if config.registry_store.kind == "filesystem"
-        and config.registry_data_dir().is_dir()
-        else None
-    )
-    tag_time = RegistryTagClock(data_dir, usage_snapshot.records)
+    _usage_snapshot, data_dir, tag_time = _tag_clock(config, usage_store)
     now = utc_now()
     grace = config.registry_reference_grace_seconds
     cutoff = now - timedelta(seconds=grace)

@@ -184,27 +184,26 @@ def validate_recipe(raw):
             "dockerfile": dockerfile, "build_args": dict(sorted(build_args.items())), "retention": retention, **index}
 
 
-def keep_context(uploads, kept, digest, size):
-    """Copy an uploaded build context into the recipes' own store, which never
-    expires (uploads age out after a day; a recipe may wait much longer)."""
+def _copy_context_if_missing(src, dst, digest, size, *, touch_dst: bool = False):
     try:
-        if kept.size(digest) == size:
+        existing = dst.size_and_touch(digest) if touch_dst else dst.size(digest)
+        if existing == size:
             return
     except (FileNotFoundError, ValueError):
         pass
-    with uploads.open(digest) as reader:
-        kept.put_with_status(digest, reader, content_length=size)
+    with src.open(digest) as reader:
+        dst.put_with_status(digest, reader, content_length=size)
+
+
+def keep_context(uploads, kept, digest, size):
+    """Copy an uploaded build context into the recipes' own store, which never
+    expires (uploads age out after a day; a recipe may wait much longer)."""
+    _copy_context_if_missing(uploads, kept, digest, size)
 
 
 def restore_context(kept, uploads, digest, size):
     """Put a recipe's context back where builds read it, when it aged out."""
-    try:
-        if uploads.size_and_touch(digest) == size:
-            return
-    except (FileNotFoundError, ValueError):
-        pass
-    with kept.open(digest) as reader:
-        uploads.put_with_status(digest, reader, content_length=size)
+    _copy_context_if_missing(kept, uploads, digest, size, touch_dst=True)
 
 
 def build_payload(recipe):

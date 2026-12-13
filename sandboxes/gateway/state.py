@@ -123,12 +123,6 @@ class BuildOwnerCache:
         with self._lock:
             return key in self.metrics_seen
 
-    def mark_metric_recorded(self, key: tuple[str, str]) -> None:
-        with self._lock:
-            self.metrics_seen[key] = None
-            while len(self.metrics_seen) > self._max_entries:
-                self.metrics_seen.popitem(last=False)
-
     def record_metric_once(
         self,
         key: tuple[str, str],

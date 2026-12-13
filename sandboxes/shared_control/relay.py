@@ -493,22 +493,13 @@ class PostgresRelayState:
             await self._notify(conn, "q:" + rollout_id)
             return True
 
-    async def _retire_registration(self, conn, rollout, token, now):
-        rows = await (
-            await conn.execute(
-                "SELECT * FROM relay_requests WHERE deployment_id=%s AND rollout_id=%s AND registration_token=%s AND (state!='completed' OR delivery_pending) ORDER BY request_id FOR UPDATE",
-                (self.deployment, rollout, token),
-            )
-        ).fetchall()
+    async def _retire_request_rows(self, conn, rows, message, code, now):
         for row in rows:
             if row["state"] != "completed":
                 await self._complete(
                     conn,
                     row,
-                    api.RelayWorkerResponse(
-                        410,
-                        api._openai_error("rollout unregistered", "relay_unregistered"),
-                    ),
+                    api.RelayWorkerResponse(410, api._openai_error(message, code)),
                     now,
                     defer=False,
                 )
@@ -518,6 +509,15 @@ class PostgresRelayState:
                 "UPDATE relay_lifecycle SET done=true, claim_token=NULL, claim_until=NULL WHERE deployment_id=%s AND request_id=%s",
                 (self.deployment, row["request_id"]),
             )
+
+    async def _retire_registration(self, conn, rollout, token, now):
+        rows = await (
+            await conn.execute(
+                "SELECT * FROM relay_requests WHERE deployment_id=%s AND rollout_id=%s AND registration_token=%s AND (state!='completed' OR delivery_pending) ORDER BY request_id FOR UPDATE",
+                (self.deployment, rollout, token),
+            )
+        ).fetchall()
+        await self._retire_request_rows(conn, rows, "rollout unregistered", "relay_unregistered", now)
         await conn.execute(
             "DELETE FROM relay_workers WHERE deployment_id=%s AND rollout_id=%s",
             (self.deployment, rollout),
@@ -1256,18 +1256,8 @@ class PostgresRelayState:
     async def reconcile_unavailable_callers(self, terminal):
         if not terminal:
             return
-        # Terminal history grows with the lifetime of the fleet. Restrict SQL
-        # work to callers that still have outstanding work in this deployment,
-        # rather than opening a transaction for every historical sandbox loss.
-        async with self.store.transaction("relay_terminal_candidates") as conn:
-            callers = await (
-                await conn.execute(
-                    "SELECT DISTINCT sandbox_id,sandbox_generation FROM relay_requests WHERE deployment_id=%s AND (state!='completed' OR delivery_pending)",
-                    (self.deployment,),
-                )
-            ).fetchall()
-        for caller in callers:
-            sandbox, generation = caller["sandbox_id"], caller["sandbox_generation"]
+        # Restrict SQL work to callers that still have outstanding work in this deployment.
+        for sandbox, generation in await self.pending_caller_incarnations():
             reason = terminal.get((sandbox, generation))
             if reason is None:
                 continue
@@ -1280,23 +1270,9 @@ class PostgresRelayState:
                         (self.deployment, sandbox, generation),
                     )
                 ).fetchall()
-                for row in rows:
-                    if row["state"] == "completed":
-                        await self._release(conn, row["request_id"])
-                    else:
-                        await self._complete(
-                            conn,
-                            row,
-                            api.RelayWorkerResponse(
-                                410,
-                                api._openai_error("sandbox caller unavailable", reason),
-                            ),
-                            await self._now(conn),
-                            defer=False,
-                        )
-                    await conn.execute(
-                        "UPDATE relay_lifecycle SET done=true,claim_token=NULL,claim_until=NULL WHERE deployment_id=%s AND request_id=%s",
-                        (self.deployment, row["request_id"]),
+                if rows:
+                    await self._retire_request_rows(
+                        conn, rows, "sandbox caller unavailable", reason, await self._now(conn)
                     )
 
     async def stats(self):

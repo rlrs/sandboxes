@@ -77,9 +77,6 @@ class PreparedNodeRequest:
         self.headers = headers
         self.data = data
 
-    def get_method(self) -> str:
-        return self.method
-
     def header_items(self) -> list[tuple[str, str]]:
         return list(self.headers.items())
 
