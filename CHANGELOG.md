@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.3 - 2026-12-13 (gateway, workers)
+
+- **Upgrade pinned gVisor runtime to `release-20261207.4` (`45c1d7d9be43d6c6f93656c5abe3b507d6073f59`):**
+  - Remediates `CVE-2026-95702`, `CVE-2026-96812`, and the December 2026 `systrap` + `DirectFS` sandbox-escape fixes (`#15597`, `#18072`, `#18073`, `#18074`), plus upstream EROFS regular-file validation (`#18119`), read-only restore directory hardening (`#18061`), and `memprofilerate=0` / `runsc-fd-parking` / `gvisor-proc-umounter` runtime improvements.
+  - Rebased our 6 custom patches onto `release-20261207.4` (`runtime/gvisor/20261207/0001..0006`); dropped `0003-ucloud-release-detached-mounts.patch` as upstream superseded both fixes (`04c849db`, `5ebae40b`).
+  - Updated `runtime/gvisor/build_pinned.sh`, `sandboxes/gvisor_distribution.py`, `sandboxes/vm_init.py`, and `runtime/noded/src/standalone.rs` to package and fingerprint all 7 upstream gVisor sidecars (`checkpointgofer`, `gvisor-proc-umounter`, `gvisor-sentry-prewarmer`, `gvisor_sentry`, `runsc-fd-parking`, `runsc-metric-server`, `runsc-netgofer`).
+
 ## 0.12.2 - 2026-12-13 (gateway, workers)
 
 - **Worker density & per-sandbox overhead optimizations:**

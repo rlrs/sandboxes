@@ -230,7 +230,7 @@ class RepackNodeBundleTests(unittest.TestCase):
             )
             direct = manifest["runtime"]["direct_runsc"]
             self.assertEqual(direct["commit"], GVISOR_COMMIT)
-            self.assertEqual(len(direct["sidecars"]), 4)
+            self.assertEqual(len(direct["sidecars"]), len(GVISOR_SIDECARS))
             for item in [
                 direct,
                 *direct["sidecars"],

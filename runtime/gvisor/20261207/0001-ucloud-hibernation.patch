@@ -1,8 +1,8 @@
-diff --git a/pkg/sentry/control/state.go b/pkg/sentry/control/state.go
-index 158bd8b..98c5d63 100644
---- a/pkg/sentry/control/state.go
-+++ b/pkg/sentry/control/state.go
-@@ -80,6 +80,10 @@ type SaveOpts struct {
+diff --git a/pkg/sentry/control/controlapi/state.go b/pkg/sentry/control/controlapi/state.go
+index eaf3c9c7..f453c258 100644
+--- a/pkg/sentry/control/controlapi/state.go
++++ b/pkg/sentry/control/controlapi/state.go
+@@ -38,6 +38,10 @@ type SaveOpts struct {
  	// file.
  	AppMFExcludeCommittedZeroPages bool `json:"app_mf_exclude_committed_zero_pages"`
  
@@ -13,7 +13,11 @@ index 158bd8b..98c5d63 100644
  	// HavePagesFile indicates whether the pages file and its corresponding
  	// metadata file is provided.
  	HavePagesFile bool `json:"have_pages_file"`
-@@ -140,6 +144,7 @@ func ConvertToStateSaveOpts(o *SaveOpts) (*state.SaveOpts, error) {
+diff --git a/pkg/sentry/control/state.go b/pkg/sentry/control/state.go
+index 42492685..564e5fdb 100644
+--- a/pkg/sentry/control/state.go
++++ b/pkg/sentry/control/state.go
+@@ -66,6 +66,7 @@ func ConvertToStateSaveOpts(o *controlapi.SaveOpts) (*state.SaveOpts, error) {
  		Key:                            o.Key,
  		Metadata:                       o.Metadata,
  		AppMFExcludeCommittedZeroPages: o.AppMFExcludeCommittedZeroPages,
@@ -22,32 +26,32 @@ index 158bd8b..98c5d63 100644
  		CudaCheckpointPath:             o.CudaCheckpointPath,
  		CudaCheckpointSequential:       o.CudaCheckpointSequential,
 diff --git a/pkg/sentry/kernel/fscheckpoint.go b/pkg/sentry/kernel/fscheckpoint.go
-index 50a6374..3d0376a 100644
+index e3e1d7ae..20090724 100644
 --- a/pkg/sentry/kernel/fscheckpoint.go
 +++ b/pkg/sentry/kernel/fscheckpoint.go
-@@ -82,7 +82,7 @@ func (k *Kernel) FSSave(ctx context.Context, opts *FSSaveOpts) error {
+@@ -120,7 +120,7 @@ func (k *Kernel) FSSave(ctx context.Context, opts *FSSaveOpts) (err error) {
  	if opts.ExitAfterSaving {
  		defer k.Kill(linux.WaitStatusExit(0)) // consistent with sentry/state.SaveOpts.Save
  	}
--	err := k.quiescePausedAnd(ctx, func() error {
-+	err := k.quiescePausedAnd(ctx, true, func() error {
- 		return k.fsSaveLocked(ctx, opts)
- 	})
- 	k.SignalAllFSSaveWaiters(err)
+-	return k.quiescePausedAnd(ctx, func() error {
++	return k.quiescePausedAnd(ctx, true, func() error {
+ 		for i := range opts.Bundles {
+ 			if err := k.fsSaveLocked(ctx, &opts.Bundles[i], opts.RunscVersion, nil /* mfsToSave */, nil /* matchCtx */); err != nil {
+ 				return fmt.Errorf("bundle %d: %w", i, err)
 diff --git a/pkg/sentry/kernel/kernel.go b/pkg/sentry/kernel/kernel.go
-index 1acd933..e45cc2d 100644
+index 7ac15dd5..9415ee8f 100644
 --- a/pkg/sentry/kernel/kernel.go
 +++ b/pkg/sentry/kernel/kernel.go
-@@ -666,7 +666,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
- 	return nil
- }
- 
+@@ -759,7 +759,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
+ // +checklocksexclude:k.extMu
+ // +checklocksexclude:k.runningTasksMu
+ // +checklocksexclude:k.tasks.mu
 -func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
 +func (k *Kernel) quiescePausedAnd(ctx context.Context, resumeTime bool, f func() error) error {
  	// Do not allow other Kernel methods to affect it while it's being saved.
  	k.extMu.Lock()
  	defer k.extMu.Unlock()
-@@ -677,13 +677,16 @@ func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
+@@ -770,13 +770,16 @@ func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
  
  	// Stop time.
  	k.pauseTimeLocked(ctx)
@@ -66,60 +70,75 @@ index 1acd933..e45cc2d 100644
  }
  
  // +stateify savable
-@@ -714,7 +717,7 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
- // pagesMetadata, and pagesFile, even if it returns a non-nil error.
- //
- // Preconditions: The kernel must be paused throughout the call to SaveTo.
--func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts) error {
-+func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, appMFExternalBacking, resume bool, fsOpts *FSSaveOpts) error {
- 	if hostarch.PageSize != 4096 {
- 		return fmt.Errorf("save is not supported with %dK page size", hostarch.PageSize/1024)
+@@ -811,7 +814,7 @@ func savePrivateMFs(ctx context.Context, w io.Writer, mfsToSave map[checkpoint.R
+ // +checklocksexclude:k.extMu
+ // +checklocksexclude:k.runningTasksMu
+ // +checklocksexclude:k.tasks.mu
+-func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
++func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, appMFExternalBacking, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool) error {
+ 	// The bypass is part of the saved task state, so it is armed before the
+ 	// state is written and covers both resuming after the save and restoring.
+ 	k.armSeccompRestartSyscallBypasses()
+@@ -837,20 +840,20 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
  	}
-@@ -758,7 +761,7 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
- 
- 	splitFS := fsOpts != nil
+ 	defer fsCleanup.Clean()
  
 -	return k.quiescePausedAnd(ctx, func() error {
 +	return k.quiescePausedAnd(ctx, !appMFExternalBacking, func() error {
- 		// Discard unsavable mappings, such as those for host file descriptors.
- 		if err := k.invalidateUnsavableMappings(ctx); err != nil {
- 			return fmt.Errorf("failed to invalidate unsavable mappings: %v", err)
-@@ -792,7 +795,7 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
- 				if splitFS {
- 					mfsToSaveActual = filterMFsToSave(mfsToSave, fsOpts)
- 				}
--				mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages) // transfers ownership
-+				mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, appMFExternalBacking) // transfers ownership
- 			}()
- 			pagesCleanup.Release()
- 			// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
-@@ -859,7 +862,7 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
- 			if splitFS {
- 				mfsToSaveActual = filterMFsToSave(mfsToSave, fsOpts)
- 			}
--			mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages)
-+			mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, appMFExternalBacking)
- 			if mfSaveErr != nil {
- 				return mfSaveErr
- 			}
-@@ -888,7 +891,7 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
+ 		if graphEngine != nil {
+ 			prevGraphEngine := state.GraphEngineEnabled()
+ 			state.EnableGraphEngine(*graphEngine)
+ 			defer state.EnableGraphEngine(prevGraphEngine)
+ 		}
+-		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
++		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, appMFExternalBacking, resume, fsOpts, vfsOpts, &stateFileCleanup, &pagesCleanup, &fsCleanup)
+ 	})
+ }
+ 
+ // saveToLocked saves the kernel state while the kernel is paused and quiesced.
+ //
+ // Preconditions: The kernel must be paused and quiesced.
+-func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
++func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, appMFExternalBacking, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) error {
+ 	saveStart := time.Now()
+ 
+ 	// Discard unsavable mappings, such as those for host file descriptors.
+@@ -893,7 +896,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
+ 		mfSaveWg.Add(1)
+ 		go func() {
+ 			defer mfSaveWg.Done()
+-			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume) // transfers ownership
++			mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, appMFExternalBacking, resume) // transfers ownership
+ 		}()
+ 		pagesCleanup.Release()
+ 		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
+@@ -958,7 +961,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
+ 			return mfSaveErr
+ 		}
+ 	} else {
+-		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume)
++		mfSaveErr = k.saveMemoryFiles(ctx, stateFile, nil, nil, mfsToSaveActual, appMFExcludeCommittedZeroPages, appMFExternalBacking, resume)
+ 		if mfSaveErr != nil {
+ 			return mfSaveErr
+ 		}
+@@ -986,7 +989,7 @@ func (k *Kernel) BeforeResume(ctx context.Context) {
  // pagesFile must be non-nil, saveMemoryFiles takes ownership of both
  // pagesMetadata and pagesFile (even if it returns a non-nil error), and
  // MemoryFile state will be saved to pagesMetadata and pagesFile.
--func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages bool) error {
-+func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, appMFExternalBacking bool) error {
+-func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume bool) error {
++func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, appMFExternalBacking, resume bool) error {
  	memoryStart := time.Now()
  
  	pmw := w
-@@ -901,6 +904,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
- 
+@@ -1000,6 +1003,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
  	mfOpts := pgalloc.SaveOpts{
  		ExcludeCommittedZeroPages: appMFExcludeCommittedZeroPages,
+ 		ExitAfterSaving:           !resume,
 +		ExternalBacking:           appMFExternalBacking,
  	}
  	var (
  		asyncPageSaveWg      sync.WaitGroup
-@@ -930,6 +934,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
+@@ -1029,6 +1033,7 @@ func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata
  	// appMFExcludeCommittedZeroPages is expected to reflect application memory
  	// usage behavior, but not necessarily usage of private MemoryFiles.
  	mfOpts.ExcludeCommittedZeroPages = false
@@ -128,33 +147,33 @@ index 1acd933..e45cc2d 100644
  		return err
  	}
 diff --git a/pkg/sentry/kernel/kernel_restore.go b/pkg/sentry/kernel/kernel_restore.go
-index 0081d8f..30a71d2 100644
+index 5f788c2d..48ad1448 100644
 --- a/pkg/sentry/kernel/kernel_restore.go
 +++ b/pkg/sentry/kernel/kernel_restore.go
-@@ -321,18 +321,18 @@ type privateMFsInfo struct {
+@@ -377,18 +377,18 @@ type privateMFsInfo struct {
  // If timeline is provided, it will be used to track async page loading.
  // It takes ownership of the timeline, and will end it when done loading all
  // pages.
--func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline) *AsyncMFLoader {
-+func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, mainMFExternalBacking bool, timeline *timing.Timeline) *AsyncMFLoader {
+-func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) *AsyncMFLoader {
++func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, mainMFExternalBacking bool, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) *AsyncMFLoader {
  	mfl := &AsyncMFLoader{
  		privateMFsChan: make(chan privateMFsInfo, 1),
  	}
  	mfl.mainMFStartWg.Add(1)
  	mfl.metadataWg.Add(1)
  	mfl.loadWg.Add(1)
--	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, timeline)
-+	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, mainMFExternalBacking, timeline)
+-	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, timeline, pageLoadOpts)
++	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, mainMFExternalBacking, timeline, pageLoadOpts)
  	return mfl
  }
  
--func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline) {
-+func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, mainMFExternalBacking bool, timeline *timing.Timeline) {
+-func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) {
++func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, mainMFExternalBacking bool, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) {
  	defer timeline.End()
  	defer pagesMetadata.Close()
  	cu := cleanup.Make(func() {
-@@ -354,8 +354,9 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
- 	cu.Add(apfl.MemoryFilesDone)
+@@ -414,8 +414,9 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
+ 	mfl.apfl = apfl
  
  	opts := pgalloc.LoadOpts{
 -		PagesFile: apfl,
@@ -165,35 +184,36 @@ index 0081d8f..30a71d2 100644
  	}
  	// Note that we depend on opts.PagesFileOffset being carried between
  	// LoadFrom calls, so the same opts must be used for all calls.
-@@ -373,6 +374,7 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
+@@ -433,6 +434,7 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
  	}
  	timeline.Reached("waiting for privateMF info")
  	info := <-mfl.privateMFsChan
 +	opts.ExternalBacking = false
  	timeline.Reached("received privateMFs info")
  	log.Infof("Loading metadata for %d private MemoryFiles", len(info.mfmap))
- 	if err := loadPrivateMemoryFiles(info.ctx, pagesMetadata, info.mfmap, &opts); err != nil {
+ 	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts); err != nil {
 diff --git a/pkg/sentry/pgalloc/BUILD b/pkg/sentry/pgalloc/BUILD
-index feb4941..47325f5 100644
+index cf26f287..e58f487b 100644
 --- a/pkg/sentry/pgalloc/BUILD
 +++ b/pkg/sentry/pgalloc/BUILD
-@@ -209,9 +209,11 @@ go_test(
-     srcs = [
+@@ -229,10 +229,12 @@ go_test(
+         "pagesize_arm64_test.go",
          "pgalloc_64k_test.go",
          "pgalloc_test.go",
 +        "save_restore_external_test.go",
+         "save_restore_test.go",
      ],
-     library = ":pgalloc",
+     embed = [":pgalloc"],
      deps = [
 +        "//pkg/context",
+         "//pkg/errors/linuxerr",
          "//pkg/hostarch",
-         "//pkg/sentry/memmap",
-     ],
+         "//pkg/memutil",
 diff --git a/pkg/sentry/pgalloc/pgalloc.go b/pkg/sentry/pgalloc/pgalloc.go
-index 6c2eae3..71c865c 100644
+index b7a4da88..b39f633b 100644
 --- a/pkg/sentry/pgalloc/pgalloc.go
 +++ b/pkg/sentry/pgalloc/pgalloc.go
-@@ -366,6 +366,11 @@ type MemoryFileOpts struct {
+@@ -378,6 +378,11 @@ type MemoryFileOpts struct {
  	// DiskBackedFile indicates that the MemoryFile is backed by a file on disk.
  	DiskBackedFile bool
  
@@ -205,7 +225,7 @@ index 6c2eae3..71c865c 100644
  	// ResourceID is used to reassociate the MemoryFile with its replacement
  	// during restore.
  	ResourceID checkpoint.ResourceID
-@@ -436,9 +441,14 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
+@@ -453,9 +458,14 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
  		return nil, fmt.Errorf("invalid MemoryFileOpts.DelayedEviction: %v", opts.DelayedEviction)
  	}
  
@@ -224,13 +244,13 @@ index 6c2eae3..71c865c 100644
  	f := &MemoryFile{
  		opts: opts,
 diff --git a/pkg/sentry/pgalloc/save_restore.go b/pkg/sentry/pgalloc/save_restore.go
-index 0700060..c145118 100644
+index b369f1cc..3fdc4b2b 100644
 --- a/pkg/sentry/pgalloc/save_restore.go
 +++ b/pkg/sentry/pgalloc/save_restore.go
-@@ -182,6 +182,11 @@ type SaveOpts struct {
- 	// but may instead improve SaveTo() and LoadFrom() time, and checkpoint
- 	// size, if the application has many committed zero pages.
- 	ExcludeCommittedZeroPages bool
+@@ -184,6 +184,11 @@ type SaveOpts struct {
+ 	// returns, so SaveTo() may leave zero pages that are already committed on
+ 	// the host in place rather than decommit them.
+ 	ExitAfterSaving bool
 +
 +	// ExternalBacking indicates that page contents already reside in the
 +	// MemoryFile's persistent backing file. SaveTo saves allocator metadata
@@ -239,7 +259,7 @@ index 0700060..c145118 100644
  }
  
  // SaveTo writes f's state to the given stream.
-@@ -204,6 +209,29 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
+@@ -206,6 +211,29 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
  		panic(fmt.Sprintf("evictions still pending for %d users; call StartEvictions and WaitForEvictions before SaveTo", len(f.evictable)))
  	}
  
@@ -269,7 +289,7 @@ index 0700060..c145118 100644
  	// Register this MemoryFile with async page saving if a pages file has been
  	// provided.
  	var amfs *asyncMemoryFileSave
-@@ -1011,6 +1039,11 @@ type LoadOpts struct {
+@@ -1137,6 +1165,11 @@ type LoadOpts struct {
  	// ownership of this timeline remains in the hands of the caller of
  	// LoadFrom.
  	Timeline *timing.Timeline
@@ -281,7 +301,7 @@ index 0700060..c145118 100644
  }
  
  // LoadFrom loads MemoryFile state from the given stream.
-@@ -1039,6 +1072,19 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
+@@ -1165,6 +1198,19 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
  	if err := proto.Unmarshal(data, &pb); err != nil {
  		return fmt.Errorf("failed to unmarshal metadata: %w", err)
  	}
@@ -301,7 +321,7 @@ index 0700060..c145118 100644
  	if err := f.importMetadataProto(&pb); err != nil {
  		return fmt.Errorf("failed to import metadata: %w", err)
  	}
-@@ -1046,7 +1092,6 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
+@@ -1172,7 +1218,6 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
  	mfTimeline.Reached("metadata loaded")
  	log.Infof("MemoryFile(%p): loaded metadata in %s", f, time.Duration(gohacks.Nanotime()-timeMetadataStart))
  
@@ -309,7 +329,7 @@ index 0700060..c145118 100644
  	if err := f.file.Truncate(int64(fileSize)); err != nil {
  		return fmt.Errorf("failed to truncate MemoryFile: %w", err)
  	}
-@@ -1090,6 +1135,21 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
+@@ -1216,6 +1261,21 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts)
  	}
  	defer madviseWG.Wait()
  
@@ -333,7 +353,7 @@ index 0700060..c145118 100644
  	var amfl *asyncMemoryFileLoad
 diff --git a/pkg/sentry/pgalloc/save_restore_external_test.go b/pkg/sentry/pgalloc/save_restore_external_test.go
 new file mode 100644
-index 0000000..14ec05b
+index 00000000..14ec05b3
 --- /dev/null
 +++ b/pkg/sentry/pgalloc/save_restore_external_test.go
 @@ -0,0 +1,149 @@
@@ -487,10 +507,10 @@ index 0000000..14ec05b
 +	destroyAndWait(t, restored)
 +}
 diff --git a/pkg/sentry/state/checkpointfiles/checkpointfiles.go b/pkg/sentry/state/checkpointfiles/checkpointfiles.go
-index b542b6f..4cffc33 100644
+index 0acc815c..4ad14582 100644
 --- a/pkg/sentry/state/checkpointfiles/checkpointfiles.go
 +++ b/pkg/sentry/state/checkpointfiles/checkpointfiles.go
-@@ -32,6 +32,10 @@ const (
+@@ -34,6 +34,10 @@ const (
  	// StateFileName is the file in an image-path directory which contains the
  	// sentry object graph.
  	StateFileName = "checkpoint.img"
@@ -502,10 +522,10 @@ index b542b6f..4cffc33 100644
  
  // Files specific to filesystem checkpoints (see fscheckpoint package for
 diff --git a/pkg/sentry/state/state.go b/pkg/sentry/state/state.go
-index c910959..d5581cb 100644
+index c76c46c9..8869a0b9 100644
 --- a/pkg/sentry/state/state.go
 +++ b/pkg/sentry/state/state.go
-@@ -65,6 +65,10 @@ type SaveOpts struct {
+@@ -66,6 +66,10 @@ type SaveOpts struct {
  	// file.
  	AppMFExcludeCommittedZeroPages bool
  
@@ -516,7 +536,7 @@ index c910959..d5581cb 100644
  	// Resume indicates if the statefile is used for save-resume.
  	Resume bool
  
-@@ -139,9 +143,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
+@@ -138,9 +142,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
  	log.Infof("Sandbox save started, pausing all tasks.")
  	k.Pause()
  	k.ReceiveTaskStates()
@@ -531,16 +551,16 @@ index c910959..d5581cb 100644
  	}()
  
  	w.Stop()
-@@ -178,7 +185,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
- 	} else {
- 		opts.Destination = nil
- 		// Save the kernel.
--		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
-+		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.AppMFExternalBacking, opts.Resume, opts.FSSaveOpts) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
+@@ -180,7 +187,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
+ 		vfsOpts := vfs.PrepareSaveOptions{
+ 			ValidateMetadata: opts.ValidateMetadata,
+ 		}
+-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
++		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.AppMFExternalBacking, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts
  		opts.PagesMetadata = nil
  		opts.PagesFile = nil
  		opts.FSSaveOpts = nil
-@@ -195,6 +202,11 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
+@@ -197,6 +204,11 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
  	}
  	if opts.Resume {
  		k.BeforeResume(ctx)
@@ -553,7 +573,7 @@ index c910959..d5581cb 100644
  		// Kill the sandbox.
  		k.Kill(linux.WaitStatusExit(0))
 diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
-index f9ff127..a562afd 100644
+index 40f8d6e6..f6507fa7 100644
 --- a/runsc/boot/controller.go
 +++ b/runsc/boot/controller.go
 @@ -18,6 +18,7 @@ import (
@@ -563,27 +583,8 @@ index f9ff127..a562afd 100644
 +	"os"
  	"path"
  	"strconv"
- 	"sync"
-@@ -559,11 +560,14 @@ type RestoreOpts struct {
- 	// 1. checkpoint state file.
- 	// 2. optional checkpoint pages metadata file.
- 	// 3. optional checkpoint pages file.
--	// 4. optional platform device file.
-+	// 4. optional persistent application memory file.
-+	// 5. optional platform device file.
- 	urpc.FilePayload
--	HavePagesFile  bool
--	HaveDeviceFile bool
--	Background     bool
-+	HavePagesFile             bool
-+	HaveApplicationMemoryFile bool
-+	HaveDeviceFile            bool
-+	Background                bool
-+	StartPaused               bool
- 
- 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
- 	// domain socket connected to a URPC server implementing
-@@ -629,13 +633,26 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error)
+ 	"strings"
+@@ -422,13 +423,26 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
  	timer.Reached("got restore readers")
  
  	cm.restorer = &restorer{
@@ -614,16 +615,16 @@ index f9ff127..a562afd 100644
  	if err != nil {
  		return fmt.Errorf("creating memory file: %v", err)
  	}
-@@ -643,7 +660,7 @@ func (cm *containerManager) Restore(o *RestoreOpts, _ *struct{}) (retErr error)
- 
- 	if o.HavePagesFile {
+@@ -438,7 +452,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
  		// This immediately starts loading the main MemoryFile asynchronously.
--		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader")) // transfers ownership
-+		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, o.HaveApplicationMemoryFile, timer.Fork("PagesFileLoader")) // transfers ownership
+ 		// For background restore, throttle page loading until the kernel is
+ 		// restored, so that restore does not wait behind page reads.
+-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
++		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, o.HaveApplicationMemoryFile, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
  		pagesMetadata = nil
  		pagesFile = nil
  		timer.Reached("created async MF loader")
-@@ -915,7 +932,12 @@ func (cm *containerManager) Pause(_, _ *struct{}) error {
+@@ -717,7 +731,12 @@ func (cm *containerManager) Pause(_, _ *struct{}) error {
  
  // Resume resumes all tasks.
  func (cm *containerManager) Resume(_, _ *struct{}) error {
@@ -638,10 +639,10 @@ index f9ff127..a562afd 100644
  }
  
 diff --git a/runsc/boot/loader.go b/runsc/boot/loader.go
-index bd3302d..1b5161b 100644
+index 9e9397d4..11d95684 100644
 --- a/runsc/boot/loader.go
 +++ b/runsc/boot/loader.go
-@@ -426,6 +426,9 @@ type Args struct {
+@@ -525,6 +525,9 @@ type Args struct {
  	// GoferFilestoreFDs are FDs to the regular files that will back the tmpfs or
  	// overlayfs mount for certain gofer mounts.
  	GoferFilestoreFDs []int
@@ -651,7 +652,7 @@ index bd3302d..1b5161b 100644
  	// GoferMountConfs contains information about how the gofer mounts have been
  	// configured. The first entry is for rootfs and the following entries are
  	// for bind mounts in Spec.Mounts (in the same order).
-@@ -714,7 +717,7 @@ func New(args Args) (*Loader, error) {
+@@ -865,7 +868,7 @@ func New(args Args) (*Loader, error) {
  	}
  
  	// Create memory file.
@@ -660,8 +661,8 @@ index bd3302d..1b5161b 100644
  	if err != nil {
  		return nil, fmt.Errorf("creating memory file: %w", err)
  	}
-@@ -1071,19 +1074,26 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
- 	})
+@@ -1288,19 +1291,26 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
+ 	return plat, nil
  }
  
 -func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, error) {
@@ -693,10 +694,10 @@ index bd3302d..1b5161b 100644
  		switch hostTHP.ShmemEnabled {
  		case "":
 diff --git a/runsc/boot/loader_test.go b/runsc/boot/loader_test.go
-index c2e067d..c9b799d 100644
+index 50e5de77..2bcb2ca5 100644
 --- a/runsc/boot/loader_test.go
 +++ b/runsc/boot/loader_test.go
-@@ -628,6 +628,32 @@ func TestMain(m *testing.M) {
+@@ -737,6 +737,32 @@ func TestMain(m *testing.M) {
  	os.Exit(m.Run())
  }
  
@@ -730,10 +731,10 @@ index c2e067d..c9b799d 100644
  	l, cleanup, err := createLoader(testConfig(), testSpec())
  	if err != nil {
 diff --git a/runsc/boot/restore.go b/runsc/boot/restore.go
-index eefe57f..b3061bb 100644
+index ba64f484..62cd3822 100644
 --- a/runsc/boot/restore.go
 +++ b/runsc/boot/restore.go
-@@ -259,6 +259,10 @@ type restorer struct {
+@@ -253,6 +253,10 @@ type restorer struct {
  	// restorer.restore() returns.
  	background bool
  
@@ -744,9 +745,9 @@ index eefe57f..b3061bb 100644
  	// mainMF is the main MemoryFile of the sandbox.
  	// It is created as soon as possible, and may be restored to as soon as
  	// the first container is restored, which is earlier than when the sandbox's
-@@ -495,6 +499,13 @@ func (r *restorer) restore(l *Loader) error {
- 	if err := l.k.LoadFrom(ctx, r.stateFile, r.asyncMFLoader, nil, l, time.NewCalibratedClocks(), &vfs.CompleteRestoreOptions{}, r.timer.Fork("kernel load")); err != nil {
- 		return fmt.Errorf("failed to load kernel: %w", err)
+@@ -575,6 +579,13 @@ func (r *restorer) restore(l *Loader) error {
+ 	if err := r.stateFile.Verify(); err != nil {
+ 		return fmt.Errorf("statefile integrity check failed: %w", err)
  	}
 +	if r.startPaused {
 +		// Apply the stop after LoadFrom has reconstructed the TaskSet but before
@@ -758,39 +759,62 @@ index eefe57f..b3061bb 100644
  	r.timer.Reached("kernel loaded")
  	if oldNvidiaDriverVersion.Major() > 0 && !l.k.NvidiaDriverVersion.Equals(oldNvidiaDriverVersion) {
  		return fmt.Errorf("nvidia driver version changed during restore: was %v, now %v", oldNvidiaDriverVersion, l.k.NvidiaDriverVersion)
+diff --git a/runsc/boot/sentryapi/controller.go b/runsc/boot/sentryapi/controller.go
+index cad9acbe..91876276 100644
+--- a/runsc/boot/sentryapi/controller.go
++++ b/runsc/boot/sentryapi/controller.go
+@@ -116,11 +116,14 @@ type RestoreOpts struct {
+ 	// 1. checkpoint state file.
+ 	// 2. optional checkpoint pages metadata file.
+ 	// 3. optional checkpoint pages file.
+-	// 4. optional platform device file.
++	// 4. optional persistent application memory file.
++	// 5. optional platform device file.
+ 	urpc.FilePayload
+-	HavePagesFile  bool
+-	HaveDeviceFile bool
+-	Background     bool
++	HavePagesFile             bool
++	HaveApplicationMemoryFile bool
++	HaveDeviceFile            bool
++	Background                bool
++	StartPaused               bool
+ 
+ 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
+ 	// domain socket connected to a URPC server implementing
 diff --git a/runsc/cmd/BUILD b/runsc/cmd/BUILD
-index 6e8a02a..8408703 100644
+index a015da4d..000a7cec 100644
 --- a/runsc/cmd/BUILD
 +++ b/runsc/cmd/BUILD
-@@ -114,6 +114,7 @@ go_test(
-         "mitigate_test.go",
+@@ -115,6 +115,7 @@ go_test(
          "pidfile_test.go",
+         "ps_test.go",
          "read_test.go",
 +        "restore_test.go",
          "sandboxexec_test.go",
          "spec_test.go",
-     ],
+         "statefile_fixture_test.go",
 diff --git a/runsc/cmd/checkpoint.go b/runsc/cmd/checkpoint.go
-index 845e101..7fd9dd5 100644
+index ec8d9319..35e7cb1a 100644
 --- a/runsc/cmd/checkpoint.go
 +++ b/runsc/cmd/checkpoint.go
 @@ -45,6 +45,7 @@ type Checkpoint struct {
- 	splitFSCheckpointPaths    string
- 	saveRestoreExecArgv       string
  	saveRestoreExecTimeout    time.Duration
+ 	splitFSCheckpointPaths    pathVar
+ 	stateEngine               optionalStateEnginePolicy
 +	hibernate                 bool
  
  	// direct indicates whether O_DIRECT should be used for writing the
  	// checkpoint pages file. It bypasses the kernel page cache. It is beneficial
-@@ -81,6 +82,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
- 	f.StringVar(&c.saveRestoreExecArgv, "save-restore-exec-argv", "", "argv (split by spaces) for a save/restore binary that's automatically executed in the sandbox before saving and after restoring. If the execution fails, the save/restore process will fail.")
- 	f.DurationVar(&c.saveRestoreExecTimeout, "save-restore-exec-timeout", control.DefaultSaveRestoreExecTimeout, "timeout for the binary pointed to by save-restore-exec-argv.")
- 	f.StringVar(&c.splitFSCheckpointPaths, "fs-checkpoint-paths", "", "comma-separated list of container:path targets to include in the filesystem checkpoint. For capturing all of tmpfs, the value should be \"all-tmpfs\".")
+@@ -84,6 +85,7 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
+ 	c.splitFSCheckpointPaths.defaultPrefix = checkpointfiles.FSCheckpointDir
+ 	f.Var(&c.splitFSCheckpointPaths, "fs-checkpoint-paths", `[<prefix>=][<container>:]<path> target to include in the filesystem checkpoint (can be repeated). <prefix> defaults to "fs". The files are written to --image-path as <prefix>_*, or into a <prefix>/ subdirectory if <prefix> ends with "/". Paths containing "=" require an explicit prefix. For capturing all of tmpfs, the path should be "all-tmpfs".`)
+ 	f.Var(&c.stateEngine, "state-engine", "override the sandbox's boot-time state serialization engine for this checkpoint. Values: wire|graph.")
 +	f.BoolVar(&c.hibernate, "hibernate", false, "EXPERIMENTAL: capture allocator metadata and persistent application pages, leaving the sandbox quiesced for an external owner to resume or stop")
  
  	// Unimplemented flags necessary for compatibility with docker.
  	var wp string
-@@ -113,6 +115,17 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
+@@ -116,6 +118,17 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
  	if c.imagePath == "" {
  		util.Fatalf("image-path flag must be provided")
  	}
@@ -808,22 +832,22 @@ index 845e101..7fd9dd5 100644
  
  	if err := os.MkdirAll(c.imagePath, 0755); err != nil {
  		util.Fatalf("making directories at path provided: %v", err)
-@@ -138,6 +151,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
- 		SaveRestoreExecArgv:        c.saveRestoreExecArgv,
- 		SaveRestoreExecTimeout:     c.saveRestoreExecTimeout,
+@@ -133,6 +146,7 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
  		SaveRestoreExecContainerID: cont.ID,
+ 		SplitFSCheckpointPaths:     c.splitFSCheckpointPaths.targets,
+ 		StateEngine:                c.stateEngine.ptr(),
 +		Hibernate:                  c.hibernate,
  	}
  
  	if err := cont.Checkpoint(conf, c.imagePath, opts); err != nil {
 diff --git a/runsc/cmd/restore.go b/runsc/cmd/restore.go
-index aa0b5f0..ef0eb96 100644
+index 32de375f..766bb321 100644
 --- a/runsc/cmd/restore.go
 +++ b/runsc/cmd/restore.go
-@@ -63,6 +63,14 @@ type Restore struct {
- 	// splitFSRestore indicates if we should restore from a checkpoint which
- 	// contains separate files for filesystem.
- 	splitFSRestore bool
+@@ -58,6 +58,14 @@ type Restore struct {
+ 	// uncompressed for background to work; if the checkpoint is compressed,
+ 	// background has no effect.
+ 	background bool
 +	// cpuStartupBurst starts a newly restored sandbox with an unlimited CPU
 +	// quota, then reapplies the exact OCI resources before restore returns.
 +	// The caller must not admit work until this command succeeds.
@@ -835,16 +859,16 @@ index aa0b5f0..ef0eb96 100644
  }
  
  // Name implements subcommands.Command.Name.
-@@ -90,6 +98,8 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
- 	// TODO(b/541219576): Remove split-fsrestore flag after adding support
- 	// for auto detection.
- 	f.BoolVar(&r.splitFSRestore, "split-fsrestore", false, "restore from a checkpoint where filesystem snapshots are split in different files from sentry state")
+@@ -83,6 +91,8 @@ func (r *Restore) SetFlags(f *flag.FlagSet) {
+ 	f.BoolVar(&r.direct, "direct", false, "deprecated, use --direct-io=on")
+ 	f.Var(&r.directIO, "direct-io", "use O_DIRECT for reading checkpoint pages file. Values: auto|on|off (default auto). auto enables it for GPU restores if the filesystem supports it.")
+ 	f.BoolVar(&r.background, "background", true, "allow image loading to continue after restore exits (requires uncompressed checkpoint)")
 +	f.BoolVar(&r.cpuStartupBurst, "cpu-startup-burst", false, "temporarily set an unlimited OCI CPU quota while starting a new restore, then reapply all resources before returning")
 +	f.BoolVar(&r.startPaused, "start-paused", false, "restore the sandbox completely but keep guest tasks paused until `runsc resume`")
  
  	// Unimplemented flags necessary for compatibility with docker.
  
-@@ -167,6 +177,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+@@ -163,6 +173,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
  
  	log.Debugf("Restore container, cid: %s, rootDir: %q", id, conf.RootDir)
  	c, err := r.loadContainer(conf, f, container.LoadOpts{})
@@ -852,7 +876,7 @@ index aa0b5f0..ef0eb96 100644
  	if err != nil {
  		if err != os.ErrNotExist {
  			return util.Errorf("loading container: %v", err)
-@@ -181,6 +192,10 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+@@ -177,6 +188,10 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
  			}
  		}
  		runArgs.Spec = r.spec
@@ -861,12 +885,12 @@ index aa0b5f0..ef0eb96 100644
 +		}
 +		runArgs.ForceCgroupUpdate = steadyStateResources != nil
  		specutils.LogSpecDebug(runArgs.Spec, conf.OCISeccomp)
- 
- 		if c, err = container.New(conf, runArgs); err != nil {
-@@ -193,15 +208,26 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
- 			c.Destroy()
- 		})
- 	} else {
+ 		files, closeFiles, err := r.passFiles()
+ 		if err != nil {
+@@ -198,15 +213,26 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+ 		if len(r.passFDs) != 0 {
+ 			return util.Errorf("pass-fd must be supplied when creating the container, not when restoring an existing container")
+ 		}
 +		if r.cpuStartupBurst {
 +			return util.Errorf("cpu-startup-burst requires a new restore candidate")
 +		}
@@ -874,16 +898,16 @@ index aa0b5f0..ef0eb96 100644
  	}
  
  	log.Debugf("Restore: %v", r.imagePath)
--	err = c.Restore(conf, r.imagePath, r.direct, r.background, r.splitFSRestore, nil /* networkArgs */)
-+	err = c.Restore(conf, r.imagePath, r.direct, r.background, r.splitFSRestore, r.startPaused, nil /* networkArgs */)
+-	err = c.Restore(conf, r.imagePath, r.directIO, r.background, nil /* networkArgs */)
++	err = c.RestoreWithStartPaused(conf, r.imagePath, r.directIO, r.background, r.startPaused, nil /* networkArgs */)
  	if err != nil {
- 		return util.Errorf("starting container: %v", err)
+ 		return util.Errorf("restoring container: %v", err)
  	}
  
 +	// Restore is not successful, and callers must not admit work, until the
 +	// requested steady-state resources are enforced on the live candidate.
 +	if steadyStateResources != nil {
-+		if err := c.Update(steadyStateResources); err != nil {
++		if err := c.Update(conf, steadyStateResources); err != nil {
 +			return util.Errorf("reapplying resources after CPU startup burst: %v", err)
 +		}
 +	}
@@ -891,7 +915,7 @@ index aa0b5f0..ef0eb96 100644
  	// If we allocate a terminal, forward signals to the sandbox process.
  	// Otherwise, Ctrl+C will terminate this process and its children,
  	// including the terminal.
-@@ -222,3 +248,25 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
+@@ -227,3 +253,25 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
  
  	return subcommands.ExitSuccess
  }
@@ -919,7 +943,7 @@ index aa0b5f0..ef0eb96 100644
 +}
 diff --git a/runsc/cmd/restore_test.go b/runsc/cmd/restore_test.go
 new file mode 100644
-index 0000000..e1a3cf6
+index 00000000..e1a3cf60
 --- /dev/null
 +++ b/runsc/cmd/restore_test.go
 @@ -0,0 +1,65 @@
@@ -989,10 +1013,10 @@ index 0000000..e1a3cf6
 +	}
 +}
 diff --git a/runsc/cmd/sentry/sentrycmd/boot.go b/runsc/cmd/sentry/sentrycmd/boot.go
-index ad1dd39..c549cc5 100644
+index 0d70b80b..b741e01d 100644
 --- a/runsc/cmd/sentry/sentrycmd/boot.go
 +++ b/runsc/cmd/sentry/sentrycmd/boot.go
-@@ -109,6 +109,10 @@ type Boot struct {
+@@ -116,6 +116,10 @@ type Boot struct {
  	// overlayfs mount for certain gofer mounts.
  	goferFilestoreFDs sandboxsetup.IntFlags
  
@@ -1003,15 +1027,15 @@ index ad1dd39..c549cc5 100644
  	// goferMountConfs contains information about how the gofer mounts have been
  	// configured. The first entry is for rootfs and the following entries are
  	// for bind mounts in Spec.Mounts (in the same order).
-@@ -279,6 +283,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
+@@ -306,6 +310,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
  	f.Var(&b.passFDs, "pass-fd", "mapping of host to guest FDs. They must be in M:N format. M is the host and N the guest descriptor.")
  	f.IntVar(&b.execFD, "exec-fd", -1, "host file descriptor used for program execution.")
  	f.Var(&b.goferFilestoreFDs, "gofer-filestore-fds", "FDs to the regular files that will back the overlayfs or tmpfs mount if a gofer mount is to be overlaid.")
 +	f.IntVar(&b.applicationMemoryFD, "application-memory-fd", -1, "optional regular file FD backing the main application MemoryFile.")
  	f.Var(&b.goferMountConfs, "gofer-mount-confs", "information about how the gofer mounts have been configured.")
  	f.IntVar(&b.userLogFD, "user-log-fd", 0, "file descriptor to write user logs to. 0 means no logging.")
- 	f.IntVar(&b.startSyncFD, "start-sync-fd", -1, "required FD to used to synchronize sandbox startup")
-@@ -657,31 +662,36 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
+ 	f.IntVar(&b.mountsFD, "mounts-fd", -1, "mountsFD is an optional file descriptor to read list of mounts after they have been resolved (direct paths, no symlinks).")
+@@ -720,35 +725,40 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
  	}
  
  	// Create the loader.
@@ -1025,14 +1049,18 @@ index ad1dd39..c549cc5 100644
 -		Conf:                conf,
 -		ControllerFD:        b.controllerFD,
 -		Device:              fd.New(b.deviceFD),
+-		PinRingFD:           b.pinRingFD,
+-		CPUDMALatencyFD:     b.cpuDMALatencyFD,
 -		GoferFDs:            b.ioFDs.GetArray(),
 -		DevGoferFD:          b.devIoFD,
 -		StdioFDs:            b.stdioFDs.GetArray(),
 -		PassFDs:             b.passFDs.GetArray(),
 -		ExecFD:              b.execFD,
+-		ProcSelfFD:          procSelfFD,
 -		GoferFilestoreFDs:   b.goferFilestoreFDs.GetArray(),
 -		GoferMountConfs:     b.goferMountConfs.GetArray(),
 -		NumCPU:              b.cpuNum,
+-		LifecycleNumCPU:     b.lifecycleCPUNum,
 -		CPUQuota:            b.cpuQuota,
 -		CPUPeriod:           b.cpuPeriod,
 -		TotalMem:            b.totalMem,
@@ -1049,14 +1077,18 @@ index ad1dd39..c549cc5 100644
 +		Conf:                  conf,
 +		ControllerFD:          b.controllerFD,
 +		Device:                fd.New(b.deviceFD),
++		PinRingFD:             b.pinRingFD,
++		CPUDMALatencyFD:       b.cpuDMALatencyFD,
 +		GoferFDs:              b.ioFDs.GetArray(),
 +		DevGoferFD:            b.devIoFD,
 +		StdioFDs:              b.stdioFDs.GetArray(),
 +		PassFDs:               b.passFDs.GetArray(),
 +		ExecFD:                b.execFD,
++		ProcSelfFD:            procSelfFD,
 +		GoferFilestoreFDs:     b.goferFilestoreFDs.GetArray(),
 +		GoferMountConfs:       b.goferMountConfs.GetArray(),
 +		NumCPU:                b.cpuNum,
++		LifecycleNumCPU:       b.lifecycleCPUNum,
 +		CPUQuota:              b.cpuQuota,
 +		CPUPeriod:             b.cpuPeriod,
 +		TotalMem:              b.totalMem,
@@ -1073,10 +1105,10 @@ index ad1dd39..c549cc5 100644
  			ProcDriverNvidiaParams:       b.procDriverNvidiaParams,
  			HaveFabricIMEXManagement:     b.nvidiaFabricIMEXManagementDevMinor >= 0,
 diff --git a/runsc/config/config.go b/runsc/config/config.go
-index 5c77c99..3757330 100644
+index 1c9b07c9..d9d1a59c 100644
 --- a/runsc/config/config.go
 +++ b/runsc/config/config.go
-@@ -53,6 +53,11 @@ type Config struct {
+@@ -54,6 +54,11 @@ type Config struct {
  	// RootDir is the runtime root directory.
  	RootDir string `flag:"root"`
  
@@ -1088,10 +1120,10 @@ index 5c77c99..3757330 100644
  	// Traceback changes the Go runtime's traceback level.
  	Traceback string `flag:"traceback"`
  
-@@ -485,6 +490,9 @@ type Config struct {
- // Config.Override does not validate, so callers must call Validate once they
- // are done overriding.
- func (c *Config) Validate() error {
+@@ -612,6 +617,9 @@ func (c *Config) Validate() error {
+ 		// A single path cannot apply to every platform that auto may choose.
+ 		return fmt.Errorf("--platform=%s accepts only --platform_device_path={platform}={path}[,{platform}={path}...], got %q", PlatformAuto, c.PlatformDevicePath)
+ 	}
 +	if c.ApplicationMemoryFileDir != "" && !filepath.IsAbs(c.ApplicationMemoryFileDir) {
 +		return fmt.Errorf("application-memory-file-dir must be absolute, got %q", c.ApplicationMemoryFileDir)
 +	}
@@ -1099,71 +1131,22 @@ index 5c77c99..3757330 100644
  		// Deprecated flag was used together with flag that replaced it.
  		return fmt.Errorf("overlay flag has been replaced with overlay2 flag")
 diff --git a/runsc/config/flags.go b/runsc/config/flags.go
-index 24b6086..efcbd11 100644
+index d524ca4d..56a2a5c3 100644
 --- a/runsc/config/flags.go
 +++ b/runsc/config/flags.go
-@@ -101,6 +101,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
- 	// Flags that control sandbox runtime behavior.
- 	flagSet.String("platform", "systrap", "specifies which platform to use: systrap (default), ptrace, kvm.")
- 	flagSet.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform). If unset, will use a sane platform-specific default.")
+@@ -109,6 +109,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
+ 	flagSet.String("platform", "systrap", "specifies which platform to use: systrap (default), ptrace, kvm, auto. auto picks the best platform usable on the host.")
+ 	flagSet.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform), or comma-separated platform=path pairs (e.g. kvm=/dev/kvm2) that apply only to the named platforms. "+
+ 		"If unset, will use a sane platform-specific default. --platform=auto accepts only platform=path pairs.")
 +	flagSet.String("application-memory-file-dir", "", "EXPERIMENTAL: if non-empty, back each sandbox's main application MemoryFile with a regular file created in this host directory instead of a memfd.")
  	flagSet.String("watchdog-action", "log", "sets what action the watchdog takes when triggered: log (default), panic.")
  	flagSet.Int("panic-signal", -1, "register signal handling that panics. Usually set to SIGUSR2(12) to troubleshoot hangs. -1 disables it.")
- 	flagSet.Bool("profile", false, "prepares the sandbox to use Golang profiler. Note that enabling profiler loosens the seccomp protection added to the sandbox (DO NOT USE IN PRODUCTION).")
-diff --git a/runsc/container/combined_restore_test.go b/runsc/container/combined_restore_test.go
-index aaeee3e..4c27cf0 100644
---- a/runsc/container/combined_restore_test.go
-+++ b/runsc/container/combined_restore_test.go
-@@ -627,7 +627,7 @@ func TestSplitFSCheckpointRestoreMixed(t *testing.T) {
- 	}
- 	defer cont2.Destroy()
- 
--	if err := cont2.Restore(conf, checkpointDir1, false, true, true /* splitFSRestore */, nil); err != nil {
-+	if err := cont2.Restore(conf, checkpointDir1, false, true, true /* splitFSRestore */, false /* startPaused */, nil); err != nil {
- 		t.Fatalf("failed to restore container 2: %v", err)
- 	}
- 
-@@ -697,7 +697,7 @@ func TestSplitFSCheckpointRestoreMixed(t *testing.T) {
- 	}
- 	defer cont3.Destroy()
- 
--	if err := cont3.Restore(conf, checkpointDir1, false, true, true /* splitFSRestore */, nil); err != nil {
-+	if err := cont3.Restore(conf, checkpointDir1, false, true, true /* splitFSRestore */, false /* startPaused */, nil); err != nil {
- 		t.Fatalf("failed to restore container 3: %v", err)
- 	}
- 
-@@ -941,7 +941,7 @@ func TestSplitFSCheckpointRestoreMixedMmap(t *testing.T) {
- 	defer cont3.Destroy()
- 
- 	// Restore cont3. It will resume waiting for "go" file.
--	if err := cont3.Restore(conf, checkpointDir1, false, false, true /* splitFSRestore */, nil); err != nil {
-+	if err := cont3.Restore(conf, checkpointDir1, false, false, true /* splitFSRestore */, false /* startPaused */, nil); err != nil {
- 		t.Fatalf("failed to restore container 3: %v", err)
- 	}
- 
-@@ -1134,7 +1134,7 @@ func TestSplitFSCheckpointRestoreMixedReadMismatched(t *testing.T) {
- 	defer cont3.Destroy()
- 
- 	// Restore cont3. It must fail because of mismatched container name in FS checkpoint.
--	err = cont3.Restore(conf, checkpointDir1, false, false, true /* splitFSRestore */, nil)
-+	err = cont3.Restore(conf, checkpointDir1, false, false, true /* splitFSRestore */, false /* startPaused */, nil)
- 	if err == nil {
- 		t.Fatalf("restore succeeded unexpectedly")
- 	}
-@@ -1639,7 +1639,7 @@ func restoreContainersWithFSRestore(conf *config.Config, specs []*specs.Spec, id
- 		cu.Add(func() { cont.Destroy() })
- 		containers = append(containers, cont)
- 
--		if err := cont.Restore(conf, imagePath, false /* direct */, false /* background */, fsRestoreImagePath != "", nil /* networkArgs */); err != nil {
-+		if err := cont.Restore(conf, imagePath, false /* direct */, false /* background */, fsRestoreImagePath != "", false /* startPaused */, nil /* networkArgs */); err != nil {
- 			return nil, nil, fmt.Errorf("error restoring container: %v", err)
- 		}
- 
+ 	flagSet.Int("dump-goroutines-signal", -1, "register signal handling that dumps all goroutine stacks. -1 disables it.")
 diff --git a/runsc/container/container.go b/runsc/container/container.go
-index 5ea7169..b8d4f51 100644
+index d0ab5c39..3135b145 100644
 --- a/runsc/container/container.go
 +++ b/runsc/container/container.go
-@@ -185,6 +185,10 @@ type Args struct {
+@@ -199,6 +199,10 @@ type Args struct {
  	// It only applies for the init container.
  	Attached bool
  
@@ -1172,24 +1155,24 @@ index 5ea7169..b8d4f51 100644
 +	ForceCgroupUpdate bool
 +
  	// PassFiles are user-supplied files from the host to be exposed to the
- 	// sandboxed app.
+ 	// sandboxed app. They are supported only for the sandbox's root container.
  	PassFiles map[int]*os.File
-@@ -372,6 +376,14 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
- 		if err != nil {
- 			return fmt.Errorf("cannot set up cgroup for root: %w", err)
+@@ -436,6 +440,14 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
+ 			logCPUPoliciesNotApplied(conf, "runsc did not create the sandbox cgroup. Note that this means gVisor sandbox lifecycle operations are being capped by the CPU limit you set in that cgroup, and could go faster otherwise")
+ 			cpuLimits = nil
  		}
 +		// Install preserves resources on a pre-existing cgroup. The fenced
 +		// restore path must explicitly replace a stale prior-incarnation quota
 +		// before creating any sandbox processes.
 +		if args.ForceCgroupUpdate && parentCgroup != nil {
 +			if err := parentCgroup.Update(args.Spec.Linux.Resources); err != nil {
-+				return fmt.Errorf("resetting reused cgroup resources: %w", err)
++				return parentCgroup, fmt.Errorf("resetting reused cgroup resources: %w", err)
 +			}
 +		}
  		// Join the child cgroup when using cgroupfs. Joining non leaf-node
  		// cgroups is illegal in cgroupsv2 and will return EBUSY.
  		if subCgroup != nil && !conf.SystemdCgroup && cgroup.IsOnlyV2() {
-@@ -459,21 +471,33 @@ func (c *Container) createSubcontainer(conf *config.Config, spec *specs.Spec) er
+@@ -554,7 +566,7 @@ func (c *Container) createSubcontainer(conf *config.Config, spec *specs.Spec) er
  // Start starts running the containerized process inside the sandbox.
  func (c *Container) Start(conf *config.Config) error {
  	log.Debugf("Start container, cid: %s", c.ID)
@@ -1197,47 +1180,66 @@ index 5ea7169..b8d4f51 100644
 +	return c.startImpl(conf, "start", Running, c.Sandbox.StartRoot, c.Sandbox.StartSubcontainer)
  }
  
+ // finishSubcontainerStart applies the application CPU limit under the root
+@@ -597,17 +609,35 @@ func (c *Container) restoreAppCPULimit() error {
  // Restore takes a container and replaces its kernel and file system
  // to restore a container from its state file.
--func (c *Container) Restore(conf *config.Config, imagePath string, direct, background, splitFSRestore bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
-+func (c *Container) Restore(conf *config.Config, imagePath string, direct, background, splitFSRestore, startPaused bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+ func (c *Container) Restore(conf *config.Config, imagePath string, directIO sandbox.DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
++	return c.RestoreWithStartPaused(conf, imagePath, directIO, background, false /* startPaused */, networkArgs)
++}
++
++// RestoreWithStartPaused restores a container from its state file, optionally
++// leaving guest tasks paused until a subsequent Resume.
++func (c *Container) RestoreWithStartPaused(conf *config.Config, imagePath string, directIO sandbox.DirectIO, background, startPaused bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
  	log.Debugf("Restore container, cid: %s", c.ID)
  
  	restore := func(conf *config.Config, spec *specs.Spec) error {
--		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, direct, background, splitFSRestore, networkArgs)
-+		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, direct, background, splitFSRestore, startPaused, networkArgs)
- 	}
--	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
+-		return c.Sandbox.Restore(conf, spec, c.ID, imagePath, directIO, background, networkArgs)
++		return c.Sandbox.RestoreWithStartPaused(conf, spec, c.ID, imagePath, directIO, background, startPaused, networkArgs)
++	}
 +	finalStatus := Running
 +	if startPaused {
 +		finalStatus = Paused
 +	}
 +	return c.startImpl(conf, "restore", finalStatus, restore, c.Sandbox.RestoreSubcontainer)
- }
- 
--func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) error) error {
++}
++
 +// changeStatusAfterStart persists the restored kernel's actual run state.
 +func (c *Container) changeStatusAfterStart(finalStatus Status) {
 +	c.changeStatus(Running)
 +	if finalStatus == Paused {
 +		c.changeStatus(Paused)
-+	}
-+}
-+
-+func (c *Container) startImpl(conf *config.Config, action string, finalStatus Status, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) error) error {
- 	if err := c.Saver.lock(BlockAcquire); err != nil {
+ 	}
+-	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
+ }
+ 
+-func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
++func (c *Container) startImpl(conf *config.Config, action string, finalStatus Status, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+ 	if err := c.modify(func() error {
+-		return c.startLocked(conf, action, startRoot, startSub)
++		return c.startLocked(conf, action, finalStatus, startRoot, startSub)
+ 	}); err != nil {
  		return err
  	}
-@@ -546,7 +570,7 @@ func (c *Container) startImpl(conf *config.Config, action string, startRoot func
- 		specutils.ExecuteHooksBestEffort(c.Spec.Hooks.Poststart, c.State())
+@@ -626,7 +656,7 @@ func (c *Container) startImpl(conf *config.Config, action string, startRoot func
+ // startLocked starts the container with startRoot or startSub.
+ //
+ // Preconditions: c.Saver is locked.
+-func (c *Container) startLocked(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
++func (c *Container) startLocked(conf *config.Config, action string, finalStatus Status, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+ 	if err := c.requireStatus(action, Created); err != nil {
+ 		if c.Status == Stopped && c.IsSandboxRoot() {
+ 			if running, runErr := c.IsSandboxRunning(); runErr == nil && !running {
+@@ -760,7 +790,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
+ 		}
  	}
  
 -	c.changeStatus(Running)
 +	c.changeStatusAfterStart(finalStatus)
- 	if err := c.saveLocked(); err != nil {
- 		return err
- 	}
-@@ -598,9 +622,13 @@ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
+ 	return nil
+ }
+ 
+@@ -798,10 +828,14 @@ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
  }
  
  // Update sets the resources of a running container as configured.
@@ -1245,22 +1247,26 @@ index 5ea7169..b8d4f51 100644
 +	return c.requireStatus("set resources for", Created, Running, Paused)
 +}
 +
- func (c *Container) Update(res *specs.LinuxResources) error {
+ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error {
  	log.Debugf("Set resources for container, cid: %s", c.ID)
--	if err := c.requireStatus("set resources for", Created, Running); err != nil {
-+	if err := c.requireUpdateStatus(); err != nil {
- 		return err
- 	}
+ 	return c.modify(func() error {
+-		if err := c.requireStatus("set resources for", Created, Running); err != nil {
++		if err := c.requireUpdateStatus(); err != nil {
+ 			return err
+ 		}
  
-@@ -847,6 +875,32 @@ func (c *Container) ForwardSignals(pid int32, fgProcess bool) func() {
+@@ -1094,6 +1128,35 @@ func (c *Container) ForwardSignals(pid int32, fgProcess bool) func() {
  // The statefile will be written to f, the file at the specified image-path.
  func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandbox.CheckpointOpts) error {
  	log.Debugf("Checkpoint container, cid: %s", c.ID)
 +	if opts.Hibernate {
-+		if err := c.Saver.lock(BlockAcquire); err != nil {
++		if err := c.Saver.lock(); err != nil {
 +			return err
 +		}
 +		defer c.Saver.UnlockOrDie()
++		if err := c.reloadLocked(); err != nil {
++			return err
++		}
 +
 +		if c.Status != Running {
 +			return fmt.Errorf("cannot hibernate container %q in state %v", c.ID, c.Status)
@@ -1286,10 +1292,10 @@ index 5ea7169..b8d4f51 100644
  		return err
  	}
 diff --git a/runsc/container/container_test.go b/runsc/container/container_test.go
-index 6a57f09..4fa2956 100644
+index 4a9a2e29..d5806fb8 100644
 --- a/runsc/container/container_test.go
 +++ b/runsc/container/container_test.go
-@@ -63,6 +63,20 @@ import (
+@@ -62,6 +62,20 @@ import (
  
  const pollTimeout = 90 * time.Second
  
@@ -1310,145 +1316,11 @@ index 6a57f09..4fa2956 100644
  func TestMain(m *testing.M) {
  	config.RegisterFlags(flag.CommandLine)
  	log.SetLevel(log.Debug)
-@@ -1296,7 +1310,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, compression statef
- 	}
- 	defer cont2.Destroy()
- 
--	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 
-@@ -1347,7 +1361,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, compression statef
- 	}
- 	defer cont3.Destroy()
- 
--	if err := cont3.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont3.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 
-@@ -1480,7 +1494,7 @@ func TestCheckpointRestoreHostname(t *testing.T) {
- 			}
- 			defer cont2.Destroy()
- 
--			if err := cont2.Restore(conf, dir, false, false, false, nil); err != nil {
-+			if err := cont2.Restore(conf, dir, false, false, false, false /* startPaused */, nil); err != nil {
- 				t.Fatalf("error restoring: %v", err)
- 			}
- 
-@@ -1609,7 +1623,7 @@ func testCheckpointRestoreHostinet(t *testing.T, conf *config.Config, app string
- 		t.Fatalf("error creating container: %v", err)
- 	}
- 	defer cont2.Destroy()
--	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 	if !cont2.Sandbox.Restored {
-@@ -1771,7 +1785,7 @@ func TestCheckpointHostinetRestoreNetworkMismatch(t *testing.T) {
- 		t.Fatalf("error creating container: %v", err)
- 	}
- 	defer cont2.Destroy()
--	err = cont2.Restore(&restoreConf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */)
-+	err = cont2.Restore(&restoreConf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */)
- 	if err == nil {
- 		t.Fatalf("restore with mismatched network type succeeded, want error")
- 	}
-@@ -1977,7 +1991,7 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
- 	}
- 	defer cont2.Destroy()
- 
--	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 
-@@ -2062,7 +2076,7 @@ func TestCheckpointRestoreCreateMountPoint(t *testing.T) {
- 	}
- 	defer cont2.Destroy()
- 
--	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 
-@@ -2174,7 +2188,7 @@ func TestUnixDomainSockets(t *testing.T) {
- 			}
- 			defer contRestore.Destroy()
- 
--			if err := contRestore.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+			if err := contRestore.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 				t.Fatalf("error restoring container: %v", err)
- 			}
- 
-@@ -4184,7 +4198,7 @@ func TestUsageFD(t *testing.T) {
- 	}
- 	defer cont2.Destroy()
- 
--	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 
-@@ -5455,7 +5469,7 @@ func TestSpecValidation(t *testing.T) {
- 			}
- 			defer cont2.Destroy()
- 
--			err = cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */)
-+			err = cont2.Restore(conf, dir, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */)
- 			if err == nil {
- 				if test.wantErr == "" {
- 					return
-@@ -6350,7 +6364,7 @@ func TestSplitFSCheckpointRestore(t *testing.T) {
- 	}
- 	defer cont2.Destroy()
- 
--	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, true /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, true /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 
-@@ -6500,7 +6514,7 @@ func TestSplitFSCheckpointRestoreTmpfs(t *testing.T) {
- 	}
- 	defer cont2.Destroy()
- 
--	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, true /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+	if err := cont2.Restore(conf, dir, false /* direct */, false /* background */, true /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 		t.Fatalf("error restoring container: %v", err)
- 	}
- 
-diff --git a/runsc/container/metric_server_test.go b/runsc/container/metric_server_test.go
-index 05bd29e..b6be671 100644
---- a/runsc/container/metric_server_test.go
-+++ b/runsc/container/metric_server_test.go
-@@ -984,7 +984,7 @@ func TestContainerMetricsAfterRestore(t *testing.T) {
- 	}
- 	defer restoreCont.Destroy()
- 
--	if err := restoreCont.Restore(te.sleepConf, imagePath, false, false, false, nil); err != nil {
-+	if err := restoreCont.Restore(te.sleepConf, imagePath, false, false, false, false /* startPaused */, nil); err != nil {
- 		t.Fatalf("Restore failed: %v", err)
- 	}
- 
-diff --git a/runsc/container/multi_container_test.go b/runsc/container/multi_container_test.go
-index 020c9ae..f25c8b4 100644
---- a/runsc/container/multi_container_test.go
-+++ b/runsc/container/multi_container_test.go
-@@ -265,7 +265,7 @@ func restoreContainers(conf *config.Config, specs []*specs.Spec, ids []string, i
- 		cu.Add(func() { cont.Destroy() })
- 		containers = append(containers, cont)
- 
--		if err := cont.Restore(conf, imagePath, false /* direct */, false /* background */, false /* splitFSRestore */, nil /* networkArgs */); err != nil {
-+		if err := cont.Restore(conf, imagePath, false /* direct */, false /* background */, false /* splitFSRestore */, false /* startPaused */, nil /* networkArgs */); err != nil {
- 			return nil, nil, fmt.Errorf("error restoring container: %v", err)
- 		}
- 
 diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
-index 70724a9..0533faa 100644
+index 43e7ad41..47945060 100644
 --- a/runsc/sandbox/sandbox.go
 +++ b/runsc/sandbox/sandbox.go
-@@ -205,6 +205,17 @@ type Sandbox struct {
+@@ -229,6 +229,17 @@ type Sandbox struct {
  	// DO NOT access this directly, use getControlSocketPath() instead.
  	ControlSocketPath string `json:"controlSocketPath"`
  
@@ -1465,26 +1337,30 @@ index 70724a9..0533faa 100644
 +
  	// MountHints provides extra information about container mounts that apply
  	// to the entire pod.
- 	MountHints *boot.PodMountHints `json:"mountHints"`
-@@ -537,7 +548,7 @@ func (s *Sandbox) StartSubcontainer(spec *specs.Spec, conf *config.Config, cid s
- }
+ 	MountHints *sentryapi.PodMountHints `json:"mountHints"`
+@@ -648,6 +659,12 @@ func (d DirectIO) String() string {
  
  // Restore sends the restore call for a container in the sandbox.
--func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background, splitFSRestore bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
-+func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, direct, background, splitFSRestore, startPaused bool, networkArgs *boot.CreateLinksAndRoutesArgs) error {
+ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
++	return s.RestoreWithStartPaused(conf, spec, cid, imagePath, directIO, background, false /* startPaused */, networkArgs)
++}
++
++// RestoreWithStartPaused sends the restore call for a container in the sandbox,
++// optionally keeping guest tasks paused until Resume is called.
++func (s *Sandbox) RestoreWithStartPaused(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background, startPaused bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
+ 	waitRegisteredMetrics := s.fetchRegisteredMetrics()
  	if err := hostsettings.Handle(conf); err != nil {
  		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
- 	}
-@@ -547,6 +558,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
- 	opt := boot.RestoreOpts{
+@@ -669,6 +686,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
+ 	opt := sentryapi.RestoreOpts{
  		Background:     background,
- 		SplitFSRestore: splitFSRestore,
+ 		SplitFSRestore: s.FSRestore,
 +		StartPaused:    startPaused,
  	}
  	defer func() {
  		for _, f := range opt.FilePayload.Files {
-@@ -556,6 +568,9 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
- 	if err := s.setRestoreOpts(conf, imagePath, direct, &opt); err != nil {
+@@ -681,6 +699,9 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
+ 	if err := s.setRestoreOpts(conf, imagePath, directIO, &opt); err != nil {
  		return err
  	}
 +	if opt.HaveApplicationMemoryFile && s.ApplicationMemoryFilePath == "" {
@@ -1492,11 +1368,19 @@ index 70724a9..0533faa 100644
 +	}
  
  	// If the platform needs a device FD we must pass it in.
- 	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDevicePath); err != nil {
-@@ -596,6 +611,16 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
- 	if err := conn.Call(boot.ContMgrRestore, &opt, nil); err != nil {
- 		return fmt.Errorf("restoring container %q: %v", cid, err)
+ 	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDeviceFor(conf.Platform)); err != nil {
+@@ -724,7 +745,6 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
+ 	if err != nil {
+ 		return err
  	}
+-
+ 	// Restore the container and start the root container.
+ 	var reply sentryapi.RestoreReply
+ 	if err := conn.Call(sentryapi.ContMgrRestore, &opt, &reply); err != nil {
+@@ -737,6 +757,16 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
+ 		return fmt.Errorf("restoring container %q: %w", cid, err)
+ 	}
+ 	s.RegisteredMetrics = registeredMetrics
 +	if opt.HaveApplicationMemoryFile {
 +		hibernatedMemoryPath := filepath.Join(imagePath, checkpointfiles.ApplicationMemoryFileName)
 +		if err := os.Rename(hibernatedMemoryPath, s.ApplicationMemoryFilePath); err != nil {
@@ -1508,9 +1392,9 @@ index 70724a9..0533faa 100644
 +		}
 +	}
  	s.Restored = true
- 	return nil
- }
-@@ -644,6 +669,18 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
+ 	if !reply.KernelStarted {
+ 		return nil
+@@ -850,6 +880,18 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
  	} else {
  		log.Infof("Using single checkpoint file for sandbox %q", s.ID)
  	}
@@ -1529,7 +1413,7 @@ index 70724a9..0533faa 100644
  	return nil
  }
  
-@@ -890,6 +927,51 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
+@@ -1205,6 +1247,51 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
  	donations := donation.Agency{}
  	defer donations.Close()
  
@@ -1581,15 +1465,15 @@ index 70724a9..0533faa 100644
  	// pgalloc.MemoryFile (which provides application memory) sometimes briefly
  	// mlock(2)s ranges of memory in order to fault in a large number of pages at
  	// a time. Try to make RLIMIT_MEMLOCK unlimited so that it can do so. runsc
-@@ -1017,6 +1099,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args, startSyn
+@@ -1327,6 +1414,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
  	donations.DonateAndClose("io-fds", args.IOFiles...)
  	donations.DonateAndClose("dev-io-fd", args.DevIOFile)
  	donations.DonateAndClose("gofer-filestore-fds", args.GoferFilestoreFiles...)
 +	donations.DonateAndClose("application-memory-fd", appMemoryFile)
  	donations.DonateAndClose("mounts-fd", args.MountsFile)
- 	donations.Donate("start-sync-fd", startSyncFile)
- 	if err := donations.DonateLogFile("user-log-fd", args.UserLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, lfOpts); err != nil {
-@@ -1579,6 +1662,11 @@ func (s *Sandbox) destroy() error {
+ 	var pinRing *os.File
+ 	if _, err := gvisorbinaries.FDParking.Path(); err != nil {
+@@ -2062,6 +2150,11 @@ func (s *Sandbox) destroy() error {
  			return fmt.Errorf("waiting sandbox %q stop: %w", s.ID, err)
  		}
  	}
@@ -1599,17 +1483,17 @@ index 70724a9..0533faa 100644
 +		}
 +	}
  
- 	return nil
- }
-@@ -1654,6 +1742,7 @@ type CheckpointOpts struct {
+ 	s.stopNetgofer()
+ 
+@@ -2267,6 +2360,7 @@ type CheckpointOpts struct {
+ 	ExcludeCommittedZeroPages bool
  	CudaCheckpointPath        string
  	CudaCheckpointSequential  bool
- 	SplitFSCheckpointPaths    []checkpoint.ResourceID
 +	Hibernate                 bool
  
  	// Save/restore exec options.
  	SaveRestoreExecArgv        string
-@@ -1674,9 +1763,29 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string,
+@@ -2304,9 +2398,29 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string,
  		}
  	}
  
@@ -1632,20 +1516,20 @@ index 70724a9..0533faa 100644
 +		}
 +	}
 +
- 	opt := control.SaveOpts{
+ 	opt := controlapi.SaveOpts{
  		Metadata:                       opts.Compression.ToMetadata(),
  		AppMFExcludeCommittedZeroPages: opts.ExcludeCommittedZeroPages,
 +		AppMFExternalBacking:           opts.Hibernate,
  		Resume:                         opts.Resume,
  		CudaCheckpointPath:             opts.CudaCheckpointPath,
  		CudaCheckpointSequential:       opts.CudaCheckpointSequential,
-@@ -1700,10 +1809,63 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string,
- 	if err := s.call(boot.ContMgrCheckpoint, &opt, nil); err != nil {
+@@ -2346,8 +2460,17 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string,
+ 		}
  		return fmt.Errorf("checkpointing container %q: %w", cid, err)
  	}
 +	if opts.Hibernate {
 +		if err := os.Rename(s.ApplicationMemoryFilePath, hibernatedMemoryPath); err != nil {
-+			if resumeErr := s.call(boot.ContMgrResume, nil, nil); resumeErr != nil {
++			if resumeErr := s.call(sentryapi.ContMgrResume, nil, nil); resumeErr != nil {
 +				return fmt.Errorf("moving application memory into checkpoint: %w (also failed to resume quiesced sandbox: %v)", err, resumeErr)
 +			}
 +			return fmt.Errorf("moving application memory into checkpoint: %w", err)
@@ -1653,6 +1537,12 @@ index 70724a9..0533faa 100644
 +		s.HibernatedMemoryFilePath = hibernatedMemoryPath
 +	}
  	s.Checkpointed = true
+-	if opts.Resume {
++	if opts.Resume || opts.Hibernate {
+ 		return s.applyAppCPULimit(cpuPhaseLifecycle)
+ 	}
+ 	if opts.SkipWaitForExit {
+@@ -2359,6 +2482,50 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string,
  	return nil
  }
  
@@ -1700,10 +1590,10 @@ index 70724a9..0533faa 100644
 +	return nil
 +}
 +
- func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, opt *control.SaveOpts) error {
+ func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) error {
  	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-writes")
  	if err != nil {
-@@ -2091,9 +2253,21 @@ func (s *Sandbox) Pause(cid string) error {
+@@ -3023,9 +3190,21 @@ func (s *Sandbox) Pause(cid string) error {
  // Resume sends the resume call for a container in the sandbox.
  func (s *Sandbox) Resume(cid string) error {
  	log.Debugf("Resume sandbox %q", s.ID)
@@ -1712,7 +1602,7 @@ index 70724a9..0533faa 100644
 +			return fmt.Errorf("moving captured application memory back into active storage: %w", err)
 +		}
 +	}
- 	if err := s.call(boot.ContMgrResume, nil, nil); err != nil {
+ 	if err := s.call(sentryapi.ContMgrResume, nil, nil); err != nil {
 +		if s.HibernatedMemoryFilePath != "" {
 +			if renameErr := os.Rename(s.ApplicationMemoryFilePath, s.HibernatedMemoryFilePath); renameErr != nil {
 +				return fmt.Errorf("resuming container %q: %w (also failed to return application memory to checkpoint: %v)", cid, err, renameErr)

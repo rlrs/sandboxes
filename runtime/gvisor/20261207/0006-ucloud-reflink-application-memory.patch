@@ -1,41 +1,21 @@
 diff --git a/runsc/boot/application_memory.go b/runsc/boot/application_memory.go
+index b501fec8..480ed5dd 100644
 --- a/runsc/boot/application_memory.go
 +++ b/runsc/boot/application_memory.go
-@@ -75,3 +75,30 @@
- 	}
- 	return nil
+@@ -13,3 +13,8 @@ import (
+ func CopySparseApplicationMemory(dst, src *os.File) error {
+ 	return sentryapi.CopySparseApplicationMemory(dst, src)
  }
 +
 +// CloneApplicationMemory creates a writable COW view of an immutable checkpoint.
-+// The destination belongs to the candidate's quota allocation. Reflink support
-+// is required: a full copy fallback would silently reintroduce eager restore.
 +func CloneApplicationMemory(dst, src *os.File) error {
-+	var source, target unix.Stat_t
-+	if err := unix.Fstat(int(src.Fd()), &source); err != nil {
-+		return err
-+	}
-+	if err := unix.Fstat(int(dst.Fd()), &target); err != nil {
-+		return err
-+	}
-+	if source.Mode&unix.S_IFMT != unix.S_IFREG || target.Mode&unix.S_IFMT != unix.S_IFREG || target.Size != 0 || source.Dev != target.Dev || (source.Dev == target.Dev && source.Ino == target.Ino) {
-+		return fmt.Errorf("application memory clone requires distinct regular files, an empty target, and one filesystem")
-+	}
-+	if err := unix.IoctlFileClone(int(dst.Fd()), int(src.Fd())); err != nil {
-+		return err
-+	}
-+	var final unix.Stat_t
-+	if err := unix.Fstat(int(src.Fd()), &final); err != nil {
-+		return err
-+	}
-+	if final.Dev != source.Dev || final.Ino != source.Ino || final.Size != source.Size || final.Mtim != source.Mtim || final.Ctim != source.Ctim {
-+		return fmt.Errorf("application memory changed during reflink clone")
-+	}
-+	return nil
++	return sentryapi.CloneApplicationMemory(dst, src)
 +}
 diff --git a/runsc/boot/application_memory_test.go b/runsc/boot/application_memory_test.go
+index 88fa22ab..7031d50a 100644
 --- a/runsc/boot/application_memory_test.go
 +++ b/runsc/boot/application_memory_test.go
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,7 @@ package boot
  
  import (
  	"bytes"
@@ -43,7 +23,7 @@ diff --git a/runsc/boot/application_memory_test.go b/runsc/boot/application_memo
  	"os"
  	"path/filepath"
  	"testing"
-@@ -45,3 +46,52 @@
+@@ -45,3 +46,52 @@ func TestCopySparseApplicationMemory(t *testing.T) {
  		t.Fatal("same source/target accepted")
  	}
  }
@@ -96,10 +76,46 @@ diff --git a/runsc/boot/application_memory_test.go b/runsc/boot/application_memo
 +		t.Fatal("nonempty target accepted")
 +	}
 +}
+diff --git a/runsc/boot/sentryapi/application_memory.go b/runsc/boot/sentryapi/application_memory.go
+index d6480378..582079a8 100644
+--- a/runsc/boot/sentryapi/application_memory.go
++++ b/runsc/boot/sentryapi/application_memory.go
+@@ -76,3 +76,30 @@ func CopySparseApplicationMemory(dst, src *os.File) error {
+ 	}
+ 	return nil
+ }
++
++// CloneApplicationMemory creates a writable COW view of an immutable checkpoint.
++// The destination belongs to the candidate's quota allocation. Reflink support
++// is required: a full copy fallback would silently reintroduce eager restore.
++func CloneApplicationMemory(dst, src *os.File) error {
++	var source, target unix.Stat_t
++	if err := unix.Fstat(int(src.Fd()), &source); err != nil {
++		return err
++	}
++	if err := unix.Fstat(int(dst.Fd()), &target); err != nil {
++		return err
++	}
++	if source.Mode&unix.S_IFMT != unix.S_IFREG || target.Mode&unix.S_IFMT != unix.S_IFREG || target.Size != 0 || source.Dev != target.Dev || (source.Dev == target.Dev && source.Ino == target.Ino) {
++		return fmt.Errorf("application memory clone requires distinct regular files, an empty target, and one filesystem")
++	}
++	if err := unix.IoctlFileClone(int(dst.Fd()), int(src.Fd())); err != nil {
++		return err
++	}
++	var final unix.Stat_t
++	if err := unix.Fstat(int(src.Fd()), &final); err != nil {
++		return err
++	}
++	if final.Dev != source.Dev || final.Ino != source.Ino || final.Size != source.Size || final.Mtim != source.Mtim || final.Ctim != source.Ctim {
++		return fmt.Errorf("application memory changed during reflink clone")
++	}
++	return nil
++}
 diff --git a/runsc/config/config.go b/runsc/config/config.go
+index 72c78fb8..50b3378c 100644
 --- a/runsc/config/config.go
 +++ b/runsc/config/config.go
-@@ -59,7 +59,8 @@
+@@ -60,7 +60,8 @@ type Config struct {
  	ApplicationMemoryFileDir string `flag:"application-memory-file-dir"`
  
  	// ApplicationMemoryRAMBacking keeps live guest pages in tmpfs and exports them only at capture.
@@ -109,10 +125,10 @@ diff --git a/runsc/config/config.go b/runsc/config/config.go
  
  	// Traceback changes the Go runtime's traceback level.
  	Traceback string `flag:"traceback"`
-@@ -493,6 +494,9 @@
- // Config.Override does not validate, so callers must call Validate once they
- // are done overriding.
- func (c *Config) Validate() error {
+@@ -620,6 +621,9 @@ func (c *Config) Validate() error {
+ 		// A single path cannot apply to every platform that auto may choose.
+ 		return fmt.Errorf("--platform=%s accepts only --platform_device_path={platform}={path}[,{platform}={path}...], got %q", PlatformAuto, c.PlatformDevicePath)
+ 	}
 +	if c.ApplicationMemoryReflinkRestore && (c.ApplicationMemoryRAMBacking || c.ApplicationMemoryFileDir == "") {
 +		return fmt.Errorf("application-memory-reflink-restore requires file backing and excludes RAM backing")
 +	}
@@ -120,20 +136,22 @@ diff --git a/runsc/config/config.go b/runsc/config/config.go
  		return fmt.Errorf("application-memory-ram-backing requires application-memory-file-dir")
  	}
 diff --git a/runsc/config/flags.go b/runsc/config/flags.go
+index d64324f2..9bfe19dc 100644
 --- a/runsc/config/flags.go
 +++ b/runsc/config/flags.go
-@@ -101,6 +101,7 @@
- 	// Flags that control sandbox runtime behavior.
- 	flagSet.String("platform", "systrap", "specifies which platform to use: systrap (default), ptrace, kvm.")
- 	flagSet.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform). If unset, will use a sane platform-specific default.")
+@@ -109,6 +109,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
+ 	flagSet.String("platform", "systrap", "specifies which platform to use: systrap (default), ptrace, kvm, auto. auto picks the best platform usable on the host.")
+ 	flagSet.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform), or comma-separated platform=path pairs (e.g. kvm=/dev/kvm2) that apply only to the named platforms. "+
+ 		"If unset, will use a sane platform-specific default. --platform=auto accepts only platform=path pairs.")
 +	flagSet.Bool("application-memory-reflink-restore", false, "EXPERIMENTAL: restore immutable application memory through a same-filesystem private reflink; never copy or consume the checkpoint.")
  	flagSet.Bool("application-memory-ram-backing", false, "EXPERIMENTAL: require tmpfs for live application memory and sparse-export it at hibernation.")
  	flagSet.String("application-memory-file-dir", "", "EXPERIMENTAL: if non-empty, back each sandbox's main application MemoryFile with a regular file created in this host directory instead of a memfd.")
  	flagSet.String("watchdog-action", "log", "sets what action the watchdog takes when triggered: log (default), panic.")
 diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index 29df5df8..e80e64fd 100644
 --- a/runsc/sandbox/sandbox.go
 +++ b/runsc/sandbox/sandbox.go
-@@ -207,8 +207,9 @@
+@@ -231,8 +231,9 @@ type Sandbox struct {
  
  	// ApplicationMemoryFilePath is the host path to the experimental regular
  	// file backing the sandbox's main application MemoryFile.
@@ -145,7 +163,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  
  	// HibernatedMemoryFilePath is set while a hibernation checkpoint has
  	// quiesced the sentry and moved its application memory backing into the
-@@ -574,6 +575,11 @@
+@@ -705,6 +706,11 @@ func (s *Sandbox) RestoreWithStartPaused(conf *config.Config, spec *specs.Spec,
  	}
  
  	var restoredMemoryPath string
@@ -157,8 +175,8 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  	if opt.HaveApplicationMemoryFile && s.ApplicationMemoryRAMBacking {
  		restoredMemoryPath = s.ApplicationMemoryFilePath + ".restore"
  		output, err := os.OpenFile(restoredMemoryPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-@@ -626,7 +632,7 @@
- 	}
+@@ -772,7 +778,7 @@ func (s *Sandbox) RestoreWithStartPaused(conf *config.Config, spec *specs.Spec,
+ 	s.RegisteredMetrics = registeredMetrics
  	if opt.HaveApplicationMemoryFile {
  		hibernatedMemoryPath := filepath.Join(imagePath, checkpointfiles.ApplicationMemoryFileName)
 -		if s.ApplicationMemoryRAMBacking {
@@ -166,7 +184,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  			hibernatedMemoryPath = restoredMemoryPath
  		}
  		if err := os.Rename(hibernatedMemoryPath, s.ApplicationMemoryFilePath); err != nil {
-@@ -689,10 +695,28 @@
+@@ -900,11 +906,29 @@ func (s *Sandbox) setRestoreOptsForLocalCheckpointFiles(conf *config.Config, ima
  	}
  
  	applicationMemoryFileName := path.Join(imagePath, checkpointfiles.ApplicationMemoryFileName)
@@ -179,7 +197,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  		if !opt.HavePagesFile {
  			applicationMemoryFile.Close()
  			return fmt.Errorf("hibernation checkpoint requires separate pages metadata and page files")
-+		}
+ 		}
 +		if s.ApplicationMemoryReflinkRestore {
 +			source := applicationMemoryFile
 +			defer source.Close()
@@ -187,16 +205,17 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
 +			if err != nil {
 +				return fmt.Errorf("creating private application memory clone: %w", err)
 +			}
-+			if err := boot.CloneApplicationMemory(target, source); err != nil {
++			if err := sentryapi.CloneApplicationMemory(target, source); err != nil {
 +				target.Close()
 +				os.Remove(s.ApplicationMemoryFilePath + ".restore")
 +				return fmt.Errorf("cloning immutable application memory: %w", err)
 +			}
 +			applicationMemoryFile = target
- 		}
++		}
  		opt.FilePayload.Files = append(opt.FilePayload.Files, applicationMemoryFile)
  		opt.HaveApplicationMemoryFile = true
-@@ -983,6 +1007,7 @@
+ 	} else if !os.IsNotExist(err) {
+@@ -1303,6 +1327,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
  			}
  		}
  		s.ApplicationMemoryRAMBacking = conf.ApplicationMemoryRAMBacking
@@ -204,7 +223,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  		const applicationMemoryFileName = "application_memory.active"
  		applicationMemoryFD, err := unix.Openat(
  			directoryFD,
-@@ -1709,7 +1734,7 @@
+@@ -2182,7 +2207,7 @@ func (s *Sandbox) destroy() error {
  		if err := os.Remove(s.ApplicationMemoryFilePath); err != nil && !os.IsNotExist(err) {
  			return fmt.Errorf("deleting application memory file %q: %w", s.ApplicationMemoryFilePath, err)
  		}

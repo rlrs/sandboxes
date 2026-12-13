@@ -999,10 +999,7 @@ if [ -f "$UCLOUD_STATIC_RUNTIME_RECEIPT" ] \
       && [ -x "$UCLOUD_STORAGE_NATIVE_BACKEND" ] \
       && [ -f "$(dirname "$UCLOUD_DIRECT_RUNSC")/build-manifest.json" ] \
       && {{ [ "$UCLOUD_DIRECT_RUNSC_COMMIT" != {GVISOR_COMMIT} ] \
-        || {{ [ -x "$(dirname \"$UCLOUD_DIRECT_RUNSC\")/gvisor-bin/checkpointgofer" ] \
-          && [ -x "$(dirname \"$UCLOUD_DIRECT_RUNSC\")/gvisor-bin/gvisor-sentry-prewarmer" ] \
-          && [ -x "$(dirname \"$UCLOUD_DIRECT_RUNSC\")/gvisor-bin/gvisor_sentry" ] \
-          && [ -x "$(dirname \"$UCLOUD_DIRECT_RUNSC\")/gvisor-bin/runsc-metric-server" ]; }}; }}; then
+        || {{ {' \\\n          && '.join(f'[ -x "$(dirname \\"$UCLOUD_DIRECT_RUNSC\\")/gvisor-bin/{name}" ]' for name in GVISOR_SIDECARS)}; }}; }}; then
       UCLOUD_STATIC_RUNTIME_READY=1
       echo "Using snapshot-baked runtime $UCLOUD_PACKAGE_BUNDLE_SHA256"
     fi

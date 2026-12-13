@@ -8,12 +8,15 @@ from pathlib import Path
 import stat
 
 
-GVISOR_COMMIT = "50e1502a95d36ad2faf2c7ef33b8bf21fe975293"
+GVISOR_COMMIT = "45c1d7d9be43d6c6f93656c5abe3b507d6073f59"
 GVISOR_SIDECARS = (
     "checkpointgofer",
+    "gvisor-proc-umounter",
     "gvisor-sentry-prewarmer",
     "gvisor_sentry",
+    "runsc-fd-parking",
     "runsc-metric-server",
+    "runsc-netgofer",
 )
 
 

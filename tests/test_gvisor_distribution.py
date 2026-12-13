@@ -33,7 +33,9 @@ class GvisorDistributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runsc = self.fixture(root)
-            self.assertEqual(len(distribution_files(runsc, GVISOR_COMMIT)), 4)
+            self.assertEqual(
+                len(distribution_files(runsc, GVISOR_COMMIT)), len(GVISOR_SIDECARS)
+            )
             (root / "gvisor-bin/gvisor_sentry").write_bytes(b"wrong")
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 distribution_files(runsc, GVISOR_COMMIT)

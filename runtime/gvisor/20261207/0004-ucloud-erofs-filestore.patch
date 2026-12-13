@@ -1,14 +1,16 @@
+diff --git a/runsc/container/container.go b/runsc/container/container.go
+index 3135b145..1789a20c 100644
 --- a/runsc/container/container.go
 +++ b/runsc/container/container.go
-@@ -1200,18 +1200,32 @@
+@@ -1488,18 +1488,32 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
  // createGoferFilestores creates the regular files that will back the
  // tmpfs/overlayfs mounts that will overlay some gofer mounts.
  //
 -// Precondition: gofer process must be running.
--func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *boot.PodMountHints) ([]*os.File, error) {
+-func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints) ([]*os.File, error) {
 +// The gofer mount namespace is used when present; goferless EROFS uses the
 +// runtime mount namespace and still needs any disk-backed overlay files.
-+func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *boot.PodMountHints, rootfsHint *boot.RootfsHint) ([]*os.File, error) {
++func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, rootfsHint *sentryapi.RootfsHint) ([]*os.File, error) {
  	var goferFilestores []*os.File
  	// NOTE(gvisor.dev/issue/9834): Create the filestores in the gofer mount
  	// namespace, so that they don't prevent the host mount points from being
@@ -37,7 +39,7 @@
  	if err != nil {
  		return nil, err
  	}
-@@ -1227,7 +1241,7 @@
+@@ -1515,7 +1529,7 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
  		}
  		mountConf := c.GoferMountConfs[mountIdx]
  		mountIdx++
@@ -46,20 +48,20 @@
  		if err != nil {
  			return nil, err
  		}
-@@ -1240,10 +1254,11 @@
+@@ -1528,10 +1542,11 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
  		// running with seccomp filters that do not allow this.
- 		pgalloc.IMAWorkAroundForMemFile(filestore.Fd())
+ 		hostmm.IMAWorkAroundForMemFile(filestore.Fd())
  	}
 +	cu.Release()
  	return goferFilestores, nil
  }
  
--func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Overlay2, goferConf specutils.GoferMountConf, mountSrc string, mountHints *boot.PodMountHints) (*os.File, error) {
-+func (c *Container) createGoferFilestore(goferRootfs string, medium config.OverlayMedium, goferConf specutils.GoferMountConf, mountSrc string, mountHints *boot.PodMountHints) (*os.File, error) {
+-func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Overlay2, goferConf specutils.GoferMountConf, mountSrc string, mountHints *sentryapi.PodMountHints) (*os.File, error) {
++func (c *Container) createGoferFilestore(goferRootfs string, medium config.OverlayMedium, goferConf specutils.GoferMountConf, mountSrc string, mountHints *sentryapi.PodMountHints) (*os.File, error) {
  	if !goferConf.IsFilestorePresent() {
  		return nil, nil
  	}
-@@ -1251,7 +1266,7 @@
+@@ -1539,7 +1554,7 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
  	case specutils.SelfOverlay:
  		return c.createGoferFilestoreInSelf(goferRootfs, mountSrc, mountHints)
  	case specutils.AnonOverlay:
@@ -68,7 +70,7 @@
  	default:
  		return nil, fmt.Errorf("unexpected upper layer with filestore %s", goferConf)
  	}
-@@ -1480,8 +1495,12 @@
+@@ -1937,8 +1952,12 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
  			}
  			cfgIdx++
  		}
@@ -82,19 +84,21 @@
  	}
  
  	// Ensure we don't leak FDs to the gofer process.
-@@ -1758,7 +1777,7 @@
- 
- 	// Create gofer filestore files with the Gofer's mount namespaces while
- 	// chrootSyncSandEnd is still open.
--	goferFilestores, err := c.createGoferFilestores(conf.GetOverlay2(), mountHints)
-+	goferFilestores, err := c.createGoferFilestores(conf.GetOverlay2(), mountHints, rootfsHint)
+@@ -2249,7 +2268,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
+ 			return nil, nil, nil, nil, fmt.Errorf("setting up nvproxy for gofer: %w", err)
+ 		}
+ 	}
+-	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints)
++	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints, rootfsHint)
  	if err != nil {
  		return nil, nil, nil, nil, fmt.Errorf("creating gofer filestore files: %w", err)
  	}
+diff --git a/runsc/container/container_test.go b/runsc/container/container_test.go
+index d5806fb8..af37242e 100644
 --- a/runsc/container/container_test.go
 +++ b/runsc/container/container_test.go
-@@ -6527,3 +6527,43 @@
- 		t.Errorf("unexpected content of %q: got %q, want %q", guestFile, got, "hello")
+@@ -7425,3 +7425,43 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
+ 		}
  	}
  }
 +
@@ -113,9 +117,9 @@
 +			spec.Root.Path = rootfsDir
 +			spec.Root.Readonly = false
 +			spec.Annotations = map[string]string{
-+				boot.RootfsPrefix + "type": erofs.Name,
-+				boot.RootfsPrefix + "source": image,
-+				boot.RootfsPrefix + "overlay": "dir=" + t.TempDir(),
++				sentryapi.RootfsPrefix + "type":    erofs.Name,
++				sentryapi.RootfsPrefix + "source":  image,
++				sentryapi.RootfsPrefix + "overlay": "dir=" + t.TempDir(),
 +			}
 +			spec.Mounts = nil
 +			if withGofer {

@@ -69,12 +69,15 @@ pub struct StandaloneConfig {
     pub runsc_commit: Option<String>,
 }
 
-const GVISOR_COMMIT: &str = "50e1502a95d36ad2faf2c7ef33b8bf21fe975293";
+const GVISOR_COMMIT: &str = "45c1d7d9be43d6c6f93656c5abe3b507d6073f59";
 const GVISOR_SIDECARS: &[&str] = &[
     "checkpointgofer",
+    "gvisor-proc-umounter",
     "gvisor-sentry-prewarmer",
     "gvisor_sentry",
+    "runsc-fd-parking",
     "runsc-metric-server",
+    "runsc-netgofer",
 ];
 
 fn sha256_file(path: &Path) -> Result<String, String> {

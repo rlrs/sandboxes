@@ -1,7 +1,8 @@
 diff --git a/runsc/boot/BUILD b/runsc/boot/BUILD
+index d1bc9da3..7d54d9f2 100644
 --- a/runsc/boot/BUILD
 +++ b/runsc/boot/BUILD
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,7 @@ package(
  go_library(
      name = "boot",
      srcs = [
@@ -9,28 +10,162 @@ diff --git a/runsc/boot/BUILD b/runsc/boot/BUILD
          "autosave.go",
          "compat.go",
          "compat_amd64.go",
-@@ -169,6 +170,7 @@
+@@ -176,6 +177,7 @@ go_test(
      name = "boot_test",
      size = "small",
      srcs = [
 +        "application_memory_test.go",
          "compat_test.go",
-         "loader_test.go",
-         "mount_hints_test.go",
+         "fscheckpoint_test.go",
+         "lifecyclecpus_test.go",
 diff --git a/runsc/boot/application_memory.go b/runsc/boot/application_memory.go
 new file mode 100644
+index 00000000..b501fec8
 --- /dev/null
 +++ b/runsc/boot/application_memory.go
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,15 @@
 +// Copyright 2026 The gVisor Authors.
 +// SPDX-License-Identifier: Apache-2.0
 +package boot
 +
 +import (
++	"os"
++
++	"gvisor.dev/gvisor/runsc/boot/sentryapi"
++)
++
++// CopySparseApplicationMemory copies the allocated extents of a quiesced memory
++// file.
++func CopySparseApplicationMemory(dst, src *os.File) error {
++	return sentryapi.CopySparseApplicationMemory(dst, src)
++}
+diff --git a/runsc/boot/application_memory_test.go b/runsc/boot/application_memory_test.go
+new file mode 100644
+index 00000000..88fa22ab
+--- /dev/null
++++ b/runsc/boot/application_memory_test.go
+@@ -0,0 +1,47 @@
++// Copyright 2026 The gVisor Authors.
++// SPDX-License-Identifier: Apache-2.0
++package boot
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestCopySparseApplicationMemory(t *testing.T) {
++	dir := t.TempDir()
++	src, err := os.Create(filepath.Join(dir, "source"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer src.Close()
++	dst, err := os.Create(filepath.Join(dir, "target"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer dst.Close()
++	if err := src.Truncate(8 << 20); err != nil {
++		t.Fatal(err)
++	}
++	payload := bytes.Repeat([]byte{0xa5}, 4096)
++	for _, offset := range []int64{0, 3 << 20, (8 << 20) - 4096} {
++		if _, err := src.WriteAt(payload, offset); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := CopySparseApplicationMemory(dst, src); err != nil {
++		t.Fatal(err)
++	}
++	want, _ := os.ReadFile(src.Name())
++	got, _ := os.ReadFile(dst.Name())
++	if !bytes.Equal(want, got) {
++		t.Fatal("sparse bytes differ")
++	}
++	if err := CopySparseApplicationMemory(dst, src); err == nil {
++		t.Fatal("nonempty target accepted")
++	}
++	if err := CopySparseApplicationMemory(src, src); err == nil {
++		t.Fatal("same source/target accepted")
++	}
++}
+diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
+index f6507fa7..0f77b2e6 100644
+--- a/runsc/boot/controller.go
++++ b/runsc/boot/controller.go
+@@ -441,6 +441,33 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
+ 		applicationMemoryFile = applicationMemoryFD.ReleaseToFile("application-memory")
+ 	}
+ 
++	if o.HaveApplicationMemoryRestoreTarget {
++		if applicationMemoryFile == nil {
++			return fmt.Errorf("RAM restore target requires external memory source")
++		}
++		targetFD, err := o.ReleaseFD(4)
++		if err != nil {
++			applicationMemoryFile.Close()
++			return err
++		}
++		target := targetFD.ReleaseToFile("application-memory-ram")
++		var fs unix.Statfs_t
++		if err := unix.Fstatfs(int(target.Fd()), &fs); err != nil || fs.Type != unix.TMPFS_MAGIC {
++			applicationMemoryFile.Close()
++			target.Close()
++			return fmt.Errorf("RAM restore target must be tmpfs: %v", err)
++		}
++		// This copy runs inside the restored sandbox cgroup. A host-side copy
++		// would charge tmpfs pages to the node agent and bypass memory.max.
++		err = CopySparseApplicationMemory(target, applicationMemoryFile)
++		applicationMemoryFile.Close()
++		if err != nil {
++			target.Close()
++			return fmt.Errorf("restoring RAM application memory: %w", err)
++		}
++		applicationMemoryFile = target
++	}
++
+ 	// Create the main MemoryFile.
+ 	cm.restorer.mainMF, err = createMemoryFile(applicationMemoryFile, o.HaveApplicationMemoryFile, cm.l.root.conf.AppHugePages, cm.l.hostTHP)
+ 	if err != nil {
+diff --git a/runsc/boot/sentryapi/BUILD b/runsc/boot/sentryapi/BUILD
+index 41902b38..7b1fd7d1 100644
+--- a/runsc/boot/sentryapi/BUILD
++++ b/runsc/boot/sentryapi/BUILD
+@@ -8,6 +8,7 @@ package(
+ go_library(
+     name = "sentryapi",
+     srcs = [
++        "application_memory.go",
+         "cgroups.go",
+         "controller.go",
+         "debug.go",
+@@ -43,6 +44,7 @@ go_library(
+         "//runsc/config",
+         "//runsc/specutils",
+         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
++        "@org_golang_x_sys//unix:go_default_library",
+     ],
+ )
+ 
+diff --git a/runsc/boot/sentryapi/application_memory.go b/runsc/boot/sentryapi/application_memory.go
+new file mode 100644
+index 00000000..d6480378
+--- /dev/null
++++ b/runsc/boot/sentryapi/application_memory.go
+@@ -0,0 +1,78 @@
++// Copyright 2026 The gVisor Authors.
++// SPDX-License-Identifier: Apache-2.0
++package sentryapi
++
++import (
 +	"fmt"
-+	"golang.org/x/sys/unix"
 +	"io"
 +	"os"
++
++	"golang.org/x/sys/unix"
 +)
 +
 +// CopySparseApplicationMemory copies the allocated extents of a quiesced memory
@@ -99,62 +234,11 @@ new file mode 100644
 +	}
 +	return nil
 +}
-diff --git a/runsc/boot/application_memory_test.go b/runsc/boot/application_memory_test.go
-new file mode 100644
---- /dev/null
-+++ b/runsc/boot/application_memory_test.go
-@@ -0,0 +1,47 @@
-+// Copyright 2026 The gVisor Authors.
-+// SPDX-License-Identifier: Apache-2.0
-+package boot
-+
-+import (
-+	"bytes"
-+	"os"
-+	"path/filepath"
-+	"testing"
-+)
-+
-+func TestCopySparseApplicationMemory(t *testing.T) {
-+	dir := t.TempDir()
-+	src, err := os.Create(filepath.Join(dir, "source"))
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer src.Close()
-+	dst, err := os.Create(filepath.Join(dir, "target"))
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer dst.Close()
-+	if err := src.Truncate(8 << 20); err != nil {
-+		t.Fatal(err)
-+	}
-+	payload := bytes.Repeat([]byte{0xa5}, 4096)
-+	for _, offset := range []int64{0, 3 << 20, (8 << 20) - 4096} {
-+		if _, err := src.WriteAt(payload, offset); err != nil {
-+			t.Fatal(err)
-+		}
-+	}
-+	if err := CopySparseApplicationMemory(dst, src); err != nil {
-+		t.Fatal(err)
-+	}
-+	want, _ := os.ReadFile(src.Name())
-+	got, _ := os.ReadFile(dst.Name())
-+	if !bytes.Equal(want, got) {
-+		t.Fatal("sparse bytes differ")
-+	}
-+	if err := CopySparseApplicationMemory(dst, src); err == nil {
-+		t.Fatal("nonempty target accepted")
-+	}
-+	if err := CopySparseApplicationMemory(src, src); err == nil {
-+		t.Fatal("same source/target accepted")
-+	}
-+}
-diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
---- a/runsc/boot/controller.go
-+++ b/runsc/boot/controller.go
-@@ -563,11 +563,12 @@
+diff --git a/runsc/boot/sentryapi/controller.go b/runsc/boot/sentryapi/controller.go
+index 91876276..238b2fca 100644
+--- a/runsc/boot/sentryapi/controller.go
++++ b/runsc/boot/sentryapi/controller.go
+@@ -119,11 +119,12 @@ type RestoreOpts struct {
  	// 4. optional persistent application memory file.
  	// 5. optional platform device file.
  	urpc.FilePayload
@@ -172,44 +256,11 @@ diff --git a/runsc/boot/controller.go b/runsc/boot/controller.go
  
  	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
  	// domain socket connected to a URPC server implementing
-@@ -649,6 +650,33 @@
- 			return fmt.Errorf("releasing application memory file: %w", err)
- 		}
- 		applicationMemoryFile = applicationMemoryFD.ReleaseToFile("application-memory")
-+	}
-+
-+	if o.HaveApplicationMemoryRestoreTarget {
-+		if applicationMemoryFile == nil {
-+			return fmt.Errorf("RAM restore target requires external memory source")
-+		}
-+		targetFD, err := o.ReleaseFD(4)
-+		if err != nil {
-+			applicationMemoryFile.Close()
-+			return err
-+		}
-+		target := targetFD.ReleaseToFile("application-memory-ram")
-+		var fs unix.Statfs_t
-+		if err := unix.Fstatfs(int(target.Fd()), &fs); err != nil || fs.Type != unix.TMPFS_MAGIC {
-+			applicationMemoryFile.Close()
-+			target.Close()
-+			return fmt.Errorf("RAM restore target must be tmpfs: %v", err)
-+		}
-+		// This copy runs inside the restored sandbox cgroup. A host-side copy
-+		// would charge tmpfs pages to the node agent and bypass memory.max.
-+		err = CopySparseApplicationMemory(target, applicationMemoryFile)
-+		applicationMemoryFile.Close()
-+		if err != nil {
-+			target.Close()
-+			return fmt.Errorf("restoring RAM application memory: %w", err)
-+		}
-+		applicationMemoryFile = target
- 	}
- 
- 	// Create the main MemoryFile.
 diff --git a/runsc/config/config.go b/runsc/config/config.go
+index d9d1a59c..72c78fb8 100644
 --- a/runsc/config/config.go
 +++ b/runsc/config/config.go
-@@ -58,6 +58,9 @@
+@@ -59,6 +59,9 @@ type Config struct {
  	// MemoryFile. This is an experimental UCloud benchmarking option.
  	ApplicationMemoryFileDir string `flag:"application-memory-file-dir"`
  
@@ -219,10 +270,10 @@ diff --git a/runsc/config/config.go b/runsc/config/config.go
  	// Traceback changes the Go runtime's traceback level.
  	Traceback string `flag:"traceback"`
  
-@@ -490,6 +493,9 @@
- // Config.Override does not validate, so callers must call Validate once they
- // are done overriding.
- func (c *Config) Validate() error {
+@@ -617,6 +620,9 @@ func (c *Config) Validate() error {
+ 		// A single path cannot apply to every platform that auto may choose.
+ 		return fmt.Errorf("--platform=%s accepts only --platform_device_path={platform}={path}[,{platform}={path}...], got %q", PlatformAuto, c.PlatformDevicePath)
+ 	}
 +	if c.ApplicationMemoryRAMBacking && c.ApplicationMemoryFileDir == "" {
 +		return fmt.Errorf("application-memory-ram-backing requires application-memory-file-dir")
 +	}
@@ -230,20 +281,22 @@ diff --git a/runsc/config/config.go b/runsc/config/config.go
  		return fmt.Errorf("application-memory-file-dir must be absolute, got %q", c.ApplicationMemoryFileDir)
  	}
 diff --git a/runsc/config/flags.go b/runsc/config/flags.go
+index 56a2a5c3..d64324f2 100644
 --- a/runsc/config/flags.go
 +++ b/runsc/config/flags.go
-@@ -101,6 +101,7 @@
- 	// Flags that control sandbox runtime behavior.
- 	flagSet.String("platform", "systrap", "specifies which platform to use: systrap (default), ptrace, kvm.")
- 	flagSet.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform). If unset, will use a sane platform-specific default.")
+@@ -109,6 +109,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
+ 	flagSet.String("platform", "systrap", "specifies which platform to use: systrap (default), ptrace, kvm, auto. auto picks the best platform usable on the host.")
+ 	flagSet.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform), or comma-separated platform=path pairs (e.g. kvm=/dev/kvm2) that apply only to the named platforms. "+
+ 		"If unset, will use a sane platform-specific default. --platform=auto accepts only platform=path pairs.")
 +	flagSet.Bool("application-memory-ram-backing", false, "EXPERIMENTAL: require tmpfs for live application memory and sparse-export it at hibernation.")
  	flagSet.String("application-memory-file-dir", "", "EXPERIMENTAL: if non-empty, back each sandbox's main application MemoryFile with a regular file created in this host directory instead of a memfd.")
  	flagSet.String("watchdog-action", "log", "sets what action the watchdog takes when triggered: log (default), panic.")
  	flagSet.Int("panic-signal", -1, "register signal handling that panics. Usually set to SIGUSR2(12) to troubleshoot hangs. -1 disables it.")
 diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
+index 47945060..29df5df8 100644
 --- a/runsc/sandbox/sandbox.go
 +++ b/runsc/sandbox/sandbox.go
-@@ -207,7 +207,8 @@
+@@ -231,7 +231,8 @@ type Sandbox struct {
  
  	// ApplicationMemoryFilePath is the host path to the experimental regular
  	// file backing the sandbox's main application MemoryFile.
@@ -253,7 +306,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  
  	// HibernatedMemoryFilePath is set while a hibernation checkpoint has
  	// quiesced the sentry and moved its application memory backing into the
-@@ -572,6 +573,18 @@
+@@ -703,6 +704,18 @@ func (s *Sandbox) RestoreWithStartPaused(conf *config.Config, spec *specs.Spec,
  		return fmt.Errorf("hibernation restore requires --application-memory-file-dir")
  	}
  
@@ -270,10 +323,10 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
 +	}
 +
  	// If the platform needs a device FD we must pass it in.
- 	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDevicePath); err != nil {
+ 	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDeviceFor(conf.Platform)); err != nil {
  		return err
-@@ -613,11 +626,16 @@
- 	}
+@@ -759,11 +772,16 @@ func (s *Sandbox) RestoreWithStartPaused(conf *config.Config, spec *specs.Spec,
+ 	s.RegisteredMetrics = registeredMetrics
  	if opt.HaveApplicationMemoryFile {
  		hibernatedMemoryPath := filepath.Join(imagePath, checkpointfiles.ApplicationMemoryFileName)
 +		if s.ApplicationMemoryRAMBacking {
@@ -290,7 +343,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  			return fmt.Errorf("moving restored application memory into active storage: %w", err)
  		}
  	}
-@@ -955,6 +973,16 @@
+@@ -1275,6 +1293,16 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
  			return fmt.Errorf("opening application memory file directory: %w", err)
  		}
  		defer unix.Close(directoryFD)
@@ -307,7 +360,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
  		const applicationMemoryFileName = "application_memory.active"
  		applicationMemoryFD, err := unix.Openat(
  			directoryFD,
-@@ -1681,6 +1709,12 @@
+@@ -2154,6 +2182,12 @@ func (s *Sandbox) destroy() error {
  		if err := os.Remove(s.ApplicationMemoryFilePath); err != nil && !os.IsNotExist(err) {
  			return fmt.Errorf("deleting application memory file %q: %w", s.ApplicationMemoryFilePath, err)
  		}
@@ -319,8 +372,8 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
 +		}
  	}
  
- 	return nil
-@@ -1825,7 +1859,33 @@
+ 	s.stopNetgofer()
+@@ -2461,7 +2495,33 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string,
  		return fmt.Errorf("checkpointing container %q: %w", cid, err)
  	}
  	if opts.Hibernate {
@@ -336,7 +389,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
 +				if err != nil {
 +					exportErr = err
 +				} else {
-+					exportErr = boot.CopySparseApplicationMemory(target, source)
++					exportErr = sentryapi.CopySparseApplicationMemory(target, source)
 +					if exportErr == nil {
 +						exportErr = target.Sync()
 +					}
@@ -352,10 +405,10 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
 +			exportErr = os.Rename(s.ApplicationMemoryFilePath, hibernatedMemoryPath)
 +		}
 +		if err := exportErr; err != nil {
- 			if resumeErr := s.call(boot.ContMgrResume, nil, nil); resumeErr != nil {
+ 			if resumeErr := s.call(sentryapi.ContMgrResume, nil, nil); resumeErr != nil {
  				return fmt.Errorf("moving application memory into checkpoint: %w (also failed to resume quiesced sandbox: %v)", err, resumeErr)
  			}
-@@ -2268,13 +2328,18 @@
+@@ -3190,13 +3250,18 @@ func (s *Sandbox) Pause(cid string) error {
  // Resume sends the resume call for a container in the sandbox.
  func (s *Sandbox) Resume(cid string) error {
  	log.Debugf("Resume sandbox %q", s.ID)
@@ -370,7 +423,7 @@ diff --git a/runsc/sandbox/sandbox.go b/runsc/sandbox/sandbox.go
 +			return err
 +		}
 +	}
- 	if err := s.call(boot.ContMgrResume, nil, nil); err != nil {
+ 	if err := s.call(sentryapi.ContMgrResume, nil, nil); err != nil {
 -		if s.HibernatedMemoryFilePath != "" {
 +		if s.HibernatedMemoryFilePath != "" && !s.ApplicationMemoryRAMBacking {
  			if renameErr := os.Rename(s.ApplicationMemoryFilePath, s.HibernatedMemoryFilePath); renameErr != nil {

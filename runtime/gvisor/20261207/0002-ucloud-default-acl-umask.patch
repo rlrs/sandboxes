@@ -1,8 +1,8 @@
 diff --git a/pkg/sentry/fsimpl/gofer/filesystem.go b/pkg/sentry/fsimpl/gofer/filesystem.go
-index 3fbb1d5..5cf6bf7 100644
+index 12def16c..75b43723 100644
 --- a/pkg/sentry/fsimpl/gofer/filesystem.go
 +++ b/pkg/sentry/fsimpl/gofer/filesystem.go
-@@ -853,6 +853,9 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
+@@ -913,6 +913,9 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
  
  // MkdirAt implements vfs.FilesystemImpl.MkdirAt.
  func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MkdirOptions) error {
@@ -10,19 +10,19 @@ index 3fbb1d5..5cf6bf7 100644
 +	opts.Mode &^= opts.Umask
 +	opts.Umask = 0
  	creds := rp.Credentials()
- 	return fs.doCreateAt(ctx, rp, true /* dir */, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
- 		// If the parent is a setgid directory, use the parent's GID
-@@ -905,6 +908,9 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
+ 	return fs.doCreateAt(ctx, rp, true /* dir */, func(parent *dentry) error {
+ 		return rp.CheckLandlockCreate(ctx, &parent.vfsd, linux.ModeDirectory)
+@@ -967,6 +970,9 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
  
  // MknodAt implements vfs.FilesystemImpl.MknodAt.
  func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
 +	// This filesystem does not implement default POSIX ACL inheritance.
 +	opts.Mode &^= opts.Umask
 +	opts.Umask = 0
- 	return fs.doCreateAt(ctx, rp, false /* dir */, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
- 		creds := rp.Credentials()
- 		if child, err := parent.mknod(ctx, name, creds, &opts); err == nil {
-@@ -952,6 +958,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
+ 	return fs.doCreateAt(ctx, rp, false /* dir */, func(parent *dentry) error {
+ 		return rp.CheckLandlockMknod(ctx, &parent.vfsd, &opts)
+ 	}, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
+@@ -1016,6 +1022,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
  
  // OpenAt implements vfs.FilesystemImpl.OpenAt.
  func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
@@ -33,10 +33,10 @@ index 3fbb1d5..5cf6bf7 100644
  	// presence of other remote filesystem users requires remote filesystem
  	// support, and it isn't clear that there's any way to implement this in
 diff --git a/pkg/sentry/fsimpl/kernfs/filesystem.go b/pkg/sentry/fsimpl/kernfs/filesystem.go
-index 62d206f..db45e02 100644
+index 81e7b4ba..50e6bee8 100644
 --- a/pkg/sentry/fsimpl/kernfs/filesystem.go
 +++ b/pkg/sentry/fsimpl/kernfs/filesystem.go
-@@ -446,6 +446,9 @@ func (fs *Filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
+@@ -592,6 +592,9 @@ func (fs *Filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
  
  // MkdirAt implements vfs.FilesystemImpl.MkdirAt.
  func (fs *Filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MkdirOptions) error {
@@ -46,7 +46,7 @@ index 62d206f..db45e02 100644
  	if rp.Done() {
  		return linuxerr.EEXIST
  	}
-@@ -483,6 +486,9 @@ func (fs *Filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
+@@ -632,6 +635,9 @@ func (fs *Filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
  
  // MknodAt implements vfs.FilesystemImpl.MknodAt.
  func (fs *Filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
@@ -56,21 +56,21 @@ index 62d206f..db45e02 100644
  	if rp.Done() {
  		return linuxerr.EEXIST
  	}
-@@ -520,6 +526,9 @@ func (fs *Filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
+@@ -690,6 +696,9 @@ func (d *Dentry) mayOpen(ctx context.Context, creds *auth.Credentials, opts vfs.
  
  // OpenAt implements vfs.FilesystemImpl.OpenAt.
  func (fs *Filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 +	// This filesystem does not implement default POSIX ACL inheritance.
 +	opts.Mode &^= opts.Umask
 +	opts.Umask = 0
- 	ats := vfs.AccessTypesForOpenFlags(&opts)
  	trunc := opts.Flags&linux.O_TRUNC != 0
  	mnt := rp.Mount()
+ 
 diff --git a/pkg/sentry/fsimpl/overlay/filesystem.go b/pkg/sentry/fsimpl/overlay/filesystem.go
-index d14451b..df50af3 100644
+index a49db6b2..bb85e03e 100644
 --- a/pkg/sentry/fsimpl/overlay/filesystem.go
 +++ b/pkg/sentry/fsimpl/overlay/filesystem.go
-@@ -1015,6 +1015,7 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
+@@ -1094,6 +1094,7 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
  	upperFD, err := vfsObj.OpenAt(ctx, createCreds, &pop, &vfs.OpenOptions{
  		Flags: opts.Flags&^vfs.FileCreationFlags | linux.O_CREAT | linux.O_EXCL,
  		Mode:  opts.Mode,
@@ -79,10 +79,10 @@ index d14451b..df50af3 100644
  	if err != nil {
  		if haveUpperWhiteout {
 diff --git a/pkg/sentry/fsimpl/tmpfs/device_file.go b/pkg/sentry/fsimpl/tmpfs/device_file.go
-index 056c4b0..2f720dc 100644
+index 26b0c445..de3373d8 100644
 --- a/pkg/sentry/fsimpl/tmpfs/device_file.go
 +++ b/pkg/sentry/fsimpl/tmpfs/device_file.go
-@@ -57,7 +57,7 @@ func isOvlWhiteoutDev(mode linux.FileMode, major, minor uint32) bool {
+@@ -67,7 +67,7 @@ func (i *inode) landlockFileType() linux.FileMode {
  // from parentDir.
  //
  // Precondition: fs.mu must be locked for writing.
@@ -91,7 +91,7 @@ index 056c4b0..2f720dc 100644
  	ovlWhiteout := isOvlWhiteoutDev(mode, major, minor)
  	if ovlWhiteout && fs.ovlWhiteout != nil {
  		// If reusing the same inode, acts like a hard link.
-@@ -76,7 +76,7 @@ func (fs *filesystem) newDeviceFileLocked(kuid auth.KUID, kgid auth.KGID, mode l
+@@ -86,7 +86,7 @@ func (fs *filesystem) newDeviceFileLocked(kuid auth.KUID, kgid auth.KGID, mode l
  	default:
  		panic(fmt.Sprintf("invalid file type for device file: %s", mode))
  	}
@@ -101,7 +101,7 @@ index 056c4b0..2f720dc 100644
  		return nil, err
  	}
 diff --git a/pkg/sentry/fsimpl/tmpfs/directory.go b/pkg/sentry/fsimpl/tmpfs/directory.go
-index f9ceb42..807793f 100644
+index f9ceb420..807793f9 100644
 --- a/pkg/sentry/fsimpl/tmpfs/directory.go
 +++ b/pkg/sentry/fsimpl/tmpfs/directory.go
 @@ -51,9 +51,9 @@ type directory struct {
@@ -117,15 +117,15 @@ index f9ceb42..807793f 100644
  		return nil, err
  	}
 diff --git a/pkg/sentry/fsimpl/tmpfs/filesystem.go b/pkg/sentry/fsimpl/tmpfs/filesystem.go
-index acfc409..201f707 100644
+index 128a513f..173837c5 100644
 --- a/pkg/sentry/fsimpl/tmpfs/filesystem.go
 +++ b/pkg/sentry/fsimpl/tmpfs/filesystem.go
-@@ -303,7 +303,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
+@@ -300,7 +300,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
  		if parentDir.inode.nlink.Load() == maxLinks {
  			return linuxerr.EMLINK
  		}
--		childDir, err := fs.newDirectory(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, parentDir)
-+		childDir, err := fs.newDirectory(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.Umask, parentDir)
+-		childDir, err := fs.newDirectory(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
++		childDir, err := fs.newDirectory(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Umask, parentDir)
  		if err != nil {
  			return err
  		}
@@ -133,31 +133,31 @@ index acfc409..201f707 100644
  		var err error
  		switch opts.Mode.FileType() {
  		case linux.S_IFREG:
--			childInode, err = fs.newRegularFile(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, parentDir)
-+			childInode, err = fs.newRegularFile(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.Umask, parentDir)
+-			childInode, err = fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
++			childInode, err = fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Umask, parentDir)
  		case linux.S_IFIFO:
--			childInode, err = fs.newNamedPipe(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, parentDir)
-+			childInode, err = fs.newNamedPipe(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.Umask, parentDir)
+-			childInode, err = fs.newNamedPipe(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
++			childInode, err = fs.newNamedPipe(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Umask, parentDir)
  		case linux.S_IFBLK, linux.S_IFCHR:
--			childInode, err = fs.newDeviceFileLocked(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.DevMajor, opts.DevMinor, parentDir)
-+			childInode, err = fs.newDeviceFileLocked(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.Umask, opts.DevMajor, opts.DevMinor, parentDir)
+-			childInode, err = fs.newDeviceFileLocked(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.DevMajor, opts.DevMinor, parentDir)
++			childInode, err = fs.newDeviceFileLocked(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Umask, opts.DevMajor, opts.DevMinor, parentDir)
  		case linux.S_IFSOCK:
--			childInode, err = fs.newSocketFile(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.Endpoint, parentDir)
-+			childInode, err = fs.newSocketFile(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.Umask, opts.Endpoint, parentDir)
+-			childInode, err = fs.newSocketFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Endpoint, parentDir)
++			childInode, err = fs.newSocketFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Umask, opts.Endpoint, parentDir)
  		default:
  			return linuxerr.EINVAL
  		}
-@@ -426,7 +426,7 @@ afterTrailingSymlink:
- 		defer rp.Mount().EndWrite()
+@@ -434,7 +434,7 @@ afterTrailingSymlink:
+ 		}
  		// Create and open the child.
  		creds := rp.Credentials()
--		childInode, err := fs.newRegularFile(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, parentDir)
-+		childInode, err := fs.newRegularFile(creds.EffectiveKUID, creds.EffectiveKGID, opts.Mode, opts.Umask, parentDir)
+-		childInode, err := fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
++		childInode, err := fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Umask, parentDir)
  		if err != nil {
  			return nil, err
  		}
 diff --git a/pkg/sentry/fsimpl/tmpfs/named_pipe.go b/pkg/sentry/fsimpl/tmpfs/named_pipe.go
-index d7b5b6f..78e83a0 100644
+index d7b5b6f5..78e83a04 100644
 --- a/pkg/sentry/fsimpl/tmpfs/named_pipe.go
 +++ b/pkg/sentry/fsimpl/tmpfs/named_pipe.go
 @@ -36,9 +36,9 @@ type namedPipe struct {
@@ -173,10 +173,10 @@ index d7b5b6f..78e83a0 100644
  		return nil, err
  	}
 diff --git a/pkg/sentry/fsimpl/tmpfs/regular_file.go b/pkg/sentry/fsimpl/tmpfs/regular_file.go
-index 4fec658..598b495 100644
+index b3e23f1a..870d1c71 100644
 --- a/pkg/sentry/fsimpl/tmpfs/regular_file.go
 +++ b/pkg/sentry/fsimpl/tmpfs/regular_file.go
-@@ -116,12 +116,12 @@ type regularFile struct {
+@@ -116,13 +116,13 @@ type regularFile struct {
  //
  // If parentDir is not nil, certain fields (such as setgid and default ACL) will be inherited
  // from parentDir.
@@ -185,23 +185,24 @@ index 4fec658..598b495 100644
  	file := &regularFile{
  		memoryUsageKind: fs.usage,
  		seals:           linux.F_SEAL_SEAL,
+ 		huge:            fs.huge,
  	}
 -	err := file.inode.init(file, fs, kuid, kgid, linux.S_IFREG|mode, parentDir)
 +	err := file.inode.init(file, fs, kuid, kgid, linux.S_IFREG|mode, umask, parentDir)
  	if err != nil {
  		return nil, err
  	}
-@@ -143,7 +143,7 @@ func newUnlinkedRegularFileDescription(ctx context.Context, creds *auth.Credenti
+@@ -144,7 +144,7 @@ func newUnlinkedRegularFileDescription(ctx context.Context, creds *auth.Credenti
  		panic("tmpfs.newUnlinkedRegularFileDescription() called with non-tmpfs mount")
  	}
  
--	inode, err := fs.newRegularFile(creds.EffectiveKUID, creds.EffectiveKGID, 0777, nil /* parentDir */)
-+	inode, err := fs.newRegularFile(creds.EffectiveKUID, creds.EffectiveKGID, 0777, 0 /* umask */, nil /* parentDir */)
+-	inode, err := fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, 0777, nil /* parentDir */)
++	inode, err := fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, 0777, 0 /* umask */, nil /* parentDir */)
  	if err != nil {
  		return nil, err
  	}
 diff --git a/pkg/sentry/fsimpl/tmpfs/socket_file.go b/pkg/sentry/fsimpl/tmpfs/socket_file.go
-index f7e4b67..ae9dac7 100644
+index f7e4b67f..ae9dac71 100644
 --- a/pkg/sentry/fsimpl/tmpfs/socket_file.go
 +++ b/pkg/sentry/fsimpl/tmpfs/socket_file.go
 @@ -33,9 +33,9 @@ type socketFile struct {
@@ -217,7 +218,7 @@ index f7e4b67..ae9dac7 100644
  		return nil, err
  	}
 diff --git a/pkg/sentry/fsimpl/tmpfs/symlink.go b/pkg/sentry/fsimpl/tmpfs/symlink.go
-index 8e03d08..a71f3df 100644
+index 8e03d08d..a71f3dfe 100644
 --- a/pkg/sentry/fsimpl/tmpfs/symlink.go
 +++ b/pkg/sentry/fsimpl/tmpfs/symlink.go
 @@ -34,7 +34,7 @@ func (fs *filesystem) newSymlink(kuid auth.KUID, kgid auth.KGID, mode linux.File
@@ -230,10 +231,19 @@ index 8e03d08..a71f3df 100644
  		return nil, err
  	}
 diff --git a/pkg/sentry/fsimpl/tmpfs/tar.go b/pkg/sentry/fsimpl/tmpfs/tar.go
-index 1be942e..ccf244f 100644
+index 3a2222ab..27583d14 100644
 --- a/pkg/sentry/fsimpl/tmpfs/tar.go
 +++ b/pkg/sentry/fsimpl/tmpfs/tar.go
-@@ -205,7 +205,7 @@ func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inod
+@@ -89,7 +89,7 @@ func (fs *filesystem) readFromTar(ctx context.Context, tr *tar.Reader, cb tarRea
+ 		case tar.TypeDir:
+ 			directoryToHeader[header.Name] = header
+ 		case tar.TypeReg:
+-			ino, err := fs.newRegularFile(auth.KUID(header.Uid), auth.KGID(header.Gid), linux.FileMode(header.Mode), nil /* parentDir */)
++			ino, err := fs.newRegularFile(auth.KUID(header.Uid), auth.KGID(header.Gid), linux.FileMode(header.Mode), 0 /* umask */, nil /* parentDir */)
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -201,7 +201,7 @@ func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inod
  	if !ok {
  		return nil, fmt.Errorf("parent inode at %v is not a directory", dir)
  	}
@@ -242,12 +252,9 @@ index 1be942e..ccf244f 100644
  	if err != nil {
  		return nil, fmt.Errorf("failed to create new directory inode: %v", err)
  	}
-@@ -236,13 +236,13 @@ func (fs *filesystem) mknodFromTar(ctx context.Context, hdr *tar.Header, pathToI
- 	var err error
- 	switch hdr.Typeflag {
+@@ -239,11 +239,11 @@ func (fs *filesystem) mknodFromTar(hdr *tar.Header, pathToInode map[string]*inod
  	case tar.TypeReg:
--		childInode, err = fs.newRegularFile(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), nil /* parentDir */)
-+		childInode, err = fs.newRegularFile(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), 0 /* umask */, nil /* parentDir */)
+ 		childInode = headerToRegularFile[hdr]
  	case tar.TypeFifo:
 -		childInode, err = fs.newNamedPipe(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), nil /* parentDir */)
 +		childInode, err = fs.newNamedPipe(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), 0 /* umask */, nil /* parentDir */)
@@ -260,38 +267,11 @@ index 1be942e..ccf244f 100644
  	default:
  		return fmt.Errorf("mknod unsupported file type %v for %v", hdr.Typeflag, hdr.Name)
  	}
-@@ -707,7 +707,7 @@ func (fs *filesystem) mkdirMergeFromTar(hdr *tar.Header, pathToInode map[string]
- 	if parentInode.nlink.Load() == maxLinks {
- 		return nil, fmt.Errorf("maximum number of links reached for %v", dir)
- 	}
--	childDir, err := fs.newDirectory(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), parentDir)
-+	childDir, err := fs.newDirectory(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), 0 /* umask */, parentDir)
- 	if err != nil {
- 		return nil, fmt.Errorf("failed to create new directory inode: %v", err)
- 	}
-@@ -765,13 +765,13 @@ func (fs *filesystem) mknodMergeFromTar(ctx context.Context, hdr *tar.Header, pa
- 	var err error
- 	switch hdr.Typeflag {
- 	case tar.TypeReg:
--		childInode, err = fs.newRegularFile(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), parentDir)
-+		childInode, err = fs.newRegularFile(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), 0 /* umask */, parentDir)
- 	case tar.TypeFifo:
--		childInode, err = fs.newNamedPipe(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), parentDir)
-+		childInode, err = fs.newNamedPipe(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), 0 /* umask */, parentDir)
- 	case tar.TypeBlock:
--		childInode, err = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFBLK), uint32(hdr.Devmajor), uint32(hdr.Devminor), parentDir)
-+		childInode, err = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFBLK), 0 /* umask */, uint32(hdr.Devmajor), uint32(hdr.Devminor), parentDir)
- 	case tar.TypeChar:
--		childInode, err = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFCHR), uint32(hdr.Devmajor), uint32(hdr.Devminor), parentDir)
-+		childInode, err = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFCHR), 0 /* umask */, uint32(hdr.Devmajor), uint32(hdr.Devminor), parentDir)
- 	default:
- 		return fmt.Errorf("mknod unsupported file type %v for %v", hdr.Typeflag, hdr.Name)
- 	}
 diff --git a/pkg/sentry/fsimpl/tmpfs/tmpfs.go b/pkg/sentry/fsimpl/tmpfs/tmpfs.go
-index b4d33ef..000576c 100644
+index f48ac10b..63afb792 100644
 --- a/pkg/sentry/fsimpl/tmpfs/tmpfs.go
 +++ b/pkg/sentry/fsimpl/tmpfs/tmpfs.go
-@@ -411,7 +411,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
+@@ -443,7 +443,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
  	var root *dentry
  	switch rootFileType {
  	case linux.S_IFREG:
@@ -300,7 +280,7 @@ index b4d33ef..000576c 100644
  		if err != nil {
  			return nil, nil, err
  		}
-@@ -423,7 +423,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
+@@ -455,7 +455,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
  		}
  		root = fs.newDentry(inode)
  	case linux.S_IFDIR:
@@ -309,7 +289,7 @@ index b4d33ef..000576c 100644
  		if err != nil {
  			return nil, nil, err
  		}
-@@ -661,7 +661,7 @@ const maxLinks = math.MaxUint32
+@@ -706,7 +706,7 @@ const maxLinks = math.MaxUint32
  // Returns ENOSPC if the maximum inode count has been exhausted and no more inodes can be allocated.
  //
  // If parentDir is not nil, the setgid bit and default ACL will be inherited from parentDir.
@@ -318,7 +298,7 @@ index b4d33ef..000576c 100644
  	if mode.FileType() == 0 {
  		panic("file type is required in FileMode")
  	}
-@@ -679,31 +679,26 @@ func (i *inode) init(impl any, fs *filesystem, kuid auth.KUID, kgid auth.KGID, m
+@@ -724,31 +724,26 @@ func (i *inode) init(impl any, fs *filesystem, kuid auth.KUID, kgid auth.KGID, m
  		}
  	}
  
@@ -370,11 +350,11 @@ index b4d33ef..000576c 100644
  	}
  
 diff --git a/pkg/sentry/fsimpl/tmpfs/tmpfs_test.go b/pkg/sentry/fsimpl/tmpfs/tmpfs_test.go
-index 7cf0def..30099dd 100644
+index 939f2ac1..d383eeb0 100644
 --- a/pkg/sentry/fsimpl/tmpfs/tmpfs_test.go
 +++ b/pkg/sentry/fsimpl/tmpfs/tmpfs_test.go
-@@ -364,3 +364,78 @@ func TestMountOptionsEnforcement(t *testing.T) {
- 		t.Fatalf("second write got err %v, want ENOSPC", err)
+@@ -426,3 +426,78 @@ func TestHugeMountOption(t *testing.T) {
+ 		})
  	}
  }
 +
@@ -453,20 +433,20 @@ index 7cf0def..30099dd 100644
 +	}
 +}
 diff --git a/pkg/sentry/syscalls/linux/sys_file.go b/pkg/sentry/syscalls/linux/sys_file.go
-index bac6ff1..f9a1a45 100644
+index 55a2c6b6..e1d01442 100644
 --- a/pkg/sentry/syscalls/linux/sys_file.go
 +++ b/pkg/sentry/syscalls/linux/sys_file.go
-@@ -75,7 +75,8 @@ func mknodat(t *kernel.Task, dirfd int32, addr hostarch.Addr, mode linux.FileMod
+@@ -66,7 +66,8 @@ func mknodat(t *kernel.Task, dirfd int32, addr hostarch.Addr, mode linux.FileMod
  	}
  	major, minor := linux.DecodeDeviceID(dev)
- 	return t.Kernel().VFS().MknodAt(t, t.Credentials(), &tpop.pop, &vfs.MknodOptions{
+ 	opts := vfs.MknodOptions{
 -		Mode:     mode &^ linux.FileMode(t.FSContext().Umask()),
 +		Mode:     mode,
 +		Umask:    linux.FileMode(t.FSContext().Umask()),
  		DevMajor: uint32(major),
  		DevMinor: minor,
- 	})
-@@ -118,7 +119,8 @@ func openat(t *kernel.Task, dirfd int32, pathAddr hostarch.Addr, flags uint32, m
+ 	}
+@@ -212,7 +213,8 @@ func openat(t *kernel.Task, dirfd int32, pathAddr hostarch.Addr, flags uint32, m
  
  	file, err := t.Kernel().VFS().OpenAt(t, t.Credentials(), &tpop.pop, &vfs.OpenOptions{
  		Flags: flags | linux.O_LARGEFILE,
@@ -476,7 +456,7 @@ index bac6ff1..f9a1a45 100644
  	})
  	if err != nil {
  		return 0, nil, err
-@@ -960,7 +962,8 @@ func mkdirat(t *kernel.Task, dirfd int32, addr hostarch.Addr, mode uint) error {
+@@ -1063,7 +1065,8 @@ func mkdirat(t *kernel.Task, dirfd int32, addr hostarch.Addr, mode uint) error {
  	}
  	defer tpop.Release(t)
  	return t.Kernel().VFS().MkdirAt(t, t.Credentials(), &tpop.pop, &vfs.MkdirOptions{
@@ -487,7 +467,7 @@ index bac6ff1..f9a1a45 100644
  }
  
 diff --git a/pkg/sentry/vfs/options.go b/pkg/sentry/vfs/options.go
-index e599f89..ffbbb89 100644
+index 572b9ddc..0377cdb6 100644
 --- a/pkg/sentry/vfs/options.go
 +++ b/pkg/sentry/vfs/options.go
 @@ -38,6 +38,10 @@ type MkdirOptions struct {
@@ -512,7 +492,7 @@ index e599f89..ffbbb89 100644
  	// If Mode specifies a character or block device special file, DevMajor and
  	// DevMinor are the major and minor device numbers for the created device.
  	DevMajor uint32
-@@ -137,6 +145,10 @@ type OpenOptions struct {
+@@ -155,6 +163,10 @@ type OpenOptions struct {
  	// created file.
  	Mode linux.FileMode
  
@@ -524,28 +504,28 @@ index e599f89..ffbbb89 100644
  	// VirtualFilesystem.OpenAt() checks that the caller has execute permissions
  	// on the file, that the file is a regular file, and that the mount doesn't
 diff --git a/pkg/sentry/vfs/vfs.go b/pkg/sentry/vfs/vfs.go
-index cea9193..9c86b3f 100644
+index bb94724b..a469bf3e 100644
 --- a/pkg/sentry/vfs/vfs.go
 +++ b/pkg/sentry/vfs/vfs.go
-@@ -344,6 +344,7 @@ func (vfs *VirtualFilesystem) LinkAt(ctx context.Context, creds *auth.Credential
+@@ -424,6 +424,7 @@ func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentia
+ 		return linuxerr.EINVAL
+ 	}
  
- // MkdirAt creates a directory at the given path.
- func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MkdirOptions) error {
 +	opts.Umask &= 0777
  	if !pop.Path.Begin.Ok() {
  		// pop.Path should not be empty in operations that create/delete files.
  		// This is consistent with mkdirat(dirfd, "", mode).
-@@ -384,6 +385,7 @@ func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentia
- // MknodAt creates a file of the given mode at the given path. It returns an
- // error from the linuxerr package.
- func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MknodOptions) error {
+@@ -479,6 +480,7 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
+ 		return linuxerr.EINVAL
+ 	}
+ 
 +	opts.Umask &= 0777
  	if !pop.Path.Begin.Ok() {
  		// pop.Path should not be empty in operations that create/delete files.
  		// This is consistent with mknodat(dirfd, "", mode, dev).
-@@ -421,6 +423,7 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
- // OpenAt returns a FileDescription providing access to the file at the given
- // path. A reference is taken on the returned FileDescription.
+@@ -538,6 +540,7 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
+ // against the domain (see ResolvingPath.CheckLandlockOpen and
+ // ResolvingPath.CheckLandlockCreateOpen).
  func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *OpenOptions) (*FileDescription, error) {
 +	opts.Umask &= 0777
  	fsmetric.Opens.Increment()

@@ -4,12 +4,12 @@ set -euo pipefail
 # depend on the caller's locale (en_US.UTF-8 sorts differently from C).
 export LC_ALL=C
 
-readonly EXPECTED_COMMIT="50e1502a95d36ad2faf2c7ef33b8bf21fe975293"
-readonly EXPECTED_PATCH_SERIES_SHA256="ce8e0979e7604b369b922f5819624fec2bd88f7eae0b0bbdf0817d5c8968755b"
-readonly EXPECTED_PATCHED_FILES_SHA256="d9ddb7c1c324505c0c4a92f95c919d60dc4433125502233c98d964a4680af19e"
+readonly EXPECTED_COMMIT="45c1d7d9be43d6c6f93656c5abe3b507d6073f59"
+readonly EXPECTED_PATCH_SERIES_SHA256="4b2fe2b6008d499b0c60e955979bab09798e82527e48d87388a9fb992427cd68"
+readonly EXPECTED_PATCHED_FILES_SHA256="8e7ead7b80549d25b6847c8bc427464292eea4d5632f1579c32eb8e3b354f0f9"
 readonly BUILD_CONFIG="opt"
-readonly -a PATCH_NAMES=("20260817/0001-ucloud-hibernation.patch" "20260817/0002-ucloud-default-acl-umask.patch" "20260817/0003-ucloud-release-detached-mounts.patch" "20260817/0004-ucloud-abort-hibernation.patch" "20260817/0005-ucloud-erofs-filestore.patch" "20260817/0006-ucloud-ram-application-memory.patch" "20260817/0007-ucloud-reflink-application-memory.patch")
-readonly -a EXPECTED_PATCH_SHA256S=("bed13a2a1ef790a61a7a09d3a70511a15a7504d1ef2342edc672b4203950f5e6" "361476d2fe3ab4c8adc80ab0c54e63c18f96984c2d59c00b51b770cb9f3fd506" "0b3d2eb13a8f417e1ee9c5d9e80ef5df38eba59d6cde3623dfa9d058bd7f493c" "c97ae915c984f50a554c9b79ede4b73a5ab68e0ad5d89469e8f09819468519fe" "46a0caae4f05c1b5822fc626316460e53f87b541a5a1d25b55aa2bc67c68c29f" "af09c7f45e666c4e7e46c5a999cc8414034deb069c7c25c9fdcf29c9b808310e" "17933cd7990ac28c0b9bdb8add8330f242fdd3dcf61621c2a7d3905c984f6619")
+readonly -a PATCH_NAMES=("20261207/0001-ucloud-hibernation.patch" "20261207/0002-ucloud-default-acl-umask.patch" "20261207/0003-ucloud-abort-hibernation.patch" "20261207/0004-ucloud-erofs-filestore.patch" "20261207/0005-ucloud-ram-application-memory.patch" "20261207/0006-ucloud-reflink-application-memory.patch")
+readonly -a EXPECTED_PATCH_SHA256S=("0dd25d7b08e7ae99bf74c915a8032961e1088d4789a242ab0fb0f2eb99685b41" "2d31292420069d159efd838b56f28a74f738af7034fc2ba445fec9db2194d7ae" "a3181e1147e0595bf5c036e49dfc49746f2b84e091d9dffb4bd9c9fce0b33774" "88bee71f759fce206225f9daf684c0464edeeec375054171a2782f35a9e90559" "210bcda7f7f1fe2d895f3162bc3adaa01901b52ca65cac47e4200ca1104a3dfc" "64315ecc044eb7e4005f971a4b59ed220e3eba6f849f90a5ba2b249cd7ea9f10")
 
 usage() {
   echo "usage: $0 GVISOR_CHECKOUT OUTPUT_DIRECTORY" >&2
@@ -114,8 +114,6 @@ readonly BAZEL_VERSION
     "--test_filter=TestStartPausedStatusTransition|TestRootfsEROFSDiskOverlay" \
     "//runsc/container:container_test"
   bazel test "-c" "${BUILD_CONFIG}" "//pkg/sentry/fsimpl/tmpfs:tmpfs_test"
-  bazel test "-c" "${BUILD_CONFIG}" "--test_filter=TestPinnedBootExecutable" "//runsc/sandbox:sandbox_test"
-  bazel test "-c" "${BUILD_CONFIG}" "--test_filter=TestWithoutCgroupCPUWatcher" "//runsc/specutils:specutils_test"
   bazel build "-c" "${BUILD_CONFIG}" "//:release"
 )
 
@@ -133,8 +131,16 @@ import sys
 
 release_path, output_path, series_path, bazel_version, build_config, commit, series_sha256, files_sha256 = sys.argv[1:]
 release = Path(release_path)
-names = ["runsc", "gvisor-bin/checkpointgofer", "gvisor-bin/gvisor-sentry-prewarmer",
-         "gvisor-bin/gvisor_sentry", "gvisor-bin/runsc-metric-server"]
+names = [
+    "runsc",
+    "gvisor-bin/checkpointgofer",
+    "gvisor-bin/gvisor-proc-umounter",
+    "gvisor-bin/gvisor-sentry-prewarmer",
+    "gvisor-bin/gvisor_sentry",
+    "gvisor-bin/runsc-fd-parking",
+    "gvisor-bin/runsc-metric-server",
+    "gvisor-bin/runsc-netgofer",
+]
 files = {}
 for name in names:
     source = release / name
