@@ -14,8 +14,8 @@ from pathlib import Path
 import threading
 import time
 
-from ..environment_artifact import (CommitEnvironmentComponent, EnvironmentComponent, LayerEnvironmentComponent,
-                                    RafsEnvironmentComponent, load_environment, publish_environment, require_digest)
+from ..environment_artifact import (EnvironmentComponent, RafsEnvironmentComponent, load_environment,
+                                     publish_environment, require_digest)
 from ..environment_manifest import EnvironmentManifest
 from ..sandbox import TOOLKIT_REF_RE
 from ..sqlite_store import SqliteFileStore
@@ -152,16 +152,14 @@ class ToolkitComposer:
     def _compose(self, image_root, pinned, key):
         image = load_environment(self.registry, image_root)
         components = [self.registry.load(digest) for digest in image.components]
-        if any(isinstance(component, CommitEnvironmentComponent) for component in components):
-            raise ToolkitError("toolkits on committed images are not supported yet")
         toolkit_components = [self.validate_toolkit(*ref.split("@", 1)) for ref in pinned]
         added = [digest for digest in toolkit_components if digest not in image.components]
         if len(image.components) + len(added) > MAX_COMPONENTS:
             raise ToolkitError("the image and its toolkits exceed the component bound")
-        # The image's own layer components already rebuilt its layers when its
+        # The image's own RAFS components already rebuilt its layers when its
         # root was published; they say which, also for a released image.
         diff_ids = [layer for component in components
-                    if isinstance(component, (RafsEnvironmentComponent, LayerEnvironmentComponent))
+                    if isinstance(component, RafsEnvironmentComponent)
                     for layer in component.source_layers] or None
         manifest = EnvironmentManifest(image.environment.base, workspace=image.environment.workspace,
                                        toolkits=(*image.environment.toolkits, *added))

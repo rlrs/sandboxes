@@ -26,7 +26,6 @@ from .environment_artifact import Chunk, RafsEnvironmentComponent, content_diges
 from .managed_registry import RegistryRequestError
 
 DEMAND_WINDOW_BYTES = 1024 ** 2
-PREFETCH_RANGE_BYTES = 4 * 1024 ** 2
 MERGE_GAP_BYTES = 64 * 1024
 
 
@@ -118,14 +117,6 @@ class RafsImage:
         self._use(self._refresh())
         return True
 
-    def prefetch_order(self, indices):
-        """Bulk read order (blob rebuilds): by pack, then offset, so ranges coalesce."""
-        with self._guard:
-            entries = self._locator.entries
-        unique = dict.fromkeys(self._first[self.chunks[index].digest] for index in indices
-                               if type(index) is int and 0 <= index < len(self.chunks))
-        return tuple(sorted(unique, key=lambda index: entries[index][:2]))
-
     def _span(self, members, entries):
         start = min(entries[index][1] for index in members)
         end = max(entries[index][1] + entries[index][2] for index in members)
@@ -193,38 +184,6 @@ class RafsImage:
             if attempt or not self.refresh(locator):
                 break
         raise ValueError("chunk store bytes do not verify against the chunk id")
-
-    def next_run(self, queue, busy, limit=PREFETCH_RANGE_BYTES):
-        """Pop one bulk run off ``queue`` (reversed, so pop() yields
-        ``prefetch_order``): same pack, gaps under 64 KiB, within ``limit``;
-        returns (run of indices, skipped count)."""
-        with self._guard:
-            entries = self._locator.entries
-        run, skipped = [], 0
-        while queue:
-            index = queue[-1]
-            pack, offset, clen, _ = entries[index]
-            if run:
-                first, last = entries[run[0]], entries[run[-1]]
-                if pack != first[0] or offset - (last[1] + last[2]) >= MERGE_GAP_BYTES \
-                        or offset + clen - first[1] > limit or offset < last[1] + last[2]:
-                    break
-            queue.pop()
-            if busy(self.chunks[index]):
-                skipped += 1
-                continue
-            run.append(index)
-        return run, skipped
-
-    def fetch_run(self, run, timeout, limit=PREFETCH_RANGE_BYTES):
-        """Bulk read: one GET, no retries; {digest: verified bytes}. A locator
-        refreshed since planning may split the run: then nothing is fetched."""
-        with self._guard:
-            locator = self._locator
-        packs = {locator.entries[index][0] for index in run}
-        if len(packs) != 1 or self._span(run, locator.entries)[1] > limit:
-            return {}
-        return self._get(locator, packs.pop(), run, timeout)
 
 
 def _get(url, limit, timeout=60.0):

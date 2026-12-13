@@ -25,12 +25,8 @@ _UPLOAD_ATTEMPTS = 3
 
 CHUNK_BYTES = 256 * 1024
 COMPONENT_SCHEMA = "ucloud-environment-erofs-v1"
-# One EROFS component per group of OCI layers, shared by every image whose
-# layers include that group on the same parent chain (docs/images.md).
-COMPONENT_SCHEMA_V2 = "ucloud-environment-erofs-v2"
-LAYER_SOURCE_KIND = "oci-layer-diffs-v1"
 # The diff_id of an empty tar. Some builders emit it for metadata-only
-# instructions; it changes no file, so layer components skip it.
+# instructions; it changes no file, so RAFS components skip it.
 EMPTY_LAYER_DIFF_ID = "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
 _MAX_SOURCE_LAYERS = 128
 COMPONENT_MEDIA_TYPE = "application/vnd.ucloud.environment.erofs.v1+json"
@@ -43,11 +39,6 @@ _MAX_CHUNKS = 65536
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _REPOSITORY = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*\Z")
 _SIGNING_DOMAIN = b"ucloud.immutable-environment-component.v1\0"
-# Sandbox commits (C3.1): their own provenance class, schema and signing domain.
-COMMIT_SCHEMA = "ucloud-environment-erofs-commit-v1"
-COMMIT_SOURCE_KIND = "sandbox-commit-v1"
-_COMMIT_DOMAIN = b"ucloud.immutable-environment-commit.v1\0"
-MAX_COMMIT_DEPTH = 8
 # Chunk-store images (C2.13, docs/images.md): a RAFS v6
 # bootstrap and chunk map named by digest, their bytes in the object store.
 RAFS_SCHEMA = "ucloud-environment-rafs-v1"
@@ -159,160 +150,11 @@ class EnvironmentComponent:
     @classmethod
     def from_dict(cls, raw):
         """Parse any component schema; v1 whole-image components stay valid."""
-        if isinstance(raw, dict) and raw.get("schema") == COMPONENT_SCHEMA_V2:
-            return LayerEnvironmentComponent.from_dict(raw)
-        if isinstance(raw, dict) and raw.get("schema") == COMMIT_SCHEMA:
-            return CommitEnvironmentComponent.from_dict(raw)
         if isinstance(raw, dict) and raw.get("schema") == RAFS_SCHEMA:
             return RafsEnvironmentComponent.from_dict(raw)
         if not isinstance(raw, dict) or set(raw) != {
             "schema", "filesystem", "source_kind", "source_image", "image_digest",
             "image_size", "chunks", "producer_key", "signature",
-        } or not isinstance(raw["chunks"], list):
-            raise ValueError("invalid environment component schema")
-        return cls(**(raw | {"chunks": tuple(Chunk.from_dict(chunk) for chunk in raw["chunks"])}))
-
-    def authenticate(self, trusted_keys: Mapping[str, bytes]):
-        return _authenticate(self, trusted_keys)
-
-
-def layer_chain_id(diff_ids):
-    """OCI ChainID of layers listed bottom to top; None for no layers."""
-    chain = None
-    for diff_id in diff_ids:
-        require_digest(diff_id)
-        chain = diff_id if chain is None else content_digest((chain + " " + diff_id).encode("ascii"))
-    return chain
-
-
-# Layer component layouts. 1: mkfs -T 0 sets every inode time to 0.
-# 2: -T 0 --mkfs-time --MZ keeps file and symlink mtimes, which Python's
-# timestamp .pyc caches check, and packs metadata into one zone (C2.12);
-# builder-owned views zero directory and whiteout times.
-LAYER_LAYOUTS = (1, 2)
-
-
-def require_layer_format(value):
-    if (not isinstance(value, dict) or set(value) != {"layout", "mkfs", "compression", "excludes"}
-            or type(value["layout"]) is not int or value["layout"] not in LAYER_LAYOUTS
-            or not isinstance(value["mkfs"], str) or not 0 < len(value["mkfs"]) <= 256
-            or not value["mkfs"].isprintable()
-            or not isinstance(value["compression"], str) or len(value["compression"]) > 32
-            or not isinstance(value["excludes"], list) or len(value["excludes"]) > 16
-            or any(not isinstance(name, str) or not name or "/" in name for name in value["excludes"])
-            or value["excludes"] != sorted(set(value["excludes"]))):
-        raise ValueError("invalid environment layer format")
-    return value
-
-
-@dataclass(frozen=True)
-class LayerEnvironmentComponent:
-    """EROFS of ordered OCI layer diffs, overlay whiteouts included.
-
-    It names no source image: every image with this layer group on the same
-    parent chain shares the component, its chunk cache, device and mount.
-    """
-    source_layers: tuple[str, ...]
-    parent: str | None
-    format: dict = field(hash=False)
-    image_digest: str = ""
-    image_size: int = 0
-    chunks: tuple[Chunk, ...] = ()
-    producer_key: str = ""
-    signature: str = ""
-    schema: str = COMPONENT_SCHEMA_V2
-    filesystem: str = "erofs-host-v1"
-    source_kind: str = LAYER_SOURCE_KIND
-
-    def __post_init__(self):
-        if (not isinstance(self.source_layers, tuple)
-                or not 0 < len(self.source_layers) <= _MAX_SOURCE_LAYERS
-                or EMPTY_LAYER_DIFF_ID in self.source_layers):
-            raise ValueError("invalid environment source layers")
-        for digest in self.source_layers:
-            require_digest(digest)
-        if self.parent is not None:
-            require_digest(self.parent)
-        require_layer_format(self.format)
-        require_digest(self.image_digest)
-        require_digest(self.producer_key)
-        if (self.schema != COMPONENT_SCHEMA_V2 or self.filesystem != "erofs-host-v1"
-                or self.source_kind != LAYER_SOURCE_KIND):
-            raise ValueError("unqualified immutable environment format/provenance")
-        _require_range_index(self)
-
-    def unsigned(self):
-        return {"schema": self.schema, "filesystem": self.filesystem,
-                "source_kind": self.source_kind, "source_layers": list(self.source_layers),
-                "parent": self.parent, "format": self.format,
-                "image_digest": self.image_digest, "image_size": self.image_size,
-                "chunks": [chunk.to_dict() for chunk in self.chunks],
-                "producer_key": self.producer_key}
-
-    def to_dict(self):
-        return self.unsigned() | {"signature": self.signature}
-
-    @classmethod
-    def from_dict(cls, raw):
-        if not isinstance(raw, dict) or set(raw) != {
-            "schema", "filesystem", "source_kind", "source_layers", "parent", "format",
-            "image_digest", "image_size", "chunks", "producer_key", "signature",
-        } or not isinstance(raw["chunks"], list) or not isinstance(raw["source_layers"], list):
-            raise ValueError("invalid environment component schema")
-        return cls(**(raw | {"chunks": tuple(Chunk.from_dict(chunk) for chunk in raw["chunks"]),
-                             "source_layers": tuple(raw["source_layers"])}))
-
-    def authenticate(self, trusted_keys: Mapping[str, bytes]):
-        return _authenticate(self, trusted_keys)
-
-
-@dataclass(frozen=True)
-class CommitEnvironmentComponent:
-    """EROFS of one sandbox commit's filtered upper (docs/roadmap.md).
-
-    The signature attests a deterministic conversion (these bytes come from
-    the filtered tar ``diff_id`` under policy ``policy_sha256``, on parent root
-    ``parent_root``), not benign content. It always sits above its parent's
-    components, never in a fresh build.
-    """
-    diff_id: str
-    parent_root: str
-    policy_sha256: str
-    format: dict = field(hash=False)
-    image_digest: str = ""
-    image_size: int = 0
-    chunks: tuple[Chunk, ...] = ()
-    producer_key: str = ""
-    signature: str = ""
-    schema: str = COMMIT_SCHEMA
-    filesystem: str = "erofs-host-v1"
-    source_kind: str = COMMIT_SOURCE_KIND
-
-    def __post_init__(self):
-        for digest in (self.diff_id, self.parent_root, self.image_digest, self.producer_key):
-            require_digest(digest)
-        if not isinstance(self.policy_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", self.policy_sha256):
-            raise ValueError("invalid commit policy digest")
-        require_layer_format(self.format)
-        if (self.schema != COMMIT_SCHEMA or self.filesystem != "erofs-host-v1"
-                or self.source_kind != COMMIT_SOURCE_KIND):
-            raise ValueError("unqualified immutable environment format/provenance")
-        _require_range_index(self)
-
-    def unsigned(self):
-        return {"schema": self.schema, "filesystem": self.filesystem, "source_kind": self.source_kind,
-                "diff_id": self.diff_id, "parent_root": self.parent_root, "policy_sha256": self.policy_sha256,
-                "format": self.format, "image_digest": self.image_digest, "image_size": self.image_size,
-                "chunks": [chunk.to_dict() for chunk in self.chunks], "producer_key": self.producer_key}
-
-    def to_dict(self):
-        return self.unsigned() | {"signature": self.signature}
-
-    @classmethod
-    def from_dict(cls, raw):
-        if not isinstance(raw, dict) or set(raw) != {
-            "schema", "filesystem", "source_kind", "diff_id", "parent_root", "policy_sha256", "format",
-            "image_digest", "image_size", "chunks", "producer_key", "signature",
         } or not isinstance(raw["chunks"], list):
             raise ValueError("invalid environment component schema")
         return cls(**(raw | {"chunks": tuple(Chunk.from_dict(chunk) for chunk in raw["chunks"])}))
@@ -418,8 +260,7 @@ def bind_rafs_layers(components, source_image, diff_ids):
                   if not isinstance(component, RafsEnvironmentComponent)), len(components))
     leading, rest = components[:count], components[count:]
     layouts = {component.format["layout"] for component in leading}
-    if (not expected or any(isinstance(component, (RafsEnvironmentComponent, LayerEnvironmentComponent,
-                                                   CommitEnvironmentComponent)) for component in rest)
+    if (not expected or any(isinstance(component, RafsEnvironmentComponent) for component in rest)
             or [layer for component in leading for layer in component.source_layers] != expected
             or (layouts == {"image"} and (count != 1 or leading[0].source_image != source_image))
             or layouts not in ({"image"}, {"layer"})):
@@ -427,9 +268,7 @@ def bind_rafs_layers(components, source_image, diff_ids):
 
 
 def _domain(component):
-    if isinstance(component, RafsEnvironmentComponent):
-        return _RAFS_DOMAIN
-    return _COMMIT_DOMAIN if isinstance(component, CommitEnvironmentComponent) else _SIGNING_DOMAIN
+    return _RAFS_DOMAIN if isinstance(component, RafsEnvironmentComponent) else _SIGNING_DOMAIN
 
 
 def _chunk_image(image: Path):
@@ -461,23 +300,6 @@ def sign_component(image: Path, *, source_image: str, signing_key: Ed25519Privat
     chunks, digest = _chunk_image(image)
     return _signed(EnvironmentComponent(source_image, digest, sum(chunk.size for chunk in chunks),
                                         chunks, _key_id(signing_key), _UNSIGNED), signing_key)
-
-
-def sign_layer_component(image: Path, *, source_layers, parent, layer_format, signing_key: Ed25519PrivateKey):
-    """Sign the EROFS of one layer group, built from Docker's immutable diffs."""
-    chunks, digest = _chunk_image(image)
-    return _signed(LayerEnvironmentComponent(tuple(source_layers), parent, layer_format, digest,
-                                             sum(chunk.size for chunk in chunks), chunks,
-                                             _key_id(signing_key), _UNSIGNED), signing_key)
-
-
-def sign_commit_component(image: Path, *, diff_id, parent_root, policy_sha256, layer_format,
-                          signing_key: Ed25519PrivateKey):
-    """Sign the EROFS the builder converted from one filtered commit tar."""
-    chunks, digest = _chunk_image(image)
-    return _signed(CommitEnvironmentComponent(diff_id, parent_root, policy_sha256, layer_format, digest,
-                                              sum(chunk.size for chunk in chunks), chunks,
-                                              _key_id(signing_key), _UNSIGNED), signing_key)
 
 
 def _transient(exc: BaseException) -> bool:
@@ -672,67 +494,8 @@ class ImmutableEnvironment:
         return self
 
 
-def bind_source_layers(components, diff_ids):
-    """Check that the layer components rebuild exactly the image layers.
-
-    Layer components come first. Concatenated in order, their source layers
-    must equal the OCI config's ``rootfs.diff_ids`` (empty-tar layers aside),
-    each on its parent chain. Only whole-image toolkits, with their own signed
-    source identities, may follow.
-    """
-    expected = [digest for digest in diff_ids if digest != EMPTY_LAYER_DIFF_ID]
-    layers = [component for component in components if isinstance(component, LayerEnvironmentComponent)]
-    if any(not isinstance(component, LayerEnvironmentComponent) for component in components[:len(layers)]):
-        raise ValueError("environment layer components differ from the OCI image layers")
-    consumed = []
-    for component in layers:
-        if component.parent != layer_chain_id(consumed):
-            raise ValueError("environment layer component sits on another parent chain")
-        consumed.extend(component.source_layers)
-    if not expected or consumed != expected:
-        raise ValueError("environment layer components differ from the OCI image layers")
-
-
-def bind_components(digests, components, root_components):
-    """Commit components sit above every other one, each on exactly the ones
-    before it: ``root_components(parent_root)`` lists the digests of that
-    authenticated root, so no builder can splice a commit onto another base."""
-    first = next((index for index, component in enumerate(components)
-                  if isinstance(component, CommitEnvironmentComponent)), len(components))
-    commits = components[first:]
-    if first == 0 or len(commits) > MAX_COMMIT_DEPTH or any(
-            not isinstance(component, CommitEnvironmentComponent) for component in commits):
-        raise ValueError("commit components must follow every other component, at most 8 deep")
-    for index in range(first, len(components)):
-        if tuple(root_components(components[index].parent_root)) != tuple(digests[:index]):
-            raise ValueError("commit component sits on another parent's components")
-
-
-def _bind_commit(registry, signed, components, parent_root, parent_config, source_diff_ids):
-    """The new root extends ``parent_root`` by one commit: R authenticates, its
-    components are an exact prefix, and the diff IDs are R's plus the commit's."""
-    parent = load_environment(registry, parent_root)
-    roots = {parent_root: parent.components}
-
-    def root_components(root):
-        if root not in roots:
-            roots[root] = load_environment(registry, root).components
-        return roots[root]
-
-    bind_components(signed.components, components, root_components)
-    config = json.loads(parent_config) if content_digest(parent_config) == parent.source_image else None
-    rootfs = config.get("rootfs") if isinstance(config, dict) else None
-    commit = components[-1]
-    if (not isinstance(commit, CommitEnvironmentComponent) or not isinstance(rootfs, dict)
-            or not isinstance(rootfs.get("diff_ids"), list)
-            or signed.components[:-1] != parent.components or commit.parent_root != parent_root
-            or list(source_diff_ids or ()) != [*rootfs["diff_ids"], commit.diff_id]
-            or signed.image_config != parent.image_config):
-        raise ValueError("commit environment does not extend its parent root")
-
-
 def publish_environment(registry, *, source_image, environment, image_config, signing_key, tag,
-                        source_diff_ids=None, parent_root=None, parent_config=None):
+                        source_diff_ids=None):
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
     key = signing_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     raw = {"schema": "ucloud-immutable-environment-v1", "source_image": source_image,
@@ -743,22 +506,12 @@ def publish_environment(registry, *, source_image, environment, image_config, si
         _ENVIRONMENT_DOMAIN + canonical_bytes(candidate.unsigned()))).decode("ascii")})
     signed.authenticate(registry.trusted_keys)
     # Refuse missing/untrusted components before committing composition. A
-    # whole-image base must originate from exactly this OCI config; layer
-    # components must rebuild exactly its diff_ids, which the builder read
-    # under this image ID (the config digest). Toolkits carry their own
+    # whole-image base must originate from exactly this OCI config; RAFS
+    # components must rebuild exactly its diff_ids. Toolkits carry their own
     # independently signed source identities.
     components = [registry.load(digest) for digest in signed.components]
-    if parent_root is not None:
-        # A commit's base binding is its authenticated parent root's.
-        _bind_commit(registry, signed, components, parent_root, parent_config, source_diff_ids)
-    elif any(isinstance(component, CommitEnvironmentComponent) for component in components):
-        raise ValueError("only a commit publication may compose commit components")
-    elif any(isinstance(component, RafsEnvironmentComponent) for component in components):
+    if any(isinstance(component, RafsEnvironmentComponent) for component in components):
         bind_rafs_layers(components, source_image, source_diff_ids)
-    elif isinstance(components[0], LayerEnvironmentComponent):
-        if source_diff_ids is None:
-            raise ValueError("layer environment components require the OCI image diff_ids")
-        bind_source_layers(components, source_diff_ids)
     elif components[0].source_image != source_image:
         raise ValueError("environment base belongs to a different OCI image")
     config = canonical_bytes(signed.to_dict())

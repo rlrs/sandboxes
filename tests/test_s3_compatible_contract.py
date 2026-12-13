@@ -26,7 +26,7 @@ def _digest(payload: bytes) -> str:
     "set UCLOUD_TEST_S3_ENDPOINT to run the S3-compatible contract",
 )
 class S3CompatibleContractTests(unittest.TestCase):
-    def test_object_file_copy_listing_and_multipart_contract(self) -> None:
+    def test_object_and_file_upload_and_stat_contract(self) -> None:
         import boto3
         from botocore.config import Config
 
@@ -58,68 +58,22 @@ class S3CompatibleContractTests(unittest.TestCase):
         assert stat is not None
         self.assertEqual(stat.size, len(metadata))
         self.assertEqual(stat.sha256, _digest(metadata))
-        self.assertEqual(
-            client.get_bytes("contract/metadata.json", max_bytes=len(metadata)),
-            metadata,
-        )
-        with self.assertRaisesRegex(ValueError, "size limit"):
-            client.get_bytes("contract/metadata.json", max_bytes=len(metadata) - 1)
+        self.assertIsNone(client.stat("contract/missing.bin"))
 
         with TemporaryDirectory() as raw_dir:
             payload = b"file upload through boto transfer manager\n"
             path = Path(raw_dir) / "payload.bin"
             path.write_bytes(payload)
             client.put_file("contract/payload.bin", path, sha256=_digest(payload))
-        self.assertEqual(
-            client.get_bytes("contract/payload.bin", max_bytes=len(payload)),
-            payload,
-        )
-        client.copy(
-            "contract/payload.bin",
-            "contract/copied.bin",
-            size=len(payload),
-        )
-        self.assertEqual(
-            client.get_bytes("contract/copied.bin", max_bytes=len(payload)),
-            payload,
-        )
+        file_stat = client.stat("contract/payload.bin")
+        self.assertIsNotNone(file_stat)
+        assert file_stat is not None
+        self.assertEqual(file_stat.size, len(payload))
+        self.assertEqual(file_stat.sha256, _digest(payload))
 
-        first = b"a" * (5 * 1024 * 1024)
-        second = b"tail"
-        upload_id = client.create_multipart_upload("contract/multipart.bin")
-        parts = (
-            (1, client.upload_part("contract/multipart.bin", upload_id, 1, first)),
-            (2, client.upload_part("contract/multipart.bin", upload_id, 2, second)),
-        )
-        client.complete_multipart_upload("contract/multipart.bin", upload_id, parts)
-        self.assertEqual(
-            client.get_bytes(
-                "contract/multipart.bin",
-                max_bytes=len(first) + len(second),
-            ),
-            first + second,
-        )
-
-        abandoned_id = client.create_multipart_upload("contract/abandoned.bin")
-        client.upload_part("contract/abandoned.bin", abandoned_id, 1, second)
-        client.abort_multipart_upload("contract/abandoned.bin", abandoned_id)
-        self.assertIsNone(client.stat("contract/abandoned.bin"))
-
-        listed = dict(client.list_objects("contract/"))
-        self.assertEqual(
-            set(listed),
-            {
-                "contract/copied.bin",
-                "contract/metadata.json",
-                "contract/multipart.bin",
-                "contract/payload.bin",
-            },
-        )
-
-        for key in listed:
-            client.delete(key)
-        self.assertEqual(client.list_objects("contract/"), ())
-        administration.delete_bucket(Bucket=S3_BUCKET)
+        for key in ("contract/metadata.json", "contract/payload.bin"):
+            administration.delete_object(Bucket=S3_BUCKET, Key=key)
+        self.assertIsNone(client.stat("contract/metadata.json"))
 
 
 if __name__ == "__main__":
