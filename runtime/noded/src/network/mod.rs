@@ -473,10 +473,23 @@ impl NetworkManager {
             .relays
             .get(name)
             .ok_or_else(|| NetworkError::Config(format!("network relay '{name}' is not configured on this node")))?;
-        let script = relay::relay_policy_rules(lease, relay, addresses)?;
+        let shared = relay::relay_shared_rules(relay, addresses)?;
+        let bind = relay::relay_sandbox_bind(lease, name);
+        let relay_changed = {
+            let fw = self.relay_fw.lock().expect("not poisoned");
+            fw.applied_relays.get(name) != Some(&shared)
+        };
+        let mut script = String::new();
+        if relay_changed {
+            script.push_str(&shared);
+        }
+        script.push_str(&bind);
         if self.apply_relay_delta(&script, state)? {
             let mut fw = self.relay_fw.lock().expect("not poisoned");
-            fw.applied.insert(lease.slot, script);
+            if relay_changed {
+                fw.applied_relays.insert(name.to_string(), shared);
+            }
+            fw.applied.insert(lease.slot, bind);
         }
         Ok(())
     }
@@ -487,15 +500,31 @@ impl NetworkManager {
         key: &str,
         state: &Map<String, Value>,
     ) -> Result<(), NetworkError> {
+        let relay_name = state
+            .get("policies")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get(key))
+            .and_then(|raw| RelayPolicy::from_json(Some(raw)).ok())
+            .and_then(|p| p.relay_name().map(str::to_string));
         let mut remaining = state.clone();
         if let Some(policies) = remaining.get_mut("policies").and_then(Value::as_object_mut) {
             policies.remove(key);
         }
-        let removal = relay::relay_policy_removal(lease);
-        if self.apply_relay_delta(&removal, &remaining)? {
-            let mut fw = self.relay_fw.lock().expect("not poisoned");
-            fw.applied.remove(&lease.slot);
+        if let Some(name) = relay_name {
+            let removal = relay::relay_policy_removal(lease, &name);
+            if self.apply_relay_delta(&removal, &remaining)? {
+                let mut fw = self.relay_fw.lock().expect("not poisoned");
+                fw.applied.remove(&lease.slot);
+            }
+            return Ok(());
         }
+        let resolved: BTreeMap<String, Vec<String>> = self
+            .relays
+            .keys()
+            .map(|name| (name.clone(), self.resolve_relay(name, false)))
+            .collect();
+        let (relay_rules, fragments) = self.relay_fragments(&remaining, &resolved)?;
+        self.rebuild_relay_table(&relay_rules, &fragments, &resolved)?;
         Ok(())
     }
 
@@ -514,8 +543,8 @@ impl NetworkManager {
             .keys()
             .map(|name| (name.clone(), self.resolve_relay(name, false)))
             .collect();
-        let fragments = self.relay_fragments(state, &resolved)?;
-        self.rebuild_relay_table(&fragments, &resolved)?;
+        let (relay_rules, fragments) = self.relay_fragments(state, &resolved)?;
+        self.rebuild_relay_table(&relay_rules, &fragments, &resolved)?;
         Ok(false)
     }
 
@@ -523,13 +552,18 @@ impl NetworkManager {
         &self,
         state: &Map<String, Value>,
         resolved: &BTreeMap<String, Vec<String>>,
-    ) -> Result<BTreeMap<u32, String>, NetworkError> {
+    ) -> Result<(BTreeMap<String, String>, BTreeMap<u32, String>), NetworkError> {
+        let mut relay_rules = BTreeMap::new();
+        for (name, relay) in &self.relays {
+            let addrs = resolved.get(name).map(Vec::as_slice).unwrap_or(&[]);
+            relay_rules.insert(name.clone(), relay::relay_shared_rules(relay, addrs)?);
+        }
         let mut fragments = BTreeMap::new();
         let Some(policies) = state.get("policies").and_then(Value::as_object) else {
-            return Ok(fragments);
+            return Ok((relay_rules, fragments));
         };
         let Some(leases) = state.get("leases").and_then(Value::as_object) else {
-            return Ok(fragments);
+            return Ok((relay_rules, fragments));
         };
         for (k, raw) in policies {
             let policy = RelayPolicy::from_json(Some(raw))?;
@@ -547,28 +581,23 @@ impl NetworkManager {
             let Some(relay_name) = policy.relay_name() else {
                 continue;
             };
-            let script = match self.relays.get(relay_name) {
-                Some(relay) => {
-                    let addrs = resolved.get(relay_name).map(Vec::as_slice).unwrap_or(&[]);
-                    relay::relay_policy_rules(&lease, relay, addrs)?
-                }
-                None => {
-                    let placeholder = NetworkRelay {
-                        name: relay_name.to_string(),
-                        host: "0.0.0.0".to_string(),
-                        port: 1,
-                        virtual_ip: Some("0.0.0.0".to_string()),
-                    };
-                    relay::relay_policy_rules(&lease, &placeholder, &[])?
-                }
-            };
-            fragments.insert(lease.slot, script);
+            if !relay_rules.contains_key(relay_name) {
+                let placeholder = NetworkRelay {
+                    name: relay_name.to_string(),
+                    host: "0.0.0.0".to_string(),
+                    port: 1,
+                    virtual_ip: Some("0.0.0.0".to_string()),
+                };
+                relay_rules.insert(relay_name.to_string(), relay::relay_shared_rules(&placeholder, &[])?);
+            }
+            fragments.insert(lease.slot, relay::relay_sandbox_bind(&lease, relay_name));
         }
-        Ok(fragments)
+        Ok((relay_rules, fragments))
     }
 
     fn rebuild_relay_table(
         &self,
+        relay_rules: &BTreeMap<String, String>,
         fragments: &BTreeMap<u32, String>,
         resolved: &BTreeMap<String, Vec<String>>,
     ) -> Result<(), NetworkError> {
@@ -578,11 +607,15 @@ impl NetworkManager {
         }
         let mut full = relay::relay_table_rules();
         full.push_str(&bridge);
+        for rules in relay_rules.values() {
+            full.push_str(rules);
+        }
         for frag in fragments.values() {
             full.push_str(frag);
         }
         self.nft.apply(&full)?;
         let mut fw = self.relay_fw.lock().expect("not poisoned");
+        fw.applied_relays = relay_rules.clone();
         fw.applied = fragments.clone();
         fw.bridge_applied = bridge;
         fw.table_ready = true;
@@ -604,22 +637,30 @@ impl NetworkManager {
             .keys()
             .map(|name| (name.clone(), self.resolve_relay(name, true)))
             .collect();
-        let fragments = self.relay_fragments(&state, &resolved)?;
+        let (relay_rules, fragments) = self.relay_fragments(&state, &resolved)?;
         let bridge = relay::relay_bridge_rules(&self.relays, &resolved)?;
-        let (ready, changed, bridge_changed) = {
+        let (ready, changed_relays, changed_frags, bridge_changed) = {
             let fw = self.relay_fw.lock().expect("not poisoned");
-            let changed: BTreeMap<u32, String> = fragments
+            let changed_relays: BTreeMap<String, String> = relay_rules
+                .iter()
+                .filter(|(name, script)| fw.applied_relays.get(*name) != Some(*script))
+                .map(|(name, script)| (name.clone(), script.clone()))
+                .collect();
+            let changed_frags: BTreeMap<u32, String> = fragments
                 .iter()
                 .filter(|(slot, script)| fw.applied.get(slot) != Some(*script))
                 .map(|(slot, script)| (*slot, script.clone()))
                 .collect();
-            (fw.table_ready, changed, bridge != fw.bridge_applied)
+            (fw.table_ready, changed_relays, changed_frags, bridge != fw.bridge_applied)
         };
         if force || !ready {
-            self.rebuild_relay_table(&fragments, &resolved)?;
-        } else if !changed.is_empty() || bridge_changed {
+            self.rebuild_relay_table(&relay_rules, &fragments, &resolved)?;
+        } else if !changed_relays.is_empty() || !changed_frags.is_empty() || bridge_changed {
             let mut delta = String::new();
-            for frag in changed.values() {
+            for rules in changed_relays.values() {
+                delta.push_str(rules);
+            }
+            for frag in changed_frags.values() {
                 delta.push_str(frag);
             }
             if bridge_changed {
@@ -628,12 +669,13 @@ impl NetworkManager {
             match self.nft.apply(&delta) {
                 Ok(()) => {
                     let mut fw = self.relay_fw.lock().expect("not poisoned");
-                    fw.applied.extend(changed);
+                    fw.applied_relays.extend(changed_relays);
+                    fw.applied.extend(changed_frags);
                     fw.bridge_applied = bridge;
                 }
                 Err(error) => {
                     eprintln!("ucloud-noded: relay firewall refresh failed; rebuilding: {error}");
-                    self.rebuild_relay_table(&fragments, &resolved)?;
+                    self.rebuild_relay_table(&relay_rules, &fragments, &resolved)?;
                 }
             }
         }

@@ -741,7 +741,8 @@ fn relay_policy_lifecycle_immutability_release_and_dns_refresh() {
     assert_eq!(applied.len(), 1);
     assert!(applied[0].contains("table inet ucloud_relay"));
     assert!(applied[0].contains("add rule inet ucloud_relay bridge_forward ip saddr 100.96.0.0/16 ip daddr 10.42.0.2 tcp dport 8092 meta mark set meta mark or 0x1000000 accept"));
-    assert!(applied[0].contains("add rule inet ucloud_relay s1_guard ip saddr 100.96.0.3 ip daddr 10.42.0.2 tcp dport 8092 accept"));
+    assert!(applied[0].contains("add rule inet ucloud_relay r_default_guard iifname . ip saddr @relay_iface_guests ip daddr 10.42.0.2 tcp dport 8092 accept"));
+    assert!(applied[0].contains("add element inet ucloud_relay relay_iface_guests { \"us1h\" . 100.96.0.3 }"));
 
     // Idempotent replay with same relay policy succeeds via delta.
     let again = mgr.ensure("sb-1", 1, &RelayPolicy::relay("default")).unwrap();
@@ -765,7 +766,7 @@ fn relay_policy_lifecycle_immutability_release_and_dns_refresh() {
     assert_eq!(lease2.slot, 2);
     let applied2 = nft.take();
     assert_eq!(applied2.len(), 1);
-    assert!(applied2[0].contains("dnat ip to 10.42.0.50:8443"));
+    assert!(applied2[0].contains("add element inet ucloud_relay guard_by_iif { \"us2h\" : jump r_dns_guard }"));
 
     resolver.set("relay.example.internal", vec![Ipv4Addr::new(10, 42, 0, 51)]);
     mgr.refresh_relays().unwrap();
@@ -778,8 +779,9 @@ fn relay_policy_lifecycle_immutability_release_and_dns_refresh() {
     mgr.release("sb-1", 1).unwrap();
     let removed = nft.take();
     assert_eq!(removed.len(), 1);
-    assert!(removed[0].contains("delete chain inet ucloud_relay s1_guard"));
+    assert!(removed[0].contains("delete element inet ucloud_relay relay_iface_guests { \"us1h\" . 100.96.0.3 }"));
     assert!(removed[0].contains("delete element inet ucloud_relay relay_interfaces { \"us1h\" }"));
+    assert!(!removed[0].contains("delete chain"));
     let state_after = test.state();
     assert!(state_after["leases"].get("sb-1\01").is_none());
     assert!(state_after["policies"].get("sb-1\01").is_none());

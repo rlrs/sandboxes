@@ -81,13 +81,24 @@ fn read_all(mut file: File) -> io::Result<String> {
 /// and restore daemonize a sentry and gofer that inherit the descriptors, and
 /// waiting for a pipe's EOF would wait for them. stdin is inherited, as in Python.
 pub async fn run(argv: &[String], timeout: Duration) -> Result<CommandResult, RunscError> {
+    run_with_env(argv, timeout, &[]).await
+}
+
+pub async fn run_with_env(
+    argv: &[String],
+    timeout: Duration,
+    env: &[(&str, &str)],
+) -> Result<CommandResult, RunscError> {
     let (stdout, stderr) = (memfd()?, memfd()?);
-    let mut child = tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .stdout(Stdio::from(stdout.try_clone()?))
         .stderr(Stdio::from(stderr.try_clone()?))
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn()?;
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(status) => status?,
         Err(_) => {
@@ -102,7 +113,15 @@ pub async fn run(argv: &[String], timeout: Duration) -> Result<CommandResult, Ru
 
 /// Python `_checked`: a nonzero exit is an error carrying the whole result.
 pub async fn checked(argv: &[String], timeout: Duration) -> Result<CommandResult, RunscError> {
-    let result = run(argv, timeout).await?;
+    checked_with_env(argv, timeout, &[]).await
+}
+
+pub async fn checked_with_env(
+    argv: &[String],
+    timeout: Duration,
+    env: &[(&str, &str)],
+) -> Result<CommandResult, RunscError> {
+    let result = run_with_env(argv, timeout, env).await?;
     if result.returncode != 0 {
         return Err(RunscError::Failed(result));
     }

@@ -102,6 +102,42 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, WardenErro
     tokio::task::spawn_blocking(work).await.map_err(|error| fail(format!("warden worker failed: {error}")))?
 }
 
+/// Cap `GOMAXPROCS` for `runsc-sandbox` and `runsc-gofer` proportional to the
+/// sandbox's allocated CPU budget (`max(2, ceil(cpus))`) so small sandboxes on
+/// 48+ vCPU hosts do not spawn dozens of idle Go scheduler/GC threads per sandbox.
+fn bundle_gomaxprocs(bundle: &Path) -> Option<String> {
+    let raw = std::fs::read(bundle.join("config.json")).ok()?;
+    let config: Value = serde_json::from_slice(&raw).ok()?;
+    let cpu = config.pointer("/linux/resources/cpu")?;
+    let host_cpus = std::thread::available_parallelism().map_or(2, usize::from);
+    let target = if let (Some(quota), Some(period)) = (
+        cpu.get("quota").and_then(Value::as_i64),
+        cpu.get("period").and_then(Value::as_u64),
+    ) && quota > 0
+        && period > 0
+    {
+        ((quota as f64) / (period as f64)).ceil() as usize
+    } else if let Some(cpuset) = cpu.get("cpus").and_then(Value::as_str) {
+        let mut count = 0usize;
+        for part in cpuset.split(',') {
+            let trimmed = part.trim();
+            if let Some((a, b)) = trimmed.split_once('-') {
+                if let (Ok(lo), Ok(hi)) = (a.parse::<usize>(), b.parse::<usize>())
+                    && hi >= lo
+                {
+                    count += hi - lo + 1;
+                }
+            } else if trimmed.parse::<usize>().is_ok() {
+                count += 1;
+            }
+        }
+        count
+    } else {
+        return None;
+    };
+    Some(target.clamp(2, host_cpus.max(2)).to_string())
+}
+
 const SHARED_PARENT_CGROUP_BUSY: &str = "removing cgroup path";
 
 impl Warden {
@@ -145,7 +181,12 @@ impl Warden {
             format!("--image-path={}", image_path.display()),
             sandbox.container_id.clone(),
         ]);
-        runsc::checked(&argv, timeout).await?;
+        let maxprocs = bundle_gomaxprocs(&sandbox.bundle);
+        let env: Vec<(&str, &str)> = maxprocs
+            .as_deref()
+            .map(|v| vec![("GOMAXPROCS", v)])
+            .unwrap_or_default();
+        runsc::checked_with_env(&argv, timeout, &env).await?;
         Ok(())
     }
 
@@ -168,7 +209,12 @@ impl Warden {
             format!("--bundle={}", sandbox.bundle.display()),
             sandbox.container_id.clone(),
         ]);
-        runsc::checked(&argv, timeout).await?;
+        let maxprocs = bundle_gomaxprocs(&sandbox.bundle);
+        let env: Vec<(&str, &str)> = maxprocs
+            .as_deref()
+            .map(|v| vec![("GOMAXPROCS", v)])
+            .unwrap_or_default();
+        runsc::checked_with_env(&argv, timeout, &env).await?;
         let mut state_argv = self.prefix();
         state_argv.extend(["state".into(), sandbox.container_id.clone()]);
         let res = runsc::checked(&state_argv, self.config.command_timeout).await?;
@@ -364,8 +410,13 @@ impl Warden {
         .await?;
         let mut create = self.common(mode)?;
         create.extend(["create".into(), format!("--bundle={}", sandbox.bundle.display()), sandbox.container_id.clone()]);
+        let maxprocs = bundle_gomaxprocs(&sandbox.bundle);
+        let env: Vec<(&str, &str)> = maxprocs
+            .as_deref()
+            .map(|v| vec![("GOMAXPROCS", v)])
+            .unwrap_or_default();
         let started = timings.start();
-        let created = runsc::checked(&create, self.config.command_timeout).await;
+        let created = runsc::checked_with_env(&create, self.config.command_timeout, &env).await;
         timings.add("runsc_create", started);
         // Unlike Python, a failed create also deletes whatever runsc left (spec §7).
         let result = match created {

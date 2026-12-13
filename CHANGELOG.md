@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.2 - 2026-12-13 (gateway, workers)
+
+- **Worker density & per-sandbox overhead optimizations:**
+  - `runtime/managed_process/main.go`: replace the unconditional 250 ms `retryPersistence()` ticker inside every running managed sandbox with event-driven signaling (zero idle wakeups when healthy) and cap supervisor `GOMAXPROCS(1)`.
+  - `runtime/noded/src/warden.rs` & `runsc.rs`: cap `GOMAXPROCS` for `runsc-sandbox` and `runsc-gofer` proportional to each sandbox's CPU quota/cpuset (`max(2, ceil(cpus))`) instead of inheriting all host CPUs.
+  - `runtime/noded/src/storage/` & `sandboxes/{config,vm_init,standalone_noded_config,cli}.py`: add opt-in `sandbox.direct_quota_dir_workspaces` (shared-XFS project-quota directory workspaces using direct `quotactl`/`FS_IOC_FSSETXATTR` syscalls, eliminating per-sandbox `ublk` devices, `mkfs.xfs`, and kernel XFS kthreads while lazily promoting to `ublk` on S3/registry capture) and lower minimum `direct_workspace_initial_grant_mb` from 512 to 128 MiB.
+  - `runtime/noded/src/network/{relay,mod}.rs`: parameterize `relay_only` nftables into O(1) shared per-relay chains (`r_<relay>_{guard,nat,egress,ingress}`) + `relay_iface_guests` anti-spoof set instead of 4 chains per sandbox.
+  - `runtime/noded/src/memory_backing.rs`: use `quotactl` syscall instead of spawning `xfs_quota` on release, cache loop-device detection, and debounce loop `fstrim` to at most once per 30 s.
+  - `runtime/noded/src/environment_io.rs`: lower `NYDUSD_THREADS` from 4 to 2 and add a 60 s background reaper for unreferenced `nydusd` components idle > 10 min above 32 active components.
+  - `runtime/noded/src/runtime_metrics.rs`: stop double-counting `Mapped - Shmem` in `memory_working_set_mb` when RAM-backed application memory is active.
+  - `sandboxes/vm_init.py`, `host_and_storage.sh`, `config.py`: drop `dockerd`/`containerd` and `docker-xfs.img` from standalone sandbox workers (keeping only `docker-init`), reclaiming RAM, threads, boot time, and disk capacity.
+
 ## 0.12.1 - 2026-12-13 (workers)
 
 - **Fix static musl symbol audit in `runtime/noded` (`environment_io.rs`):**

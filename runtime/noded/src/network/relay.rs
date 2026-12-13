@@ -22,7 +22,6 @@ pub const RELAY_FORWARD_MARK_U32: u32 = 0x0100_0000;
 pub const SANDBOX_NETWORK: &str = "100.96.0.0/16";
 pub const DEFAULT_RESOLVE_INTERVAL: Duration = Duration::from_secs(30);
 
-const RELAY_CHAIN_KINDS: [&str; 4] = ["guard", "nat", "egress", "ingress"];
 const RELAY_MAPS: [(&str, &str); 4] = [
     ("guard_by_iif", "guard"),
     ("nat_by_iif", "nat"),
@@ -178,6 +177,7 @@ pub fn relay_table_rules() -> String {
     let t = RELAY_TABLE;
     let mut out = format!("add table inet {t}\ndelete table inet {t}\ntable inet {t} {{\n");
     out.push_str(" set relay_interfaces { type ifname; }\n");
+    out.push_str(" set relay_iface_guests { type ifname . ipv4_addr; }\n");
     for (name, _) in RELAY_MAPS {
         out.push_str(&format!(" map {name} {{ type ifname : verdict; }}\n"));
     }
@@ -236,17 +236,28 @@ pub fn relay_bridge_rules(
     Ok(out)
 }
 
-fn relay_chain(lease: &Lease, kind: &str) -> String {
-    format!("s{}_{kind}", lease.slot)
+fn relay_chain_ident(relay_name: &str) -> String {
+    relay_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
-fn relay_elements(lease: &Lease, verb: &str) -> String {
+pub(crate) fn relay_shared_chain(relay_name: &str, kind: &str) -> String {
+    format!("r_{}_{kind}", relay_chain_ident(relay_name))
+}
+
+fn relay_elements(lease: &Lease, relay_name: &str, verb: &str) -> String {
     let t = RELAY_TABLE;
     let interface = &lease.host_interface;
-    let mut out = format!("{verb} element inet {t} relay_interfaces {{ \"{interface}\" }}\n");
+    let guest = lease.guest_ip;
+    let mut out = format!(
+        "{verb} element inet {t} relay_interfaces {{ \"{interface}\" }}\n\
+         {verb} element inet {t} relay_iface_guests {{ \"{interface}\" . {guest} }}\n"
+    );
     for (name, kind) in RELAY_MAPS {
         let value = if verb == "add" {
-            format!(" : jump {}", relay_chain(lease, kind))
+            format!(" : jump {}", relay_shared_chain(relay_name, kind))
         } else {
             String::new()
         };
@@ -255,14 +266,12 @@ fn relay_elements(lease: &Lease, verb: &str) -> String {
     out
 }
 
-/// Idempotent nft statements replacing one sandbox's chains/maps (matches `relay_policy_rules`).
-pub fn relay_policy_rules(
-    lease: &Lease,
+/// Idempotent nft statements replacing the 4 shared chains for one relay name (O(1) chains).
+pub fn relay_shared_rules(
     relay: &NetworkRelay,
     addresses: &[String],
 ) -> Result<String, NetworkError> {
     let t = RELAY_TABLE;
-    let guest = lease.guest_ip;
     let resolved = relay_ipv4_addresses(addresses)?;
     let targets = resolved.join(", ");
     let port = relay.port;
@@ -271,13 +280,13 @@ pub fn relay_policy_rules(
     let (guard, nat, egress, ingress): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = if !resolved.is_empty() {
         (
             vec![
-                format!("ip saddr {guest} ip daddr {vip} tcp dport {port} accept"),
+                format!("iifname . ip saddr @relay_iface_guests ip daddr {vip} tcp dport {port} accept"),
                 "drop".to_string(),
             ],
             vec![format!("ip daddr {vip} tcp dport {port} dnat ip to {}:{port}", resolved[0])],
             vec![
                 format!(
-                    "ip saddr {guest} ip daddr {{ {targets} }} tcp dport {port} \
+                    "iifname . ip saddr @relay_iface_guests ip daddr {{ {targets} }} tcp dport {port} \
                      meta mark set meta mark or {RELAY_FORWARD_MARK_U32:#x} accept"
                 ),
                 "drop".to_string(),
@@ -303,30 +312,35 @@ pub fn relay_policy_rules(
         ("egress", &egress),
         ("ingress", &ingress),
     ] {
-        let chain = relay_chain(lease, kind);
+        let chain = relay_shared_chain(&relay.name, kind);
         script.push_str(&format!("add chain inet {t} {chain}\nflush chain inet {t} {chain}\n"));
         for rule in rules {
             script.push_str(&format!("add rule inet {t} {chain} {rule}\n"));
         }
     }
-    script.push_str(&relay_elements(lease, "add"));
     Ok(script)
 }
 
-/// Idempotent nft statements removing one sandbox's chains/maps (matches `relay_policy_removal`).
-pub fn relay_policy_removal(lease: &Lease) -> String {
-    let t = RELAY_TABLE;
-    let mut script = String::new();
-    for kind in RELAY_CHAIN_KINDS {
-        let chain = relay_chain(lease, kind);
-        script.push_str(&format!("add chain inet {t} {chain}\n"));
-    }
-    script.push_str(&relay_elements(lease, "add"));
-    script.push_str(&relay_elements(lease, "delete"));
-    for kind in RELAY_CHAIN_KINDS {
-        let chain = relay_chain(lease, kind);
-        script.push_str(&format!("flush chain inet {t} {chain}\ndelete chain inet {t} {chain}\n"));
-    }
+/// Idempotent nft statements binding one sandbox interface + guest IP to its relay's shared chains.
+pub fn relay_sandbox_bind(lease: &Lease, relay_name: &str) -> String {
+    relay_elements(lease, relay_name, "add")
+}
+
+/// Idempotent nft statements replacing shared relay chains and binding one sandbox.
+pub fn relay_policy_rules(
+    lease: &Lease,
+    relay: &NetworkRelay,
+    addresses: &[String],
+) -> Result<String, NetworkError> {
+    let mut script = relay_shared_rules(relay, addresses)?;
+    script.push_str(&relay_sandbox_bind(lease, &relay.name));
+    Ok(script)
+}
+
+/// Idempotent nft statements removing one sandbox's set/map entries (O(1), no per-sandbox chains).
+pub fn relay_policy_removal(lease: &Lease, relay_name: &str) -> String {
+    let mut script = relay_elements(lease, relay_name, "add");
+    script.push_str(&relay_elements(lease, relay_name, "delete"));
     script
 }
 
@@ -336,6 +350,7 @@ pub fn relay_probe_script(pid: u32) -> String {
     format!(
         "add table inet {probe}\n\
          add chain inet {probe} nat {{ type nat hook prerouting priority -110; }}\n\
+         add set inet {probe} s {{ type ifname . ipv4_addr; }}\n\
          add map inet {probe} m {{ type ifname : verdict; }}\n\
          delete table inet {probe}\n"
     )
@@ -399,6 +414,7 @@ impl HostResolver for SystemHostResolver {
 #[derive(Default)]
 pub(super) struct RelayFirewallState {
     pub resolution: BTreeMap<String, (Instant, Vec<String>)>,
+    pub applied_relays: BTreeMap<String, String>,
     pub applied: BTreeMap<u32, String>,
     pub bridge_applied: String,
     pub table_ready: bool,
@@ -458,14 +474,16 @@ mod tests {
             virtual_ip: None,
         };
         let rules = relay_policy_rules(&lease, &relay, &["10.42.0.2".into()]).unwrap();
-        assert!(rules.contains("add chain inet ucloud_relay s7_guard\nflush chain inet ucloud_relay s7_guard\n"));
-        assert!(rules.contains("ip saddr 100.96.0.15 ip daddr 10.42.0.2 tcp dport 8092 accept"));
+        assert!(rules.contains("add chain inet ucloud_relay r_default_guard\nflush chain inet ucloud_relay r_default_guard\n"));
+        assert!(rules.contains("iifname . ip saddr @relay_iface_guests ip daddr 10.42.0.2 tcp dport 8092 accept"));
         assert!(rules.contains("meta mark set meta mark or 0x1000000 accept"));
-        assert!(rules.contains("add element inet ucloud_relay guard_by_iif { \"us7h\" : jump s7_guard }"));
+        assert!(rules.contains("add element inet ucloud_relay relay_iface_guests { \"us7h\" . 100.96.0.15 }"));
+        assert!(rules.contains("add element inet ucloud_relay guard_by_iif { \"us7h\" : jump r_default_guard }"));
 
-        let removal = relay_policy_removal(&lease);
+        let removal = relay_policy_removal(&lease, "default");
         assert!(removal.contains("delete element inet ucloud_relay relay_interfaces { \"us7h\" }"));
-        assert!(removal.contains("delete chain inet ucloud_relay s7_ingress"));
+        assert!(removal.contains("delete element inet ucloud_relay relay_iface_guests { \"us7h\" . 100.96.0.15 }"));
+        assert!(!removal.contains("delete chain"));
     }
 
     #[test]
@@ -478,9 +496,9 @@ mod tests {
             virtual_ip: None,
         };
         let rules = relay_policy_rules(&lease, &relay, &[]).unwrap();
-        assert!(rules.contains("add rule inet ucloud_relay s3_guard drop\n"));
-        assert!(rules.contains("add rule inet ucloud_relay s3_egress drop\n"));
-        assert!(rules.contains("add rule inet ucloud_relay s3_ingress drop\n"));
+        assert!(rules.contains("add rule inet ucloud_relay r_default_guard drop\n"));
+        assert!(rules.contains("add rule inet ucloud_relay r_default_egress drop\n"));
+        assert!(rules.contains("add rule inet ucloud_relay r_default_ingress drop\n"));
         assert!(!rules.contains("dnat ip to"));
     }
 

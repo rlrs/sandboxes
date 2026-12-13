@@ -398,6 +398,10 @@ pub struct EmbeddedStorageConfig {
     /// Optional fault-injection hold directory for `fake_directory` mode.
     #[serde(default)]
     pub hold_dir: Option<PathBuf>,
+    /// Use shared-XFS project-quota directories for fresh workspaces instead of
+    /// per-sandbox ublk+XFS mounts (lazily promoted to ublk on S3 capture).
+    #[serde(default)]
+    pub quota_dir_workspaces: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -485,6 +489,7 @@ impl EmbeddedStorageConfig {
             publication_stream_root: None,
             snapshot: None,
             hold_dir: None,
+            quota_dir_workspaces: false,
         }
     }
 }

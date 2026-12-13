@@ -28,7 +28,8 @@ use super::{
     device_owner_id, is_safe_id, now_ns, request_sha256, storage_operation_id,
 };
 
-pub const MIN_WORKSPACE_GRANT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MIN_WORKSPACE_GRANT_BYTES: u64 = 128 * 1024 * 1024;
+const QUOTA_DIR_DEVICE_PATH: &str = "quota-dir";
 const CONVERGE_REVISION_ATTEMPTS: usize = 3;
 
 struct AdmissionState {
@@ -373,7 +374,7 @@ impl StorageEngine {
         };
 
         let existing = self.journal.load(&owner.volume_id)?;
-        let mut slot = if existing.is_none() {
+        let mut slot = if existing.is_none() && !self.config.quota_dir_workspaces {
             self.acquire_device_slot()?
         } else {
             None
@@ -450,6 +451,21 @@ impl StorageEngine {
     ) -> Result<VolumeRecord, StorageError> {
         mkdir_700_new(volume_root)?;
         mkdir_700_new(mount_path)?;
+        if self.config.quota_dir_workspaces {
+            self.host.set_dir_quota(
+                &self.config.mount_root,
+                mount_path,
+                record.accounting_id,
+                record.virtual_size,
+            )?;
+            record.device_id = None;
+            record.device_path = QUOTA_DIR_DEVICE_PATH.into();
+            record.device_owner_id.clear();
+            record.state = VolumeState::Mounted;
+            record.updated_ns = now_ns();
+            self.journal.finish(record.clone())?;
+            return Ok(record.clone());
+        }
         write_runtime_source_config(source, &json!({"lowers": [], "resultFile": "", "upper": {}}))?;
         let device_path = self.attach_record_device(record, source, runtime_dir, slot)?;
         let granted = (record.granted_size < record.virtual_size).then_some(record.granted_size);
@@ -705,7 +721,7 @@ impl StorageEngine {
         operation_id: &str,
         expected_revision: i64,
     ) -> Result<VolumeRecord, StorageError> {
-        let pending = match self.begin_transition(
+        let mut pending = match self.begin_transition(
             owner,
             operation_id,
             expected_revision,
@@ -720,12 +736,50 @@ impl StorageEngine {
             ReserveOutcome::Reserved(rec) => rec,
         };
 
+        let mount_path = PathBuf::from(&pending.mount_path);
+        // Lazy ublk promotion: quota-dir workspaces only allocate a ublk+XFS device
+        // when the sandbox is actually captured for portable S3/registry parking.
+        if pending.device_id.is_none() && pending.device_path == QUOTA_DIR_DEVICE_PATH {
+            let promote = (|| -> Result<(), StorageError> {
+                let mut slot = self.acquire_device_slot()?;
+                let volume_root = self.volume_root(&owner.volume_id)?;
+                let runtime_dir = PathBuf::from(&pending.runtime_dir);
+                let source = PathBuf::from(&pending.source_image_config);
+                let promote_mnt = volume_root.join(format!("promote-{}", pending.revision));
+                if promote_mnt.exists() {
+                    let _ = fs::remove_dir_all(&promote_mnt);
+                }
+                mkdir_700_new(&promote_mnt)?;
+                pending.device_owner_id = device_owner_id(&owner.volume_id, pending.revision, operation_id);
+                write_runtime_source_config(&source, &json!({"lowers": [], "resultFile": "", "upper": {}}))?;
+                let device_path = self.attach_record_device(&mut pending, &source, &runtime_dir, &mut slot)?;
+                self.host.format_xfs(&device_path, None)?;
+                self.host.mount(&device_path, &promote_mnt)?;
+                let copy_res = self.host.copy_dir_contents(&mount_path, &promote_mnt);
+                let unmount_res = self.host.unmount(&promote_mnt);
+                let _ = fs::remove_dir(&promote_mnt);
+                copy_res?;
+                unmount_res?;
+                if mount_path.exists() {
+                    fs::remove_dir_all(&mount_path)
+                        .map_err(|e| StorageError::Node(format!("remove quota-dir before promotion: {e}")))?;
+                }
+                let _ = self.host.clear_dir_quota(&self.config.mount_root, pending.accounting_id);
+                mkdir_700_new(&mount_path)?;
+                self.host.mount(&device_path, &mount_path)?;
+                Ok(())
+            })();
+            if let Err(err) = promote {
+                let _ = self.best_effort_release(&pending, false);
+                let _ = self.journal.fail(pending, err.to_string());
+                return Err(err);
+            }
+        }
+
         let Some(device_id) = pending.device_id else {
             let _ = self.journal.fail(pending, "mounted volume has no block device".into());
             return Err(StorageError::Terminal("mounted volume has no block device".into()));
         };
-
-        let mount_path = PathBuf::from(&pending.mount_path);
         let layer_dir = PathBuf::from(&pending.runtime_dir).join("layers");
         let layer_path = layer_dir.join(format!("revision-{}.commit", pending.revision));
         let mut frozen = false;
@@ -836,7 +890,9 @@ impl StorageEngine {
             self.config.hard_capacity_bytes,
         )?;
         let mount_path = Path::new(&record.mount_path);
-        if self.host.filesystem_bytes(mount_path)? < record.granted_size {
+        if record.device_path != QUOTA_DIR_DEVICE_PATH
+            && self.host.filesystem_bytes(mount_path)? < record.granted_size
+        {
             self.host.grow_xfs(mount_path, record.granted_size)?;
         }
         Ok(record)
@@ -1430,9 +1486,13 @@ impl StorageEngine {
                     records[idx] = record.clone();
                 }
             }
-            let owner_matches = owner.is_some_and(|o| {
-                record.device_id == Some(o.device_id) && live_devices.contains(&o.device_id)
-            });
+            let owner_matches = if record.device_id.is_none() && record.device_path == QUOTA_DIR_DEVICE_PATH {
+                Path::new(&record.mount_path).is_dir()
+            } else {
+                owner.is_some_and(|o| {
+                    record.device_id == Some(o.device_id) && live_devices.contains(&o.device_id)
+                })
+            };
 
             match reconcile_decision(
                 record.state,
@@ -1535,8 +1595,11 @@ impl StorageEngine {
         if let Some(compactor) = &self.compactor {
             compactor.cancel(&record.volume_id);
         }
-        self.best_effort_release(&record, true)
-            .map_err(|e| DeleteFailure::Pending(e.0))?;
+        let is_quota_dir = record.device_id.is_none() && record.device_path == QUOTA_DIR_DEVICE_PATH;
+        if !is_quota_dir {
+            self.best_effort_release(&record, true)
+                .map_err(|e| DeleteFailure::Pending(e.0))?;
+        }
         let mut released = record.clone();
         released.device_owner_id.clear();
         released.device_id = None;
@@ -1570,11 +1633,21 @@ impl StorageEngine {
         }
         let mount_path = Path::new(&record.mount_path);
         if mount_path.exists() {
-            if let Err(err) = fs::remove_dir(mount_path) {
+            let rm_res = if is_quota_dir {
+                fs::remove_dir_all(mount_path)
+            } else {
+                fs::remove_dir(mount_path)
+            };
+            if let Err(err) = rm_res {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     return Err(DeleteFailure::Other(StorageError::Node(err.to_string())));
                 }
             }
+        }
+        if is_quota_dir {
+            self.host
+                .clear_dir_quota(&self.config.mount_root, record.accounting_id)
+                .map_err(DeleteFailure::Other)?;
         }
 
         let mut deleted = released;

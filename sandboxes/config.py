@@ -233,7 +233,7 @@ class SandboxPoolConfig:
     disk_gb: PosInt = 2000
     default_vcpu: PosFloat = 32.0
     default_memory_mb: PosInt = 98_304
-    docker_quota_image_gb: PosInt = 440
+    docker_quota_image_gb: NonNegInt = 0
     swap_gb: NonNegInt = 96
     direct_runsc_commit: Sha1HexStr = DEFAULT_DIRECT_RUNSC_COMMIT
     direct_network_allow_tcp: tuple[NonEmptyStr, ...] = ()
@@ -264,6 +264,10 @@ class SandboxPoolConfig:
     # Split workspaces start with an XFS filesystem this large and grow online
     # toward disk_mb (docs/architecture.md). 0 formats full-size workspaces.
     direct_workspace_initial_grant_mb: NonNegInt = 512
+    # Opt-in: back fresh workspaces with XFS project-quota directories on the
+    # shared host XFS instead of per-sandbox ublk+XFS mounts (lazily promoted
+    # to ublk on S3 capture).
+    direct_quota_dir_workspaces: StrictBool = False
     max_concurrent_image_pulls: PosInt = 8
 
     @field_validator("direct_network_allow_tcp", mode="before")
@@ -299,8 +303,8 @@ class SandboxPoolConfig:
             )
         if self.swap_gb < 1:
             raise ValueError("the pause tier requires sandbox.swap_gb")
-        if self.direct_workspace_initial_grant_mb and self.direct_workspace_initial_grant_mb < 512:
-            raise ValueError("sandbox.direct_workspace_initial_grant_mb must be 0 or at least 512")
+        if self.direct_workspace_initial_grant_mb and self.direct_workspace_initial_grant_mb < 128:
+            raise ValueError("sandbox.direct_workspace_initial_grant_mb must be 0 or at least 128")
         if self.resources.disk_mb < 1:
             raise ValueError(
                 "sandbox disk must exceed Docker, swap, storage cache, and "
@@ -311,8 +315,7 @@ class SandboxPoolConfig:
     @property
     def resources(self) -> ResourceQuantity:
         reserved_mb = (
-            self.docker_quota_image_gb * 1024
-            + self.swap_gb * 1024
+            self.swap_gb * 1024
             + self.storage_native_cache_gb * 1024
             + self.direct_disk_headroom_mb
         )
@@ -331,6 +334,7 @@ class SandboxPoolConfig:
                 "direct_ram_memory_backing": True,
                 "direct_pause_tier_zswap": False,
                 "direct_workspace_initial_grant_mb": cls.direct_workspace_initial_grant_mb,
+                "direct_quota_dir_workspaces": False,
                 "storage_native_max_concurrent_prepares": 0,
                 **raw,
             }
@@ -369,7 +373,7 @@ class DedicatedSandboxConfig:
     host_reserved_memory_mb: NonNegInt = 2048
     max_sandboxes_per_node: NonNegInt = 0
     scale_down_idle_seconds: PosInt = 300
-    docker_quota_image_gb: PosInt = 64
+    docker_quota_image_gb: NonNegInt = 0
     storage_native_cache_gb: PosInt = 32
     direct_disk_headroom_mb: PosInt = 16 * 1024
 
@@ -389,8 +393,7 @@ class DedicatedSandboxConfig:
     @property
     def resources(self) -> ResourceQuantity:
         reserved_mb = (
-            self.docker_quota_image_gb * 1024
-            + self.storage_native_cache_gb * 1024
+            self.storage_native_cache_gb * 1024
             + self.direct_disk_headroom_mb
         )
         return ResourceQuantity(

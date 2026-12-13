@@ -3044,6 +3044,9 @@ def vm_init_options_for_job(
         direct_workspace_initial_grant_mb=(
             config.sandbox.direct_workspace_initial_grant_mb if role == "sandbox" else 0
         ),
+        direct_quota_dir_workspaces=(
+            role == "sandbox" and config.sandbox.direct_quota_dir_workspaces
+        ),
         max_concurrent_image_pulls=(
             config.builder.max_concurrent_image_pulls
             if role == "builder"
@@ -3075,7 +3078,7 @@ _VM_INIT_PUBLIC_FIELDS = (
     "swap_gb", "docker_insecure_registries", "registry_mirrors", "host_aliases", "role",
     "direct_runsc_commit", "direct_network", "direct_network_allow_tcp",
     "direct_ram_memory_backing", "direct_pause_tier_zswap", "direct_node_standalone_rust",
-    "direct_workspace_initial_grant_mb", "storage_native_registry_url",
+    "direct_workspace_initial_grant_mb", "direct_quota_dir_workspaces", "storage_native_registry_url",
     "storage_native_repository", "storage_native_snapshot_backend", "storage_native_cache_gb",
     "storage_native_pool_low_watermark", "storage_native_pool_high_watermark",
     "storage_native_max_ublk_devices", "storage_native_max_concurrent_publications",

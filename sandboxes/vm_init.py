@@ -231,6 +231,7 @@ class VmInitOptions:
     direct_pause_tier_zswap: bool = False
     direct_node_standalone_rust: bool = True
     direct_workspace_initial_grant_mb: int = 0
+    direct_quota_dir_workspaces: bool = False
     environment_registry_url: str = ""
     environment_repository: str = ""
     environment_trusted_keys_json: str = ""
@@ -499,14 +500,13 @@ def _build_vm_init_render_context(options: VmInitOptions) -> _VmInitRenderContex
     if options.role == "sandbox":
         writable_disk_mb = (
             int(options.total_resources.disk_mb)
-            - options.docker_quota_image_gb * 1024
             - options.swap_gb * 1024
             - options.storage_native_cache_gb * 1024
             - options.direct_disk_headroom_mb
         )
         if writable_disk_mb < 1:
             raise ValueError(
-                "direct runtime has no guaranteed writable disk after Docker, "
+                "direct runtime has no guaranteed writable disk after "
                 "swap, storage cache, and safety headroom"
             )
         direct_agent_command = ""
@@ -566,7 +566,6 @@ if [ -n "$UCLOUD_HOST_RESERVED_CPUS" ] && [ -e /etc/systemd/system/ucloud-enviro
 fi
 """
             dedicated_allowed_cpus_line = "AllowedCPUs=${UCLOUD_HOST_RESERVED_CPUS}\n"
-        docker_storage_dir = PurePosixPath(_clean_posix_path(DEFAULT_DOCKER_STORAGE_DIR))
         storage_root = DEFAULT_STORAGE_NATIVE_ROOT
         volume_mount_root = f"{storage_root}/mounts"
         hard_capacity_bytes = writable_disk_mb * 1024 * 1024
@@ -578,7 +577,7 @@ fi
             agent_version=package_version(),
             init_version=DEFAULT_INIT_VERSION,
             state_root=f"{state_dir}/direct-runtime",
-            image_cache_root=str(docker_storage_dir / "docker-xfs" / "ucloud-rootfs-cache"),
+            image_cache_root=f"{work_dir}/ucloud-rootfs-cache",
             volume_mount_root=volume_mount_root,
             storage_backend_socket=DEFAULT_STORAGE_NATIVE_BACKEND_SOCKET,
             storage_backend_global_config=DEFAULT_STORAGE_NATIVE_BACKEND_CONFIG,
@@ -586,6 +585,7 @@ fi
             storage_runtime_root=f"{volume_mount_root}/.runtime",
             storage_hard_capacity_bytes=hard_capacity_bytes,
             storage_device_pool_enabled=True,
+            storage_quota_dir_workspaces=options.direct_quota_dir_workspaces,
             storage_device_pool_low_watermark=options.storage_native_pool_low_watermark,
             storage_device_pool_high_watermark=options.storage_native_pool_high_watermark,
             storage_max_ublk_devices=options.storage_native_max_ublk_devices,
@@ -826,7 +826,7 @@ UCLOUD_DIRECT_RUNSC_COMMIT={shlex.quote(options.direct_runsc_commit)}
 UCLOUD_MANAGED_INIT={shlex.quote(DEFAULT_MANAGED_INIT)}
 UCLOUD_DIRECT_NETWORK={shlex.quote(options.direct_network)}
 UCLOUD_DIRECT_INIT_BINARY=/usr/libexec/docker-init
-UCLOUD_DIRECT_IMAGE_CACHE_ROOT=$UCLOUD_DOCKER_QUOTA_ROOT/ucloud-rootfs-cache
+UCLOUD_DIRECT_IMAGE_CACHE_ROOT=$UCLOUD_WORK_DIR/ucloud-rootfs-cache
 UCLOUD_DIRECT_WRITABLE_DISK_MB={ctx.writable_disk_mb}
 UCLOUD_DIRECT_MAX_CONCURRENT_RESTORES={options.direct_max_concurrent_restores}
 UCLOUD_DIRECT_MAX_CONCURRENT_STARTUPS={options.direct_max_concurrent_startups}
@@ -1655,8 +1655,8 @@ class _VmInitOptionsSchema(BaseModel):
     @field_validator("direct_workspace_initial_grant_mb")
     @classmethod
     def _validate_grant(cls, value: int) -> int:
-        if value and value < 512:
-            raise ValueError("direct_workspace_initial_grant_mb must be 0 or at least 512")
+        if value and value < 128:
+            raise ValueError("direct_workspace_initial_grant_mb must be 0 or at least 128")
         return value
 
     @model_validator(mode="after")
@@ -1676,7 +1676,7 @@ class _SandboxRoleOptionsSchema(BaseModel):
 
     direct_runsc_commit: Sha1HexStr
     direct_network: Literal["none", "sandbox"]
-    docker_quota_image_gb: PosInt
+    docker_quota_image_gb: NonNegInt
     storage_native_registry_url: Annotated[StrictStr, Field(pattern=r"^https?://[^/\s]+$")]
     storage_native_repository: RepoStr
     storage_native_cache_gb: PosInt
@@ -1721,14 +1721,13 @@ def _validate_sandbox_role_options(options: VmInitOptions) -> None:
         raise ValueError("direct network TCP egress requires sandbox networking.")
     guaranteed_mb = (
         int(options.total_resources.disk_mb)
-        - options.docker_quota_image_gb * 1024
         - options.swap_gb * 1024
         - options.storage_native_cache_gb * 1024
         - options.direct_disk_headroom_mb
     )
     if guaranteed_mb < 1:
         raise ValueError(
-            "direct runtime physical disk cannot guarantee Docker, swap, "
+            "direct runtime physical disk cannot guarantee swap, "
             "cache, headroom, and one writable MiB"
         )
 

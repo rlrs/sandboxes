@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -181,6 +182,7 @@ type supervisor struct {
 	stdout           *boundedWriter
 	stderr           *boundedWriter
 	persistenceError error
+	persistRetry     chan struct{}
 	persistHook      func(*jobRecord) error
 }
 
@@ -239,7 +241,10 @@ func runSupervisor(arguments []string) error {
 	if err := os.Chmod(socket, 0600); err != nil {
 		return fmt.Errorf("secure control socket: %w", err)
 	}
-	s := &supervisor{stateDir: *stateDir, socket: socket}
+	// PID 1 only multiplexes control-socket requests and stdio pipes; capping
+	// its own Go scheduler threads avoids spawning extra P threads inside gVisor.
+	runtime.GOMAXPROCS(1)
+	s := &supervisor{stateDir: *stateDir, socket: socket, persistRetry: make(chan struct{}, 1)}
 	if err := s.loadTerminalState(); err != nil {
 		return err
 	}
@@ -655,6 +660,12 @@ func (s *supervisor) persistStateLocked() error {
 	err := s.persistLocked()
 	if err != nil {
 		s.persistenceError = err
+		if s.persistRetry != nil {
+			select {
+			case s.persistRetry <- struct{}{}:
+			default:
+			}
+		}
 		return err
 	}
 	s.persistenceError = nil
@@ -662,14 +673,23 @@ func (s *supervisor) persistStateLocked() error {
 }
 
 func (s *supervisor) retryPersistence() {
-	ticker := time.NewTicker(persistenceRetryInterval)
-	defer ticker.Stop()
-	for range ticker.C {
-		s.mu.Lock()
-		if s.persistenceError != nil {
-			_ = s.persistStateLocked()
+	if s.persistRetry == nil {
+		return
+	}
+	for range s.persistRetry {
+		for {
+			time.Sleep(persistenceRetryInterval)
+			s.mu.Lock()
+			if s.persistenceError == nil {
+				s.mu.Unlock()
+				break
+			}
+			err := s.persistStateLocked()
+			s.mu.Unlock()
+			if err == nil {
+				break
+			}
 		}
-		s.mu.Unlock()
 	}
 }
 

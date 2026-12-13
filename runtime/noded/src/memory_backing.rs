@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -179,10 +179,14 @@ pub trait MemoryQuota: Send + Sync {
 }
 
 /// Real Linux XFS project-quota implementation using `FS_IOC_FSSETXATTR` and `quotactl(Q_XSETQLIM)`.
+const LOOP_FSTRIM_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default)]
 pub struct XfsMemoryQuota {
     filesystem_root: Option<PathBuf>,
     filesystem: Option<(u64, Option<CString>)>,
+    is_loop: bool,
+    last_trim: Mutex<Option<Instant>>,
 }
 
 impl XfsMemoryQuota {
@@ -347,7 +351,7 @@ fn assign_project(file: &File, project_id: u32) -> io::Result<()> {
 /// assigning every directory and regular file on the filesystem and
 /// skipping symlinks and special files. Unlike `xfs_quota`, the first
 /// failure stops the walk.
-fn assign_project_tree(path: &Path, filesystem: u64, project_id: u32) -> io::Result<()> {
+pub(crate) fn assign_project_tree(path: &Path, filesystem: u64, project_id: u32) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     let kind = meta.file_type();
     if meta.dev() != filesystem || !(kind.is_dir() || kind.is_file()) {
@@ -373,7 +377,7 @@ fn assign_project_tree(path: &Path, filesystem: u64, project_id: u32) -> io::Res
 
 /// `quotactl(QCMD(Q_XSETQLIM, PRJQUOTA), device, id, &fs_disk_quota)`,
 /// through `syscall(2)`: musl's wrapper is not relied upon.
-fn set_project_limit(device: &CStr, project_id: u32, limit_bytes: u64) -> io::Result<()> {
+pub(crate) fn set_project_limit(device: &CStr, project_id: u32, limit_bytes: u64) -> io::Result<()> {
     let mut quota = FsDiskQuota::project_block_limits(project_id, limit_bytes);
     // SAFETY: the kernel reads one struct fs_disk_quota, which FsDiskQuota
     // is, and a NUL-terminated device path; both outlive the call.
@@ -425,7 +429,7 @@ pub fn device_numbers(device: u64) -> (u64, u64) {
 
 /// A block device node whose `st_rdev` is the filesystem's `st_dev`: findmnt's
 /// SOURCE (less a bind mount's `[/path]`), else udev's `/dev/block/MAJ:MIN`.
-fn block_device(root: &Path, filesystem: u64) -> Option<CString> {
+pub(crate) fn block_device(root: &Path, filesystem: u64) -> Option<CString> {
     let source = findmnt("SOURCE", root).ok().map(|s| s.trim().split('[').next().unwrap_or("").to_string());
     let (major, minor) = device_numbers(filesystem);
     let fallback = format!("/dev/block/{major}:{minor}");
@@ -447,7 +451,10 @@ impl MemoryQuota for XfsMemoryQuota {
         if !target.is_absolute() {
             return fail("memory backing mountpoint is invalid");
         }
-        self.filesystem_root = Some(target);
+        self.filesystem_root = Some(target.clone());
+        self.is_loop = findmnt("SOURCE", &target)
+            .map(|src| src.trim().starts_with("/dev/loop"))
+            .unwrap_or(false);
         let filesystem = fs::metadata(root)?.dev();
         let device = block_device(root, filesystem);
         self.filesystem = Some((filesystem, device));
@@ -498,25 +505,49 @@ impl MemoryQuota for XfsMemoryQuota {
             .filesystem_root
             .as_ref()
             .ok_or_else(|| MemoryBackingError::Backing("memory backing mountpoint is unavailable".into()))?;
-        let source = findmnt("SOURCE", fs_root)?;
-        if source.starts_with("/dev/loop") {
-            let output = Command::new("fstrim").arg(fs_root).output()?;
+        if self.is_loop {
+            let should_trim = {
+                let mut guard = self.last_trim.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let due = guard.is_none_or(|prev| now.duration_since(prev) >= LOOP_FSTRIM_MIN_INTERVAL);
+                if due {
+                    *guard = Some(now);
+                }
+                due
+            };
+            if should_trim {
+                let output = Command::new("fstrim").arg(fs_root).output()?;
+                if !output.status.success() {
+                    return Err(MemoryBackingError::Backing(format!(
+                        "fstrim failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )));
+                }
+            }
+        }
+        let xfs_quota_release = || -> Result<()> {
+            let output = Command::new("xfs_quota")
+                .args(["-x", "-c", &format!("limit -p bsoft=0 bhard=0 {project_id}")])
+                .arg(fs_root)
+                .output()?;
             if !output.status.success() {
                 return Err(MemoryBackingError::Backing(format!(
-                    "fstrim failed: {}",
+                    "xfs_quota release failed: {}",
                     String::from_utf8_lossy(&output.stderr)
                 )));
             }
-        }
-        let output = Command::new("xfs_quota")
-            .args(["-x", "-c", &format!("limit -p bsoft=0 bhard=0 {project_id}")])
-            .arg(fs_root)
-            .output()?;
-        if !output.status.success() {
-            return Err(MemoryBackingError::Backing(format!(
-                "xfs_quota release failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
+            Ok(())
+        };
+        match &self.filesystem {
+            Some((_, Some(device))) => {
+                let syscalls = || {
+                    let project = u32::try_from(project_id)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "memory allocation project id is out of range"))?;
+                    set_project_limit(device, project, 0)
+                };
+                provision_with_fallback(syscalls, xfs_quota_release, |_| {})?;
+            }
+            _ => xfs_quota_release()?,
         }
         Ok(())
     }

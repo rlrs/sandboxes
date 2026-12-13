@@ -162,7 +162,7 @@ if [ "$UCLOUD_NODE_ROLE" = sandbox ]; then
   $SUDO sysctl -q -p /etc/sysctl.d/90-ucloud-sandbox-reclaim.conf
 fi
 
-if [ "$UCLOUD_DOCKER_QUOTA_IMAGE_GB" -gt 0 ]; then
+if [ "$UCLOUD_NODE_ROLE" = builder ] && [ "$UCLOUD_DOCKER_QUOTA_IMAGE_GB" -gt 0 ]; then
   echo "Preparing XFS/project-quota Docker data root"
   if ! grep -qw xfs /proc/filesystems; then
     echo "XFS kernel support is unavailable" >&2
@@ -316,14 +316,15 @@ detect_routed_mtu() {
   printf '%s\n' "$mtu"
 }
 
-if [ "$UCLOUD_DOCKER_MTU" -eq 0 ]; then
-  UCLOUD_DOCKER_MTU="$(detect_routed_mtu)"
-fi
-export UCLOUD_DOCKER_DATA_ROOT UCLOUD_DOCKER_QUOTA_IMAGE_GB UCLOUD_DOCKER_MTU UCLOUD_DOCKER_MAX_CONCURRENT_DOWNLOADS UCLOUD_DOCKER_INSECURE_REGISTRIES_JSON UCLOUD_DOCKER_REGISTRY_MIRRORS_JSON
-echo "Configuring Docker daemon with bridge MTU $UCLOUD_DOCKER_MTU"
-$SUDO mkdir -p /etc/docker
-DOCKER_DAEMON_JSON="$(mktemp)"
-python3 - <<'PY' > "$DOCKER_DAEMON_JSON"
+if [ "$UCLOUD_NODE_ROLE" = builder ]; then
+  if [ "$UCLOUD_DOCKER_MTU" -eq 0 ]; then
+    UCLOUD_DOCKER_MTU="$(detect_routed_mtu)"
+  fi
+  export UCLOUD_DOCKER_DATA_ROOT UCLOUD_DOCKER_QUOTA_IMAGE_GB UCLOUD_DOCKER_MTU UCLOUD_DOCKER_MAX_CONCURRENT_DOWNLOADS UCLOUD_DOCKER_INSECURE_REGISTRIES_JSON UCLOUD_DOCKER_REGISTRY_MIRRORS_JSON
+  echo "Configuring Docker daemon with bridge MTU $UCLOUD_DOCKER_MTU"
+  $SUDO mkdir -p /etc/docker
+  DOCKER_DAEMON_JSON="$(mktemp)"
+  python3 - <<'PY' > "$DOCKER_DAEMON_JSON"
 import json
 import os
 
@@ -347,38 +348,45 @@ if int(os.environ["UCLOUD_DOCKER_QUOTA_IMAGE_GB"]) > 0:
     config["features"] = {"containerd-snapshotter": False}
 print(json.dumps(config, indent=2))
 PY
-if [ ! -f /etc/docker/daemon.json ] || ! cmp -s "$DOCKER_DAEMON_JSON" /etc/docker/daemon.json; then
-  $SUDO install -m 0644 "$DOCKER_DAEMON_JSON" /etc/docker/daemon.json
-  UCLOUD_DOCKER_RESTART_NEEDED=1
+  if [ ! -f /etc/docker/daemon.json ] || ! cmp -s "$DOCKER_DAEMON_JSON" /etc/docker/daemon.json; then
+    $SUDO install -m 0644 "$DOCKER_DAEMON_JSON" /etc/docker/daemon.json
+    UCLOUD_DOCKER_RESTART_NEEDED=1
+  else
+    UCLOUD_DOCKER_RESTART_NEEDED=0
+  fi
+  rm -f "$DOCKER_DAEMON_JSON"
+  if [ "$UCLOUD_STATIC_RUNTIME_READY" -eq 0 ]; then
+    $SUDO systemctl daemon-reload
+  fi
+  $SUDO systemctl enable containerd.service
+  if ! systemctl is-active --quiet containerd.service; then
+    if ! $SUDO systemctl restart containerd.service; then
+      $SUDO journalctl -u containerd.service -n 80 --no-pager >&2 || true
+      exit 1
+    fi
+  fi
+  if [ "$UCLOUD_STATIC_RUNTIME_READY" -eq 0 ] \
+    || [ "$UCLOUD_DOCKER_RESTART_NEEDED" -eq 1 ]; then
+    $SUDO dockerd --validate --config-file /etc/docker/daemon.json
+  fi
+  $SUDO systemctl enable docker
+  if [ "$UCLOUD_DOCKER_RESTART_NEEDED" -eq 1 ] || ! systemctl is-active --quiet docker; then
+    if ! $SUDO systemctl restart docker; then
+      $SUDO journalctl -u containerd.service -u docker.service -n 80 --no-pager >&2 || true
+      exit 1
+    fi
+  else
+    echo "Docker daemon already configured and running"
+  fi
+  if [ "$UCLOUD_DOCKER_MTU" -gt 0 ] && ip link show docker0 >/dev/null 2>&1; then
+    $SUDO ip link set docker0 mtu "$UCLOUD_DOCKER_MTU" || true
+  fi
+  $SUDO usermod -aG docker "$UCLOUD_SERVICE_USER"
 else
-  UCLOUD_DOCKER_RESTART_NEEDED=0
-fi
-rm -f "$DOCKER_DAEMON_JSON"
-if [ "$UCLOUD_STATIC_RUNTIME_READY" -eq 0 ]; then
-  $SUDO systemctl daemon-reload
-fi
-$SUDO systemctl enable containerd.service
-if ! systemctl is-active --quiet containerd.service; then
-  if ! $SUDO systemctl restart containerd.service; then
-    $SUDO journalctl -u containerd.service -n 80 --no-pager >&2 || true
-    exit 1
+  # Standalone sandbox workers execute runsc directly and do not run Docker.
+  $SUDO systemctl disable --now docker.service docker.socket containerd.service 2>/dev/null || true
+  if [ "$UCLOUD_STATIC_RUNTIME_READY" -eq 0 ]; then
+    $SUDO systemctl daemon-reload
   fi
 fi
-if [ "$UCLOUD_STATIC_RUNTIME_READY" -eq 0 ] \
-  || [ "$UCLOUD_DOCKER_RESTART_NEEDED" -eq 1 ]; then
-  $SUDO dockerd --validate --config-file /etc/docker/daemon.json
-fi
-$SUDO systemctl enable docker
-if [ "$UCLOUD_DOCKER_RESTART_NEEDED" -eq 1 ] || ! systemctl is-active --quiet docker; then
-  if ! $SUDO systemctl restart docker; then
-    $SUDO journalctl -u containerd.service -u docker.service -n 80 --no-pager >&2 || true
-    exit 1
-  fi
-else
-  echo "Docker daemon already configured and running"
-fi
-if [ "$UCLOUD_DOCKER_MTU" -gt 0 ] && ip link show docker0 >/dev/null 2>&1; then
-  $SUDO ip link set docker0 mtu "$UCLOUD_DOCKER_MTU" || true
-fi
-$SUDO usermod -aG docker "$UCLOUD_SERVICE_USER"
 log_init_phase "docker-daemon"

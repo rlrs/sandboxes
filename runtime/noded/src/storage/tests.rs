@@ -1289,3 +1289,67 @@ fn mid_transition_crash_and_reconcile_recovers_all_7_transitional_states() {
         assert_eq!(harness.list_runtime_device_owners().unwrap().len(), 0);
     }
 }
+
+#[test]
+fn quota_dir_workspaces_skips_ublk_and_lazily_promotes_on_capture() {
+    let dir = tempdir("storage-quota-dir");
+    let _guard = TempGuard(dir.clone());
+    let mut cfg = EmbeddedStorageConfig::fake_in(&dir);
+    cfg.quota_dir_workspaces = true;
+    let harness = Arc::new(FaultModelHarness::new(cfg.runtime_root.clone()));
+    let journal = Arc::new(StorageJournal::open(cfg.journal_path.clone()).unwrap());
+    let engine = StorageEngine::new(
+        cfg.clone(),
+        journal,
+        harness.clone(),
+        harness.clone(),
+        Some(harness.clone()),
+    )
+    .unwrap();
+
+    // 1. Fresh create uses quota-dir with ZERO backend ublk devices.
+    let owner1 = VolumeOwner {
+        volume_id: "vol-qdir-1".into(),
+        sandbox_id: "sb-qdir-1".into(),
+        sandbox_generation: 1,
+    };
+    let rec1 = engine.create_volume(&owner1, "op-c1", 2 * 1024 * 1024 * 1024, Some(512 * 1024 * 1024)).unwrap();
+    assert_eq!(rec1.state, VolumeState::Mounted);
+    assert_eq!(rec1.device_id, None);
+    assert_eq!(rec1.device_path, "quota-dir");
+    assert_eq!(harness.list_runtime_device_owners().unwrap().len(), 0);
+    let marker = std::path::Path::new(&rec1.mount_path).join("hello.txt");
+    std::fs::write(&marker, b"from-quota-dir").unwrap();
+
+    // 2. grow_volume and reconcile succeed without ublk.
+    let grown = engine.grow_volume(&owner1, 1024 * 1024 * 1024).unwrap();
+    assert_eq!(grown.granted_size, 1024 * 1024 * 1024);
+    let rec_res = engine.reconcile().unwrap();
+    assert_eq!(rec_res.get("errors").and_then(|v| v.as_array()).map_or(0, Vec::len), 0);
+    assert_eq!(engine.get_volume(&owner1.volume_id).unwrap().state, VolumeState::Mounted);
+
+    // 3. prepare_capture lazily promotes to a real ublk device preserving files.
+    let cap = engine.prepare_capture(&owner1, "op-cap-1", grown.revision).unwrap();
+    assert_eq!(cap.state, VolumeState::CapturePrepared);
+    assert!(cap.device_id.is_some());
+    assert_eq!(harness.list_runtime_device_owners().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&marker).unwrap(), b"from-quota-dir");
+    let del1 = engine.delete_volume(&owner1, "op-del-1", cap.revision).unwrap();
+    assert_eq!(del1.state, VolumeState::Deleted);
+    assert_eq!(harness.list_runtime_device_owners().unwrap().len(), 0);
+
+    // 4. Ephemeral create -> delete never touches ublk at all.
+    let owner2 = VolumeOwner {
+        volume_id: "vol-qdir-2".into(),
+        sandbox_id: "sb-qdir-2".into(),
+        sandbox_generation: 1,
+    };
+    let rec2 = engine.create_volume(&owner2, "op-c2", 1024 * 1024 * 1024, None).unwrap();
+    assert_eq!(rec2.device_id, None);
+    assert_eq!(harness.list_runtime_device_owners().unwrap().len(), 0);
+    std::fs::write(std::path::Path::new(&rec2.mount_path).join("ephemeral.txt"), b"bye").unwrap();
+    let del2 = engine.delete_volume(&owner2, "op-del-2", rec2.revision).unwrap();
+    assert_eq!(del2.state, VolumeState::Deleted);
+    assert!(!std::path::Path::new(&rec2.mount_path).exists());
+    assert_eq!(harness.list_runtime_device_owners().unwrap().len(), 0);
+}

@@ -196,8 +196,15 @@ pub fn sample_node_runtime_metrics(
     let memory_total_mb = get_kib("MemTotal") / 1024;
     let memory_available_mb = get_kib("MemAvailable") / 1024;
     let memory_used_mb = memory_total_mb.saturating_sub(memory_available_mb);
-    let mapped_file_mb = get_kib("Mapped").saturating_sub(get_kib("Shmem")) / 1024;
-    let memory_working_set_mb = memory_total_mb.min(memory_used_mb.saturating_add(mapped_file_mb));
+    // When RAM-backed application memory is active (`memory_backing_root.is_some()`),
+    // guest RAM lives in tmpfs (`Shmem`), which is already counted in `memory_used_mb`.
+    // Adding `Mapped - Shmem` on top double-counts shared read-only EROFS/library mmaps.
+    let memory_working_set_mb = if memory_backing_root.is_some() {
+        memory_used_mb
+    } else {
+        let mapped_file_mb = get_kib("Mapped").saturating_sub(get_kib("Shmem")) / 1024;
+        memory_total_mb.min(memory_used_mb.saturating_add(mapped_file_mb))
+    };
     let swap_total_mb = get_kib("SwapTotal") / 1024;
     let swap_free_mb = get_kib("SwapFree") / 1024;
     let swap_used_mb = swap_total_mb.saturating_sub(swap_free_mb);

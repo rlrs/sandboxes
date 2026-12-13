@@ -60,7 +60,10 @@ const BACKEND_TIMEOUT_SECS: u64 = 30;
 const BACKEND_RETRIES: u64 = 8;
 const NBD_TIMEOUT_SECS: libc::c_ulong = 600;
 const NYDUSD_READY_TIMEOUT: Duration = Duration::from_secs(30);
-const NYDUSD_THREADS: usize = 4;
+const NYDUSD_THREADS: usize = 2;
+const IDLE_COMPONENT_SOFT_LIMIT: usize = 32;
+const IDLE_COMPONENT_TTL: Duration = Duration::from_secs(600);
+const IDLE_REAP_INTERVAL: Duration = Duration::from_secs(60);
 
 // Linux NBD ioctl numbers (_IO(0xab, ...)).
 const NBD_CLEAR_SOCK: libc::c_ulong = 0xAB04;
@@ -1422,6 +1425,52 @@ impl EnvironmentBackend {
         self.evicting.store(false, Ordering::Release);
     }
 
+    /// Reap unreferenced nydusd mounts idle longer than `IDLE_COMPONENT_TTL` once
+    /// active components exceed `IDLE_COMPONENT_SOFT_LIMIT`, bounding resident
+    /// nydusd processes/threads on image-diverse workers.
+    fn evict_idle_components(&self) {
+        let now = Instant::now();
+        let candidates: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            if st.active.len() <= IDLE_COMPONENT_SOFT_LIMIT {
+                return;
+            }
+            let mut items: Vec<(Instant, String)> = st
+                .active
+                .keys()
+                .filter_map(|d| {
+                    let ts = *st.used.get(d)?;
+                    (now.saturating_duration_since(ts) >= IDLE_COMPONENT_TTL).then(|| (ts, d.clone()))
+                })
+                .collect();
+            items.sort_by_key(|(ts, _)| *ts);
+            items.into_iter().map(|(_, d)| d).collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        if self
+            .evicting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(mut table) = MountTable::read_system() {
+            for digest in candidates {
+                let active_count = self.state.lock().unwrap().active.len();
+                if active_count <= IDLE_COMPONENT_SOFT_LIMIT {
+                    break;
+                }
+                if table.holds(&self.mounts.join(&digest[7..])) {
+                    continue;
+                }
+                let _ = self.drop_component(&digest);
+            }
+        }
+        self.evicting.store(false, Ordering::Release);
+    }
+
     fn drop_component(&self, digest: &str) -> Result<bool, String> {
         if !is_prefixed_digest(digest) {
             return Err("immutable environment requires a SHA256 digest".into());
@@ -1537,9 +1586,15 @@ pub async fn serve(
     let listener = UnixListener::bind(&socket_path).map_err(|e| format!("bind {}: {e}", socket_path.display()))?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     tokio::pin!(shutdown);
+    let mut reap_tick = tokio::time::interval(IDLE_REAP_INTERVAL);
+    reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
+            _ = reap_tick.tick() => {
+                let b = backend.clone();
+                tokio::task::spawn_blocking(move || b.evict_idle_components());
+            }
             accepted = listener.accept() => {
                 if let Ok((stream, _)) = accepted {
                     let b = backend.clone();

@@ -137,7 +137,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.policy.default_node_resources.vcpu, 32)
         self.assertEqual(
             config.policy.default_node_resources.disk_mb,
-            1000 * 1024 - 200 * 1024 - 50 * 1024 - 25 * 1024 - 10 * 1024,
+            1000 * 1024 - 50 * 1024 - 25 * 1024 - 10 * 1024,
         )
         self.assertNotIn("heartbeat_ttl_seconds", config.to_dict()["policy"])
         self.assertNotIn("default_node_resources", config.to_dict()["policy"])

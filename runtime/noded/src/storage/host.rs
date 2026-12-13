@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -32,16 +32,59 @@ pub trait StorageHost: Send + Sync {
     fn detach(&self, target: &Path) -> Result<(), StorageError>;
     fn is_mounted(&self, target: &Path) -> bool;
     fn ublk_device_ids(&self) -> HashSet<i64>;
+    fn set_dir_quota(&self, _mount_root: &Path, _dir: &Path, _project_id: i64, _limit_bytes: u64) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn clear_dir_quota(&self, _mount_root: &Path, _project_id: i64) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn copy_dir_contents(&self, src: &Path, dst: &Path) -> Result<(), StorageError> {
+        copy_tree_recursive(src, dst)
+    }
+}
+
+fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<(), StorageError> {
+    for entry in fs::read_dir(src).map_err(|e| StorageError::Node(format!("read_dir {}: {e}", src.display())))? {
+        let entry = entry.map_err(|e| StorageError::Node(format!("dir entry: {e}")))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from).map_err(|e| StorageError::Node(format!("stat {}: {e}", from.display())))?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&from).map_err(|e| StorageError::Node(format!("read_link: {e}")))?;
+            std::os::unix::fs::symlink(target, &to).map_err(|e| StorageError::Node(format!("symlink: {e}")))?;
+        } else if meta.file_type().is_dir() {
+            fs::create_dir_all(&to).map_err(|e| StorageError::Node(format!("create_dir {}: {e}", to.display())))?;
+            copy_tree_recursive(&from, &to)?;
+        } else if meta.file_type().is_file() {
+            fs::copy(&from, &to).map_err(|e| StorageError::Node(format!("copy {}: {e}", from.display())))?;
+        }
+    }
+    Ok(())
 }
 
 pub struct LinuxHost {
     timeout: Duration,
     log_concurrency_supported: OnceLock<bool>,
+    quota_fs: OnceLock<Option<(u64, CString)>>,
 }
 
 impl LinuxHost {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout, log_concurrency_supported: OnceLock::new() }
+        Self {
+            timeout,
+            log_concurrency_supported: OnceLock::new(),
+            quota_fs: OnceLock::new(),
+        }
+    }
+
+    fn resolve_quota_fs(&self, mount_root: &Path) -> Option<&(u64, CString)> {
+        self.quota_fs
+            .get_or_init(|| {
+                let dev_id = fs::metadata(mount_root).ok()?.dev();
+                let device = crate::memory_backing::block_device(mount_root, dev_id)?;
+                Some((dev_id, device))
+            })
+            .as_ref()
     }
 
     fn supports_log_concurrency(&self) -> bool {
@@ -285,5 +328,47 @@ impl StorageHost for LinuxHost {
             }
         }
         out
+    }
+
+    fn set_dir_quota(&self, mount_root: &Path, dir: &Path, project_id: i64, limit_bytes: u64) -> Result<(), StorageError> {
+        let project = u32::try_from(project_id)
+            .map_err(|_| StorageError::Terminal("workspace project id out of range".into()))?;
+        if let Some((fs_dev, device)) = self.resolve_quota_fs(mount_root) {
+            let res = crate::memory_backing::assign_project_tree(dir, *fs_dev, project)
+                .and_then(|()| crate::memory_backing::set_project_limit(device, project, limit_bytes));
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err) if !crate::memory_backing::syscall_unsupported(&err) => {
+                    return Err(StorageError::Node(format!("workspace project quota failed: {err}")));
+                }
+                Err(_) => {}
+            }
+        }
+        let dir_s = dir.to_string_lossy().into_owned();
+        let root_s = mount_root.to_string_lossy().into_owned();
+        self.run("xfs_quota", &["-x", "-c", &format!("project -s -p {dir_s} {project}"), &root_s])?;
+        self.run("xfs_quota", &["-x", "-c", &format!("limit -p bsoft={limit_bytes} bhard={limit_bytes} {project}"), &root_s])
+    }
+
+    fn clear_dir_quota(&self, mount_root: &Path, project_id: i64) -> Result<(), StorageError> {
+        let project = u32::try_from(project_id)
+            .map_err(|_| StorageError::Terminal("workspace project id out of range".into()))?;
+        if let Some((_, device)) = self.resolve_quota_fs(mount_root) {
+            match crate::memory_backing::set_project_limit(device, project, 0) {
+                Ok(()) => return Ok(()),
+                Err(err) if !crate::memory_backing::syscall_unsupported(&err) => {
+                    return Err(StorageError::Node(format!("clear workspace project quota failed: {err}")));
+                }
+                Err(_) => {}
+            }
+        }
+        let root_s = mount_root.to_string_lossy().into_owned();
+        self.run("xfs_quota", &["-x", "-c", &format!("limit -p bsoft=0 bhard=0 {project}"), &root_s])
+    }
+
+    fn copy_dir_contents(&self, src: &Path, dst: &Path) -> Result<(), StorageError> {
+        let src_dot = format!("{}/.", src.display());
+        let dst_s = dst.to_string_lossy().into_owned();
+        self.run("cp", &["-a", "--", &src_dot, &dst_s])
     }
 }
