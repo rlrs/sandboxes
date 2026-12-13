@@ -63,11 +63,11 @@ from .gateway.node_rpc import (
     DEFAULT_PROXY_TIMEOUT_SECONDS, ProxiedResponse,
     node_request_headers, node_transport_error_response,
 )
+from .gateway.operator import demand_payload
 from .gateway.registry_refs import (
     RegistryImageReferenceUnavailable, registry_operation_lease_owner,
 )
 from .gateway.request_parsing import (
-    PrepareBuilderPayload,
     PrepareCapacityPayload,
     exec_session_id_from_path,
     prepared_resources_from_payload,
@@ -97,7 +97,6 @@ from .managed_registry import (
 from .metrics import (
     GatewayBusySampler,
     MetricsStore,
-    build_metrics_snapshot,
     record_sandbox_scheduled,
 )
 from .telemetry import Telemetry
@@ -144,9 +143,6 @@ DEFAULT_MAX_BUILD_CONTEXT_ENTRIES = 8192
 DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS = 24 * 60 * 60
 NODE_RECONCILE_PROXY_TIMEOUT_SECONDS = 5
 NODE_RECOVERY_PROXY_TIMEOUT_SECONDS = 5
-DEFAULT_METRICS_EVENT_LIMIT = 500
-FULL_METRICS_EVENT_LIMIT = 10000
-METRICS_RESPONSE_CACHE_TTL_SECONDS = 1.0
 
 
 class SandboxShapeUnschedulableError(ValueError):
@@ -367,120 +363,6 @@ class ControlPlaneHandler(GatewayExchange):
     def _write_routing_store_unavailable(self, _exc: RoutingUnavailable) -> None:
         self._write_retryable_json({"error": "routing state unavailable", "retryable": True})
 
-    def _demand_payload(self) -> dict[str, Any]:
-        demand = self.routing_store.pending_demand()
-        pending_image_builds = self.routing_store.pending_image_build_count()
-        prepared_builders = self.routing_store.prepared_builders()
-        prepared_builder_count = sum(item.count for item in prepared_builders)
-        return {
-            "pending_resources": demand.pending_resources.to_dict(),
-            "suppressed_pending_resources": (
-                demand.suppressed_pending_resources.to_dict()
-            ),
-            "pending_count": demand.pending_count,
-            "suppressed_pending_count": demand.suppressed_pending_count,
-            "prepared_resources": demand.prepared_resources.to_dict(),
-            "desired_resources": demand.desired_resources.to_dict(),
-            "oldest_pending_seconds": demand.oldest_pending_seconds,
-            "pending_image_builds": pending_image_builds,
-            "prepared_builder_count": prepared_builder_count,
-            "desired_builders": max(
-                1 if pending_image_builds > 0 else 0,
-                prepared_builder_count,
-            ),
-            "pending": [
-                item.to_dict() for item in self.routing_store.pending_sandboxes()
-            ],
-            "prepared": [
-                item.to_dict() for item in self.routing_store.prepared_capacity()
-            ],
-            "prepared_builders": [item.to_dict() for item in prepared_builders],
-        }
-
-    def _metrics_response_bytes(
-        self,
-        *,
-        full: bool,
-        refresh_registry: bool,
-    ) -> bytes:
-        cacheable = not full and not refresh_registry
-
-        def compute() -> tuple[bytes, bytes]:
-            load_metrics = getattr(self.routing_store, "load_metrics", None)
-            routing_state = (
-                self.routing_store.load() if load_metrics is None else load_metrics()
-            )
-            events = self.metrics_store.load_events(
-                max_events=(
-                    FULL_METRICS_EVENT_LIMIT if full else DEFAULT_METRICS_EVENT_LIMIT
-                )
-            )
-            # High-rate heartbeats must not crowd the sparse provisioning
-            # and autoscaler records out of the snapshot.
-            supplemental = self.metrics_store.load_events(
-                max_events=2_000 if full else 500,
-                kinds=(
-                    "vm_submitted",
-                    "node_first_heartbeat",
-                    "sandbox_scheduled",
-                    "autoscaler_cycle",
-                ),
-                since_seconds=7 * 24 * 60 * 60,
-            )
-            keyed = {
-                (
-                    event.timestamp,
-                    event.kind,
-                    json.dumps(event.data, sort_keys=True),
-                ): event
-                for event in [*events, *supplemental]
-            }
-            events = sorted(
-                keyed.values(),
-                key=lambda event: event.timestamp,
-            )
-            snapshot = build_metrics_snapshot(
-                self.services.fleet.store.load_heartbeats(),
-                routing_state,
-                events,
-                heartbeat_ttl_seconds=self.services.fleet.heartbeat_ttl_seconds,
-                program_requests=self.routing_store.program_requests_readonly(),
-            )
-            snapshot["telemetry"] = (
-                self.telemetry.health()
-                if self.telemetry is not None
-                else {"enabled": False}
-            )
-            snapshot.setdefault("images", {})["active_builds"] = int(
-                snapshot.get("resources", {}).get("fresh", {}).get("active_image_builds")
-                or 0
-            )
-            snapshot["registry"] = self.services.images.registry_status_cached(
-                force_refresh=full or refresh_registry
-            )
-            body = json.dumps(
-                snapshot,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
-            if not cacheable:
-                return body, body
-            cached_registry = dict(snapshot.get("registry") or {})
-            cached_registry["cached"] = True
-            snapshot["registry"] = cached_registry
-            cached_body = json.dumps(
-                snapshot,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
-            return body, cached_body
-
-        return self.runtime_state.metrics_cache.get_or_compute(
-            ttl_seconds=METRICS_RESPONSE_CACHE_TTL_SECONDS,
-            cacheable=cacheable,
-            compute=compute,
-        )
-
     def _prepare_capacity(self) -> None:
         try:
             raw = self._read_json_body()
@@ -505,22 +387,10 @@ class ControlPlaneHandler(GatewayExchange):
         item = self.routing_store.upsert_prepared_capacity(
             prepare_id, resources, count=parsed.count, ttl_seconds=parsed.ttl_seconds, image=image,
         )
-        self._write_json({"prepare": item.to_dict(), "demand": self._demand_payload()}, status=HTTPStatus.CREATED)
-
-    def _prepare_builder(self) -> None:
-        try:
-            raw = self._read_json_body()
-            if not isinstance(raw, dict):
-                raise ValueError("builder prepare payload must be a JSON object")
-            parsed = PrepareBuilderPayload.model_validate(raw)
-            prepare_id = parsed.id or f"builder-prep-{uuid4().hex[:16]}"
-        except (TypeError, ValueError) as exc:
-            self._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        item = self.routing_store.upsert_prepared_builder(
-            prepare_id, count=parsed.count, ttl_seconds=parsed.ttl_seconds,
+        self._write_json(
+            {"prepare": item.to_dict(), "demand": demand_payload(self.routing_store)},
+            status=HTTPStatus.CREATED,
         )
-        self._write_json({"prepare": item.to_dict(), "demand": self._demand_payload()}, status=HTTPStatus.CREATED)
 
     def _list_sandboxes_from_cache(self) -> None:
         # Concurrent public polls need the same observation. Share the scan
@@ -829,25 +699,6 @@ class ControlPlaneHandler(GatewayExchange):
                 return
             status, payload, headers = self.services.groups.create(self, group, group_request.policy, root)
             self._write_json(payload, status=status, headers=headers)
-
-    def _loopback_delete(self, sandbox_id: str) -> tuple[int, dict[str, Any]]:
-        """Run a member sandbox delete through this gateway's own route in-process."""
-        path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}"
-        try:
-            status, _headers, raw = invoke_in_process(
-                type(self),
-                self.server,
-                method="DELETE",
-                path=path,
-                action=lambda ex: ex.services.sandbox_proxy.route_sandbox_request(ex, sandbox_id, path),
-            )
-        except OSError as exc:
-            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"in-process delete failed: {exc}"}
-        try:
-            payload = json.loads(raw) if raw else {}
-        except ValueError:
-            payload = {}
-        return status, payload if isinstance(payload, dict) else {}
 
     def _create_sandbox_on_node_locked(
         self,

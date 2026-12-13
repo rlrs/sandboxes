@@ -21,7 +21,8 @@ import json
 import socket
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+from uuid import uuid4
 
 import anyio
 from fastapi import FastAPI, Request
@@ -31,19 +32,23 @@ from opentelemetry.trace import SpanKind
 from starlette.datastructures import Headers
 import uvicorn
 
-from ..build_context_store import store_build_context_exchange
+from ..build_context_store import ContentLengthReader, store_build_context_exchange
 from ..deployment import service_health
 from ..http_server import (
     DEFAULT_MAX_JSON_BODY_BYTES,
     RequestBodyTooLargeError,
     _normalized_http_route,
 )
+from ..metrics import build_metrics_snapshot
 from ..metrics_prometheus import CONTENT_TYPE as PROMETHEUS_CONTENT_TYPE, render_snapshot
 from ..registry import heartbeat_to_dict
+from ..routing import PlacementCommandRejected, RoutingUnavailable
 from ..telemetry import Telemetry, trace_id_hex
+from .auth import is_sdk_api_request, token_matches
 from .groups import GROUP_PATH
-from .operator import CREATES_CANCEL_PATH, CREATES_PATH
-from .request_parsing import DrainNodePayload, truthy_query_param
+from .operator import CREATES_CANCEL_PATH, CREATES_PATH, demand_payload
+from .registry_refs import RegistryImageReferenceUnavailable
+from .request_parsing import DrainNodePayload, PrepareBuilderPayload, truthy_query_param
 from .state import GatewayError, GatewayState
 from .node_rpc import (
     DEFAULT_MAX_PROXY_ERROR_BYTES,
@@ -66,6 +71,9 @@ _HOP_BY_HOP_RESPONSE_HEADERS = frozenset({
     "content-length",
     "keep-alive",
 })
+DEFAULT_METRICS_EVENT_LIMIT = 500
+FULL_METRICS_EVENT_LIMIT = 10000
+METRICS_RESPONSE_CACHE_TTL_SECONDS = 1.0
 
 
 class _AsgiBodyReader:
@@ -415,6 +423,220 @@ async def _execute_streaming_download(
     return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=resp_headers)
 
 
+def _request_target_path(request: Request) -> str:
+    raw_path = request.scope.get("raw_path")
+    path_part = raw_path.decode("latin-1") if raw_path else request.url.path
+    query_bytes = request.scope.get("query_string", b"")
+    return f"{path_part}?{query_bytes.decode('latin-1')}" if query_bytes else path_part
+
+
+def _request_content_length(headers: Any, *, max_bytes: int) -> int:
+    if headers.get("Transfer-Encoding"):
+        raise ValueError("Transfer-Encoding is not supported; use Content-Length")
+    length_header = headers.get("Content-Length")
+    if length_header is None:
+        raise ValueError("Content-Length header is required")
+    try:
+        length = int(length_header)
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
+    if length < 0:
+        raise ValueError("Content-Length cannot be negative")
+    if length > max_bytes:
+        raise RequestBodyTooLargeError(f"request body exceeds the {max_bytes} byte limit")
+    return length
+
+
+async def _read_raw_body(request: Request, *, max_bytes: int) -> bytes:
+    length = _request_content_length(request.headers, max_bytes=max_bytes)
+    if length == 0:
+        return b""
+    body = await request.body()
+    if len(body) != length:
+        raise ValueError("request body ended before Content-Length bytes were read")
+    return body
+
+
+async def _read_json_body(request: Request, *, max_bytes: int = DEFAULT_MAX_JSON_BODY_BYTES) -> Any:
+    raw = (await _read_raw_body(request, max_bytes=max_bytes)).decode("utf-8")
+    if not raw:
+        raise ValueError("empty request body")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _json_response(
+    payload: Any,
+    *,
+    status: int = HTTPStatus.OK,
+    headers: dict[str, str] | None = None,
+    close_connection: bool = True,
+    trace_id: str | None = None,
+) -> Response:
+    encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+    hdrs = [("Content-Type", "application/json")]
+    if headers:
+        hdrs.extend((str(k), str(v)) for k, v in headers.items())
+    return _build_gateway_response(
+        int(status), hdrs, encoded, close_connection=close_connection, trace_id=trace_id,
+    )
+
+
+def _bytes_response(
+    body: bytes,
+    content_type: str,
+    *,
+    status: int = HTTPStatus.OK,
+    headers: dict[str, str] | None = None,
+    close_connection: bool = True,
+    trace_id: str | None = None,
+) -> Response:
+    hdrs = [("Content-Type", content_type)]
+    if headers:
+        hdrs.extend((str(k), str(v)) for k, v in headers.items())
+    return _build_gateway_response(
+        int(status), hdrs, body, close_connection=close_connection, trace_id=trace_id,
+    )
+
+
+def _empty_response(
+    status: int,
+    *,
+    close_connection: bool = True,
+    trace_id: str | None = None,
+) -> Response:
+    return _build_gateway_response(
+        int(status), [], b"", close_connection=close_connection, trace_id=trace_id,
+    )
+
+
+def _metrics_response_bytes(
+    state: GatewayState,
+    *,
+    full: bool,
+    refresh_registry: bool,
+) -> bytes:
+    cacheable = not full and not refresh_registry
+
+    def compute() -> tuple[bytes, bytes]:
+        load_metrics = getattr(state.routing_store, "load_metrics", None)
+        routing_state = (
+            state.routing_store.load() if load_metrics is None else load_metrics()
+        )
+        events = state.metrics_store.load_events(
+            max_events=(FULL_METRICS_EVENT_LIMIT if full else DEFAULT_METRICS_EVENT_LIMIT)
+        )
+        # High-rate heartbeats must not crowd the sparse provisioning
+        # and autoscaler records out of the snapshot.
+        supplemental = state.metrics_store.load_events(
+            max_events=2_000 if full else 500,
+            kinds=(
+                "vm_submitted",
+                "node_first_heartbeat",
+                "sandbox_scheduled",
+                "autoscaler_cycle",
+            ),
+            since_seconds=7 * 24 * 60 * 60,
+        )
+        keyed = {
+            (event.timestamp, event.kind, json.dumps(event.data, sort_keys=True)): event
+            for event in [*events, *supplemental]
+        }
+        sorted_events = sorted(keyed.values(), key=lambda event: event.timestamp)
+        snapshot = build_metrics_snapshot(
+            state.services.fleet.store.load_heartbeats(),
+            routing_state,
+            sorted_events,
+            heartbeat_ttl_seconds=state.services.fleet.heartbeat_ttl_seconds,
+            program_requests=state.routing_store.program_requests_readonly(),
+        )
+        snapshot["telemetry"] = (
+            state.telemetry.health() if state.telemetry is not None else {"enabled": False}
+        )
+        snapshot.setdefault("images", {})["active_builds"] = int(
+            snapshot.get("resources", {}).get("fresh", {}).get("active_image_builds") or 0
+        )
+        snapshot["registry"] = state.services.images.registry_status_cached(
+            force_refresh=full or refresh_registry
+        )
+        body = json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if not cacheable:
+            return body, body
+        cached_registry = dict(snapshot.get("registry") or {})
+        cached_registry["cached"] = True
+        snapshot["registry"] = cached_registry
+        cached_body = json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        return body, cached_body
+
+    return state.runtime_state.metrics_cache.get_or_compute(
+        ttl_seconds=METRICS_RESPONSE_CACHE_TTL_SECONDS,
+        cacheable=cacheable,
+        compute=compute,
+    )
+
+
+def _delete_sandbox_in_process(
+    handler_cls: type[GatewayExchange],
+    server: Any,
+    sandbox_id: str,
+) -> tuple[int, dict[str, Any]]:
+    path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}"
+    try:
+        status, _headers, raw = invoke_in_process(
+            handler_cls,
+            server,
+            method="DELETE",
+            path=path,
+            action=lambda ex: ex.services.sandbox_proxy.route_sandbox_request(ex, sandbox_id, path),
+        )
+    except OSError as exc:
+        return HTTPStatus.SERVICE_UNAVAILABLE, {"error": f"in-process delete failed: {exc}"}
+    try:
+        payload = json.loads(raw) if raw else {}
+    except ValueError:
+        payload = {}
+    return status, payload if isinstance(payload, dict) else {}
+
+
+def _check_request_auth(
+    request: Request,
+    handler_cls: type[Any],
+    state: GatewayState,
+    auth: str,
+) -> None:
+    if auth == "none":
+        return
+    if auth == "operator":
+        if "_check_authorized" in handler_cls.__dict__ and handler_cls._check_authorized(None):
+            return
+        if token_matches(request.headers, state.gateway_bearer_token, allow_ucloud_sandbox_header=True):
+            return
+        if token_matches(request.headers, state.sandbox_api_token, allow_ucloud_sandbox_header=True):
+            if is_sdk_api_request(request.method, urlparse(_request_target_path(request)).path):
+                return
+            raise GatewayError(
+                HTTPStatus.FORBIDDEN,
+                "sandbox API key is not authorized for this endpoint",
+            )
+        raise GatewayError(
+            HTTPStatus.UNAUTHORIZED,
+            "unauthorized",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if auth == "heartbeat":
+        if "_check_heartbeat_authorized" in handler_cls.__dict__ and handler_cls._check_heartbeat_authorized(None):
+            return
+        if token_matches(request.headers, state.heartbeat_bearer_token, allow_ucloud_sandbox_header=False):
+            return
+        raise GatewayError(
+            HTTPStatus.UNAUTHORIZED,
+            "unauthorized",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewayServer) -> FastAPI:
     """Create the FastAPI ASGI app wired to ``handler_cls`` and ``server``."""
 
@@ -436,20 +658,95 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
 
     @app.exception_handler(GatewayError)
     async def _handle_gateway_error(_request: Request, exc: GatewayError) -> Response:
-        encoded = json.dumps(exc.payload, sort_keys=True).encode("utf-8")
-        hdrs = [("Content-Type", "application/json")]
-        if exc.headers:
-            hdrs.extend((str(k), str(v)) for k, v in exc.headers.items())
         close_conn = not getattr(handler_cls, "allow_http_keep_alive", False)
-        return _build_gateway_response(
-            exc.status, hdrs, encoded, close_connection=close_conn, trace_id=None,
+        return _json_response(
+            exc.payload, status=exc.status, headers=exc.headers, close_connection=close_conn,
         )
 
+    def _get_state() -> GatewayState:
+        assert server.state is not None
+        return server.state
+
+    async def _native(
+        request: Request,
+        handler: Callable[[GatewayState, str | None], Awaitable[Response]],
+        *,
+        auth: str = "operator",
+    ) -> Response:
+        state = _get_state()
+        target_path = _request_target_path(request)
+        headers = request.headers
+        method = request.method.upper()
+        close_conn = not state.allow_http_keep_alive
+        telemetry = state.telemetry
+
+        async def _invoke(trace_id: str | None) -> Response:
+            try:
+                _check_request_auth(request, handler_cls, state, auth)
+                response = await handler(state, trace_id)
+            except GatewayError as exc:
+                return _json_response(
+                    exc.payload, status=exc.status, headers=exc.headers,
+                    close_connection=close_conn, trace_id=trace_id,
+                )
+            except RequestBodyTooLargeError as exc:
+                return _json_response(
+                    {"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    close_connection=True, trace_id=trace_id,
+                )
+            except PlacementCommandRejected as exc:
+                return _json_response(
+                    {"error": str(exc), "error_code": "placement_command_rejected", "retryable": False},
+                    status=HTTPStatus.CONFLICT, close_connection=close_conn, trace_id=trace_id,
+                )
+            except RoutingUnavailable:
+                return _json_response(
+                    {"error": "routing state unavailable", "retryable": True},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE, close_connection=close_conn, trace_id=trace_id,
+                )
+            except RegistryImageReferenceUnavailable:
+                return _json_response(
+                    {"error": "registry image-use state is unavailable", "retryable": True},
+                    status=HTTPStatus.SERVICE_UNAVAILABLE,
+                    headers={"Retry-After": "2"},
+                    close_connection=close_conn,
+                    trace_id=trace_id,
+                )
+            if trace_id and "x-ucloud-trace-id" not in {k.lower() for k in response.headers}:
+                response.headers["X-UCloud-Trace-Id"] = trace_id
+            if close_conn and "connection" not in {k.lower() for k in response.headers}:
+                response.headers["Connection"] = "close"
+            return response
+
+        if telemetry is None or not telemetry.enabled:
+            return await _invoke(None)
+
+        route, object_attributes = _normalized_http_route(urlparse(target_path).path)
+        attributes: dict[str, Any] = {
+            "http.request.method": method,
+            "http.route": route,
+            "url.path": urlparse(target_path).path,
+            **object_attributes,
+        }
+        content_length = headers.get("Content-Length")
+        if content_length and content_length.isdigit():
+            attributes["http.request.body.size"] = int(content_length)
+        with telemetry.span(
+            f"{method} {route}",
+            metric_operation="http.server.request",
+            kind=SpanKind.SERVER,
+            parent_context=telemetry.extracted_context(dict(headers.items())),
+            attributes=attributes,
+        ) as span:
+            trace_id = trace_id_hex()
+            response = await _invoke(trace_id)
+            span.set_attribute("http.response.status_code", response.status_code)
+            if response.status_code >= 500:
+                span.status = "error"
+            return response
+
     async def _run(request: Request, action: Callable[[Any], None], *, auth: str = "operator") -> Response:
-        raw_path = request.scope.get("raw_path")
-        path_part = raw_path.decode("latin-1") if raw_path else request.url.path
-        query_bytes = request.scope.get("query_string", b"")
-        target_path = f"{path_part}?{query_bytes.decode('latin-1')}" if query_bytes else path_part
+        target_path = _request_target_path(request)
         headers = request.headers
         method = request.method.upper()
         telemetry = getattr(handler_cls, "telemetry", None)
@@ -498,140 +795,212 @@ def create_gateway_app(handler_cls: type[GatewayExchange], server: UvicornGatewa
                 span.status = "error"
             return response
 
-    _register_core_routes(app, _run)
-    _register_operator_routes(app, _run)
-    _register_gpu_job_routes(app, _run)
-    _register_resource_routes(app, _run)
+    def delete_sandbox(sandbox_id: str) -> tuple[int, dict[str, Any]]:
+        return _delete_sandbox_in_process(handler_cls, server, sandbox_id)
+
+    _register_core_routes(app, _native)
+    _register_operator_routes(app, _native, _run, delete_sandbox)
+    _register_gpu_job_routes(app, _native)
+    _register_resource_routes(app, _native, _run, delete_sandbox)
     return app
 
 
-def _register_core_routes(app: FastAPI, run: Any) -> None:
+def _register_core_routes(app: FastAPI, native: Any) -> None:
     @app.get("/healthz")
     async def healthz(request: Request) -> Response:
-        def _handle(ex: Any) -> None:
-            health = service_health("control-plane")
-            err = ex.services.registry_refs.usage_health_error()
-            if err:
-                health["ok"] = False
-                health["registry_usage"] = {"ok": False, "error": err}
-                ex._write_json(health, status=HTTPStatus.SERVICE_UNAVAILABLE)
-            else:
-                ex._write_json(health)
-        return await run(request, _handle, auth="none")
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            def _work() -> tuple[int, dict[str, Any]]:
+                health = service_health("control-plane")
+                err = state.services.registry_refs.usage_health_error()
+                if err:
+                    health["ok"] = False
+                    health["registry_usage"] = {"ok": False, "error": err}
+                    return HTTPStatus.SERVICE_UNAVAILABLE, health
+                return HTTPStatus.OK, health
+            status, payload = await anyio.to_thread.run_sync(_work)
+            return _json_response(payload, status=status, trace_id=trace_id)
+        return await native(request, _handle, auth="none")
 
     @app.post("/v1/nodes/heartbeat")
     async def node_heartbeat(request: Request) -> Response:
-        def _handle(ex: Any) -> None:
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
             try:
-                raw = ex._read_json_body()
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
             except ValueError as exc:
-                ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            outcome = ex.services.heartbeats.receive(raw)
-            ex._write_json(outcome.payload, status=outcome.status, headers=outcome.headers)
-        return await run(request, _handle, auth="heartbeat")
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            outcome = await anyio.to_thread.run_sync(state.services.heartbeats.receive, raw)
+            return _json_response(
+                outcome.payload, status=outcome.status, headers=outcome.headers, trace_id=trace_id,
+            )
+        return await native(request, _handle, auth="heartbeat")
 
     @app.get("/v1/nodes")
     async def list_nodes(request: Request) -> Response:
-        return await run(
-            request,
-            lambda ex: ex._write_json({
-                "nodes": [heartbeat_to_dict(hb) for hb in ex.services.fleet.store.load_heartbeats().values()]
-            }),
-        )
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            heartbeats = await anyio.to_thread.run_sync(state.services.fleet.store.load_heartbeats)
+            return _json_response(
+                {"nodes": [heartbeat_to_dict(hb) for hb in heartbeats.values()]},
+                trace_id=trace_id,
+            )
+        return await native(request, _handle)
 
     @app.get("/v1/demand")
     async def get_demand(request: Request) -> Response:
-        return await run(request, lambda ex: ex._write_json(ex._demand_payload()))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            payload = await anyio.to_thread.run_sync(demand_payload, state.routing_store)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get("/v1/metrics/prometheus")
     async def get_metrics_prometheus(request: Request) -> Response:
-        def _handle(ex: Any) -> None:
-            body = ex._metrics_response_bytes(full=False, refresh_registry=False)
-            ex._write_bytes(
-                render_snapshot(json.loads(body)).encode("utf-8"),
-                PROMETHEUS_CONTENT_TYPE,
-                headers={"Cache-Control": "no-store"},
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            def _work() -> bytes:
+                body = _metrics_response_bytes(state, full=False, refresh_registry=False)
+                return render_snapshot(json.loads(body)).encode("utf-8")
+            rendered = await anyio.to_thread.run_sync(_work)
+            return _bytes_response(
+                rendered, PROMETHEUS_CONTENT_TYPE, headers={"Cache-Control": "no-store"}, trace_id=trace_id,
             )
-        return await run(request, _handle)
+        return await native(request, _handle)
 
     @app.get("/v1/metrics")
     async def get_metrics(request: Request) -> Response:
-        def _handle(ex: Any) -> None:
-            parsed = urlparse(ex.path)
-            body = ex._metrics_response_bytes(
-                full=truthy_query_param(parsed, "full"),
-                refresh_registry=truthy_query_param(parsed, "refresh_registry"),
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            parsed = urlparse(_request_target_path(request))
+            body = await anyio.to_thread.run_sync(
+                lambda: _metrics_response_bytes(
+                    state,
+                    full=truthy_query_param(parsed, "full"),
+                    refresh_registry=truthy_query_param(parsed, "refresh_registry"),
+                )
             )
-            ex._write_bytes(body, "application/json", headers={"Cache-Control": "no-store"})
-        return await run(request, _handle)
+            return _bytes_response(
+                body, "application/json", headers={"Cache-Control": "no-store"}, trace_id=trace_id,
+            )
+        return await native(request, _handle)
 
     @app.get("/v1/registry")
     async def get_registry(request: Request) -> Response:
-        return await run(request, lambda ex: ex._write_json({"registry": ex.services.images.registry_status()}))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            status_obj = await anyio.to_thread.run_sync(state.services.images.registry_status)
+            return _json_response({"registry": status_obj}, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get("/v1/image-contexts/{digest}")
     async def head_build_context(request: Request, digest: str) -> Response:
-        def _handle(ex: Any) -> None:
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
             try:
-                size = ex.build_context_store.size_and_touch(digest)
-            except (FileNotFoundError, ValueError):
-                ex._write_json({"error": "build context not found"}, status=HTTPStatus.NOT_FOUND)
-                return
-            ex._write_json({"digest": digest, "size": size, "deduplicated": True})
-        return await run(request, _handle)
+                size = await anyio.to_thread.run_sync(state.build_context_store.size_and_touch, digest)
+            except (FileNotFoundError, ValueError) as exc:
+                raise GatewayError(HTTPStatus.NOT_FOUND, "build context not found") from exc
+            return _json_response({"digest": digest, "size": size, "deduplicated": True}, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.put("/v1/image-contexts/{digest}")
     async def put_build_context(request: Request, digest: str) -> Response:
-        return await run(request, lambda ex: ex._store_build_context(digest))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            content_type = (request.headers.get("Content-Type") or "").split(";", 1)[0]
+            if content_type.strip().lower() != "application/gzip":
+                return _json_response(
+                    {"error": "build contexts require Content-Type: application/gzip"},
+                    status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    close_connection=True,
+                    trace_id=trace_id,
+                )
+            try:
+                length = _request_content_length(
+                    request.headers, max_bytes=state.build_context_store.max_blob_bytes,
+                )
+            except RequestBodyTooLargeError as exc:
+                return _json_response(
+                    {"error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    close_connection=True, trace_id=trace_id,
+                )
+            except ValueError as exc:
+                return _json_response(
+                    {"error": str(exc)}, status=HTTPStatus.BAD_REQUEST,
+                    close_connection=True, trace_id=trace_id,
+                )
+            reader = _AsgiBodyReader(request)
+
+            def _store() -> Any:
+                result = state.build_context_store.put_with_status(
+                    digest, ContentLengthReader(reader, length), content_length=length,
+                )
+                state.build_context_store.gc(protected=(digest,))
+                return result
+
+            try:
+                result = await anyio.to_thread.run_sync(_store)
+            except (OSError, ValueError) as exc:
+                return _json_response(
+                    {"error": str(exc)}, status=HTTPStatus.BAD_REQUEST,
+                    close_connection=True, trace_id=trace_id,
+                )
+            return _json_response(
+                {"digest": digest, "size": length, "deduplicated": result.deduplicated},
+                status=HTTPStatus.OK if result.deduplicated else HTTPStatus.CREATED,
+                trace_id=trace_id,
+            )
+        return await native(request, _handle)
 
 
-def _register_operator_routes(app: FastAPI, run: Any) -> None:
+def _register_operator_routes(
+    app: FastAPI,
+    native: Any,
+    run: Any,
+    delete_sandbox: Callable[[str], tuple[int, dict[str, Any]]],
+) -> None:
     @app.get(CREATES_PATH)
     async def list_creates(request: Request) -> Response:
-        return await run(request, lambda ex: ex._write_json(ex.services.queued_creates.list()))
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            payload = await anyio.to_thread.run_sync(state.services.queued_creates.list)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post(CREATES_CANCEL_PATH)
     async def cancel_creates(request: Request) -> Response:
-        def _handle(ex: Any) -> None:
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
             try:
-                raw = ex._read_json_body()
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
             except ValueError as exc:
-                ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            status, payload = ex.services.queued_creates.cancel(raw)
-            ex._write_json(payload, status=status)
-        return await run(request, _handle)
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            status, payload = await anyio.to_thread.run_sync(state.services.queued_creates.cancel, raw)
+            return _json_response(payload, status=status, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/nodes/{job_id}/drain")
     async def drain_node(request: Request, job_id: str) -> Response:
-        def _handle(ex: Any) -> None:
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
             try:
-                raw = ex._read_raw_body(max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
+                raw = await _read_raw_body(request, max_bytes=DEFAULT_MAX_JSON_BODY_BYTES)
                 options = DrainNodePayload.model_validate(json.loads(raw) if raw.strip() else {})
             except (ValueError, TypeError) as exc:
-                ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            status, payload, headers = ex.services.drains.drain(ex, job_id, evict=options.evict)
-            ex._write_json(payload, status=status, headers=headers)
-        return await run(request, _handle)
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            status, payload, headers = await anyio.to_thread.run_sync(
+                lambda: state.services.drains.drain(delete_sandbox, job_id, evict=options.evict)
+            )
+            return _json_response(payload, status=status, headers=headers, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.delete("/v1/nodes/{job_id}/drain")
     async def undrain_node(request: Request, job_id: str) -> Response:
-        def _handle(ex: Any) -> None:
-            status, payload = ex.services.drains.undrain(job_id)
-            ex._write_json(payload, status=status)
-        return await run(request, _handle)
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            status, payload = await anyio.to_thread.run_sync(state.services.drains.undrain, job_id)
+            return _json_response(payload, status=status, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get("/v1/capacity/prepare")
     async def list_prepared_capacity(request: Request) -> Response:
-        return await run(
-            request,
-            lambda ex: ex._write_json({
-                "prepared": [item.to_dict() for item in ex.routing_store.prepared_capacity()],
-                "demand": ex._demand_payload(),
-            }),
-        )
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            payload = await anyio.to_thread.run_sync(
+                lambda: {
+                    "prepared": [item.to_dict() for item in state.routing_store.prepared_capacity()],
+                    "demand": demand_payload(state.routing_store),
+                }
+            )
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/capacity/prepare")
     async def prepare_capacity(request: Request) -> Response:
@@ -639,42 +1008,73 @@ def _register_operator_routes(app: FastAPI, run: Any) -> None:
 
     @app.delete("/v1/capacity/prepare/{prepare_id}")
     async def delete_prepared_capacity(request: Request, prepare_id: str) -> Response:
-        def _handle(ex: Any) -> None:
-            deleted = ex.routing_store.delete_prepared_capacity(prepare_id)
-            ex._write_json({
-                "ok": True,
-                "deleted": deleted.to_dict() if deleted is not None else None,
-                "demand": ex._demand_payload(),
-            })
-        return await run(request, _handle)
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            def _work() -> dict[str, Any]:
+                deleted = state.routing_store.delete_prepared_capacity(prepare_id)
+                return {
+                    "ok": True,
+                    "deleted": deleted.to_dict() if deleted is not None else None,
+                    "demand": demand_payload(state.routing_store),
+                }
+            payload = await anyio.to_thread.run_sync(_work)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.get("/v1/builders/prepare")
     async def list_prepared_builders(request: Request) -> Response:
-        return await run(
-            request,
-            lambda ex: ex._write_json({
-                "prepared_builders": [item.to_dict() for item in ex.routing_store.prepared_builders()],
-                "demand": ex._demand_payload(),
-            }),
-        )
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            payload = await anyio.to_thread.run_sync(
+                lambda: {
+                    "prepared_builders": [item.to_dict() for item in state.routing_store.prepared_builders()],
+                    "demand": demand_payload(state.routing_store),
+                }
+            )
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/builders/prepare")
     async def prepare_builder(request: Request) -> Response:
-        return await run(request, lambda ex: ex._prepare_builder())
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            try:
+                raw = await _read_json_body(request, max_bytes=state.max_json_body_bytes)
+                if not isinstance(raw, dict):
+                    raise ValueError("builder prepare payload must be a JSON object")
+                parsed = PrepareBuilderPayload.model_validate(raw)
+                prepare_id = parsed.id or f"builder-prep-{uuid4().hex[:16]}"
+            except (TypeError, ValueError) as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+
+            def _work() -> dict[str, Any]:
+                item = state.routing_store.upsert_prepared_builder(
+                    prepare_id, count=parsed.count, ttl_seconds=parsed.ttl_seconds,
+                )
+                return {"prepare": item.to_dict(), "demand": demand_payload(state.routing_store)}
+
+            payload = await anyio.to_thread.run_sync(_work)
+            return _json_response(payload, status=HTTPStatus.CREATED, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.delete("/v1/builders/prepare/{prepare_id}")
     async def delete_prepared_builder(request: Request, prepare_id: str) -> Response:
-        def _handle(ex: Any) -> None:
-            deleted = ex.routing_store.delete_prepared_builder(prepare_id)
-            ex._write_json({
-                "ok": True,
-                "deleted": deleted.to_dict() if deleted is not None else None,
-                "demand": ex._demand_payload(),
-            })
-        return await run(request, _handle)
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            def _work() -> dict[str, Any]:
+                deleted = state.routing_store.delete_prepared_builder(prepare_id)
+                return {
+                    "ok": True,
+                    "deleted": deleted.to_dict() if deleted is not None else None,
+                    "demand": demand_payload(state.routing_store),
+                }
+            payload = await anyio.to_thread.run_sync(_work)
+            return _json_response(payload, trace_id=trace_id)
+        return await native(request, _handle)
 
 
-def _register_resource_routes(app: FastAPI, run: Any) -> None:
+def _register_resource_routes(
+    app: FastAPI,
+    native: Any,
+    run: Any,
+    delete_sandbox: Callable[[str], tuple[int, dict[str, Any]]],
+) -> None:
     @app.get("/v1/images")
     async def list_images(request: Request) -> Response:
         return await run(request, lambda ex: ex._write_json(ex.services.images.inventory(ex)))
@@ -724,17 +1124,19 @@ def _register_resource_routes(app: FastAPI, run: Any) -> None:
 
     @app.get(f"{GROUP_PATH}/{{group_id}}")
     async def get_sandbox_group(request: Request, group_id: str) -> Response:
-        def _handle(ex: Any) -> None:
-            status, payload = ex.services.groups.status(group_id)
-            ex._write_json(payload, status=status)
-        return await run(request, _handle)
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            status, payload = await anyio.to_thread.run_sync(state.services.groups.status, group_id)
+            return _json_response(payload, status=status, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.delete(f"{GROUP_PATH}/{{group_id}}")
     async def delete_sandbox_group(request: Request, group_id: str) -> Response:
-        def _handle(ex: Any) -> None:
-            status, payload, headers = ex.services.groups.delete(ex, group_id)
-            ex._write_json(payload, status=status, headers=headers)
-        return await run(request, _handle)
+        async def _handle(state: GatewayState, trace_id: str | None) -> Response:
+            status, payload, headers = await anyio.to_thread.run_sync(
+                state.services.groups.delete, delete_sandbox, group_id,
+            )
+            return _json_response(payload, status=status, headers=headers, trace_id=trace_id)
+        return await native(request, _handle)
 
     @app.post("/v1/sandboxes/{sandbox_id}/migration")
     async def migrate_sandbox(request: Request, sandbox_id: str) -> Response:
@@ -762,85 +1164,35 @@ def _gpu_job_int(raw: object, default: int = 0) -> int:
     return int(raw)  # type: ignore[arg-type]
 
 
-def _gpu_job_handle(ex: Any, action: Callable[[Any], tuple[HTTPStatus, dict[str, Any] | None]]) -> None:
+async def _gpu_job_run(
+    state: Any,
+    trace_id: str | None,
+    action: Callable[[Any], tuple[HTTPStatus, dict[str, Any] | None]],
+) -> Response:
     from ..gpu_jobs import GpuJobConflictError, GpuJobError, GpuJobLeaseError, GpuJobNotFoundError
 
-    service = ex.gpu_jobs_service
+    service = getattr(state, "gpu_jobs_service", None)
     if service is None:
-        ex._write_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
-        return
+        raise GatewayError(HTTPStatus.NOT_FOUND, "not found")
     try:
-        status, payload = action(service)
+        status, payload = await anyio.to_thread.run_sync(action, service)
     except (ValueError, json.JSONDecodeError) as exc:
-        ex._write_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-        return
+        raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
     except GpuJobNotFoundError as exc:
-        ex._write_json({"error": str(exc), "error_code": "gpu_job_not_found"}, status=HTTPStatus.NOT_FOUND)
-        return
+        raise GatewayError(HTTPStatus.NOT_FOUND, str(exc), error_code="gpu_job_not_found") from exc
     except GpuJobConflictError as exc:
-        ex._write_json({"error": str(exc), "error_code": "gpu_job_conflict"}, status=HTTPStatus.CONFLICT)
-        return
+        raise GatewayError(HTTPStatus.CONFLICT, str(exc), error_code="gpu_job_conflict") from exc
     except GpuJobLeaseError as exc:
-        ex._write_json({"error": str(exc), "error_code": "gpu_job_lease_mismatch"}, status=HTTPStatus.CONFLICT)
-        return
+        raise GatewayError(HTTPStatus.CONFLICT, str(exc), error_code="gpu_job_lease_mismatch") from exc
     except GpuJobError as exc:
-        ex._write_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-        return
+        raise GatewayError(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc)) from exc
     if payload is None:
-        ex._write_empty(int(status))
-    else:
-        ex._write_json(payload, status=status)
+        return _empty_response(int(status), trace_id=trace_id)
+    return _json_response(payload, status=status, trace_id=trace_id)
 
 
-def _register_gpu_job_routes(app: FastAPI, run: Any) -> None:
+def _register_gpu_job_routes(app: FastAPI, native: Any) -> None:
     from ..gpu_jobs import GpuJobSpec
-
-    @app.post("/v1/gpu-jobs")
-    async def submit_gpu_job(request: Request) -> Response:
-        return await run(request, lambda ex: _gpu_job_handle(
-            ex, lambda svc: (HTTPStatus.CREATED, svc.submit(GpuJobSpec.from_dict(ex._read_json_body()))),
-        ))
-
-    @app.post("/v1/gpu-jobs:claim")
-    async def claim_gpu_job(request: Request) -> Response:
-        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any] | None]:
-            body = ex._read_json_body()
-            worker_id = str(body.get("worker_id") or "").strip()
-            if not worker_id:
-                return HTTPStatus.BAD_REQUEST, {"error": "worker_id is required"}
-            claimed = svc.claim(
-                worker_id,
-                pool_name=str(body.get("pool") or body.get("pool_name") or "").strip(),
-                gpu_model=str(body.get("gpu_model") or "").strip(),
-                gpu_count=_gpu_job_int(body.get("gpu_count"), 1),
-                gpu_vram_mb=_gpu_job_int(body.get("gpu_vram_mb"), 0),
-            )
-            return (HTTPStatus.NO_CONTENT, None) if claimed is None else (HTTPStatus.OK, {"job": claimed})
-        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
-
-    @app.get("/v1/gpu-jobs/queue")
-    async def gpu_job_queue(request: Request) -> Response:
-        return await run(request, lambda ex: _gpu_job_handle(
-            ex,
-            lambda svc: (HTTPStatus.OK, {"queued_jobs": [
-                {**row, "gpu": row["gpu"].to_dict() if hasattr(row.get("gpu"), "to_dict") else row.get("gpu")}
-                for row in svc.queued_job_snapshots()
-            ]}),
-        ))
-
-    @app.get("/v1/gpu-jobs/{job_id}")
-    async def get_gpu_job(request: Request, job_id: str) -> Response:
-        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: (HTTPStatus.OK, svc.get(job_id))))
-
-    @app.get("/v1/gpu-jobs/{job_id}/events")
-    async def get_gpu_job_events(request: Request, job_id: str, after: str = "0") -> Response:
-        return await run(request, lambda ex: _gpu_job_handle(
-            ex, lambda svc: (HTTPStatus.OK, {"job_id": job_id, "events": svc.events(job_id, after=_gpu_job_int(after, 0))}),
-        ))
-
-    @app.post("/v1/gpu-jobs/{job_id}/cancel")
-    async def cancel_gpu_job(request: Request, job_id: str) -> Response:
-        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: (HTTPStatus.OK, svc.cancel(job_id))))
 
     def _worker_lease(body: dict[str, Any]) -> dict[str, str]:
         return {
@@ -848,38 +1200,129 @@ def _register_gpu_job_routes(app: FastAPI, run: Any) -> None:
             "lease_token": str(body.get("lease_token") or "").strip(),
         }
 
+    @app.post("/v1/gpu-jobs")
+    async def submit_gpu_job(request: Request) -> Response:
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            try:
+                body = await _read_json_body(request)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            return await _gpu_job_run(
+                state, trace_id, lambda svc: (HTTPStatus.CREATED, svc.submit(GpuJobSpec.from_dict(body))),
+            )
+        return await native(request, _handle)
+
+    @app.post("/v1/gpu-jobs:claim")
+    async def claim_gpu_job(request: Request) -> Response:
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            try:
+                body = await _read_json_body(request)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+
+            def _act(svc: Any) -> tuple[HTTPStatus, dict[str, Any] | None]:
+                worker_id = str(body.get("worker_id") or "").strip()
+                if not worker_id:
+                    return HTTPStatus.BAD_REQUEST, {"error": "worker_id is required"}
+                claimed = svc.claim(
+                    worker_id,
+                    pool_name=str(body.get("pool") or body.get("pool_name") or "").strip(),
+                    gpu_model=str(body.get("gpu_model") or "").strip(),
+                    gpu_count=_gpu_job_int(body.get("gpu_count"), 1),
+                    gpu_vram_mb=_gpu_job_int(body.get("gpu_vram_mb"), 0),
+                )
+                return (HTTPStatus.NO_CONTENT, None) if claimed is None else (HTTPStatus.OK, {"job": claimed})
+
+            return await _gpu_job_run(state, trace_id, _act)
+        return await native(request, _handle)
+
+    @app.get("/v1/gpu-jobs/queue")
+    async def gpu_job_queue(request: Request) -> Response:
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            return await _gpu_job_run(
+                state,
+                trace_id,
+                lambda svc: (HTTPStatus.OK, {"queued_jobs": [
+                    {**row, "gpu": row["gpu"].to_dict() if hasattr(row.get("gpu"), "to_dict") else row.get("gpu")}
+                    for row in svc.queued_job_snapshots()
+                ]}),
+            )
+        return await native(request, _handle)
+
+    @app.get("/v1/gpu-jobs/{job_id}")
+    async def get_gpu_job(request: Request, job_id: str) -> Response:
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            return await _gpu_job_run(state, trace_id, lambda svc: (HTTPStatus.OK, svc.get(job_id)))
+        return await native(request, _handle)
+
+    @app.get("/v1/gpu-jobs/{job_id}/events")
+    async def get_gpu_job_events(request: Request, job_id: str, after: str = "0") -> Response:
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            return await _gpu_job_run(
+                state,
+                trace_id,
+                lambda svc: (HTTPStatus.OK, {"job_id": job_id, "events": svc.events(job_id, after=_gpu_job_int(after, 0))}),
+            )
+        return await native(request, _handle)
+
+    @app.post("/v1/gpu-jobs/{job_id}/cancel")
+    async def cancel_gpu_job(request: Request, job_id: str) -> Response:
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            return await _gpu_job_run(state, trace_id, lambda svc: (HTTPStatus.OK, svc.cancel(job_id)))
+        return await native(request, _handle)
+
     @app.post("/v1/gpu-jobs/{job_id}/heartbeat")
     async def heartbeat_gpu_job(request: Request, job_id: str) -> Response:
-        return await run(request, lambda ex: _gpu_job_handle(
-            ex, lambda svc: (HTTPStatus.OK, svc.heartbeat(job_id, **_worker_lease(ex._read_json_body()))),
-        ))
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            try:
+                body = await _read_json_body(request)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+            return await _gpu_job_run(
+                state, trace_id, lambda svc: (HTTPStatus.OK, svc.heartbeat(job_id, **_worker_lease(body))),
+            )
+        return await native(request, _handle)
 
     @app.post("/v1/gpu-jobs/{job_id}/events")
     async def append_gpu_job_event(request: Request, job_id: str) -> Response:
-        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
-            body = ex._read_json_body()
-            ev = svc.append_event(
-                job_id, **_worker_lease(body),
-                stream=str(body.get("stream") or "stdout").strip(),
-                data=str(body.get("data") or ""),
-            )
-            return HTTPStatus.OK, {"ok": True, "event": ev}
-        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            try:
+                body = await _read_json_body(request)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+
+            def _act(svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
+                ev = svc.append_event(
+                    job_id, **_worker_lease(body),
+                    stream=str(body.get("stream") or "stdout").strip(),
+                    data=str(body.get("data") or ""),
+                )
+                return HTTPStatus.OK, {"ok": True, "event": ev}
+
+            return await _gpu_job_run(state, trace_id, _act)
+        return await native(request, _handle)
 
     @app.post("/v1/gpu-jobs/{job_id}/commit")
     async def commit_gpu_job(request: Request, job_id: str) -> Response:
-        def _act(ex: Any, svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
-            body = ex._read_json_body()
-            raw_exit = body.get("exit_code")
-            return HTTPStatus.OK, svc.commit(
-                job_id, **_worker_lease(body),
-                status=str(body.get("status") or "").strip(),
-                exit_code=None if raw_exit is None else _gpu_job_int(raw_exit),
-                stdout_tail=str(body.get("stdout_tail") or ""),
-                error=str(body.get("error") or ""),
-                output_uploaded=bool(body.get("output_uploaded", False)),
-            )
-        return await run(request, lambda ex: _gpu_job_handle(ex, lambda svc: _act(ex, svc)))
+        async def _handle(state: Any, trace_id: str | None) -> Response:
+            try:
+                body = await _read_json_body(request)
+            except ValueError as exc:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+
+            def _act(svc: Any) -> tuple[HTTPStatus, dict[str, Any]]:
+                raw_exit = body.get("exit_code")
+                return HTTPStatus.OK, svc.commit(
+                    job_id, **_worker_lease(body),
+                    status=str(body.get("status") or "").strip(),
+                    exit_code=None if raw_exit is None else _gpu_job_int(raw_exit),
+                    stdout_tail=str(body.get("stdout_tail") or ""),
+                    error=str(body.get("error") or ""),
+                    output_uploaded=bool(body.get("output_uploaded", False)),
+                )
+
+            return await _gpu_job_run(state, trace_id, _act)
+        return await native(request, _handle)
 
 
 async def _finish_exchange(

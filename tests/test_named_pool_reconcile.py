@@ -20,7 +20,8 @@ from sandboxes.deployment import (
     GPU_VRAM_MB_LABEL,
     POOL_LABEL,
 )
-from sandboxes.gateway.asgi import GatewayExchange, _finish_exchange, _register_gpu_job_routes
+from sandboxes.gateway.asgi import _json_response, _register_gpu_job_routes
+from sandboxes.gateway.state import GatewayError
 from sandboxes.gateway.auth import is_sdk_api_request
 from sandboxes.gpu_jobs import GpuJobService, PrefixArtifactUrlSigner
 from tests.support import postgres_gpu_job_store, requires_postgres
@@ -96,7 +97,7 @@ class GpuJobsGatewayRoutesAndAuthTests(unittest.TestCase):
 
     @requires_postgres
     def test_route_dispatcher_full_lifecycle(self) -> None:
-        import io
+        from types import SimpleNamespace
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
@@ -106,20 +107,15 @@ class GpuJobsGatewayRoutesAndAuthTests(unittest.TestCase):
             clock=lambda: NOW,
         )
         app = FastAPI()
+        state = SimpleNamespace(gpu_jobs_service=svc)
 
-        async def _run(request, action, **_kwargs):
-            body = await request.body()
-            ex = GatewayExchange(
-                method=request.method,
-                path=str(request.url.path) + (f"?{request.url.query}" if request.url.query else ""),
-                headers=request.headers,
-                rfile=io.BytesIO(body),
-            )
-            ex.gpu_jobs_service = svc  # type: ignore[attr-defined]
-            action(ex)
-            return await _finish_exchange(ex, server=None, trace_id=None)  # type: ignore[arg-type]
+        async def _native(request, handler, **_kwargs):
+            try:
+                return await handler(state, None)
+            except GatewayError as exc:
+                return _json_response(exc.payload, status=exc.status, headers=exc.headers)
 
-        _register_gpu_job_routes(app, _run)
+        _register_gpu_job_routes(app, _native)
         client = TestClient(app)
 
         # Non-matching route returns 404.

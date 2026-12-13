@@ -416,7 +416,11 @@ class GroupCreate:
             ],
         }
 
-    def delete(self, ex: Any, group_id: str) -> tuple[int, dict[str, Any], dict[str, str]]:
+    def delete(
+        self,
+        delete_sandbox: Callable[[str], tuple[int, dict[str, Any]]],
+        group_id: str,
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
         """Refuse the group further intents, then delete each member through
         the gateway's own single-sandbox delete."""
 
@@ -427,7 +431,7 @@ class GroupCreate:
         for member in set(group.member_ids()) - set(routed):
             self.store.clear_pending(member)
         with ThreadPoolExecutor(MEMBER_DELETE_CONCURRENCY) as pool:
-            answers = list(pool.map(in_context(ex._loopback_delete), routed))
+            answers = list(pool.map(in_context(delete_sandbox), routed))
         outcomes = [{"id": member, "status_code": status, **({"error": body.get("error")} if status >= 300 else {})}
                     for member, (status, body) in zip(routed, answers)]
         payload = {**self._members(group), "deleted": outcomes}
