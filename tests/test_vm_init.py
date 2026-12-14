@@ -900,3 +900,8 @@ else:
                     read_vars.update(re.findall(r"\bUCLOUD_[A-Z0-9_]+\b", line))
             used = set(re.findall(r"\$\{?(UCLOUD_[A-Z0-9_]+)(?:\}|[^A-Za-z0-9_])", script))
             self.assertEqual(sorted(used - assigned - read_vars), [], f"role={role}")
+
+    def test_builder_runtime_packages_include_erofs_utils(self) -> None:
+        self.assertIn("erofs-utils", BUILDER_RUNTIME_PACKAGES)
+        script = render_vm_init_script(self._options(role="builder"))
+        self.assertIn("'erofs-utils'", script)

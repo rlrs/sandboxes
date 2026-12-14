@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.6 - 2026-12-14 (gateway, ops)
+
+- **Fix builder VM init failure (`invalid bundled runtime package list`):**
+  - Restore `"erofs-utils"` to `BUILDER_RUNTIME_PACKAGES` in `sandboxes/vm_init.py` (accidentally dropped in `7ec64ff`), unblocking builder node bootstrap and pending image imports.
+- **Make autoscaler resilient to transient Hetzner transport errors:**
+  - Retry idempotent `GET` requests on transport errors (`URLError`/`TimeoutError`/`OSError`) in `HetznerClient` (`sandboxes/providers/hetzner/api.py`).
+  - Catch `ProviderError` per cycle in the continuous `autoscaler` loop (`sandboxes/cli.py`) so transient Hetzner API hiccups log and retry on the next cycle instead of crashing the autoscaler process and aborting in-flight VM initializations.
+- **Fix Grafana data directory ownership in Ansible (`infra/ansible/roles/observability/tasks/main.yml`):**
+  - Enforce `owner: "472"`, `group: "0"`, `mode: "0750"` directly on `{{ observability_data_root }}/grafana` so SQLite can always write journal/WAL files.
+
 ## 0.12.5 - 2026-12-13 (workers)
 
 - **Fix `Checkpoint.FetchSpec` read-only container caching for `--hibernate` on gVisor `release-20261207.4`:**

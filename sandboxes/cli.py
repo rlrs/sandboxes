@@ -1362,60 +1362,74 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
             prepared_builder_count = sum(
                 item.count for item in prepared_builder_snapshot
             )
-            with telemetry.span(
-                "autoscaler.reconcile",
-                attributes={
-                    "autoscaler.cycle": cycle,
-                    "autoscaler.controller_active": controller_active,
-                    "autoscaler.execute": execution_requested,
-                    "autoscaler.pending_sandboxes": len(pending_snapshot),
-                    "autoscaler.pending_image_builds": pending_image_builds,
-                },
-            ) as reconcile_span:
-                result = run_reconcile_cycle(
-                    config,
-                    args,
-                    provider=provider,
-                    demand=demand,
-                    pending_image_builds=pending_image_builds,
-                    prepared_builder_count=prepared_builder_count,
-                    metrics_store=metrics_store,
-                    provider_state=provider_state,
-                    provider_mutations_allowed=controller_active,
-                    route_reservations=route_reservations,
-                    sandbox_routes=tuple(routing_state.sandboxes.values()),
-                    program_requests=tuple(program_request_snapshot),
-                    pending_wake_sandbox_ids={
-                        item.sandbox_id.removeprefix("__wake__:")
-                        for item in pending_snapshot
-                        if item.sandbox_id.startswith("__wake__:")
+            try:
+                with telemetry.span(
+                    "autoscaler.reconcile",
+                    attributes={
+                        "autoscaler.cycle": cycle,
+                        "autoscaler.controller_active": controller_active,
+                        "autoscaler.execute": execution_requested,
+                        "autoscaler.pending_sandboxes": len(pending_snapshot),
+                        "autoscaler.pending_image_builds": pending_image_builds,
                     },
-                    bootstrap_coordinator=bootstrap_coordinator,
-                    provider_fence=assert_process_fence,
-                    telemetry=telemetry,
-                    routing_store=routing_store,
+                ) as reconcile_span:
+                    result = run_reconcile_cycle(
+                        config,
+                        args,
+                        provider=provider,
+                        demand=demand,
+                        pending_image_builds=pending_image_builds,
+                        prepared_builder_count=prepared_builder_count,
+                        metrics_store=metrics_store,
+                        provider_state=provider_state,
+                        provider_mutations_allowed=controller_active,
+                        route_reservations=route_reservations,
+                        sandbox_routes=tuple(routing_state.sandboxes.values()),
+                        program_requests=tuple(program_request_snapshot),
+                        pending_wake_sandbox_ids={
+                            item.sandbox_id.removeprefix("__wake__:")
+                            for item in pending_snapshot
+                            if item.sandbox_id.startswith("__wake__:")
+                        },
+                        bootstrap_coordinator=bootstrap_coordinator,
+                        provider_fence=assert_process_fence,
+                        telemetry=telemetry,
+                        routing_store=routing_store,
+                    )
+                    named_pool_outcomes = _reconcile_deployment_named_pools(
+                        config,
+                        providers=named_pool_providers,
+                        demand=demand,
+                        execute=bool(controller_active and execution_requested),
+                        provider_fence=assert_process_fence,
+                    )
+                    result["namedPools"] = [
+                        outcome.to_dict() for outcome in named_pool_outcomes
+                    ]
+                    result["rawNamedPoolOutcomes"] = named_pool_outcomes
+                    reconcile_span.set_attributes(
+                        {
+                            "autoscaler.create_count": len(
+                                result.get("submittedJobIds", [])
+                            )
+                            + sum(len(o.created_ids) for o in named_pool_outcomes),
+                            "autoscaler.stop_count": len(result.get("stopJobIds", []))
+                            + sum(len(o.stopped_ids) for o in named_pool_outcomes),
+                        }
+                    )
+            except ProviderError as exc:
+                if args.once:
+                    raise
+                print(
+                    f"WARNING: autoscaler cycle {cycle} provider error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
                 )
-                named_pool_outcomes = _reconcile_deployment_named_pools(
-                    config,
-                    providers=named_pool_providers,
-                    demand=demand,
-                    execute=bool(controller_active and execution_requested),
-                    provider_fence=assert_process_fence,
-                )
-                result["namedPools"] = [
-                    outcome.to_dict() for outcome in named_pool_outcomes
-                ]
-                result["rawNamedPoolOutcomes"] = named_pool_outcomes
-                reconcile_span.set_attributes(
-                    {
-                        "autoscaler.create_count": len(
-                            result.get("submittedJobIds", [])
-                        )
-                        + sum(len(o.created_ids) for o in named_pool_outcomes),
-                        "autoscaler.stop_count": len(result.get("stopJobIds", []))
-                        + sum(len(o.stopped_ids) for o in named_pool_outcomes),
-                    }
-                )
+                if bootstrap_coordinator is not None:
+                    bootstrap_coordinator.wait_for_activity(interval)
+                else:
+                    time.sleep(interval)
+                continue
             removed_routes = []
             consumed_pending_demand = []
             consumed_pending_image_builds = []

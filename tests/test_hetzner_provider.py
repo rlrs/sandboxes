@@ -1,6 +1,8 @@
 import argparse
+import io
 import os
 import unittest
+from urllib import error as urllib_error
 from unittest.mock import patch
 
 from sandboxes import cli
@@ -14,6 +16,7 @@ from sandboxes.providers.hetzner import (
     HetznerHttpError,
     HetznerProvider,
     HetznerSettings,
+    HetznerTransportError,
     MANAGED_SERVER_LABEL_SELECTOR,
 )
 
@@ -399,6 +402,54 @@ class HetznerProviderTests(unittest.TestCase):
             )
         ]
         self.assertEqual(provider(client).terminate(("42",)).status, "rejected")
+
+    def test_client_retries_transient_transport_errors_on_get_only(self):
+        class FakeResponse(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+        client = HetznerClient(
+            api_token_env="TEST_HETZNER_TOKEN",
+            max_get_attempts=3,
+            retry_delay_seconds=0.0,
+        )
+        attempts = []
+
+        def flaky_get(req, timeout=None):
+            del req, timeout
+            attempts.append("GET")
+            if len(attempts) < 3:
+                raise urllib_error.URLError(OSError(101, "Network is unreachable"))
+            return FakeResponse(b'{"servers": []}')
+
+        with (
+            patch.dict(os.environ, {"TEST_HETZNER_TOKEN": "test-token"}),
+            patch("sandboxes.providers.hetzner.api.request.urlopen", side_effect=flaky_get),
+        ):
+            self.assertEqual(
+                client.list_servers(label_selector=MANAGED_SERVER_LABEL_SELECTOR),
+                [],
+            )
+        self.assertEqual(len(attempts), 3)
+
+        post_attempts = []
+
+        def failing_post(req, timeout=None):
+            del req, timeout
+            post_attempts.append("POST")
+            raise urllib_error.URLError(OSError(101, "Network is unreachable"))
+
+        with (
+            patch.dict(os.environ, {"TEST_HETZNER_TOKEN": "test-token"}),
+            patch("sandboxes.providers.hetzner.api.request.urlopen", side_effect=failing_post),
+            self.assertRaises(HetznerTransportError),
+        ):
+            client.create_server({"name": "node-1"})
+        self.assertEqual(len(post_attempts), 1)
 
 
 if __name__ == "__main__":

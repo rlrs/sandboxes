@@ -124,6 +124,9 @@ SANDBOX_RUNTIME_PACKAGES = (
 BUILDER_RUNTIME_PACKAGES = (
     *SANDBOX_RUNTIME_PACKAGES,
     "docker-buildx-plugin",
+    # mkfs.erofs (1.9+ for layout 2) for toolkit (publish-environment) and
+    # commit components; the gateway installs it from these debs too.
+    "erofs-utils",
 )
 RUNTIME_KERNEL_MODULES = (
     # UCloud project mounts use virtiofs.  The host may have loaded this module
@@ -407,7 +410,7 @@ BUILDKIT_CONFIG
   builders="$(ucloud_buildx_docker buildx ls --format '{{{{.Name}}}}')"
   if grep -Fqx -- {SHARED_BUILDX_BUILDER} <<< "$builders"; then
     inspection="$(ucloud_buildx_docker buildx inspect {SHARED_BUILDX_BUILDER})"
-    driver="$(printf '%s\\n' "$inspection" | awk '$1 == "Driver:" {{ print $2; exit }}')"
+    driver="$(awk '$1 == "Driver:" {{ print $2; exit }}' <<< "$inspection")"
     if [ "$driver" != docker-container ] \\
       || ! cmp -s "$desired_config" "$config_file" \\
       || ! cmp -s "$desired_receipt" "$receipt_file"; then

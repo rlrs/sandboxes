@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from typing import Any
 from urllib import error, parse, request
 
@@ -48,10 +49,14 @@ class HetznerClient:
         api_token_env: str = DEFAULT_HETZNER_API_TOKEN_ENV,
         base_url: str = DEFAULT_HETZNER_API_BASE_URL,
         timeout_seconds: float = 30.0,
+        max_get_attempts: int = 3,
+        retry_delay_seconds: float = 0.5,
     ) -> None:
         self.api_token_env = api_token_env
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self.max_get_attempts = max(1, int(max_get_attempts))
+        self.retry_delay_seconds = max(0.0, float(retry_delay_seconds))
 
     @property
     def api_token(self) -> str:
@@ -154,25 +159,38 @@ class HetznerClient:
         method: str,
         path: str,
     ) -> object:
-        try:
-            with request.urlopen(req, timeout=self.timeout_seconds) as response:
-                payload = response.read(MAX_HETZNER_JSON_RESPONSE_BYTES + 1)
-        except error.HTTPError as exc:
-            payload = exc.read(MAX_HETZNER_ERROR_PREVIEW_BYTES + 1)
-            if len(payload) > MAX_HETZNER_ERROR_PREVIEW_BYTES:
-                raise HetznerTransportError(
-                    "Hetzner HTTP error response exceeded the diagnostic limit"
+        max_attempts = self.max_get_attempts if method.upper() == "GET" else 1
+        last_transport_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with request.urlopen(req, timeout=self.timeout_seconds) as response:
+                    payload = response.read(MAX_HETZNER_JSON_RESPONSE_BYTES + 1)
+                break
+            except error.HTTPError as exc:
+                payload = exc.read(MAX_HETZNER_ERROR_PREVIEW_BYTES + 1)
+                if len(payload) > MAX_HETZNER_ERROR_PREVIEW_BYTES:
+                    raise HetznerTransportError(
+                        "Hetzner HTTP error response exceeded the diagnostic limit"
+                    ) from exc
+                raise HetznerHttpError(
+                    method,
+                    path,
+                    exc.code,
+                    _decode_json_or_text(payload),
                 ) from exc
-            raise HetznerHttpError(
-                method,
-                path,
-                exc.code,
-                _decode_json_or_text(payload),
-            ) from exc
-        except (error.URLError, TimeoutError, OSError) as exc:
+            except (error.URLError, TimeoutError, OSError) as exc:
+                last_transport_exc = exc
+                if attempt < max_attempts:
+                    if self.retry_delay_seconds > 0:
+                        time.sleep(self.retry_delay_seconds * attempt)
+                    continue
+                raise HetznerTransportError(
+                    f"Hetzner {method.upper()} {path} transport failed: {exc}"
+                ) from exc
+        else:  # pragma: no cover - loop always breaks or raises
             raise HetznerTransportError(
-                f"Hetzner {method.upper()} {path} transport failed: {exc}"
-            ) from exc
+                f"Hetzner {method.upper()} {path} transport failed: {last_transport_exc}"
+            )
         if len(payload) > MAX_HETZNER_JSON_RESPONSE_BYTES:
             raise HetznerTransportError(
                 "Hetzner JSON response exceeded the configured size limit"

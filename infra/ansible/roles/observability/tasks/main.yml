@@ -16,19 +16,13 @@
     - { path: "{{ observability_data_root }}" }
     - { path: "{{ observability_data_root }}/victoria-metrics", mode: "0700" }
     - { path: "{{ observability_data_root }}/tempo", mode: "0700" }
-    - { path: "{{ observability_data_root }}/grafana", owner: "{{ omit }}", group: "{{ omit }}", mode: "0750" }
+    - { path: "{{ observability_data_root }}/grafana", owner: "472", group: "0", mode: "0750" }
     - { path: "{{ observability_config_root }}" }
     - { path: "{{ observability_config_root }}/grafana" }
     - { path: "{{ observability_config_root }}/grafana/dashboards" }
     - { path: "{{ observability_config_root }}/grafana/provisioning" }
     - { path: "{{ observability_config_root }}/grafana/provisioning/dashboards" }
     - { path: "{{ observability_config_root }}/grafana/provisioning/datasources" }
-
-- name: Ensure Grafana data directory is owned by container UID 472 on fresh hosts
-  ansible.builtin.command: "chown 472:0 {{ observability_data_root }}/grafana"
-  args:
-    creates: "{{ observability_data_root }}/grafana/grafana.db"
-  changed_when: false
 
 - name: Sync read-only gateway-token copy for VictoriaMetrics and Grafana
   ansible.builtin.shell: |
