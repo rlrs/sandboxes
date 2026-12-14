@@ -755,6 +755,44 @@ class ScalePolicyTests(unittest.TestCase):
 
         self.assertEqual(decision.stops, ())
 
+    def test_excess_idle_builders_scale_down_while_other_builders_are_busy(
+        self,
+    ) -> None:
+        now = utc_now()
+        builders = [
+            node("busy-1", active_image_builds=2),
+            node("busy-2", active_image_builds=2),
+            node("idle-recent", idle_since=now - timedelta(seconds=30)),
+            node("idle-older", idle_since=now - timedelta(seconds=900)),
+            node("idle-oldest", idle_since=now - timedelta(seconds=3600)),
+        ]
+        # 4 active builds => desired_nodes=1, total_nodes=5 => excess=4; stop longest-idle first.
+        decision = evaluate_builder_scale(
+            builders,
+            pending_builds=0,
+            prepared_builders=0,
+            policy=ScalePolicy(
+                max_stop_per_cycle=2, builder_scale_down_idle_seconds=300
+            ),
+            max_builder_nodes=8,
+            now=now,
+        )
+        self.assertEqual(decision.creates, 0)
+        self.assertEqual(decision.stops, ("idle-oldest", "idle-older"))
+
+        # Prepared builders raise desired_nodes to 4, so only 1 excess builder may stop.
+        capped = evaluate_builder_scale(
+            builders,
+            pending_builds=0,
+            prepared_builders=4,
+            policy=ScalePolicy(
+                max_stop_per_cycle=2, builder_scale_down_idle_seconds=300
+            ),
+            max_builder_nodes=8,
+            now=now,
+        )
+        self.assertEqual(capped.stops, ("idle-oldest",))
+
     def test_builder_cap_reports_unmet_prepared_demand(self) -> None:
         for cap in (0, 1):
             with self.subTest(cap=cap):

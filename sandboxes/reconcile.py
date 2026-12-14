@@ -243,24 +243,42 @@ def evaluate_builder_scale(
             and len(ready_nodes) + len(provisioning_nodes) < desired_nodes
         ):
             reasons.append(f"max_builder_nodes={max_builder_nodes} reached")
-        else:
+        elif total_nodes == desired_nodes:
             reasons.append(
                 f"builder pool meets capped node target={desired_nodes} "
                 f"({pending_builds} pending build(s), "
                 f"{prepared_builders} prepared builder(s))"
             )
-    else:
-        stop_budget = max(0, policy.max_stop_per_cycle - planned_stops(actions))
-        stop_candidates = [
-            node
-            for node in ready_nodes
-            if node.is_idle
-            and past_idle_grace(
-                node,
-                idle_seconds=policy.builder_scale_down_idle_seconds,
-                now=now,
-            )
-        ][:stop_budget]
+
+    planned = planned_stops(actions)
+    excess_nodes = max(0, total_nodes - planned - desired_nodes)
+    stop_budget = min(excess_nodes, max(0, policy.max_stop_per_cycle - planned))
+    if stop_budget > 0:
+        already_stopping = {
+            job_id
+            for action in actions
+            if action.kind == "stop"
+            for job_id in action.job_ids
+        }
+        stop_candidates = sorted(
+            (
+                node
+                for node in ready_nodes
+                if node.job_id not in already_stopping
+                and node.is_idle
+                and past_idle_grace(
+                    node,
+                    idle_seconds=policy.builder_scale_down_idle_seconds,
+                    now=now,
+                )
+            ),
+            key=lambda node: (
+                node.heartbeat.idle_since
+                if node.heartbeat is not None and node.heartbeat.idle_since is not None
+                else now,
+                node.job_id,
+            ),
+        )[:stop_budget]
         if stop_candidates:
             job_ids = tuple(node.job_id for node in stop_candidates)
             reason = "idle builder node(s) exceed pending image build demand"

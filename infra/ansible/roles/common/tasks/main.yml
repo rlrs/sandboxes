@@ -59,6 +59,51 @@
       SystemMaxUse={{ common_journald_max_use }}
   notify: Restart systemd-journald
 
+- name: Check whether rsyslog is installed
+  ansible.builtin.stat:
+    path: /etc/rsyslog.d
+  register: common_rsyslog_dir
+
+- name: Avoid duplicating journald-persisted ucloud logs into /var/log/syslog
+  when: common_rsyslog_dir.stat.exists | bool
+  ansible.builtin.copy:
+    dest: /etc/rsyslog.d/10-ucloud-no-dup.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # ucloud-sandbox services are already persisted in systemd-journald.
+      # Avoid duplicating high-volume registry/gateway/autoscaler logs into /var/log/syslog.
+      if ($programname == "sandboxes" or $programname == "python") then stop
+  notify: Restart rsyslog
+
+- name: Bound rsyslog logrotate retention and size
+  when: common_rsyslog_dir.stat.exists | bool
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/rsyslog
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      /var/log/syslog
+      /var/log/mail.log
+      /var/log/kern.log
+      /var/log/auth.log
+      /var/log/user.log
+      /var/log/cron.log
+      {
+      	rotate 2
+      	daily
+      	maxsize 256M
+      	missingok
+      	notifempty
+      	compress
+      	sharedscripts
+      	postrotate
+      		/usr/lib/rsyslog/rsyslog-rotate
+      	endscript
+      }
+
 - name: Write sysctl configuration files
   ansible.builtin.copy:
     dest: "/etc/sysctl.d/{{ item.key }}"
