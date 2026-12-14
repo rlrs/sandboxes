@@ -27,6 +27,7 @@ PROVIDER_OUTCOME_SOURCES = frozenset(
     {"inventory-recovery", "prepared-replay", "planned", "journal"}
 )
 DRAIN_INTENT_STATES = frozenset({"active", "canceling"})
+DEFAULT_UNCERTAIN_CREATE_EXPIRY_SECONDS = 300.0
 
 _LOCAL_LOCKS_GUARD = RLock()
 _LOCAL_LOCKS: dict[Path, Lock] = {}
@@ -613,7 +614,9 @@ class AutoscalerStateStore:
         instances: Iterable[ProviderInstance],
         *,
         now: datetime | None = None,
+        uncertain_create_expiry_seconds: float | None = DEFAULT_UNCERTAIN_CREATE_EXPIRY_SECONDS,
     ) -> list[ProviderOperationOutcome]:
+        current_now = _normalized_now(now)
         label_index: dict[tuple[str, str], list[str]] = {}
         observed_job_ids: set[str] = set()
         final_job_ids: set[str] = set()
@@ -643,12 +646,13 @@ class AutoscalerStateStore:
                         operation.operation_id,
                         expected_states={"accepted"},
                         new_state="settled",
-                        now=now,
+                        now=current_now,
                     )
                 continue
             job_ids = _job_ids(
                 label_index.get((operation.operation_id, operation.deployment_id), ())
             )
+            outcome_error = ""
             if len(job_ids) == 1:
                 self._transition_operation(
                     operation.operation_id,
@@ -657,11 +661,35 @@ class AutoscalerStateStore:
                     response={"recoveredFromJobInventory": True},
                     target_job_ids=job_ids,
                     last_error="",
-                    now=now,
+                    now=current_now,
                 )
                 state = "recovered"
             elif len(job_ids) > 1:
                 state = "conflict"
+            elif (
+                uncertain_create_expiry_seconds is not None
+                and uncertain_create_expiry_seconds > 0
+                and (current_now - operation.updated_at).total_seconds()
+                >= uncertain_create_expiry_seconds
+            ):
+                expiry_note = (
+                    f"expired unresolved after {int(uncertain_create_expiry_seconds)}s "
+                    "without matching provider instance"
+                )
+                outcome_error = (
+                    f"{operation.last_error}; {expiry_note}"
+                    if operation.last_error
+                    else expiry_note
+                )
+                self._transition_operation(
+                    operation.operation_id,
+                    expected_states={"uncertain"},
+                    new_state="failed",
+                    response={"expiredUnresolvedFromJobInventory": True},
+                    last_error=outcome_error,
+                    now=current_now,
+                )
+                state = "failed"
             else:
                 state = "unresolved"
             results.append(
@@ -670,7 +698,7 @@ class AutoscalerStateStore:
                     source="inventory-recovery",
                     state=state,
                     job_ids=job_ids,
-                    error="",
+                    error=outcome_error,
                 )
             )
         for operation in self.list_operations(

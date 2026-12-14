@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.7 - 2026-12-14 (gateway)
+
+- **Expire stale `uncertain` create operations when absent from provider inventory:**
+  - In `AutoscalerStateStore.reconcile_provider_inventory` (`sandboxes/autoscaler_state.py`), transition `uncertain` create operations with zero matching instances in exhaustive provider inventory to `failed` after `DEFAULT_UNCERTAIN_CREATE_EXPIRY_SECONDS` (`300s`) instead of leaving them `unresolved` forever and permanently wedging role scale-ups. Matching instances still recover to `settled` and duplicate matches still fail closed (`conflict`).
+  - Surface `Blocked create roles` in the autoscaler cycle log (`sandboxes/cli.py`) whenever any role is paused.
+
 ## 0.12.6 - 2026-12-14 (gateway, ops)
 
 - **Fix builder VM init failure (`invalid bundled runtime package list`):**

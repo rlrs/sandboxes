@@ -2552,6 +2552,8 @@ def print_reconcile(
         if dec is not None:
             actions = [f"{a.kind}({a.count or ','.join(a.job_ids)}): {a.reason}" for a in dec.actions]
             print(f"{label}: {'; '.join(actions) or 'none'}")
+    if result.get("blockedCreateRoles"):
+        print("Blocked create roles:", ", ".join(result["blockedCreateRoles"]))
     if create_intents:
         print("Creates:", ", ".join(f"{i.name}({i.role})" for i in create_intents))
     if stop_job_ids:

@@ -163,6 +163,74 @@ class AutoscalerStateTests(unittest.TestCase):
                 store.get_operation(operation.operation_id).state, "settled"
             )
 
+    def test_uncertain_create_expires_after_grace_window_without_inventory_match(
+        self,
+    ) -> None:
+        from sandboxes.autoscaler_state import DEFAULT_UNCERTAIN_CREATE_EXPIRY_SECONDS
+        from sandboxes.autoscaler.actions import quota_blocked_roles
+
+        with TemporaryDirectory() as raw_dir:
+            store = self._store(raw_dir)
+            operation = store.prepare_operation(
+                intent_key="sandbox:seed-expire",
+                kind="create",
+                deployment_id="prod-a",
+                role="sandbox",
+                request=create_request("sandbox:seed-expire"),
+                now=NOW,
+            )
+            store.begin_provider_call(operation.operation_id, now=NOW)
+            store.mark_operation_uncertain(
+                operation.operation_id,
+                error="Hetzner POST /servers transport failed",
+                now=NOW,
+            )
+
+            before_expiry = NOW + timedelta(
+                seconds=DEFAULT_UNCERTAIN_CREATE_EXPIRY_SECONDS - 1
+            )
+            still_unresolved = store.reconcile_provider_inventory([], now=before_expiry)
+            self.assertEqual(still_unresolved[0].state, "unresolved")
+            self.assertEqual(
+                store.get_operation(operation.operation_id).state, "uncertain"
+            )
+
+            at_expiry = NOW + timedelta(seconds=DEFAULT_UNCERTAIN_CREATE_EXPIRY_SECONDS)
+            expired = store.reconcile_provider_inventory([], now=at_expiry)
+            self.assertEqual(expired[0].state, "failed")
+            stored = store.get_operation(operation.operation_id)
+            self.assertEqual(stored.state, "failed")
+            self.assertTrue(stored.response.get("expiredUnresolvedFromJobInventory"))
+            self.assertIn("Hetzner POST /servers transport failed", stored.last_error)
+            self.assertEqual(
+                store.list_operations(kind="create", states={"uncertain", "accepted"}),
+                [],
+            )
+            self.assertEqual(
+                quota_blocked_roles(
+                    store.list_operations(kind="create", states={"failed"}),
+                    at_expiry,
+                ),
+                set(),
+            )
+
+            # A matching server still recovers even if observed past the expiry window.
+            late_op = store.prepare_operation(
+                intent_key="builder:seed-late",
+                kind="create",
+                deployment_id="prod-a",
+                role="builder",
+                request=create_request("builder:seed-late"),
+                now=NOW,
+            )
+            store.begin_provider_call(late_op.operation_id, now=NOW)
+            recovered = store.reconcile_provider_inventory(
+                [provider_job(late_op.operation_id, "job-late")],
+                now=at_expiry + timedelta(minutes=10),
+            )
+            self.assertEqual(recovered[0].state, "recovered")
+            self.assertEqual(store.get_operation(late_op.operation_id).state, "settled")
+
     def test_duplicate_create_label_correlation_fails_closed(self) -> None:
         with TemporaryDirectory() as raw_dir:
             store = self._store(raw_dir)
