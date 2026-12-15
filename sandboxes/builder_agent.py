@@ -29,7 +29,10 @@ from .build_context_store import (
     build_context_digest_from_path,
     store_build_context_exchange,
 )
-from .capabilities import REQUEST_BODY_KEEPALIVE_CAPABILITY
+from .capabilities import (
+    DIRECT_RAFS_IMPORT_CAPABILITY,
+    REQUEST_BODY_KEEPALIVE_CAPABILITY,
+)
 from .deployment import service_health
 from .heartbeat_sender import HeartbeatSenderConfig, NodeHeartbeatSender
 from .http_server import (
@@ -525,6 +528,7 @@ class BuilderAgentHandler(JsonHttpHandler):
                 raise ValueError("image build payload must be a JSON object")
             push = bool(raw.get("push", False))
             wait = bool(raw.get("wait", True))
+            direct_rafs = bool(raw.get("direct_rafs", False))
             logical_spec = ImageBuildSpec.from_dict(raw)
             phase = time.monotonic()
             digest, _stored_size = uploaded_build_context_reference(raw, state.build_context_store)
@@ -539,6 +543,7 @@ class BuilderAgentHandler(JsonHttpHandler):
                 build, build_started = state.image_manager.start_build(
                     logical_spec,
                     push=push,
+                    direct_rafs=direct_rafs,
                     context_identity=context_identity,
                     materialize_context=materialize_context,
                 )
@@ -803,6 +808,12 @@ def build_builder_node_agent_server(
         max_entries=DEFAULT_MAX_BUILD_CONTEXT_ENTRIES,
         max_age_seconds=DEFAULT_MAX_BUILD_CONTEXT_AGE_SECONDS,
     )
+    capabilities = ["image-cache", "image-build", REQUEST_BODY_KEEPALIVE_CAPABILITY]
+    if (
+        getattr(environment_publisher, "publish_oci_tar", None) is not None
+        and image_runtime.buildx_direct_push
+    ):
+        capabilities.append(DIRECT_RAFS_IMPORT_CAPABILITY)
     state = BuilderState(
         manager=runtime,
         image_manager=image_manager,
@@ -814,7 +825,7 @@ def build_builder_node_agent_server(
         deployment_id=deployment_id,
         init_version=init_version,
         total_resources=resources,
-        capabilities=("image-cache", "image-build", REQUEST_BODY_KEEPALIVE_CAPABILITY),
+        capabilities=tuple(capabilities),
         runtime_metrics_provider=_host_runtime_metrics_sampler(runtime_metrics_provider),
         node_epoch=_resolve_node_epoch(node_epoch),
         physical_disk_path=physical_disk_path or image_file.parent,

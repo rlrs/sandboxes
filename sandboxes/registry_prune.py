@@ -509,7 +509,9 @@ def run_rafs_oci_release(
         return {"skipped": "repository_prefix_outside_managed"}, set(), 0
 
     from .chunk_migrate import (
+        OCI_FREE_OWNERS,
         linked_revisions,
+        manifest_readers,
         release_oci,
         release_originals,
     )
@@ -542,6 +544,8 @@ def run_rafs_oci_release(
         by_key.setdefault((record.repository, record.digest), []).append(record)
 
     eligible: list[tuple[str, str, str, str]] = []
+    duplicate_unannotated: list[tuple[str, str, str, list[RegistryTag]]] = []
+    released_configs: dict[tuple[str, str], str] | None = None
     skipped_recent = 0
     skipped_non_rafs = 0
     errors: dict[str, str] = {}
@@ -553,6 +557,18 @@ def run_rafs_oci_release(
         try:
             attached = load_image_environment(environments, repo, digest, required=False)
             if attached is None:
+                if released_configs is None:
+                    released_configs = {
+                        (row["repository"], row["config_digest"]): row["manifest_digest"]
+                        for row in roots.rows(state="released")
+                        if not row["build_input"]
+                    }
+                doc, _ = client.manifest_document(repo, digest)
+                cfg_digest = str((doc.get("config") or {}).get("digest") or "")
+                released_manifest = released_configs.get((repo, cfg_digest))
+                if released_manifest:
+                    duplicate_unannotated.append((repo, digest, released_manifest, aliases))
+                    continue
                 skipped_non_rafs += 1
                 continue
             root_digest, env = attached
@@ -568,9 +584,11 @@ def run_rafs_oci_release(
     summary: dict[str, Any] = {
         "execute": bool(execute),
         "candidates": len(eligible),
+        "duplicate_unannotated_candidates": len(duplicate_unannotated),
         "skipped_recent": skipped_recent,
         "skipped_non_rafs": skipped_non_rafs,
         "released_manifests": 0,
+        "released_duplicate_unannotated": 0,
         "released_originals": 0,
         "errors": errors,
     }
@@ -629,6 +647,36 @@ def run_rafs_oci_release(
             for alias in by_key.get(key, ()):
                 released_tags.add((alias.repository, alias.tag))
         deleted_count += summary["released_manifests"]
+
+    if execute and duplicate_unannotated:
+        readers = manifest_readers(routing_store)
+        for start in range(0, len(duplicate_unannotated), REFERENCE_PRUNE_BATCH):
+            batch = duplicate_unannotated[start : start + REFERENCE_PRUNE_BATCH]
+            for repo, _digest, released_manifest, aliases in batch:
+                roots.record_tags(repo, released_manifest, [alias.tag for alias in aliases])
+            with usage_store.lease_fence() as snapshot:
+                now_fence = utc_now()
+                held = {
+                    (lease.repository, lease.digest)
+                    for lease in snapshot.leases.values()
+                    if lease.is_active(now_fence)
+                    and not lease.owner.startswith(OCI_FREE_OWNERS)
+                }
+                for repo, digest, _released_manifest, aliases in batch:
+                    if (repo, digest) in held or any(
+                        (repo, name) in readers for name in (digest, *(alias.tag for alias in aliases))
+                    ):
+                        continue
+                    try:
+                        client.delete_manifest(repo, digest)
+                    except (OSError, RegistryRequestError) as exc:
+                        if getattr(exc, "status_code", None) != 404:
+                            summary["errors"][f"{repo}@{digest}"] = f"{type(exc).__name__}: {exc}"[:200]
+                        continue
+                    summary["released_duplicate_unannotated"] += 1
+                    deleted_count += 1
+                    for alias in aliases:
+                        released_tags.add((alias.repository, alias.tag))
 
     if data_dir is not None and not repository_prefix:
         revs = linked_revisions(data_dir / "docker" / "registry" / "v2" / "repositories")

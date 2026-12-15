@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.10 - 2026-12-15 (gateway, builders)
+
+- **Break `registry-pressure --when-idle` disk-full deadlock (`sandboxes/systemd.py`):**
+  - Under disk pressure (`for_pressure=True`), `cluster_is_idle_for_registry_gc()` no longer defers physical blob collection for running RAFS sandboxes or pending sandbox creates (and above `refuse_percent`, no longer defers for pending image builds either — only active builders with `active_image_builds > 0` defer collection).
+  - When disk remains in `refusing` state after a sweep due solely to `registry_blob_grace_seconds` while builders are idle, fall back to a short `min(grace, 300s)` grace sweep so bursts can never remain stuck at `>=90%`.
+- **Eliminate duplicate concurrent `import-*` builds and release redundant unannotated tags:**
+  - Add cross-process `if_absent=True` check inside `BuildService._dispatch_to_builder` (`sandboxes/gateway/build_service.py`) used by `_in_process_image_import` (`sandboxes/control_plane.py`) so concurrent import submissions across gateway replicas never re-build an image that already completed.
+  - Extend `run_rafs_oci_release()` (`sandboxes/registry_prune.py`) to detect and delete unannotated `ucloud-managed/*` manifests whose `(repository, config_digest)` is already `released` in `image_roots`, recording their tags in `image_tags` before deletion.
+- **Direct-to-RAFS image imports without pushing OCI layer blobs to the private registry:**
+  - Add `RafsConverter.convert_oci_tar()` and `rafs_build_publisher.publish_oci_tar()` (`sandboxes/chunk_convert.py`), `DockerImageRuntime.build_command(..., oci_output=...)` (`sandboxes/images.py`), and capability `direct-rafs-import-v1` (`sandboxes/capabilities.py`, `sandboxes/builder_agent.py`).
+  - When importing external images onto a capable builder, BuildKit exports a local OCI tar on the builder, converts it straight to RAFS chunks in S3 + a signed `environments` root manifest, and records the `released` `image_roots` entry on the gateway — writing zero OCI layer blobs to the gateway's private Docker Registry.
+
 ## 0.12.9 - 2026-12-15 (gateway, store, ops)
 
 - **Prune untagged orphan registry revisions and bound build-cache retention (`sandboxes/registry_prune.py`):**

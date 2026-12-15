@@ -12,7 +12,9 @@ from urllib.parse import quote
 
 from ..host_locks import HOST_LOCKS
 from ..build_context_store import uploaded_build_context_reference
+from ..capabilities import DIRECT_RAFS_IMPORT_CAPABILITY
 from ..image_models import ImageRecord, image_id_from_tag
+from ..managed_registry import registry_repository_tag_from_image_ref
 from ..metrics import MetricsStore
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..registry import heartbeat_from_dict
@@ -424,6 +426,8 @@ class ImageBuilds:
         raw_image = build.get("image")
         if not isinstance(raw_image, dict) or not image_record_available_to_sandboxes(raw_image):
             return
+        if build.get("environment_root") and build.get("source_image"):
+            self._record_direct_rafs_root(raw_image, build)
         raw_image = self.images.record_with_digest(raw_image)
         build["image"] = raw_image
         try:
@@ -451,6 +455,55 @@ class ImageBuilds:
         body = json.dumps(raw, separators=(",", ":")).encode("utf-8")
         return body, spec, push, context_reference
 
+    def _record_direct_rafs_root(
+        self,
+        raw_image: dict[str, Any],
+        raw_build: dict[str, Any],
+    ) -> None:
+        roots = self.images.image_roots
+        if roots is None:
+            return
+        env_root = str(raw_build.get("environment_root") or "").strip()
+        source_image = str(raw_build.get("source_image") or "").strip()
+        manifest_digest = str(raw_image.get("manifest_digest") or "").strip()
+        tag = str(raw_image.get("tag") or "").strip()
+        if not env_root or not source_image or not manifest_digest or not tag:
+            return
+        coordinates = registry_repository_tag_from_image_ref(tag)
+        if coordinates is None:
+            return
+        repository, image_tag = coordinates
+        row = roots.get(repository, manifest_digest)
+        if row is None:
+            roots.record_converted(
+                repository,
+                manifest_digest,
+                config_digest=source_image,
+                old_root=env_root,
+                new_root=env_root,
+                wave="import",
+                build_input=False,
+                detail="direct RAFS import (no OCI push)",
+            )
+            row = roots.get(repository, manifest_digest)
+        for next_state in {
+            "converted": ("switched", "released"),
+            "switched": ("released",),
+        }.get(row["state"], ()):
+            roots.transition(
+                repository,
+                manifest_digest,
+                next_state,
+                detail="direct RAFS import",
+            )
+        roots.record_tags(repository, manifest_digest, [image_tag])
+        roots.mark_oci_released(
+            repository,
+            manifest_digest,
+            layer_bytes=0,
+            detail="direct-rafs",
+        )
+
     def _finalize_build_response(
         self,
         ex: Any,
@@ -460,10 +513,18 @@ class ImageBuilds:
     ) -> dict[str, Any]:
         response_payload = response.json()
         raw_image = response_payload.get("image")
+        raw_build = response_payload.get("build")
+        if (
+            isinstance(raw_image, dict)
+            and isinstance(raw_build, dict)
+            and image_record_available_to_sandboxes(raw_image)
+            and raw_build.get("environment_root")
+            and raw_build.get("source_image")
+        ):
+            self._record_direct_rafs_root(raw_image, raw_build)
         if isinstance(raw_image, dict) and image_record_available_to_sandboxes(raw_image):
             raw_image = self.images.record_with_digest(raw_image)
             response_payload["image"] = raw_image
-            raw_build = response_payload.get("build")
             if isinstance(raw_build, dict):
                 raw_build["image"] = raw_image
             response.body = json.dumps(response_payload).encode("utf-8")
@@ -489,11 +550,24 @@ class ImageBuilds:
         spec: Any,
         push: bool,
         context_reference: tuple[str, int] | None,
+        if_absent: bool = False,
+        direct_rafs: bool = False,
     ) -> tuple[BuildDispatch, str]:
         telemetry = self._telemetry(ex)
         routing = self._routing(ex)
         reserved_job_id = ""
         with self.dispatch_lock(spec.id):
+            if if_absent:
+                existing = self._image_manager(ex).store.get(spec.id)
+                if existing is not None and image_record_available_to_sandboxes(existing.to_dict()):
+                    routing.clear_pending_image_build(spec.id)
+                    return (
+                        BuildDispatch(
+                            HTTPStatus.OK,
+                            {"image": existing.to_dict(), "reused": True},
+                        ),
+                        "",
+                    )
             with telemetry.span(
                 "gateway.image_build",
                 attributes={
@@ -526,6 +600,17 @@ class ImageBuilds:
                         ),
                         reserved_job_id,
                     )
+                use_direct_rafs = bool(
+                    direct_rafs
+                    and push
+                    and self.images.image_roots is not None
+                    and DIRECT_RAFS_IMPORT_CAPABILITY in heartbeat.capabilities
+                )
+                dispatch_body = body
+                if use_direct_rafs:
+                    parsed_body = json.loads(body.decode("utf-8"))
+                    parsed_body["direct_rafs"] = True
+                    dispatch_body = json.dumps(parsed_body, separators=(",", ":")).encode("utf-8")
                 with telemetry.span(
                     "gateway.image_build_enqueue",
                     attributes={"node.id": heartbeat.node_id},
@@ -546,7 +631,8 @@ class ImageBuilds:
                     root.set_attribute("outcome", "context_proxy_failed")
                     root.set_attribute("status_code", int(context_response.status))
                     return BuildDispatch(context_response.status, response=context_response), reserved_job_id
-                self.registry_refs.protect_build_target(spec, push=push)
+                if not use_direct_rafs:
+                    self.registry_refs.protect_build_target(spec, push=push)
                 with telemetry.span(
                     "gateway.image_build_proxy_builder",
                     attributes={"node.id": heartbeat.node_id},
@@ -555,7 +641,7 @@ class ImageBuilds:
                         heartbeat.node_url or "",
                         "/v1/images/build",
                         method="POST",
-                        body=body,
+                        body=dispatch_body,
                         timeout_seconds=IMAGE_BUILD_PROXY_TIMEOUT_SECONDS,
                     )
                     span.set_attribute("status_code", int(response.status))
@@ -576,7 +662,14 @@ class ImageBuilds:
                     root.set_attribute("status_code", int(response.status))
                 return BuildDispatch(response.status, response=response), reserved_job_id
 
-    def dispatch_build(self, ex: Any, raw: dict[str, Any]) -> BuildDispatch:
+    def dispatch_build(
+        self,
+        ex: Any,
+        raw: dict[str, Any],
+        *,
+        if_absent: bool = False,
+        direct_rafs: bool = False,
+    ) -> BuildDispatch:
         """Submit one build through the gateway's path (prepared foundations,
         regenerated bases, builder selection): /v1/images/build and image recipes."""
         reserved_job_id = ""
@@ -598,6 +691,8 @@ class ImageBuilds:
                 spec=spec,
                 push=push,
                 context_reference=context_reference,
+                if_absent=if_absent,
+                direct_rafs=direct_rafs,
             )
             return result
         except (json.JSONDecodeError, ValueError) as exc:

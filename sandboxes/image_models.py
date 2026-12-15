@@ -248,6 +248,8 @@ class _ImageBuildRecordPayload(BaseModel):
     queued_at: StrictStr = ""
     execution_started_at: StrictStr = ""
     admission_phase: StrictStr = ""
+    environment_root: StrictStr = ""
+    source_image: StrictStr = ""
 
 
 @dataclass(frozen=True)
@@ -276,12 +278,21 @@ class ImageBuildRecord:
     queued_at: str = ""
     execution_started_at: str = ""
     admission_phase: str = ""
+    environment_root: str = ""
+    source_image: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ImageBuildRecord | None":
         try:
             p = _ImageBuildRecordPayload.model_validate(
-                {"queued_at": "", "execution_started_at": "", "admission_phase": "", **raw}
+                {
+                    "queued_at": "",
+                    "execution_started_at": "",
+                    "admission_phase": "",
+                    "environment_root": "",
+                    "source_image": "",
+                    **raw,
+                }
             )
         except ValidationError:
             return None
@@ -298,6 +309,10 @@ class ImageBuildRecord:
         raw.update(command=list(self.command), push_command=list(self.push_command))
         if not self.admission_phase:
             raw.pop("admission_phase")
+        if not self.environment_root:
+            raw.pop("environment_root")
+        if not self.source_image:
+            raw.pop("source_image")
         return raw
 
     @property

@@ -687,3 +687,137 @@ class OrphanRevisionAndBuildCachePruneTests(unittest.TestCase):
                 self.assertEqual(rcon.execute("SELECT count(*) FROM locators").fetchone()[0], 0)
             finally:
                 rcon.close()
+
+    def test_pressure_idle_check_breaks_refusing_deadlock(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            cfg_dict = DeploymentConfig.default("proj").to_dict()
+            cfg_dict["data_root"] = str(root / "state")
+            cfg = DeploymentConfig.from_dict(cfg_dict)
+            cfg.gateway_token_file().parent.mkdir(parents=True, exist_ok=True)
+            cfg.gateway_token_file().write_text("test-token\n", encoding="utf-8")
+
+            def fetch(path: str, _headers: dict[str, str]):
+                if path.startswith("/v1/sandboxes"):
+                    return {"sandboxes": [{"id": "sb-1", "state": "running"}]}
+                if path == "/v1/demand":
+                    return {"pending_count": 55, "pending_image_builds": 3}
+                if path == "/v1/nodes":
+                    return {"nodes": [{"active_sandboxes": 9, "active_image_builds": 0}]}
+                raise AssertionError(path)
+
+            # Normal scheduled GC defers when sandboxes or pending creates exist.
+            self.assertFalse(cluster_is_idle_for_registry_gc(cfg, fetch_json=fetch)[0])
+            # Pressure cleanup below refuse threshold defers on pending builds.
+            self.assertFalse(
+                cluster_is_idle_for_registry_gc(
+                    cfg, fetch_json=fetch, for_pressure=True, refusing_writes=False
+                )[0]
+            )
+            # Pressure cleanup at refusing threshold proceeds once active_image_builds == 0,
+            # breaking the pending-creates/pending-builds deadlock.
+            self.assertEqual(
+                cluster_is_idle_for_registry_gc(
+                    cfg, fetch_json=fetch, for_pressure=True, refusing_writes=True
+                ),
+                (True, "idle"),
+            )
+
+            # Still defers while a builder is actively uploading a build.
+            def fetch_active_builder(path: str, _headers: dict[str, str]):
+                if path == "/v1/demand":
+                    return {"pending_count": 0, "pending_image_builds": 0}
+                if path == "/v1/nodes":
+                    return {"nodes": [{"active_sandboxes": 0, "active_image_builds": 1}]}
+                raise AssertionError(path)
+
+            self.assertFalse(
+                cluster_is_idle_for_registry_gc(
+                    cfg, fetch_json=fetch_active_builder, for_pressure=True, refusing_writes=True
+                )[0]
+            )
+
+    def test_rafs_oci_release_removes_duplicate_unannotated_tag_for_released_image(self) -> None:
+        import base64
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            key = Ed25519PrivateKey.generate()
+            pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            identity = content_digest(pub)
+            trust_file = root / "producers.json"
+            trust_file.write_text(json.dumps({identity: base64.b64encode(pub).decode("ascii")}), encoding="utf-8")
+            trust_file.chmod(0o600)
+
+            client = _FakeRegistryClient()
+            env_registry = EnvironmentArtifactRegistry(client, "environments", {identity: pub})
+            old_time = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+            repo = "ucloud-managed/import-dup"
+            orig_digest, annotated_digest, root_digest = _setup_rafs_image(
+                client, env_registry, key,
+                repository=repo, tag="latest", created_at=old_time, delete_replaced=False,
+            )
+            cfg_digest = json.loads(client.manifests[(repo, orig_digest)])["config"]["digest"]
+            # Simulate first build already OCI-released, then a duplicate unannotated build overwrote :latest.
+            client.delete_manifest(repo, annotated_digest)
+            client.tags_map[repo]["latest"] = orig_digest
+
+            cfg_dict = DeploymentConfig.default("proj").to_dict()
+            cfg_dict["data_root"] = str(root / "state")
+            cfg_dict["registry_store"]["mount_point"] = str(root)
+            cfg_dict["registry_store"]["data_root"] = str(root / "registry")
+            cfg_dict["registry_reference_grace_seconds"] = 3600
+            cfg_dict["immutable_environments"] = {
+                "repository": "environments",
+                "trusted_keys_file": str(trust_file),
+                "signing_key_file": str(root / "producer.pem"),
+                "allow_paths": ["*"],
+                "worker_enabled": True,
+                "builder_enabled": True,
+                "builder_format": "rafs",
+                "dispatch_roots": True,
+                "chunk_store": {
+                    "endpoint": "https://s3.example.test",
+                    "bucket": "chunks",
+                    "region": "hel1",
+                    "prefix": "chunks",
+                    "access_key_id_env": "TEST_S3_KEY",
+                    "secret_access_key_env": "TEST_S3_SECRET",
+                    "force_path_style": False,
+                    "index_url": "http://127.0.0.1:5090",
+                    "index_listen": "127.0.0.1:5090",
+                    "index_database": str(root / "index.sqlite"),
+                    "read_token_file": str(root / "read.token"),
+                    "write_token_file": str(root / "write.token"),
+                    "url_ttl_seconds": 3600,
+                    "mount_granularity": "image",
+                    "nydus_image": "/usr/local/bin/nydus-image",
+                    "nydus_image_sha256": "a" * 64,
+                    "concurrent_misses": 16,
+                },
+            }
+            config = DeploymentConfig.from_dict(cfg_dict)
+            Path(config.data_root).mkdir(parents=True, exist_ok=True)
+            config.registry_data_dir().mkdir(parents=True, exist_ok=True)
+            routing_file = postgres_routing_file(self, config.routing_file())
+            RegistryUsageStore(routing_file).snapshot()
+            roots = ImageRootsStore(routing_file)
+            roots.record_converted(
+                repo, annotated_digest,
+                config_digest=cfg_digest, old_root=root_digest, new_root=root_digest,
+                wave="auto", build_input=False, detail="first build",
+            )
+            roots.transition(repo, annotated_digest, "switched")
+            roots.transition(repo, annotated_digest, "released")
+            roots.mark_oci_released(repo, annotated_digest, layer_bytes=1024)
+
+            plan = run_registry_prune(
+                config,
+                execute=True,
+                client_factory=lambda _url: client,
+                disk_usage_fn=lambda _cfg: None,
+            )
+            rafs = plan["rafs_oci_release"]
+            self.assertEqual(rafs["released_duplicate_unannotated"], 1)
+            self.assertNotIn((repo, orig_digest), client.manifests)
+            self.assertEqual(roots.released_digest(repo, "latest"), annotated_digest)

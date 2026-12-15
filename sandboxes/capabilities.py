@@ -36,6 +36,8 @@ GPU_MODEL_CAPABILITY_PREFIX = "gpu-model:"
 SINGLE_USE_NODE_CAPABILITY = "single-use-node-v1"
 # Container-native single-tenant pod worker (no ublk/gVisor host storage daemon).
 CONTAINER_POD_CAPABILITY = "container-pod-v1"
+# Builder converts local OCI layout directly to RAFS chunks without pushing OCI layers to the private registry.
+DIRECT_RAFS_IMPORT_CAPABILITY = "direct-rafs-import-v1"
 
 
 def gpu_model_capability(model: str) -> str:

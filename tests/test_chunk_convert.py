@@ -241,6 +241,86 @@ class ConverterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             store.converter.convert(REPOSITORY, "apex-zstd-bad-diff")
 
+    def test_convert_oci_tar_publishes_rafs_without_registry_oci_push(self):
+        import io
+        from sandboxes.environment_artifact import OCI_IMAGE, canonical_bytes, content_digest
+        from sandboxes.images import DockerImageRuntime, ImageBuildSpec
+
+        store = self.store()
+        layer_blob, diff_id = layer([("hello/world.txt", b"direct rafs payload\n")])
+        layer_digest = content_digest(layer_blob)
+        config_bytes = canonical_bytes(
+            {
+                "architecture": "amd64",
+                "os": "linux",
+                "config": {"Cmd": ["/bin/sh"]},
+                "rootfs": {"type": "layers", "diff_ids": [diff_id]},
+            }
+        )
+        config_digest = content_digest(config_bytes)
+        manifest_bytes = canonical_bytes(
+            {
+                "schemaVersion": 2,
+                "mediaType": OCI_IMAGE,
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": config_digest,
+                    "size": len(config_bytes),
+                },
+                "layers": [
+                    {
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                        "digest": layer_digest,
+                        "size": len(layer_blob),
+                    }
+                ],
+            }
+        )
+        manifest_digest = content_digest(manifest_bytes)
+        index_bytes = canonical_bytes(
+            {
+                "schemaVersion": 2,
+                "manifests": [
+                    {
+                        "mediaType": OCI_IMAGE,
+                        "digest": manifest_digest,
+                        "size": len(manifest_bytes),
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    }
+                ],
+            }
+        )
+
+        oci_tar = store.root / "image.oci.tar"
+        with tarfile.open(oci_tar, "w") as writer:
+            for name, data in (
+                ("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'),
+                ("index.json", index_bytes),
+                ("blobs/sha256/" + manifest_digest[7:], manifest_bytes),
+                ("blobs/sha256/" + config_digest[7:], config_bytes),
+                ("blobs/sha256/" + layer_digest[7:], layer_blob),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                writer.addfile(info, io.BytesIO(data))
+
+        result = store.converter.convert_oci_tar(oci_tar)
+        self.assertEqual(result["source_image"], config_digest)
+        self.assertTrue(result["root"].startswith("sha256:"))
+        self.assertTrue(result["image_manifest"].startswith("sha256:"))
+        # No OCI blobs or manifests were pushed to the image repository.
+        self.assertEqual(store.client.tags.get(REPOSITORY, {}), {})
+        # BuildKit command for direct-RAFS exports local OCI tar without --push.
+        rt = DockerImageRuntime(dry_run=True, buildx_direct_push=True, buildx_builder="ucloud")
+        cmd = rt.build_command(
+            ImageBuildSpec(id="import-test", context_path="/tmp/ctx", tag="10.42.0.2:5000/ucloud-managed/import-test:latest"),
+            push=False,
+            oci_output=oci_tar,
+        )
+        self.assertIn("--output", cmd)
+        self.assertIn(f"type=oci,dest={oci_tar}", cmd)
+        self.assertNotIn("--push", cmd)
+
 
 def read(path):
     with tarfile.open(path) as reader:

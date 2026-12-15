@@ -193,6 +193,7 @@ def run_registry_sweep_locked(
     *,
     config: DeploymentConfig,
     maintenance_state_file: Path | None = None,
+    grace_seconds: float | None = None,
     sweep: Callable[..., RegistrySweepResult] = sweep_registry_blobs,
     runner: CommandRunner = subprocess.run,
     writer_lock: Path = REGISTRY_WRITER_LOCK,
@@ -201,8 +202,13 @@ def run_registry_sweep_locked(
 
     if config.registry_store.kind != "filesystem":
         return None
+    effective_grace = (
+        config.registry_blob_grace_seconds
+        if grace_seconds is None
+        else grace_seconds
+    )
     with stopped_registry(runner=runner, writer_lock=writer_lock):
-        result = sweep(config.registry_data_dir(), grace_seconds=config.registry_blob_grace_seconds,
+        result = sweep(config.registry_data_dir(), grace_seconds=effective_grace,
                        writers_stopped=True)
     if maintenance_state_file is not None:
         record_registry_gc(
@@ -700,11 +706,18 @@ def cluster_is_idle_for_registry_gc(
     config: DeploymentConfig,
     *,
     fetch_json: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
+    for_pressure: bool = False,
+    refusing_writes: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(True, 'idle')`` only when gateway API confirms zero active work.
+    """Return ``(True, 'idle')`` when gateway API confirms GC is safe to run.
 
     Fails closed (returns ``False``) on any token, HTTP, or parse error so
     automatic GC never stops the registry when cluster activity is unknown.
+    Under ``for_pressure=True`` (disk already above cleanup threshold), running
+    sandboxes and queued sandbox creates do not block reclamation — otherwise
+    pending creates refused with ``registry_disk_pressure`` deadlock GC forever;
+    only active image builds (and pending builds below the refuse threshold)
+    defer the sweep.
     """
     token_path = config.gateway_token_file()
     try:
@@ -728,25 +741,29 @@ def cluster_is_idle_for_registry_gc(
 
     getter = fetch_json or default_fetch
     try:
-        sandboxes_payload = getter("/v1/sandboxes?view=status", headers)
+        sandboxes_payload = None if for_pressure else getter("/v1/sandboxes?view=status", headers)
         demand_payload = getter("/v1/demand", headers)
         nodes_payload = getter("/v1/nodes", headers)
     except Exception as exc:
         return False, f"gateway idle check unavailable: {exc}"
 
-    sandboxes = sandboxes_payload.get("sandboxes")
-    if not isinstance(sandboxes, list):
-        return False, "invalid sandboxes payload from gateway"
-    active_sandboxes = [
-        item for item in sandboxes
-        if isinstance(item, dict) and str(item.get("state") or "") not in {"parked", "deleted"}
-    ]
-    if active_sandboxes:
-        return False, f"cluster has {len(active_sandboxes)} active sandboxes"
+    if not for_pressure:
+        sandboxes = sandboxes_payload.get("sandboxes") if isinstance(sandboxes_payload, dict) else None
+        if not isinstance(sandboxes, list):
+            return False, "invalid sandboxes payload from gateway"
+        active_sandboxes = [
+            item for item in sandboxes
+            if isinstance(item, dict) and str(item.get("state") or "") not in {"parked", "deleted"}
+        ]
+        if active_sandboxes:
+            return False, f"cluster has {len(active_sandboxes)} active sandboxes"
 
     pending_count = int(demand_payload.get("pending_count") or 0)
     pending_builds = int(demand_payload.get("pending_image_builds") or 0)
-    if pending_count > 0 or pending_builds > 0:
+    if for_pressure:
+        if not refusing_writes and pending_builds > 0:
+            return False, f"cluster has pending image builds (builds={pending_builds})"
+    elif pending_count > 0 or pending_builds > 0:
         return False, f"cluster has pending demand (sandboxes={pending_count}, builds={pending_builds})"
 
     nodes = nodes_payload.get("nodes")
@@ -755,12 +772,12 @@ def cluster_is_idle_for_registry_gc(
     busy_nodes = [
         node for node in nodes
         if isinstance(node, dict) and (
-            int(node.get("active_sandboxes") or 0) > 0
-            or int(node.get("active_image_builds") or 0) > 0
+            int(node.get("active_image_builds") or 0) > 0
+            or (not for_pressure and int(node.get("active_sandboxes") or 0) > 0)
         )
     ]
     if busy_nodes:
-        return False, f"cluster has {len(busy_nodes)} busy nodes"
+        return False, f"cluster has {len(busy_nodes)} busy {'builders' if for_pressure else 'nodes'}"
     return True, "idle"
 
 
@@ -799,7 +816,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "registry_disk": disk.to_dict() if disk else None,
                     }, sort_keys=True))
                     return 0
-            idle, idle_reason = cluster_is_idle_for_registry_gc(config)
+            if args.command == "registry-pressure":
+                idle, idle_reason = cluster_is_idle_for_registry_gc(
+                    config,
+                    for_pressure=True,
+                    refusing_writes=bool(disk and disk.refusing_writes),
+                )
+            else:
+                idle, idle_reason = cluster_is_idle_for_registry_gc(config)
             if not idle:
                 print(json.dumps({
                     "action": "deferred",
@@ -861,14 +885,33 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             return run_registry_prune(config, execute=True, evict_lru=evict_lru)
 
+        def sweep_under_pressure() -> bool:
+            first = run_registry_sweep_locked(
+                config=config,
+                maintenance_state_file=config.registry_maintenance_state_file(),
+            )
+            if first is None:
+                return False
+            after = registry_disk_usage(config)
+            short_grace = min(config.registry_blob_grace_seconds, 300)
+            if (
+                after is not None
+                and after.refusing_writes
+                and first.skipped_recent > 0
+                and short_grace < config.registry_blob_grace_seconds
+            ):
+                run_registry_sweep_locked(
+                    config=config,
+                    maintenance_state_file=config.registry_maintenance_state_file(),
+                    grace_seconds=short_grace,
+                )
+            return True
+
         result = run_registry_pressure_cleanup(
             config=config,
             lock_file=REGISTRY_MAINTENANCE_LOCK,
             prune=prune,
-            gc=lambda: run_registry_sweep_locked(
-                config=config,
-                maintenance_state_file=config.registry_maintenance_state_file(),
-            ) is not None,
+            gc=sweep_under_pressure,
             usage=lambda: registry_disk_usage(config),
             maintenance_state_file=config.registry_maintenance_state_file(),
         )

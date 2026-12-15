@@ -156,10 +156,11 @@ class DockerImageRuntime:
         spec: ImageBuildSpec,
         *,
         push: bool = False,
+        oci_output: Path | None = None,
         on_output: Callable[[str, str], None] | None = None,
     ) -> CommandResult:
         return self._run(
-            self.build_command(spec, push=push),
+            self.build_command(spec, push=push, oci_output=oci_output),
             on_output=on_output,
         )
 
@@ -188,15 +189,17 @@ class DockerImageRuntime:
         spec: ImageBuildSpec,
         *,
         push: bool = False,
+        oci_output: Path | None = None,
         cache_imports: tuple[str, ...] = (),
         cache_export: str = "",
     ) -> tuple[str, ...]:
         spec.validate()
         dockerfile = _dockerfile_path(spec.context_path, spec.dockerfile)
-        direct_push = push and self.buildx_direct_push
+        use_buildx = oci_output is not None or (push and self.buildx_direct_push)
+        direct_push = oci_output is None and push and self.buildx_direct_push
         argv = [self.docker_binary]
-        argv.extend(("buildx", "build") if direct_push else ("build",))
-        if direct_push and self.buildx_builder:
+        argv.extend(("buildx", "build") if use_buildx else ("build",))
+        if use_buildx and self.buildx_builder:
             argv.extend(["--builder", self.buildx_builder])
             # Managed environment attachment currently uses a single image
             # manifest, not a provenance index emitted by docker-container.
@@ -219,7 +222,9 @@ class DockerImageRuntime:
             argv.extend(["--label", f"{key}={spec.labels[key]}"])
         for key in sorted(spec.base_contexts):
             argv.extend(["--build-context", f"{key}={spec.base_contexts[key]}"])
-        if direct_push:
+        if oci_output is not None:
+            argv.extend(["--output", f"type=oci,dest={oci_output}"])
+        elif direct_push:
             argv.append("--push")
             for cache in cache_imports:
                 argv.extend(["--cache-from", f"type=registry,ref={cache}"])
@@ -826,6 +831,7 @@ class ImageManager:
         context_identity: str,
         materialize_context: Callable[[], MaterializedBuildContext],
         push: bool = False,
+        direct_rafs: bool = False,
         cleanup: Callable[[], None] | None = None,
     ) -> tuple[ImageBuildRecord, bool]:
         admitted_at = time.monotonic()
@@ -834,13 +840,19 @@ class ImageManager:
             spec,
             dockerfile=_normalize_dockerfile_path(spec.dockerfile),
         )
+        if direct_rafs and (
+            not push
+            or not self.runtime.buildx_direct_push
+            or getattr(self.environment_publisher, "publish_oci_tar", None) is None
+        ):
+            raise ValueError("direct_rafs build requires push, buildx, and a chunk-store RAFS publisher")
         try:
             request_fingerprint = image_build_fingerprint(
                 spec,
                 context_identity=context_identity,
                 push=push,
             )
-            direct_push = push and self.runtime.buildx_direct_push
+            direct_push = push and self.runtime.buildx_direct_push and not direct_rafs
             logical_command = (
                 self.runtime.build_command(spec, push=True)
                 if direct_push
@@ -861,7 +873,7 @@ class ImageManager:
                 command=logical_command,
                 push_command=(
                     self.runtime.push_command(spec.tag)
-                    if push and not direct_push
+                    if push and not direct_push and not direct_rafs
                     else ()
                 ),
                 timings={"total_ms": None, "phases": {}},
@@ -951,6 +963,7 @@ class ImageManager:
                 effective_spec,
                 push,
                 direct_push,
+                direct_rafs,
                 effective_cleanup,
                 trace_context,
                 admitted_at,
@@ -1168,6 +1181,7 @@ class ImageManager:
         spec: ImageBuildSpec,
         push: bool,
         direct_push: bool,
+        direct_rafs: bool,
         cleanup: Callable[[], None] | None,
         trace_context: dict[str, str],
         admitted_at: float,
@@ -1180,6 +1194,7 @@ class ImageManager:
                 "image.id": spec.id,
                 "image.build.push": push,
                 "image.build.direct_push": direct_push,
+                "image.build.direct_rafs": direct_rafs,
             },
             parent_context=self.telemetry.extracted_context(trace_context),
         ) as span:
@@ -1192,6 +1207,7 @@ class ImageManager:
                     spec,
                     push,
                     direct_push,
+                    direct_rafs,
                     cleanup,
                     admitted_at,
                     queued_at,
@@ -1210,6 +1226,7 @@ class ImageManager:
         spec: ImageBuildSpec,
         push: bool,
         direct_push: bool,
+        direct_rafs: bool,
         cleanup: Callable[[], None] | None,
         admitted_at: float,
         queued_at: float,
@@ -1235,26 +1252,36 @@ class ImageManager:
         def append_output(stream: str, chunk: str) -> None:
             self._append_build_log(build_id, stream, chunk)
 
+        oci_tmpdir: tempfile.TemporaryDirectory[str] | None = None
         try:
             # Preserve started_at's existing admission semantics. This separate
             # timestamp proves when a queued build actually received a worker.
             self._update_build(build_id, execution_started_at=utc_now().isoformat(),
                                timings=timings())
+            oci_tar: Path | None = None
+            if direct_rafs:
+                oci_tmpdir = tempfile.TemporaryDirectory(prefix="ucloud-oci-")
+                oci_tar = Path(oci_tmpdir.name) / "image.oci.tar"
             phase = time.monotonic()
             try:
                 build_result = self.runtime.build(
                     spec,
                     push=direct_push,
                     on_output=append_output,
+                    **({"oci_output": oci_tar} if oci_tar is not None else {}),
                 )
                 remaining_build_execution_seconds()
             finally:
                 phase_name = (
-                    "docker_build_and_push_ms" if direct_push else "docker_build_ms"
+                    "docker_build_oci_ms"
+                    if direct_rafs
+                    else "docker_build_and_push_ms"
+                    if direct_push
+                    else "docker_build_ms"
                 )
                 phases[phase_name] = _elapsed_ms(phase)
                 update_timings()
-            if push and not direct_push:
+            if push and not direct_push and not direct_rafs:
                 phase = time.monotonic()
                 try:
                     push_result = self.runtime.push(
@@ -1277,12 +1304,21 @@ class ImageManager:
                     phases["finishing_wait_ms"] = _elapsed_ms(phase)
                     update_timings()
             manifest_digest = ""
+            environment_root = ""
+            source_image = ""
             if push and not self.runtime.dry_run and self.environment_publisher is not None:
                 phase = time.monotonic()
                 from .build_deadline import publication_metrics
                 try:
                     with publication_metrics() as environment_metrics:
-                        manifest_digest = self.environment_publisher(spec)
+                        if direct_rafs:
+                            assert oci_tar is not None
+                            pub = self.environment_publisher.publish_oci_tar(spec, oci_tar)
+                            manifest_digest = str(pub.get("image_manifest") or "")
+                            environment_root = str(pub.get("environment_root") or "")
+                            source_image = str(pub.get("source_image") or "")
+                        else:
+                            manifest_digest = self.environment_publisher(spec)
                     remaining_build_execution_seconds()
                     if not normalize_manifest_digest(manifest_digest):
                         raise ValueError("immutable environment publisher returned an invalid image digest")
@@ -1313,6 +1349,8 @@ class ImageManager:
                 image=image_record.to_dict(),
                 finished_at=now.isoformat(),
                 timings=timings(),
+                environment_root=environment_root,
+                source_image=source_image,
             )
         except Exception as exc:
             with self._build_lock:
@@ -1333,6 +1371,11 @@ class ImageManager:
                 timings=timings(),
             )
         finally:
+            if oci_tmpdir is not None:
+                try:
+                    oci_tmpdir.cleanup()
+                except OSError:
+                    pass
             try:
                 if cleanup is not None:
                     phase = time.monotonic()

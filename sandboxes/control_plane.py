@@ -570,6 +570,8 @@ def _in_process_image_import(build_context_store, get_state):
                 "context_archive_size": len(archive),
                 "labels": {"org.ucloud.import-source": image[:512]},
             },
+            if_absent=True,
+            direct_rafs=True,
         )
         body = result.response.body if result.response is not None else json.dumps(result.payload or {}).encode("utf-8")
         # No builder yet: the build is queued and the autoscaler boots one;
