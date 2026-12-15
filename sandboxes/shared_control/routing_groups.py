@@ -309,11 +309,57 @@ class RoutingGroupsMixin:
 
     @transactional("READ COMMITTED")
     def delete_sandbox_group(self, group_id: str) -> _routing.SandboxGroup | None:
+        now = _routing.utc_now().isoformat()
         with self._transaction() as conn:
-            conn.execute(
-                "UPDATE sandbox_groups SET state = 'deleted', updated_at = %s WHERE group_id = %s",
-                (_routing.utc_now().isoformat(), group_id),
-            )
+            canceled = conn.execute(
+                """UPDATE gateway_commands
+                SET state = 'done',
+                    claim_token = NULL,
+                    claim_until = NULL,
+                    result_status = 409,
+                    result_headers = '{"Content-Type": "application/json"}'::jsonb,
+                    result_body = %s,
+                    completed_at = clock_timestamp()
+                WHERE kind = 'group' AND sandbox_id = %s AND state = 'queued'
+                RETURNING body""",
+                (
+                    b'{"error":"sandbox group was deleted","error_code":"sandbox_group_deleted","retryable":false}',
+                    group_id,
+                ),
+            ).fetchall()
+            running = conn.execute(
+                """SELECT body FROM gateway_commands
+                WHERE kind = 'group' AND sandbox_id = %s AND state = 'running' LIMIT 1""",
+                (group_id,),
+            ).fetchone()
+            updated = conn.execute(
+                "UPDATE sandbox_groups SET state = 'deleted', updated_at = %s WHERE group_id = %s RETURNING group_id",
+                (now, group_id),
+            ).fetchone()
+            if updated is None and (canceled or running is not None):
+                # Tombstone an in-flight/queued group that has not reached
+                # ensure_sandbox_group yet so a racing placement worker sees
+                # state='deleted' and refuses to place orphaned members.
+                raw_body = (
+                    canceled[0]["body"] if canceled else running["body"]
+                )
+                member_count = 1
+                try:
+                    decoded = json.loads(bytes(raw_body))
+                    parsed_count = decoded.get("count") if isinstance(decoded, dict) else None
+                    if isinstance(parsed_count, int) and not isinstance(parsed_count, bool) and parsed_count >= 1:
+                        member_count = parsed_count
+                except (TypeError, ValueError):
+                    pass
+                conn.execute(
+                    """INSERT INTO sandbox_groups(
+                        group_id, request_hash, spec_json, member_count,
+                        state, created_at, updated_at
+                    ) VALUES (%s, '', '{}', %s, 'deleted', %s, %s)
+                    ON CONFLICT(group_id) DO UPDATE
+                    SET state = 'deleted', updated_at = EXCLUDED.updated_at""",
+                    (group_id, member_count, now, now),
+                )
             return self._sandbox_group_unlocked(conn, group_id)
 
     def _sandbox_group_unlocked(self, conn, group_id: str) -> _routing.SandboxGroup | None:

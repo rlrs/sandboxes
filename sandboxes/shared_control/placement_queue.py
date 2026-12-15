@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import logging
+import math
 import re
 import threading
 from uuid import UUID, uuid4
@@ -33,6 +34,27 @@ from .pg_queue import PgHintWaiter, lease_renewal, pg_prune_batches
 LOGGER = logging.getLogger(__name__)
 COMMAND_HEADER = "X-UCloud-Placement-Command"
 CLAIM_HEADER = "X-UCloud-Placement-Claim"
+REQUEST_TIMEOUT_HEADER = "X-UCloud-Request-Timeout-Seconds"
+
+
+def _effective_timeout_seconds(headers, default_timeout_seconds: float) -> float:
+    raw = next(
+        (
+            value
+            for key, value in (headers or {}).items()
+            if key.lower() == REQUEST_TIMEOUT_HEADER.lower()
+        ),
+        None,
+    )
+    if raw is None:
+        return float(default_timeout_seconds)
+    try:
+        parsed = float(str(raw).strip())
+    except ValueError:
+        return float(default_timeout_seconds)
+    if not math.isfinite(parsed) or parsed <= 0:
+        return float(default_timeout_seconds)
+    return max(1.0, min(float(default_timeout_seconds), parsed))
 
 
 _ENQUEUE_SQL = """INSERT INTO gateway_commands(command_id,kind,sandbox_id,path,headers,body,deadline,command_key)
@@ -107,6 +129,7 @@ class PlacementQueue(PostgresDatabase):
             spec.validate()
             if spec.id != sandbox_id:
                 raise ValueError("placement command sandbox identity differs")
+        effective_timeout = _effective_timeout_seconds(headers, timeout_seconds)
         command = (
             command_id,
             kind,
@@ -114,7 +137,7 @@ class PlacementQueue(PostgresDatabase):
             path,
             Jsonb(headers),
             body,
-            utc_now() + timedelta(seconds=timeout_seconds),
+            utc_now() + timedelta(seconds=effective_timeout),
             command_key,
         )
         # One autocommit statement per submission: under a burst every extra

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.8 - 2026-12-15 (gateway, ops)
+
+- **Eliminate gateway 1 GB+ `ImageInventorySnapshot` memory bloat and OOM kills:**
+  - Stop caching the entire `gateway_images` catalog (`26,685+` rows) inside every gateway worker's `ImageInventorySnapshot` (`sandboxes/gateway/image_resolution.py`). `resolve()` already queries `gateway_images` by primary key (`get_image`), so `load_raw_inventory()` now caches only worker-resident copies while `GET /v1/images` reads `gateway_images` on demand — preventing repeated 30k-dict / 300k-string snapshots from pinning `pymalloc` arenas to 1–2 GB per worker.
+- **Harden durable group create & placement queue against client disconnect/timeout leaks:**
+  - Forward `X-UCloud-Request-Timeout-Seconds` through `_placement_headers` (`sandboxes/gateway/create.py`) and cap durable `gateway_commands` deadlines in `PlacementQueue.submit()` (`sandboxes/shared_control/placement_queue.py`) so placement refuses to allocate members after the client's deadline has expired.
+  - Cancel queued `group` commands and tombstone in-flight groups in `delete_sandbox_group()` (`sandboxes/shared_control/routing_groups.py`) so `DELETE /v1/sandboxes:batch/<id>` prevents queued/racing creates from spawning orphaned sandboxes.
+- **Scale down excess idle builders while other builders remain busy:**
+  - Updated `evaluate_builder_scale()` (`sandboxes/reconcile.py`) to stop excess idle builders past `builder_scale_down_idle_seconds` (longest-idle first) whenever `total_nodes > desired_nodes`.
+- **Fix automatic idle registry cleanup and gateway syslog duplication:**
+  - Add `--when-idle` to `ucloud-sandbox-registry-pressure.service` and run `registry-prune` as `ucloud` when invoked as `root` in `sandboxes/systemd.py` so Postgres peer auth succeeds during idle pressure reclamation.
+  - Persist `rsyslog` no-dup drop-in and bounded daily `logrotate` config in `infra/ansible/roles/common/`.
+
 ## 0.12.7 - 2026-12-14 (gateway)
 
 - **Expire stale `uncertain` create operations when absent from provider inventory:**

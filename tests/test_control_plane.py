@@ -536,6 +536,32 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertEqual(checked, ["image-target"])
         self.assertEqual(enriched, ["image-target"])
 
+    def test_resolve_miss_does_not_load_full_gateway_image_catalog_into_snapshot(self):
+        list_calls = 0
+
+        class CatalogOnlyImageManager:
+            def get_image(self, _image_id: str):
+                return None
+
+            def list(self):
+                nonlocal list_calls
+                list_calls += 1
+                raise AssertionError("resolve fallback must not scan all gateway_images")
+
+        images = gateway_services(
+            image_manager=CatalogOnlyImageManager(),
+            registry_url="",
+            registry_worker_url="",
+        ).images
+        images.fleet.ready_heartbeats = lambda: []
+        images.managed_manifest_digest = lambda _image: ""
+
+        _resolved, error = images.resolve(None, "missing-image", reference_kind="name")
+        self.assertIsNotNone(error)
+        self.assertEqual(error["error_code"], "image_id_not_found")
+        self.assertEqual(list_calls, 0)
+        self.assertEqual(images.cached_raw_inventory(None).records, ())
+
     def test_heartbeat_storage_contention_is_retryable_and_next_receipt_succeeds(self):
         with _temporary_root() as root:
             server = _gateway_server(self, root, deployment_id="prod-a")

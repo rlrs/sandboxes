@@ -420,7 +420,12 @@ def _placement_headers(headers: Any) -> dict[str, str]:
         return {}
     return {
         key: headers[key]
-        for key in ("X-UCloud-Image-Reference-Kind", "traceparent", "tracestate")
+        for key in (
+            "X-UCloud-Image-Reference-Kind",
+            "X-UCloud-Request-Timeout-Seconds",
+            "traceparent",
+            "tracestate",
+        )
         if key in headers
     }
 

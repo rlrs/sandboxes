@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib import request
@@ -836,6 +837,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         require_registry_mount(config)
 
         def prune(evict_lru: bool) -> dict[str, Any]:
+            if os.geteuid() == 0 and shutil.which("runuser"):
+                command = [
+                    "runuser",
+                    "-u",
+                    "ucloud",
+                    "--",
+                    sys.executable,
+                    "-m",
+                    "sandboxes.cli",
+                    "registry-prune",
+                    "--config",
+                    str(args.config),
+                    "--execute",
+                ]
+                if evict_lru:
+                    command.append("--evict-lru")
+                completed = subprocess.run(
+                    command, check=True, text=True, capture_output=True
+                )
+                return json.loads(completed.stdout)
             from .cli import run_registry_prune
 
             return run_registry_prune(config, execute=True, evict_lru=evict_lru)

@@ -234,8 +234,15 @@ class ImageResolution:
             image_ref, self.registry_url, self.registry_worker_url or "") is not None)
 
     def inventory(self, ex: Any) -> dict[str, Any]:
+        control_plane = tuple(
+            {**record.to_dict(), "location": "control-plane"}
+            for record in sorted(self.image_manager.list(), key=lambda item: item.id)
+        )
         snapshot = self.cached_raw_inventory(ex)
-        return {"images": self.enrich_records(snapshot.records), "complete": snapshot.complete}
+        return {
+            "images": self.enrich_records((*control_plane, *snapshot.records)),
+            "complete": snapshot.complete,
+        }
 
     def cached_raw_inventory(self, ex: Any) -> ImageInventorySnapshot:
         return self.inventory_cache.get_or_load(lambda: self.load_raw_inventory(ex))
@@ -244,11 +251,14 @@ class ImageResolution:
         self.inventory_cache.invalidate()
 
     def load_raw_inventory(self, ex: Any) -> ImageInventorySnapshot:
+        """Load worker-resident image copies across ready nodes.
+
+        Control-plane catalog rows (``gateway_images``) are read by primary key
+        via ``image_manager.get_image`` during ``resolve`` and loaded on demand
+        for full ``GET /v1/images`` listings, avoiding caching tens of thousands
+        of catalog dicts in every gateway worker's ``ImageInventorySnapshot``.
+        """
         images: list[dict[str, Any]] = []
-        for record in sorted(self.image_manager.list(), key=lambda item: item.id):
-            raw = record.to_dict()
-            raw["location"] = "control-plane"
-            images.append(raw)
         complete = True
         for heartbeat in self.fleet.ready_heartbeats():
             response = ex.proxy_request(heartbeat.node_url or "", "/v1/images", method="GET")
@@ -453,16 +463,25 @@ class ImageResolution:
         # The gateway's published record already wins inventory selection.
         # Read that exact row before discovering copies across the fleet.
         local = self.image_manager.get_image(image)
-        local_matches = []
-        if local is not None and image_record_available_to_sandboxes(local.to_dict()):
-            local_matches = self.enrich_records(
+        local_matches = (
+            self.enrich_records(
                 ({**local.to_dict(), "location": "control-plane"},), image_id=image,
             )
-        inventory = (
-            ImageInventorySnapshot.from_records(local_matches, complete=True)
-            if local_matches else self.cached_raw_inventory(ex)
+            if local is not None
+            else []
         )
-        matches = local_matches or self.enrich_records(inventory.records, image_id=image)
+        local_available = [
+            record for record in local_matches if image_record_available_to_sandboxes(record)
+        ]
+        if local_available:
+            inventory = ImageInventorySnapshot.from_records(local_available, complete=True)
+            matches = local_available
+        else:
+            inventory = self.cached_raw_inventory(ex)
+            matches = [
+                *local_matches,
+                *self.enrich_records(inventory.records, image_id=image),
+            ]
         if not matches:
             evicted = self.evicted_image_error(image)
             if evicted is not None:

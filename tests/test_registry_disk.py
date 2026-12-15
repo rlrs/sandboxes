@@ -443,6 +443,7 @@ class MaintenanceUnitTests(unittest.TestCase):
         self.assertIn("OnCalendar=hourly", units["ucloud-sandbox-registry-prune.timer"])
         self.assertIn("OnUnitInactiveSec=1min", units["ucloud-sandbox-registry-pressure.timer"])
         self.assertIn("registry-pressure", units["ucloud-sandbox-registry-pressure.service"])
+        self.assertIn("--when-idle", units["ucloud-sandbox-registry-pressure.service"])
         for name in ("gc", "pressure"):
             self.assertIn("registry-recover", units[f"ucloud-sandbox-registry-{name}.service"])
         self.assertNotIn("ExecStartPre=", units["ucloud-sandbox-registry.service"])

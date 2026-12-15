@@ -418,6 +418,51 @@ class PlacementQueueTests(unittest.IsolatedAsyncioTestCase):
             release_create.set()
             await asyncio.wait_for(task, 3)
 
+    async def test_submit_caps_deadline_to_client_request_timeout_header(self):
+        before = utc_now()
+        capped = await self.queue.submit(
+            "group",
+            "grp-short-deadline",
+            "/v1/sandboxes:batch",
+            {"X-UCloud-Request-Timeout-Seconds": "15"},
+            b'{"group_id":"grp-short-deadline","count":2,"spec":{"image":"img"}}',
+            timeout_seconds=600,
+        )
+        self.assertLessEqual((capped.deadline - before).total_seconds(), 30.0)
+        self.assertGreaterEqual((capped.deadline - before).total_seconds(), 10.0)
+
+        # Invalid or excessive headers fall back to / clamp to the queue maximum.
+        fallback = await self.queue.submit(
+            "group",
+            "grp-bad-deadline",
+            "/v1/sandboxes:batch",
+            {"X-UCloud-Request-Timeout-Seconds": "not-a-number"},
+            b'{"group_id":"grp-bad-deadline","count":2,"spec":{"image":"img"}}',
+            timeout_seconds=60,
+        )
+        self.assertGreaterEqual((fallback.deadline - before).total_seconds(), 50.0)
+        self.assertLessEqual((fallback.deadline - before).total_seconds(), 75.0)
+
+    async def test_delete_sandbox_group_cancels_queued_group_command_and_tombstones(self):
+        submission = await self.queue.submit(
+            "group",
+            "grp-cancel-queued",
+            "/v1/sandboxes:batch",
+            {},
+            b'{"group_id":"grp-cancel-queued","count":2,"spec":{"image":"img"}}',
+        )
+        deleted = self.routing.delete_sandbox_group("grp-cancel-queued")
+        self.assertIsNotNone(deleted)
+        self.assertEqual(deleted.state, "deleted")
+
+        results = await self.queue.results([submission.command_id])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["result_status"], 409)
+        self.assertIn(b"sandbox_group_deleted", bytes(results[0]["result_body"]))
+
+        # Deleting a group that was never queued or stored still returns None (404).
+        self.assertIsNone(self.routing.delete_sandbox_group("grp-never-existed"))
+
 
 async def _blocked(*_args, **_kwargs):
     await asyncio.Event().wait()
