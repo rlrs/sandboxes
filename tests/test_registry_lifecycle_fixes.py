@@ -504,3 +504,186 @@ class BlobKeepAliveAndNbdTimeoutTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class OrphanRevisionAndBuildCachePruneTests(unittest.TestCase):
+    def _write_distribution_link(self, root: Path, repo: str, *, revision: str, tag: str = "", mtime: float) -> None:
+        import os
+
+        repo_dir = root / "docker" / "registry" / "v2" / "repositories" / Path(*repo.split("/"))
+        rev_link = repo_dir / "_manifests" / "revisions" / "sha256" / revision.removeprefix("sha256:") / "link"
+        rev_link.parent.mkdir(parents=True, exist_ok=True)
+        rev_link.write_text(revision, encoding="ascii")
+        os.utime(rev_link, (mtime, mtime))
+        if tag:
+            tag_link = repo_dir / "_manifests" / "tags" / tag / "current" / "link"
+            tag_link.parent.mkdir(parents=True, exist_ok=True)
+            tag_link.write_text(revision, encoding="ascii")
+            os.utime(tag_link, (mtime, mtime))
+
+    def test_build_cache_keep_limit_and_untagged_orphan_revisions(self) -> None:
+        from sandboxes.gateway.image_resolution import GatewayImageStore
+        from sandboxes.image_models import ImageRecord
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            client = _FakeRegistryClient()
+            now = datetime.now(timezone.utc)
+            old_ts = (now - timedelta(hours=3)).timestamp()
+            recent_ts = (now - timedelta(minutes=5)).timestamp()
+
+            # 5 build-cache tags (all > grace, < 30 days): newest 3 kept, oldest 2 pruned.
+            cache_digests: list[str] = []
+            for idx in range(5):
+                created = (now - timedelta(hours=2 + idx)).isoformat()
+                cfg = json.dumps({"created": created}).encode("utf-8")
+                cfg_d = client.put_blob("ucloud-build-cache", cfg)
+                manifest = canonical_bytes(
+                    {
+                        "schemaVersion": 2,
+                        "mediaType": OCI_IMAGE,
+                        "config": {"digest": cfg_d, "size": len(cfg)},
+                        "layers": [],
+                    }
+                )
+                d = client.put_manifest("ucloud-build-cache", f"bc2-{idx}", manifest)
+                cache_digests.append(d)
+                self._write_distribution_link(
+                    root / "registry",
+                    "ucloud-build-cache",
+                    revision=d,
+                    tag=f"bc2-{idx}",
+                    mtime=(now - timedelta(hours=2 + idx)).timestamp(),
+                )
+
+            # Untagged old revision in ucloud-managed/orphan -> should be deleted.
+            orphan_manifest = canonical_bytes({"schemaVersion": 2, "mediaType": OCI_IMAGE, "config": {"digest": "sha256:" + "1" * 64, "size": 2}, "layers": []})
+            orphan_digest = client.put_manifest("ucloud-managed/orphan", "sha256:" + "0" * 64, orphan_manifest)
+            self._write_distribution_link(root / "registry", "ucloud-managed/orphan", revision=orphan_digest, mtime=old_ts)
+
+            # Untagged recent revision -> kept by grace.
+            recent_manifest = canonical_bytes({"schemaVersion": 2, "mediaType": OCI_IMAGE, "config": {"digest": "sha256:" + "2" * 64, "size": 2}, "layers": []})
+            recent_digest = client.put_manifest("ucloud-managed/recent", "sha256:" + "0" * 64, recent_manifest)
+            self._write_distribution_link(root / "registry", "ucloud-managed/recent", revision=recent_digest, mtime=recent_ts)
+
+            # Untagged old revision still referenced by unreleased gateway_images -> kept.
+            pinned_manifest = canonical_bytes({"schemaVersion": 2, "mediaType": OCI_IMAGE, "config": {"digest": "sha256:" + "3" * 64, "size": 2}, "layers": []})
+            pinned_digest = client.put_manifest("ucloud-managed/pinned", "sha256:" + "0" * 64, pinned_manifest)
+            self._write_distribution_link(root / "registry", "ucloud-managed/pinned", revision=pinned_digest, mtime=old_ts)
+
+            # Untagged old orphan revision in environments -> should be deleted.
+            env_orphan_manifest = canonical_bytes({"schemaVersion": 2, "mediaType": OCI_IMAGE, "config": {"digest": "sha256:" + "4" * 64, "size": 2}, "layers": []})
+            env_orphan_digest = client.put_manifest("environments", "sha256:" + "0" * 64, env_orphan_manifest)
+            client.tags_map.setdefault("environments", {})
+            self._write_distribution_link(root / "registry", "environments", revision=env_orphan_digest, mtime=old_ts)
+
+            cfg_dict = DeploymentConfig.default("proj").to_dict()
+            cfg_dict["data_root"] = str(root / "state")
+            cfg_dict["registry_store"]["mount_point"] = str(root)
+            cfg_dict["registry_store"]["data_root"] = str(root / "registry")
+            cfg_dict["registry_reference_grace_seconds"] = 3600
+            cfg_dict["registry_keep_per_repository"] = 8
+            cfg_dict["immutable_environments"] = {
+                "repository": "environments",
+                "trusted_keys_file": str(root / "producers.json"),
+                "signing_key_file": str(root / "producer.pem"),
+                "allow_paths": ["*"],
+                "worker_enabled": True,
+                "builder_enabled": False,
+            }
+            config = DeploymentConfig.from_dict(cfg_dict)
+            Path(config.data_root).mkdir(parents=True, exist_ok=True)
+            routing_file = postgres_routing_file(self, config.routing_file())
+            RegistryUsageStore(routing_file).snapshot()
+            GatewayImageStore(routing_file).upsert(
+                ImageRecord(
+                    id="img-pinned",
+                    tag="ucloud-sandbox-registry:5000/ucloud-managed/pinned:v1",
+                    source="import:test",
+                    state="available",
+                    created_at=now,
+                    updated_at=now,
+                    pushed=True,
+                    manifest_digest=pinned_digest,
+                )
+            )
+
+            plan = run_registry_prune(
+                config,
+                execute=True,
+                client_factory=lambda _url: client,
+                disk_usage_fn=lambda _cfg: None,
+            )
+
+            # Build cache kept newest 3, deleted oldest 2.
+            self.assertEqual(plan["build_cache_prune"]["deleted_manifests"], 2)
+            for kept_d in cache_digests[:3]:
+                self.assertIn(("ucloud-build-cache", kept_d), client.manifests)
+            for pruned_d in cache_digests[3:]:
+                self.assertNotIn(("ucloud-build-cache", pruned_d), client.manifests)
+
+            # Untagged orphan in ucloud-managed/orphan deleted; recent & pinned preserved.
+            self.assertEqual(plan["orphan_revisions"]["deleted_revisions"], 1)
+            self.assertEqual(plan["orphan_revisions"]["skipped_recent"], 1)
+            self.assertEqual(plan["orphan_revisions"]["skipped_referenced"], 1)
+            self.assertNotIn(("ucloud-managed/orphan", orphan_digest), client.manifests)
+            self.assertIn(("ucloud-managed/recent", recent_digest), client.manifests)
+            self.assertIn(("ucloud-managed/pinned", pinned_digest), client.manifests)
+
+            # Untagged orphan in environments deleted.
+            env_decision = next(
+                item for item in plan["reference_retention"]["decisions"]
+                if item["repository"] == "environments"
+            )
+            self.assertEqual(env_decision["orphan_revisions"], 1)
+            self.assertEqual(env_decision["deleted_orphan_revisions"], 1)
+            self.assertNotIn(("environments", env_orphan_digest), client.manifests)
+            self.assertEqual(plan["deleted_manifest_count"], 4)
+
+    def test_backup_gateway_state_skips_sandbox_builds_and_strips_locators(self) -> None:
+        import importlib.util
+        import sqlite3
+        import subprocess
+
+        spec = importlib.util.spec_from_file_location(
+            "backup_gateway_state",
+            Path(__file__).resolve().parents[1] / "scripts" / "ops" / "backup_gateway_state.py",
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            state_dir = root / "state"
+            (state_dir / "sandbox-builds" / "work").mkdir(parents=True)
+            (state_dir / "sandbox-builds" / "work" / "filtered.tar").write_bytes(b"stale-scratch")
+            (state_dir / "keep.txt").write_text("durable", encoding="utf-8")
+            out_dir = root / "backup"
+            out_dir.mkdir()
+            copied = mod.copy_state(state_dir, out_dir)
+            self.assertIn("keep.txt", copied)
+            self.assertFalse((out_dir / "sandbox-builds").exists())
+
+            # Verify REMOTE_INDEX_COPY strips derived locators table while preserving chunks/roots.
+            src_db = root / "index.sqlite"
+            con = sqlite3.connect(src_db)
+            con.execute("CREATE TABLE roots (component BLOB PRIMARY KEY)")
+            con.execute("CREATE TABLE locators (component BLOB, epoch INTEGER, payload BLOB, PRIMARY KEY (component, epoch)) WITHOUT ROWID")
+            con.execute("INSERT INTO roots VALUES (X'aa')")
+            con.execute("INSERT INTO locators VALUES (X'aa', 1, ?)", (b"x" * 65536,))
+            con.commit()
+            con.close()
+
+            script = mod.REMOTE_INDEX_COPY.replace("INDEX", repr(str(src_db)))
+            completed = subprocess.run(["sh", "-s"], input=script.encode("utf-8"), capture_output=True, check=True)
+            import gzip
+
+            restored_path = root / "restored.sqlite"
+            restored_path.write_bytes(gzip.decompress(completed.stdout))
+            rcon = sqlite3.connect(restored_path)
+            try:
+                self.assertEqual(rcon.execute("SELECT count(*) FROM roots").fetchone()[0], 1)
+                self.assertEqual(rcon.execute("SELECT count(*) FROM locators").fetchone()[0], 0)
+            finally:
+                rcon.close()

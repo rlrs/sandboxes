@@ -51,6 +51,16 @@ type extentCache struct {
 	verifications                                    atomic.Int64
 }
 
+func extentRecencyNano(info os.FileInfo) int64 {
+	recency := info.ModTime().UnixNano()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if at := st.Atim.Nano(); at > recency {
+			recency = at
+		}
+	}
+	return recency
+}
+
 func openExtentCache(root string, budget, extentBytes int64, replica bool) (*extentCache, error) {
 	tmpDir := filepath.Join(root, "tmp")
 	_ = os.RemoveAll(tmpDir)
@@ -62,8 +72,8 @@ func openExtentCache(root string, budget, extentBytes int64, replica bool) (*ext
 		order: list.New(), byID: map[extentID]*extentEntry{}, totals: map[objectID]int64{},
 	}
 	type scanned struct {
-		mtime int64
-		e     *extentEntry
+		recency int64
+		e       *extentEntry
 	}
 	var found []scanned
 	dirs, err := os.ReadDir(root)
@@ -88,12 +98,12 @@ func openExtentCache(root string, budget, extentBytes int64, replica bool) (*ext
 			}
 			idx, _ := strconv.ParseInt(m[3], 10, 64)
 			tot, _ := strconv.ParseInt(m[4], 10, 64)
-			found = append(found, scanned{info.ModTime().UnixNano(), &extentEntry{
+			found = append(found, scanned{extentRecencyNano(info), &extentEntry{
 				id: extentID{m[1], m[2], idx}, path: fp, sha: m[5], size: info.Size(), total: tot,
 			}})
 		}
 	}
-	sort.Slice(found, func(i, j int) bool { return found[i].mtime < found[j].mtime })
+	sort.Slice(found, func(i, j int) bool { return found[i].recency < found[j].recency })
 	for _, s := range found {
 		s.e.elem = c.order.PushBack(s.e)
 		c.byID[s.e.id] = s.e

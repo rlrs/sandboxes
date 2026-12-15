@@ -37,7 +37,14 @@ from urllib.parse import urlparse
 ETC = Path("/etc/ucloud-sandboxes")
 CHUNK_TOKENS = Path("/var/lib/ucloud-chunk-index")
 SKIP_SUFFIXES = ("-shm", "-wal", ".lock")
-SKIP_DIRS = {"gateway-locks", "image-foundation-locks", "image-pool-locks", "regen-debug", "images-contexts"}
+SKIP_DIRS = {
+    "gateway-locks",
+    "image-foundation-locks",
+    "image-pool-locks",
+    "regen-debug",
+    "images-contexts",
+    "sandbox-builds",
+}
 
 
 def sha256(path: Path) -> str:
@@ -135,6 +142,11 @@ source = sqlite3.connect("file:%s?mode=ro" % INDEX, uri=True, timeout=60)
 copy = sqlite3.connect(sys.argv[1])
 source.backup(copy)
 source.close()
+if copy.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='locators'").fetchone():
+    # locators is a derived cache whose permanent copy lives in S3 (meta/<component>.locator).
+    copy.execute("DELETE FROM locators")
+    copy.commit()
+    copy.execute("VACUUM")
 result = copy.execute("PRAGMA quick_check").fetchone()[0]
 copy.close()
 if result != "ok":

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.9 - 2026-12-15 (gateway, store, ops)
+
+- **Prune untagged orphan registry revisions and bound build-cache retention (`sandboxes/registry_prune.py`):**
+  - Prune untagged orphan manifest revisions in `environments` (outside the live reference closure and past grace), `ucloud-managed/*`, and build-cache repositories (not tagged, leased, routed, or referenced by unreleased `gateway_images` records) so overwritten build caches, failed builds, and legacy pre-RAFS revisions no longer pin uncollectable blobs permanently.
+  - Bound build-cache repositories (`ucloud-build-cache` / `builder.buildx_cache_ref`) to at most 3 newest digests (`BUILD_CACHE_KEEP_LIMIT = 3`, honoring grace and active leases) instead of keeping 8 generations for 30 days.
+- **Preserve hot working set across `ucloud-stored` restarts in LRU cache mode (`runtime/stored/extents.go`):**
+  - Sort existing extents on startup by `max(atime, mtime)` (`extentRecencyNano`) instead of `mtime` alone so LRU eviction evicts least-recently-accessed cold extents first across restarts.
+- **Shrink gateway & chunk-index backups (`scripts/ops/backup_gateway_state.py`):**
+  - Skip dead `sandbox-builds` scratch files in `SKIP_DIRS` for hourly gateway backups.
+  - Strip the derived `locators` cache table (permanently stored in S3) and `VACUUM` the temporary `chunk-index` backup copy before compression.
+
 ## 0.12.8 - 2026-12-15 (gateway, ops)
 
 - **Eliminate gateway 1 GB+ `ImageInventorySnapshot` memory bloat and OOM kills:**

@@ -324,3 +324,55 @@ func TestPackageCacheAndGitHubProxy(t *testing.T) {
 		t.Fatalf("expected 403 for push, got %d", st)
 	}
 }
+
+func TestExtentCacheStartupEvictsLeastRecentlyAccessed(t *testing.T) {
+	dir := t.TempDir()
+	cache, err := openExtentCache(dir, 1<<20, 4<<20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installOne := func(seed byte) (extentID, string) {
+		data := bytes.Repeat([]byte{seed}, 4096)
+		sum := sha256.Sum256(data)
+		dig := hex.EncodeToString(sum[:])
+		id := extentID{digest: dig, kind: "pack", index: 0}
+		f, p, err := cache.temporary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.Write(data)
+		_ = f.Close()
+		if err := cache.reserve(int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+		e, err := cache.install(id, p, int64(len(data)), int64(len(data)), dig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, e.path
+	}
+
+	hotOldID, hotOldPath := installOne('H')
+	coldNewerID, coldNewerPath := installOne('C')
+
+	now := time.Now()
+	// hotOld has an older mtime (60d ago) but was read 1h ago; coldNewer has a
+	// newer mtime (30d ago) and was never read since.
+	if err := os.Chtimes(hotOldPath, now.Add(-1*time.Hour), now.Add(-60*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(coldNewerPath, now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := openExtentCache(dir, 4096, 4<<20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reopened.contains(hotOldID) {
+		t.Fatalf("expected recently accessed extent to survive startup eviction")
+	}
+	if reopened.contains(coldNewerID) {
+		t.Fatalf("expected cold extent to be evicted before recently accessed extent")
+	}
+}

@@ -8,7 +8,8 @@ probes without patching CLI module globals.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+import os
 from pathlib import Path
 import sys
 from typing import Any, Callable
@@ -39,6 +40,7 @@ from .registry_disk import (
 )
 from .registry_retention import (
     ENVIRONMENT_REASON,
+    REFERENCE_PRUNE_BATCH,
     SNAPSHOT_REASON,
     ImageEnvironmentIndex,
     ManagedImage,
@@ -59,6 +61,58 @@ from .registry_retention import (
     still_unreferenced_environment,
 )
 from .routing import open_routing_store
+
+
+BUILD_CACHE_KEEP_LIMIT = 3
+
+
+def build_cache_repositories(config: DeploymentConfig) -> set[str]:
+    repos = {"ucloud-build-cache"}
+    cache_ref = (config.builder.buildx_cache_ref or "").strip()
+    if cache_ref:
+        parsed = registry_repository_tag_from_image_ref(cache_ref)
+        if parsed is not None and parsed[0]:
+            repos.add(parsed[0])
+    return repos
+
+
+def _repository_tagged_digests(repo_dir: Path) -> set[str]:
+    """Manifest digests referenced by any tag's ``current/link`` under ``repo_dir``."""
+
+    tags_dir = repo_dir / "_manifests" / "tags"
+    digests: set[str] = set()
+    try:
+        entries = list(os.scandir(tags_dir))
+    except FileNotFoundError:
+        return digests
+    for entry in entries:
+        try:
+            digest = (Path(entry.path) / "current" / "link").read_text(encoding="ascii").strip()
+        except OSError:
+            continue
+        if digest.startswith("sha256:"):
+            digests.add(digest)
+    return digests
+
+
+def _repository_revisions_with_mtime(repo_dir: Path) -> dict[str, datetime]:
+    """Manifest digests linked under ``_manifests/revisions/sha256`` and their link mtimes."""
+
+    rev_dir = repo_dir / "_manifests" / "revisions" / "sha256"
+    revisions: dict[str, datetime] = {}
+    try:
+        entries = list(os.scandir(rev_dir))
+    except FileNotFoundError:
+        return revisions
+    for entry in entries:
+        if len(entry.name) != 64 or any(ch not in "0123456789abcdef" for ch in entry.name):
+            continue
+        try:
+            mtime = os.stat(os.path.join(entry.path, "link")).st_mtime
+        except OSError:
+            continue
+        revisions["sha256:" + entry.name] = datetime.fromtimestamp(mtime, tz=timezone.utc)
+    return revisions
 
 
 def reference_retained_repositories(config: DeploymentConfig) -> dict[str, str]:
@@ -253,9 +307,14 @@ def run_reference_retention(
     if not repositories:
         return result
     catalog = set(client.catalog())
-    usage_snapshot, _data_dir, tag_time = _tag_clock(config, usage_store)
+    usage_snapshot, data_dir, tag_time = _tag_clock(config, usage_store)
     leased = usage_snapshot.active_lease_digests()
     now = utc_now()
+    repositories_dir = (
+        data_dir / "docker" / "registry" / "v2" / "repositories"
+        if data_dir is not None
+        else None
+    )
 
     def present(reason: str) -> bool:
         repository = repositories.get(reason, "")
@@ -278,7 +337,7 @@ def run_reference_retention(
             reason=reason, repository=repositories[reason], skipped=message
         )
 
-    outcomes: list[tuple[ReferenceRetentionDecision, list[RegistryTag]]] = []
+    outcomes: list[tuple[ReferenceRetentionDecision, list[RegistryTag], dict[str, Any]]] = []
     if present(SNAPSHOT_REASON):
         routing_store = open_routing_store(config.routing_file())
         try:
@@ -296,7 +355,7 @@ def run_reference_retention(
                     record.digest not in fresh and record.tag not in fresh
                 ),
             )
-        outcomes.append((decision, deleted_snapshots))
+        outcomes.append((decision, deleted_snapshots, {}))
 
     if present(ENVIRONMENT_REASON):
         environment_repository = repositories[ENVIRONMENT_REASON]
@@ -305,6 +364,13 @@ def run_reference_retention(
         from .gateway.image_roots import retention_view
 
         mapped_roots, dispatched = retention_view(config.routing_file())
+        orphan_candidates: list[str] = []
+        env_extra: dict[str, Any] = {}
+        env_repo_dir = (
+            repositories_dir.joinpath(*environment_repository.split("/"))
+            if repositories_dir is not None
+            else None
+        )
         if repository_prefix:
             decision = skip(
                 ENVIRONMENT_REASON,
@@ -335,12 +401,26 @@ def run_reference_retention(
                             (record.digest for record in decision.delete),
                         ),
                     )
+                if env_repo_dir is not None and env_repo_dir.is_dir():
+                    cutoff = now - timedelta(seconds=grace)
+                    tagged = _repository_tagged_digests(env_repo_dir)
+                    revisions = _repository_revisions_with_mtime(env_repo_dir)
+                    orphan_candidates = sorted(
+                        digest
+                        for digest, mtime in revisions.items()
+                        if digest not in tagged
+                        and digest not in live
+                        and (environment_repository, digest) not in leased
+                        and mtime < cutoff
+                    )
+                    env_extra["orphan_revisions"] = len(orphan_candidates)
             except (RegistryRequestError, ValueError) as exc:
                 decision = skip(
                     ENVIRONMENT_REASON, f"environment liveness unknown: {exc}"
                 )
         deleted_environments: list[RegistryTag] = []
-        if execute and decision.delete:
+        deleted_orphans = 0
+        if execute and (decision.delete or orphan_candidates):
             mapped_roots, dispatched = retention_view(config.routing_file())
             fresh = environment_live_identities(
                 client,
@@ -354,20 +434,51 @@ def run_reference_retention(
                 )
                 | mapped_roots,
             )
-            deleted_environments = execute_reference_prune(
-                client,
-                decision,
-                usage_store=usage_store,
-                still_unreferenced=still_unreferenced_environment(
-                    fresh, tag_time, now - timedelta(seconds=grace)
-                ),
-            )
-        outcomes.append((decision, deleted_environments))
+            if decision.delete:
+                deleted_environments = execute_reference_prune(
+                    client,
+                    decision,
+                    usage_store=usage_store,
+                    still_unreferenced=still_unreferenced_environment(
+                        fresh, tag_time, now - timedelta(seconds=grace)
+                    ),
+                )
+            if orphan_candidates and env_repo_dir is not None:
+                cutoff = now - timedelta(seconds=grace)
+                for start in range(0, len(orphan_candidates), REFERENCE_PRUNE_BATCH):
+                    batch = orphan_candidates[start : start + REFERENCE_PRUNE_BATCH]
+                    with usage_store.lease_fence() as snapshot:
+                        fresh_leased = snapshot.active_lease_digests()
+                        fresh_tagged = _repository_tagged_digests(env_repo_dir)
+                        fresh_revs = _repository_revisions_with_mtime(env_repo_dir)
+                        for digest in batch:
+                            mtime = fresh_revs.get(digest)
+                            if (
+                                mtime is None
+                                or mtime >= cutoff
+                                or digest in fresh
+                                or digest in fresh_tagged
+                                or (environment_repository, digest) in fresh_leased
+                            ):
+                                continue
+                            try:
+                                client.delete_manifest(environment_repository, digest)
+                            except RegistryRequestError as exc:
+                                if exc.status_code != 404:
+                                    continue
+                                continue
+                            deleted_orphans += 1
+                env_extra["deleted_orphan_revisions"] = deleted_orphans
+        outcomes.append((decision, deleted_environments, env_extra))
 
-    for decision, deleted in outcomes:
+    for decision, deleted, extra in outcomes:
         item = decision.to_dict()
+        item.update(extra)
         if execute:
-            item["deleted_manifests"] = len({record.digest for record in deleted})
+            item["deleted_manifests"] = (
+                len({record.digest for record in deleted})
+                + int(extra.get("deleted_orphan_revisions") or 0)
+            )
             item["deleted_tags"] = len(deleted)
         result["decisions"].append(item)
     return result
@@ -538,6 +649,201 @@ def run_rafs_oci_release(
     return summary, released_tags, deleted_count
 
 
+def run_build_cache_prune(
+    config: DeploymentConfig,
+    client: RegistryClient,
+    usage_store: RegistryUsageStore,
+    *,
+    remaining_images: list[RegistryTag],
+    execute: bool,
+) -> tuple[dict[str, Any], set[tuple[str, str]], int]:
+    """Keep only the newest ``BUILD_CACHE_KEEP_LIMIT`` digests in build-cache repositories."""
+
+    cache_repos = build_cache_repositories(config)
+    keep_limit = min(max(0, config.registry_keep_per_repository), BUILD_CACHE_KEEP_LIMIT)
+    usage_snapshot, _data_dir, tag_time = _tag_clock(config, usage_store)
+    leased = usage_snapshot.active_lease_digests()
+    now = utc_now()
+    grace = config.registry_reference_grace_seconds
+    cutoff = now - timedelta(seconds=grace)
+
+    by_repo: dict[str, dict[str, list[RegistryTag]]] = {}
+    for record in remaining_images:
+        if record.repository in cache_repos:
+            by_repo.setdefault(record.repository, {}).setdefault(record.digest, []).append(record)
+
+    candidates: list[RegistryTag] = []
+    kept = {"limit": 0, "leased": 0, "grace": 0, "age_unknown": 0}
+    for repo, by_digest in sorted(by_repo.items()):
+        timed: list[tuple[datetime | None, str, list[RegistryTag]]] = []
+        for digest, aliases in by_digest.items():
+            times = [tag_time(alias) for alias in aliases]
+            newest = max((t for t in times if t is not None), default=None)
+            timed.append((newest, digest, aliases))
+        timed.sort(
+            key=lambda item: (item[0] is not None, item[0] or datetime.min.replace(tzinfo=timezone.utc), item[1]),
+            reverse=True,
+        )
+        protected: set[str] = set()
+        for newest, digest, _aliases in timed:
+            if len(protected) >= keep_limit:
+                break
+            protected.add(digest)
+        for newest, digest, aliases in timed:
+            if digest in protected:
+                kept["limit"] += 1
+                continue
+            if (repo, digest) in leased:
+                kept["leased"] += 1
+                continue
+            if newest is None:
+                kept["age_unknown"] += 1
+                continue
+            if newest >= cutoff:
+                kept["grace"] += 1
+                continue
+            candidates.extend(aliases)
+
+    summary: dict[str, Any] = {
+        "execute": bool(execute),
+        "keep_limit": keep_limit,
+        "candidates": len({(item.repository, item.digest) for item in candidates}),
+        "kept": kept,
+        "deleted_manifests": 0,
+        "deleted_tags": 0,
+    }
+    if not execute or not candidates:
+        return summary, set(), 0
+    deleted = execute_reference_prune(
+        client,
+        candidates,
+        usage_store=usage_store,
+        unused_since=cutoff,
+    )
+    deleted_manifests = len({(item.repository, item.digest) for item in deleted})
+    summary["deleted_manifests"] = deleted_manifests
+    summary["deleted_tags"] = len(deleted)
+    return summary, {(item.repository, item.tag) for item in deleted}, deleted_manifests
+
+
+def run_orphan_revision_prune(
+    config: DeploymentConfig,
+    client: RegistryClient,
+    usage_store: RegistryUsageStore,
+    *,
+    repository_prefix: str,
+    execute: bool,
+) -> tuple[dict[str, Any], int]:
+    """Delete untagged orphan manifest revisions in managed and build-cache repositories."""
+
+    usage_snapshot, data_dir, _tag_time = _tag_clock(config, usage_store)
+    if data_dir is None:
+        return {"skipped": "non_filesystem_registry"}, 0
+    from .chunk_migrate import manifest_readers
+    from .registry_sweep import DistributionTree
+
+    cache_repos = build_cache_repositories(config)
+    now = utc_now()
+    grace = config.registry_reference_grace_seconds
+    cutoff = now - timedelta(seconds=grace)
+    leased = usage_snapshot.active_lease_digests()
+
+    tree = DistributionTree(data_dir)
+    raw_candidates: list[tuple[str, Path, str]] = []
+    skipped_recent = 0
+    skipped_leased = 0
+    for name, repo_dir in tree.repository_roots():
+        if repository_prefix and not name.startswith(repository_prefix):
+            continue
+        if not (name.startswith("ucloud-managed/") or name in cache_repos):
+            continue
+        tagged = _repository_tagged_digests(repo_dir)
+        for digest, mtime in sorted(_repository_revisions_with_mtime(repo_dir).items()):
+            if digest in tagged:
+                continue
+            if mtime >= cutoff:
+                skipped_recent += 1
+                continue
+            if (name, digest) in leased:
+                skipped_leased += 1
+                continue
+            raw_candidates.append((name, repo_dir, digest))
+
+    summary: dict[str, Any] = {
+        "execute": bool(execute),
+        "candidates": 0,
+        "skipped_recent": skipped_recent,
+        "skipped_leased": skipped_leased,
+        "skipped_referenced": 0,
+        "deleted_revisions": 0,
+        "errors": {},
+    }
+    if not raw_candidates:
+        return summary, 0
+
+    routing_store = open_routing_store(config.routing_file())
+    live_routes = routing_image_identities(routing_store)
+    readers = manifest_readers(routing_store)
+    unreleased_images: set[tuple[str, str]] = set()
+    if any(name.startswith("ucloud-managed/") for name, _, _ in raw_candidates):
+        from .gateway.image_resolution import GatewayImageStore
+        from .gateway.image_roots import ImageRootsStore
+
+        oci_released = ImageRootsStore(routing_store).oci_released()
+        for record in GatewayImageStore(routing_store).load().values():
+            if not record.manifest_digest:
+                continue
+            parsed = registry_repository_tag_from_image_ref(record.tag)
+            if parsed is None:
+                continue
+            key = (parsed[0], record.manifest_digest)
+            if key not in oci_released:
+                unreleased_images.add(key)
+
+    eligible: list[tuple[str, Path, str]] = []
+    for name, repo_dir, digest in raw_candidates:
+        if (
+            f"{name}@{digest}" in live_routes
+            or (name, digest) in readers
+            or (name, digest) in unreleased_images
+        ):
+            summary["skipped_referenced"] += 1
+            continue
+        eligible.append((name, repo_dir, digest))
+
+    summary["candidates"] = len(eligible)
+    if not execute or not eligible:
+        return summary, 0
+
+    deleted = 0
+    fresh_routes = routing_image_identities(routing_store)
+    fresh_readers = manifest_readers(routing_store)
+    for start in range(0, len(eligible), REFERENCE_PRUNE_BATCH):
+        batch = eligible[start : start + REFERENCE_PRUNE_BATCH]
+        with usage_store.lease_fence() as snapshot:
+            fresh_leased = snapshot.active_lease_digests()
+            for name, repo_dir, digest in batch:
+                if (
+                    (name, digest) in fresh_leased
+                    or f"{name}@{digest}" in fresh_routes
+                    or (name, digest) in fresh_readers
+                    or digest in _repository_tagged_digests(repo_dir)
+                ):
+                    continue
+                mtime = _repository_revisions_with_mtime(repo_dir).get(digest)
+                if mtime is None or mtime >= cutoff:
+                    continue
+                try:
+                    client.delete_manifest(name, digest)
+                except RegistryRequestError as exc:
+                    if exc.status_code != 404:
+                        summary["errors"][f"{name}@{digest}"] = f"{type(exc).__name__}: {exc}"[:200]
+                    continue
+                deleted += 1
+    summary["deleted_revisions"] = deleted
+    return summary, deleted
+
+
 def summarize_registry_prune_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """Compact summary of a registry-prune plan suitable for systemd/syslog output."""
     summary: dict[str, Any] = {}
@@ -638,6 +944,21 @@ def run_registry_prune(
             item.to_dict() for item in dedupe_image_records(removed)
         ]
 
+    build_cache_summary, build_cache_deleted_tags, build_cache_deleted_manifests = run_build_cache_prune(
+        config,
+        client,
+        usage_store,
+        remaining_images=[
+            record
+            for record in image_records
+            if (record.repository, record.tag) not in removed_images
+        ],
+        execute=execute,
+    )
+    plan["build_cache_prune"] = build_cache_summary
+    if execute and build_cache_deleted_tags:
+        removed_images |= build_cache_deleted_tags
+
     rafs_release, rafs_released_tags, rafs_deleted_manifests = run_rafs_oci_release(
         config,
         client,
@@ -653,6 +974,15 @@ def run_registry_prune(
     plan["rafs_oci_release"] = rafs_release
     if execute and rafs_released_tags:
         removed_images |= rafs_released_tags
+
+    orphan_summary, orphan_deleted_revisions = run_orphan_revision_prune(
+        config,
+        client,
+        usage_store,
+        repository_prefix=repository_prefix,
+        execute=execute,
+    )
+    plan["orphan_revisions"] = orphan_summary
 
     evicted: list[RegistryTag] = []
     usage = disk_usage_fn(config) if evict_lru else None
@@ -702,7 +1032,9 @@ def run_registry_prune(
         deleted_manifests = len(
             {(item.repository, item.digest) for item in (*deleted, *evicted)}
         )
+        deleted_manifests += build_cache_deleted_manifests
         deleted_manifests += rafs_deleted_manifests
+        deleted_manifests += orphan_deleted_revisions
         deleted_manifests += sum(
             item["deleted_manifests"] for item in reference["decisions"]
         )
