@@ -837,7 +837,7 @@ class _GatewayReplicas:
                 child.terminate()
         for child in self._children:
             try:
-                child.wait(timeout=20)
+                child.wait(timeout=40)
             except subprocess.TimeoutExpired:
                 child.kill()
 

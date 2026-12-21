@@ -1935,7 +1935,7 @@ class UvicornGatewayServer:
             access_log=False,
             lifespan="on",
             timeout_keep_alive=5,
-            timeout_graceful_shutdown=5,
+            timeout_graceful_shutdown=35,
         )
         uv_server = uvicorn.Server(config)
         if not is_main:
@@ -1963,7 +1963,7 @@ class UvicornGatewayServer:
             uv = self._uvicorn_server
         if uv is not None:
             uv.should_exit = True
-        self._stopped.wait(timeout=10.0)
+        self._stopped.wait(timeout=40.0)
 
     def server_close(self) -> None:
         with self._lock:

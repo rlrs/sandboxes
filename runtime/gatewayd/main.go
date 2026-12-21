@@ -126,14 +126,14 @@ func main() {
 
 	go func() {
 		<-ctx.Done()
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer shutCancel()
 		if tunnelSrv != nil {
 			_ = tunnelSrv.Shutdown(shutCtx)
 		}
+		_ = srv.Shutdown(shutCtx)
 		fd.tunnels.Close()
 		fd.forwards.Close()
-		_ = srv.Shutdown(shutCtx)
 	}()
 
 	log.Printf("ucloud-gatewayd: listening on %s -> upstream %s (heartbeat_ttl=%s route_ttl=%s)",
