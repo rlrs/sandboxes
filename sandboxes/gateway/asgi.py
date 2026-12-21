@@ -85,6 +85,7 @@ from .node_rpc import (
     DEFAULT_MAX_PROXY_ERROR_BYTES,
     DEFAULT_MAX_PROXY_RESPONSE_BYTES,
     DEFAULT_PROXY_TIMEOUT_SECONDS,
+    NODE_CONNECT_RETRY_ATTEMPTS,
     PROXY_STREAM_CHUNK_BYTES,
     ProxiedResponse,
     _httpx_timeout,
@@ -526,20 +527,31 @@ async def _execute_streaming_download(
     close_connection: bool,
     trace_id: str | None,
 ) -> Response:
-    try:
-        req = client.build_request(
-            deferred.method,
-            deferred.url,
-            headers=deferred.headers,
-            content=deferred.body,
-            timeout=_httpx_timeout(deferred.timeout),
-        )
-        upstream = await client.send(req, stream=True)
-    except (httpx.HTTPError, OSError) as exc:
-        status, hdrs, body = finalize_proxied_response(node_transport_error_response(exc))
-        return _build_gateway_response(
-            status, list(hdrs.items()), body, close_connection=close_connection, trace_id=trace_id,
-        )
+    upstream = None
+    for attempt in range(NODE_CONNECT_RETRY_ATTEMPTS):
+        try:
+            req = client.build_request(
+                deferred.method,
+                deferred.url,
+                headers=deferred.headers,
+                content=deferred.body,
+                timeout=_httpx_timeout(deferred.timeout),
+            )
+            upstream = await client.send(req, stream=True)
+            break
+        except httpx.ConnectTimeout as exc:
+            if attempt + 1 < NODE_CONNECT_RETRY_ATTEMPTS:
+                continue
+            status, hdrs, body = finalize_proxied_response(node_transport_error_response(exc))
+            return _build_gateway_response(
+                status, list(hdrs.items()), body, close_connection=close_connection, trace_id=trace_id,
+            )
+        except (httpx.HTTPError, OSError) as exc:
+            status, hdrs, body = finalize_proxied_response(node_transport_error_response(exc))
+            return _build_gateway_response(
+                status, list(hdrs.items()), body, close_connection=close_connection, trace_id=trace_id,
+            )
+    assert upstream is not None
 
     if upstream.status_code >= 400:
         try:

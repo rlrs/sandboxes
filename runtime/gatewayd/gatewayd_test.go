@@ -404,3 +404,49 @@ func TestHighConcurrency1500FastPathPolls(t *testing.T) {
 		t.Fatalf("expected all %d requests on fast path (worker=%d upstream=%d)", total, workerHits.Load(), upstreamHits.Load())
 	}
 }
+
+func TestBatchDeleteEvictsOnlyGroupPrefix(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	fd, err := NewGatewayFrontDoor(upstream.URL, testCreds(), 45*time.Second, 300*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	fd.state.UpsertWorker(WorkerEntry{
+		JobID: "job-1", NodeID: "node-1", NodeURL: "http://10.0.0.1:8090", NodeEpoch: "ep1",
+	}, now)
+	for _, id := range []string{"vf-abc-0000", "vf-abc-0001", "vf-other-0000", "single-1"} {
+		fd.state.SetSandboxRoute(SandboxRouteEntry{
+			SandboxID: id, NodeID: "node-1", JobID: "job-1", Generation: 1, NodeURL: "http://10.0.0.1:8090",
+		}, now)
+	}
+
+	gw := httptest.NewServer(fd)
+	defer gw.Close()
+
+	req, _ := http.NewRequest(http.MethodDelete, gw.URL+"/v1/sandboxes:batch/vf-abc", nil)
+	req.Header.Set("Authorization", "Bearer sdk-secret-test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch delete failed: %v", err)
+	}
+	resp.Body.Close()
+
+	if _, _, ok := fd.state.LookupSandbox("vf-abc-0000", time.Now()); ok {
+		t.Fatalf("expected vf-abc-0000 to be evicted")
+	}
+	if _, _, ok := fd.state.LookupSandbox("vf-abc-0001", time.Now()); ok {
+		t.Fatalf("expected vf-abc-0001 to be evicted")
+	}
+	if _, _, ok := fd.state.LookupSandbox("vf-other-0000", time.Now()); !ok {
+		t.Fatalf("expected unrelated group member vf-other-0000 to stay cached")
+	}
+	if _, _, ok := fd.state.LookupSandbox("single-1", time.Now()); !ok {
+		t.Fatalf("expected unrelated sandbox single-1 to stay cached")
+	}
+}

@@ -52,6 +52,12 @@ func classifyRequest(method, rawPath string) ParsedRoute {
 		return ParsedRoute{Kind: RouteHeartbeat}
 	}
 	if method == http.MethodDelete && strings.HasPrefix(rawPath, "/v1/sandboxes:batch/") {
+		rawGroup := strings.TrimPrefix(rawPath, "/v1/sandboxes:batch/")
+		if rawGroup != "" && !strings.Contains(rawGroup, "/") {
+			if groupID, err := url.PathUnescape(rawGroup); err == nil && groupID != "" && !strings.Contains(groupID, "/") {
+				return ParsedRoute{Kind: RouteBatchEvict, SandboxID: groupID}
+			}
+		}
 		return ParsedRoute{Kind: RouteBatchEvict}
 	}
 	if strings.HasPrefix(rawPath, "/v1/exec/") {
@@ -233,6 +239,19 @@ func (s *RouteState) EvictSandbox(sandboxID string) {
 	}
 	s.mu.Lock()
 	delete(s.routes, sandboxID)
+	s.mu.Unlock()
+}
+
+func (s *RouteState) EvictSandboxPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	s.mu.Lock()
+	for id := range s.routes {
+		if strings.HasPrefix(id, prefix) {
+			delete(s.routes, id)
+		}
+	}
 	s.mu.Unlock()
 }
 

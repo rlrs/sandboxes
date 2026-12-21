@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.12.11 - 2026-12-21 (gateway, gatewayd, builders, store)
+
+- **Fix `path_ordered_layer()` PAX header corruption on long hardlinks and surface `nydus-image` stderr (`sandboxes/chunk_convert.py`):**
+  - Clear stale `pax_headers["path"]`, `pax_headers["linkpath"]`, and `pax_headers["size"]` entries when reordering files and swapping hardlink targets (fixing `nydus-image create` failures on `>100`-byte paths such as `.pnpm` packages).
+  - Include `nydus-image` `stderr` tail in raised errors instead of hiding it behind `CalledProcessError`.
+- **Release `chunk-index` layer claims on conversion failure (`sandboxes/chunk_index.py`, `sandboxes/chunk_convert.py`):**
+  - Add `POST /v1/layers/release` (`ChunkIndex.release_layer`, `ChunkIndexClient.release_layer`) and invoke it on failure in `RafsConverter._layer()` so a failing layer conversion does not leak a 30-minute lease that blocks subsequent builders.
+- **Eliminate transient TCP connect timeouts and route-cache thrash on the gateway (`sandboxes/gateway/node_rpc.py`, `sandboxes/gateway/asgi.py`, `runtime/gatewayd/`):**
+  - Retry TCP connect timeouts (3 attempts, `1.5s` connect timeout per attempt) on fresh ephemeral ports in Python `node_rpc` (`proxy`, `async_proxy`, streaming downloads) and `ucloud-gatewayd` (`workerTransport.DialContext`) — safe for all HTTP methods since connect occurs before any request bytes are sent.
+  - Increase Python `node_rpc` keepalive pool (`max_keepalive_connections = 512`, `keepalive_expiry = 60s`).
+  - Scope `DELETE /v1/sandboxes:batch/<group_id>` eviction in `ucloud-gatewayd` to `<group_id>-*` (`EvictSandboxPrefix`) instead of wiping the entire route cache (`EvictAllSandboxes`), raise default `--route-cache-ttl` to `300s`, and raise `upstreamTransport.ResponseHeaderTimeout` from `360s` to `660s` (above the 600s placement deadline).
+
 ## 0.12.10 - 2026-12-15 (gateway, builders)
 
 - **Break `registry-pressure --when-idle` disk-full deadlock (`sandboxes/systemd.py`):**

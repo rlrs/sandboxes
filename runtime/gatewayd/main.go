@@ -38,7 +38,7 @@ func main() {
 	sandboxTokenFile := flag.String("sandbox-api-token-file", "", "Path to public sandbox API bearer token")
 	nodeControlTokenFile := flag.String("node-control-token-file", "", "Path to worker node-control bearer token")
 	heartbeatTTL := flag.Duration("heartbeat-ttl", 45*time.Second, "Worker heartbeat freshness TTL")
-	routeTTL := flag.Duration("route-cache-ttl", 30*time.Second, "Bounded TTL for cached live sandbox routes")
+	routeTTL := flag.Duration("route-cache-ttl", 300*time.Second, "Bounded TTL for cached live sandbox routes")
 	seedInterval := flag.Duration("seed-interval", 10*time.Second, "Interval to refresh worker table from upstream /v1/nodes")
 	flag.Parse()
 

@@ -353,6 +353,47 @@ class TreeTests(unittest.TestCase):
         self.assertFalse(path_ordered_layer(ordered, self.root / "again.tar"))
         self.assertFalse((self.root / "again.tar").exists())
 
+    def test_path_ordered_layer_rewrites_long_pax_hardlink_headers(self):
+        # Paths >100 bytes carry PAX 'path'/'linkpath' headers; swapping a hardlink
+        # ahead of its target must clear stale PAX headers so tar readers and
+        # nydus-image resolve the swapped primary and link targets accurately.
+        long_target = (
+            "bingo/node_modules/.pnpm/istanbul-reports@3.1.7/node_modules/"
+            "istanbul-reports/lib/html-spa/assets/sort-arrow-sprite.png"
+        )
+        long_link = (
+            "bingo/node_modules/.pnpm/istanbul-reports@3.1.7/node_modules/"
+            "istanbul-reports/lib/html/assets/sort-arrow-sprite.png"
+        )
+        self.assertGreater(len(long_target), 100)
+        self.assertGreater(len(long_link), 100)
+        source = self.tars(layer([(long_target, b"png-bytes"), (long_link, ("link", long_target))]))[0]
+        ordered = self.root / "ordered-long.tar"
+        self.assertTrue(path_ordered_layer(source, ordered))
+        with tarfile.open(ordered) as reader:
+            members = reader.getmembers()
+            self.assertEqual([m.name for m in members], [long_link, long_target])
+            self.assertTrue(members[0].isfile())
+            self.assertEqual(reader.extractfile(members[0]).read(), b"png-bytes")
+            self.assertTrue(members[1].islnk())
+            self.assertEqual(members[1].linkname, long_link)
+        self.assertFalse(path_ordered_layer(ordered, self.root / "ordered-long-again.tar"))
+
+    def test_failed_layer_conversion_releases_claim_and_reports_stderr(self):
+        store = ChunkStoreFixture(self, signer=signing())
+        images = sample_images(store.client)
+        bad_script = self.root / "fake-nydus-fail.sh"
+        bad_script.write_text("#!/bin/sh\necho 'synthetic nydus failure detail' >&2\nexit 1\n")
+        bad_script.chmod(0o755)
+        failing = dataclasses.replace(store.converter, nydus_image=str(bad_script), owner="builder-a")
+        with self.assertRaises(RuntimeError) as raised:
+            failing.convert(REPOSITORY, "a")
+        self.assertIn("synthetic nydus failure detail", str(raised.exception))
+        # Another builder can claim the same layer immediately instead of waiting out the lease.
+        other = dataclasses.replace(store.converter, owner="builder-b")
+        result = other.convert(REPOSITORY, "a")
+        self.assertEqual(result["source_image"], images[0][1])
+
     def test_overlay_whiteouts_for_per_layer_stacking(self):
         source = self.tars(layer([("d/.wh.x", b""), ("e/.wh..wh..opq", b""), ("e/new", b"5")], compress=False))[0]
         overlay_whiteouts(source, self.root / "overlay.tar")

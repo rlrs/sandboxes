@@ -69,7 +69,7 @@ class CreateImageWaitTests(unittest.TestCase):
     def test_long_pull_read_timeout_does_not_allow_long_connection_or_pool_wait(self):
         timeout = node_rpc._httpx_timeout(1800)
         self.assertEqual(timeout.pool, 5)
-        self.assertEqual(timeout.connect, 5)
+        self.assertEqual(timeout.connect, node_rpc.NODE_CONNECT_RETRY_TIMEOUT_SECONDS)
         self.assertEqual(timeout.read, 1800)
 
     def test_only_workers_with_an_unknown_cache_cost_an_image_probe(self):

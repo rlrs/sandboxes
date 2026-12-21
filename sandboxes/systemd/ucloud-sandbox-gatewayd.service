@@ -14,7 +14,7 @@ ExecStart=/usr/local/libexec/ucloud-gatewayd \
   --sandbox-api-token-file /var/lib/ucloud-sandboxes/state/sandbox-api-token \
   --node-control-token-file /var/lib/ucloud-sandboxes/state/node-control-token \
   --heartbeat-ttl 45s \
-  --route-cache-ttl 30s
+  --route-cache-ttl 300s
 LimitNOFILE=65536
 Restart=always
 RestartSec=1

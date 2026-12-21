@@ -16,10 +16,12 @@ from ..telemetry import Telemetry
 
 DEFAULT_PROXY_TIMEOUT_SECONDS = 60
 NODE_CONNECT_TIMEOUT_SECONDS = 5
+NODE_CONNECT_RETRY_TIMEOUT_SECONDS = 1.5
+NODE_CONNECT_RETRY_ATTEMPTS = 3
 DEFAULT_MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_PROXY_ERROR_BYTES = 1024 * 1024
 PROXY_STREAM_CHUNK_BYTES = 64 * 1024
-NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN = 128
+NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN = 512
 
 _HOP_BY_HOP_REQUEST_HEADERS = frozenset({
     "host",
@@ -83,8 +85,8 @@ class PreparedNodeRequest:
 
 _SYNC_LIMITS = httpx.Limits(
     max_connections=512,
-    max_keepalive_connections=NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN,
-    keepalive_expiry=30.0,
+    max_keepalive_connections=256,
+    keepalive_expiry=60.0,
 )
 _SYNC_CLIENT = httpx.Client(follow_redirects=False, limits=_SYNC_LIMITS)
 
@@ -95,7 +97,7 @@ def make_async_node_client(*, max_connections: int = 1024) -> httpx.AsyncClient:
         limits=httpx.Limits(
             max_connections=max_connections,
             max_keepalive_connections=NODE_HTTP_POOL_CONNECTIONS_PER_ORIGIN,
-            keepalive_expiry=30.0,
+            keepalive_expiry=60.0,
         ),
     )
 
@@ -155,8 +157,9 @@ def build_request(
 
 
 def _httpx_timeout(timeout_seconds: float) -> httpx.Timeout:
-    connect = min(float(timeout_seconds), float(NODE_CONNECT_TIMEOUT_SECONDS))
-    return httpx.Timeout(connect=connect, read=float(timeout_seconds), write=float(timeout_seconds), pool=connect)
+    connect = min(float(timeout_seconds), float(NODE_CONNECT_RETRY_TIMEOUT_SECONDS))
+    pool = min(float(timeout_seconds), float(NODE_CONNECT_TIMEOUT_SECONDS))
+    return httpx.Timeout(connect=connect, read=float(timeout_seconds), write=float(timeout_seconds), pool=pool)
 
 
 def _read_httpx_bounded(response: httpx.Response, *, max_bytes: int) -> bytes:
@@ -209,46 +212,53 @@ def proxy(
     if is_stream:
         proxy_attributes.update({"upload.streaming": True, "upload.bytes": body.length})
     headers = node_request_headers(proxied, allow_body_keep_alive=allow_body_keep_alive)
-    content = _stream_chunks(body) if is_stream else body
-    try:
-        with telemetry.span("gateway.node_response_headers", attributes=proxy_attributes) as headers_span:
-            with _SYNC_CLIENT.stream(
-                method,
-                proxied.full_url,
-                headers=headers,
-                content=content,
-                timeout=_httpx_timeout(timeout_seconds),
-            ) as response:
-                if is_stream:
-                    headers_span.set_attribute("upload.received_bytes", body.length - body.remaining)
-                    if body.remaining == 0:
-                        on_upload_consumed()
-                headers_span.set_attribute("http.response.status_code", response.status_code)
-                limit = (
-                    DEFAULT_MAX_PROXY_ERROR_BYTES
-                    if response.status_code >= 400
-                    else DEFAULT_MAX_PROXY_RESPONSE_BYTES
-                )
-                try:
-                    with telemetry.span(
-                        "gateway.node_response_body",
-                        attributes={**proxy_attributes, "http.response.status_code": response.status_code},
-                    ) as body_span:
-                        response_body = _read_httpx_bounded(response, max_bytes=limit)
-                        body_span.set_attribute("http.response.body.size", len(response_body))
-                except ProxyResponseTooLargeError:
-                    return proxy_response_too_large(limit)
-                return ProxiedResponse(response.status_code, dict(response.headers), response_body)
-    except ValueError as exc:
-        if not is_stream:
-            raise
-        return ProxiedResponse(
-            HTTPStatus.BAD_REQUEST,
-            {"Content-Type": "application/json"},
-            json.dumps({"error": str(exc)}).encode(),
-        )
-    except (httpx.HTTPError, OSError) as exc:
-        return node_transport_error_response(exc)
+    for attempt in range(NODE_CONNECT_RETRY_ATTEMPTS):
+        content = _stream_chunks(body) if is_stream else body
+        try:
+            with telemetry.span("gateway.node_response_headers", attributes=proxy_attributes) as headers_span:
+                with _SYNC_CLIENT.stream(
+                    method,
+                    proxied.full_url,
+                    headers=headers,
+                    content=content,
+                    timeout=_httpx_timeout(timeout_seconds),
+                ) as response:
+                    if is_stream:
+                        headers_span.set_attribute("upload.received_bytes", body.length - body.remaining)
+                        if body.remaining == 0:
+                            on_upload_consumed()
+                    headers_span.set_attribute("http.response.status_code", response.status_code)
+                    limit = (
+                        DEFAULT_MAX_PROXY_ERROR_BYTES
+                        if response.status_code >= 400
+                        else DEFAULT_MAX_PROXY_RESPONSE_BYTES
+                    )
+                    try:
+                        with telemetry.span(
+                            "gateway.node_response_body",
+                            attributes={**proxy_attributes, "http.response.status_code": response.status_code},
+                        ) as body_span:
+                            response_body = _read_httpx_bounded(response, max_bytes=limit)
+                            body_span.set_attribute("http.response.body.size", len(response_body))
+                    except ProxyResponseTooLargeError:
+                        return proxy_response_too_large(limit)
+                    return ProxiedResponse(response.status_code, dict(response.headers), response_body)
+        except httpx.ConnectTimeout as exc:
+            # TCP connect timed out before any request bytes were sent; safe to retry on a fresh ephemeral port.
+            if attempt + 1 < NODE_CONNECT_RETRY_ATTEMPTS and (not is_stream or body.remaining == body.length):
+                continue
+            return node_transport_error_response(exc)
+        except ValueError as exc:
+            if not is_stream:
+                raise
+            return ProxiedResponse(
+                HTTPStatus.BAD_REQUEST,
+                {"Content-Type": "application/json"},
+                json.dumps({"error": str(exc)}).encode(),
+            )
+        except (httpx.HTTPError, OSError) as exc:
+            return node_transport_error_response(exc)
+    raise AssertionError("unreachable")
 
 
 async def async_proxy(
@@ -262,22 +272,28 @@ async def async_proxy(
     response_limit: int = DEFAULT_MAX_PROXY_RESPONSE_BYTES,
 ) -> ProxiedResponse:
     """One bounded asynchronous worker RPC via httpx.AsyncClient."""
-    try:
-        async with client.stream(
-            method,
-            url,
-            headers=headers,
-            content=body,
-            timeout=_httpx_timeout(timeout_seconds),
-        ) as response:
-            limit = DEFAULT_MAX_PROXY_ERROR_BYTES if response.status_code >= 400 else response_limit
-            try:
-                response_body = await _aread_httpx_bounded(response, max_bytes=limit)
-            except ProxyResponseTooLargeError:
-                return proxy_response_too_large(limit)
-            return ProxiedResponse(response.status_code, dict(response.headers), response_body)
-    except (httpx.HTTPError, OSError) as exc:
-        return node_transport_error_response(exc)
+    for attempt in range(NODE_CONNECT_RETRY_ATTEMPTS):
+        try:
+            async with client.stream(
+                method,
+                url,
+                headers=headers,
+                content=body,
+                timeout=_httpx_timeout(timeout_seconds),
+            ) as response:
+                limit = DEFAULT_MAX_PROXY_ERROR_BYTES if response.status_code >= 400 else response_limit
+                try:
+                    response_body = await _aread_httpx_bounded(response, max_bytes=limit)
+                except ProxyResponseTooLargeError:
+                    return proxy_response_too_large(limit)
+                return ProxiedResponse(response.status_code, dict(response.headers), response_body)
+        except httpx.ConnectTimeout as exc:
+            if attempt + 1 < NODE_CONNECT_RETRY_ATTEMPTS:
+                continue
+            return node_transport_error_response(exc)
+        except (httpx.HTTPError, OSError) as exc:
+            return node_transport_error_response(exc)
+    raise AssertionError("unreachable")
 
 
 def finalize_proxied_response(proxied: ProxiedResponse) -> tuple[int, dict[str, str], bytes]:

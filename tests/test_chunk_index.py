@@ -264,6 +264,11 @@ class IndexTests(unittest.TestCase):
         diff_id = "sha256:" + "d" * 64
         self.assertEqual(writer.claim_layer(diff_id, "conv", "one")["state"], "claimed")
         self.assertEqual(writer.claim_layer(diff_id, "conv", "two")["state"], "busy")
+        self.assertEqual(writer.release_layer(diff_id, "conv", "two"), {"released": False})
+        self.assertEqual(writer.release_layer(diff_id, "conv", "one"), {"released": True})
+        self.assertEqual(writer.claim_layer(diff_id, "conv", "two")["state"], "claimed")
+        self.assertEqual(writer.release_layer(diff_id, "conv", "two"), {"released": True})
+        self.assertEqual(writer.claim_layer(diff_id, "conv", "one")["state"], "claimed")
         self.assertEqual(writer.claim_layer(diff_id, "conv", "one")["state"], "claimed")  # The owner's rerun.
         first = self.pack([a, b], "first")
         with self.assertRaises(RegistryRequestError):  # The layer bootstrap is not durable yet.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -70,12 +71,31 @@ func NewGatewayFrontDoor(
 	if err != nil {
 		return nil, err
 	}
+	workerDialer := &net.Dialer{
+		Timeout:   1500 * time.Millisecond,
+		KeepAlive: 30 * time.Second,
+	}
+	retryDialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var lastErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			conn, err := workerDialer.DialContext(ctx, network, addr)
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			var netErr net.Error
+			if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &netErr) && netErr.Timeout()) {
+				return nil, err
+			}
+		}
+		return nil, lastErr
+	}
 	workerTransport := &http.Transport{
-		Proxy: nil,
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 nil,
+		DialContext:           retryDialContext,
 		MaxIdleConns:          4096,
 		MaxIdleConnsPerHost:   512,
 		MaxConnsPerHost:       0,
@@ -93,7 +113,7 @@ func NewGatewayFrontDoor(
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   256,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 360 * time.Second,
+		ResponseHeaderTimeout: 660 * time.Second,
 		DisableCompression:    true,
 	}
 	state := NewRouteState(heartbeatTTL, routeTTL)
@@ -196,7 +216,11 @@ func (g *GatewayFrontDoor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.upstreamProxy.ServeHTTP(w, r)
 		return
 	case RouteBatchEvict:
-		g.state.EvictAllSandboxes()
+		if parsed.SandboxID != "" {
+			g.state.EvictSandboxPrefix(parsed.SandboxID + "-")
+		} else {
+			g.state.EvictAllSandboxes()
+		}
 		g.stats.UpstreamDirect.Add(1)
 		g.upstreamProxy.ServeHTTP(w, r)
 		return

@@ -451,6 +451,25 @@ class ChunkIndex:
                 self._writer.execute("ROLLBACK")
                 raise
 
+    def release_layer(self, diff_id, converter, owner):
+        """Drop ``owner``'s unfinished claim so another builder does not wait out the lease."""
+        key = bytes.fromhex(require_digest(diff_id)[7:])
+        with self._write_lock:
+            self._writer.execute("BEGIN IMMEDIATE")
+            try:
+                before = self._writer.total_changes
+                self._writer.execute(
+                    "UPDATE layers SET claimed_until = 0 "
+                    "WHERE diff_id = ? AND converter = ? AND owner = ? AND bootstrap IS NULL",
+                    (key, converter, owner),
+                )
+                released = self._writer.total_changes > before
+                self._writer.execute("COMMIT")
+                return {"released": released}
+            except BaseException:
+                self._writer.execute("ROLLBACK")
+                raise
+
     def commit(self, packs, layer=None, now=None, supersede=()):
         """Record durable packs and complete a layer in one transaction (§3 step 5).
 
@@ -715,6 +734,11 @@ def _claim(service, request):
                                      _converter(request["owner"]))
 
 
+def _release(service, request):
+    return service.index.release_layer(request["diff_id"], _converter(request["converter"]),
+                                       _converter(request["owner"]))
+
+
 def _reserve(service, path, body):
     owners = parse_qs(urlsplit(path).query).get("owner", [])
     if len(owners) != 1:
@@ -777,6 +801,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/v1/chunks/reserve": (32 * MAX_MAP_ENTRIES, lambda body: _reserve(service, self.path, body)),
             "/v1/chunks/commit": (_MAX_JSON, lambda body: service.commit(json.loads(body))),
             "/v1/layers/claim": (_MAX_JSON, lambda body: _claim(service, json.loads(body))),
+            "/v1/layers/release": (_MAX_JSON, lambda body: _release(service, json.loads(body))),
             "/v1/roots/register": (_MAX_JSON, lambda body: service.register(json.loads(body))),
         }
         if path not in routes or (path != self.path and path != "/v1/chunks/reserve"):
@@ -858,6 +883,16 @@ class ChunkIndexClient:
     def claim_layer(self, diff_id, converter, owner):
         return json.loads(self._call("POST", "/v1/layers/claim",
                                      {"diff_id": diff_id, "converter": converter, "owner": owner}))
+
+    def release_layer(self, diff_id, converter, owner):
+        try:
+            return json.loads(self._call("POST", "/v1/layers/release",
+                                         {"diff_id": diff_id, "converter": converter, "owner": owner},
+                                         timeout=10.0))
+        except RegistryRequestError as exc:
+            if exc.status_code == 404:
+                return {"released": False}
+            raise
 
     def commit(self, packs, layer=None, supersede=()):
         body = {"packs": packs, "layer": layer}

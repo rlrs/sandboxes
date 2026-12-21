@@ -116,15 +116,22 @@ def path_ordered_layer(source, destination):
             for member in sorted(members, key=_path_order):
                 source_file = target.get(id(member)) if member.islnk() else member if member.isfile() else None
                 if source_file is not None and id(source_file) in primary:
-                    if member is source_file:
-                        member = copy.copy(member)
+                    is_source = member is source_file
+                    member = copy.copy(member)
+                    drop = {"path", "linkpath"}
+                    if is_source:
                         member.type, member.size = tarfile.LNKTYPE, 0
+                        drop.add("size")
                     member.linkname = primary[id(source_file)]
+                    if member.pax_headers:
+                        member.pax_headers = {k: v for k, v in member.pax_headers.items() if k not in drop}
                     writer.addfile(member)
                 elif source_file is not None:
                     primary[id(source_file)] = member.name
                     data = copy.copy(source_file)
                     data.name = member.name
+                    if data.pax_headers:
+                        data.pax_headers = {k: v for k, v in data.pax_headers.items() if k not in ("path", "linkpath")}
                     writer.addfile(data, reader.extractfile(source_file))
                 else:
                     writer.addfile(member)
@@ -159,6 +166,18 @@ def overlay_whiteouts(source, destination):
                 if member.isdir() and member.name.rstrip("/") in opaque:
                     member.pax_headers = {**member.pax_headers, _OVERLAY_OPAQUE: "y"}
                 writer.addfile(member, reader.extractfile(member) if member.isfile() else None)
+
+
+def _run_nydus_image(cmd, *, timeout):
+    try:
+        return subprocess.run(cmd, check=True, capture_output=True, timeout=timeout)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or b"").decode("utf-8", errors="replace").strip()
+        if len(detail) > 1500:
+            detail = detail[-1500:]
+        subcommand = cmd[1] if len(cmd) > 1 else "command"
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(f"nydus-image {subcommand} failed (exit {exc.returncode}){suffix}") from exc
 
 
 def _by_id(bootstrap):
@@ -413,6 +432,15 @@ class RafsConverter:
             self._step("verified")
             return self._publish(signed, config_digest, config.get("config") or {}, diff_ids)
 
+    def _release_layer(self, diff_id, converter):
+        release = getattr(self.index, "release_layer", None)
+        if release is None:
+            return
+        try:
+            release(diff_id, converter, self.owner)
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup on failure
+            _LOG.warning("could not release layer claim for %s: %s", diff_id, exc)
+
     def _layer(self, repository, descriptor, diff_id, scratch, *, local=None, fetch_layer=None):
         """Claim, convert, pack and commit one layer, or reuse its bootstrap.
         ``local`` is the layer as an uncompressed tar already on disk."""
@@ -422,64 +450,71 @@ class RafsConverter:
             if claim["state"] != "busy":
                 break
             time.sleep(min(30, max(1, claim.get("retry_after", 1))))  # Another builder converts it.
-        need_tar = self.verifier is not None or claim["state"] != "complete"
-        fetcher = fetch_layer or (lambda desc, did, scr: self._download(repository, desc, did, scr))
-        if local is not None:
-            tar, descriptor = Path(local), {"mediaType": "application/vnd.oci.image.layer.v1.tar"}
-        else:
-            tar = fetcher(descriptor, diff_id, scratch) if need_tar else None
-        if claim["state"] == "complete":
-            key = bootstrap_key(self.store.prefix, require_digest(claim["bootstrap"])[7:])
-            compressed = self.store.get(key, MAX_BOOTSTRAP_BYTES)
-            bootstrap = zstd_decompress(compressed, zstd_content_size(compressed, MAX_BOOTSTRAP_BYTES))
-            if content_digest(bootstrap) != claim["bootstrap"]:
-                raise ValueError("cached layer bootstrap identity mismatch")
-            parsed = parse_bootstrap(bootstrap)
-            if not self._misencoded(_by_id(parsed), list(_by_id(parsed))):
-                self._count("layers_reused")
-                return LayerResult(diff_id, bootstrap, parsed.devices[0][0] if parsed.devices else "", True), tar
-            # Converted before its chunks' encodings were checked: convert it again.
-            self._count("layers_repaired")
-            if tar is None:
-                tar = fetcher(descriptor, diff_id, scratch)
-        work = scratch / diff_id[7:19]
-        (work / "blobs").mkdir(parents=True)
-        layer, gzipped = tar, descriptor.get("mediaType", "").endswith(("gzip", "tar.gzip"))
-        with self._timed("layer_order"):
-            if path_ordered_layer(tar, work / "ordered.tar"):  # The verifier still reads the original.
-                layer, gzipped = work / "ordered.tar", False
-                self._count("layers_reordered")
-        if self.layout == "layer":
-            source, kind = work / "overlay.tar", ["-t", "tar-rafs", "--whiteout-spec", "none"]
-            overlay_whiteouts(layer, source)
-        else:
-            source, kind = layer, ["-t", "targz-rafs" if gzipped else "tar-rafs"]
-        output = work / "layer.json"
-        if self.nydusd_blobs:
-            kind = [*kind, "--features", "blob-toc"]
-        with self._timed("layer_create"):
-            subprocess.run([self.nydus_image, "create", *kind, "--fs-version", "6", "--digester", "sha256",
-                            "--compressor", "zstd", "--chunk-size", "0x40000",
-                            "-D", str(work / "blobs"), "-B", str(work / "layer.boot"), "-J", str(output), str(source)],
-                           check=True, capture_output=True, timeout=3600)
-        blobs = json.loads(output.read_text())["blobs"]
-        bootstrap = (work / "layer.boot").read_bytes()
-        parsed = parse_bootstrap(bootstrap)
-        if len(blobs) > 1 or [device[0] for device in parsed.devices] != blobs:
-            raise ValueError("nydus-image produced an unexpected blob table for one layer")
-        self._step("layer_converted", diff_id=diff_id)
-        if blobs:
-            with self._timed("layer_pack"):
-                self._pack(parsed, work / "blobs" / blobs[0], work, diff_id)
+        claimed = claim["state"] == "claimed"
+        try:
+            need_tar = self.verifier is not None or claim["state"] != "complete"
+            fetcher = fetch_layer or (lambda desc, did, scr: self._download(repository, desc, did, scr))
+            if local is not None:
+                tar, descriptor = Path(local), {"mediaType": "application/vnd.oci.image.layer.v1.tar"}
+            else:
+                tar = fetcher(descriptor, diff_id, scratch) if need_tar else None
+            if claim["state"] == "complete":
+                key = bootstrap_key(self.store.prefix, require_digest(claim["bootstrap"])[7:])
+                compressed = self.store.get(key, MAX_BOOTSTRAP_BYTES)
+                bootstrap = zstd_decompress(compressed, zstd_content_size(compressed, MAX_BOOTSTRAP_BYTES))
+                if content_digest(bootstrap) != claim["bootstrap"]:
+                    raise ValueError("cached layer bootstrap identity mismatch")
+                parsed = parse_bootstrap(bootstrap)
+                if not self._misencoded(_by_id(parsed), list(_by_id(parsed))):
+                    self._count("layers_reused")
+                    return LayerResult(diff_id, bootstrap, parsed.devices[0][0] if parsed.devices else "", True), tar
+                # Converted before its chunks' encodings were checked: convert it again.
+                self._count("layers_repaired")
+                if tar is None:
+                    tar = fetcher(descriptor, diff_id, scratch)
+            work = scratch / diff_id[7:19]
+            (work / "blobs").mkdir(parents=True)
+            layer, gzipped = tar, descriptor.get("mediaType", "").endswith(("gzip", "tar.gzip"))
+            with self._timed("layer_order"):
+                if path_ordered_layer(tar, work / "ordered.tar"):  # The verifier still reads the original.
+                    layer, gzipped = work / "ordered.tar", False
+                    self._count("layers_reordered")
+            if self.layout == "layer":
+                source, kind = work / "overlay.tar", ["-t", "tar-rafs", "--whiteout-spec", "none"]
+                overlay_whiteouts(layer, source)
+            else:
+                source, kind = layer, ["-t", "targz-rafs" if gzipped else "tar-rafs"]
+            output = work / "layer.json"
             if self.nydusd_blobs:
-                self.store.put_bytes(tail_key(self.store.prefix, blobs[0]), blob_tail(parsed, work / "blobs" / blobs[0]))
-        bootstrap_digest = content_digest(bootstrap)
-        self.store.put_bytes(bootstrap_key(self.store.prefix, bootstrap_digest[7:]), zstd_compress(bootstrap))
-        self._step("layer_bootstrap_put", diff_id=diff_id)
-        self.index.commit([], {"diff_id": diff_id, "converter": converter, "bootstrap": bootstrap_digest})
-        self._step("layer_committed", diff_id=diff_id)
-        self._count("layers_converted")
-        return LayerResult(diff_id, bootstrap, blobs[0] if blobs else ""), tar
+                kind = [*kind, "--features", "blob-toc"]
+            with self._timed("layer_create"):
+                _run_nydus_image([self.nydus_image, "create", *kind, "--fs-version", "6", "--digester", "sha256",
+                                  "--compressor", "zstd", "--chunk-size", "0x40000",
+                                  "-D", str(work / "blobs"), "-B", str(work / "layer.boot"), "-J", str(output), str(source)],
+                                 timeout=3600)
+            blobs = json.loads(output.read_text())["blobs"]
+            bootstrap = (work / "layer.boot").read_bytes()
+            parsed = parse_bootstrap(bootstrap)
+            if len(blobs) > 1 or [device[0] for device in parsed.devices] != blobs:
+                raise ValueError("nydus-image produced an unexpected blob table for one layer")
+            self._step("layer_converted", diff_id=diff_id)
+            if blobs:
+                with self._timed("layer_pack"):
+                    self._pack(parsed, work / "blobs" / blobs[0], work, diff_id)
+                if self.nydusd_blobs:
+                    self.store.put_bytes(tail_key(self.store.prefix, blobs[0]), blob_tail(parsed, work / "blobs" / blobs[0]))
+            bootstrap_digest = content_digest(bootstrap)
+            self.store.put_bytes(bootstrap_key(self.store.prefix, bootstrap_digest[7:]), zstd_compress(bootstrap))
+            self._step("layer_bootstrap_put", diff_id=diff_id)
+            self.index.commit([], {"diff_id": diff_id, "converter": converter, "bootstrap": bootstrap_digest})
+            claimed = False
+            self._step("layer_committed", diff_id=diff_id)
+            self._count("layers_converted")
+            return LayerResult(diff_id, bootstrap, blobs[0] if blobs else ""), tar
+        except BaseException:
+            if claimed:
+                self._release_layer(diff_id, converter)
+            raise
 
     def _download(self, repository, descriptor, diff_id, scratch):
         """The layer from our registry (no upstream pulls), digest and diff_id checked."""
@@ -641,9 +676,9 @@ class RafsConverter:
             paths.append(str(path))
         output = scratch / "image.boot"
         # --original-blob-ids, or merge names blobs after bootstrap files (S10).
-        subprocess.run([self.nydus_image, "merge", "--original-blob-ids", ",".join(r.blob_id for r in results),
-                        "-B", str(output), "-J", str(scratch / "image.json"), *paths],
-                       check=True, capture_output=True, timeout=600)
+        _run_nydus_image([self.nydus_image, "merge", "--original-blob-ids", ",".join(r.blob_id for r in results),
+                          "-B", str(output), "-J", str(scratch / "image.json"), *paths],
+                         timeout=600)
         return output.read_bytes()
 
     def _component(self, bootstrap, source_image, source_layers):
