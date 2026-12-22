@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -52,6 +53,14 @@ class ServerlessGpuJobsTests(unittest.TestCase):
             result_notifier=(results.append if results is not None else None),
             clock=lambda: NOW,
         )
+
+    def test_concurrent_retries_enqueue_one_job(self):
+        store = postgres_gpu_job_store(self, deployment_id="gpu-retry")
+        spec = GpuJobSpec(command=("train",), caller_sandbox_id="caller", idempotency_key="run")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(lambda _: store.submit(spec, now=NOW), range(16)))
+        self.assertEqual(sum(created for _, created in outcomes), 1)
+        self.assertEqual({job.job_id for job, _ in outcomes}, {store.queued_job_snapshots()[0]["job_id"]})
 
     def test_submit_idempotency_conflict_and_presigned_urls(self) -> None:
         accepted: list[GpuJobRecord] = []

@@ -11,7 +11,7 @@ park/wake hooks mirroring ``model_relay.py``, and exposes queue depth to
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -96,23 +96,22 @@ class GpuJobSpec:
         return cls(**cleaned)
 
     def digest(self) -> str:
-        canonical = json.dumps(
-            {
-                "command": list(self.command),
-                "gpu": self.gpu.to_dict(),
-                "pool_name": self.pool_name,
-                "image": self.image,
-                "workdir": self.workdir,
-                "env": dict(sorted(self.env.items())),
-                "allow_egress": self.allow_egress,
-                "timeout_seconds": self.timeout_seconds,
-                "output_paths": list(self.output_paths),
-                "has_input_archive": self.has_input_archive,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        # Retry policy and caller identity are independent of the command's identity.
+        payload = _command_payload(self) | {
+            "gpu": self.gpu.to_dict(), "pool_name": self.pool_name, "env": self.env,
+            "has_input_archive": self.has_input_archive,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _command_payload(job):
+    """Fields shared by the submission fingerprint, public status and worker claim."""
+    return {
+        "command": list(job.command), "image": job.image, "workdir": job.workdir,
+        "allow_egress": job.allow_egress, "timeout_seconds": job.timeout_seconds,
+        "output_paths": list(job.output_paths),
+    }
 
 
 @dataclass(frozen=True)
@@ -123,12 +122,7 @@ class GpuJobEvent:
     created_at: datetime
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "seq": self.seq,
-            "stream": self.stream,
-            "data": self.data,
-            "created_at": self.created_at.isoformat(),
-        }
+        return {**vars(self), "created_at": self.created_at.isoformat()}
 
 
 @dataclass(frozen=True)
@@ -169,61 +163,28 @@ class GpuJobRecord:
     def is_terminal(self) -> bool:
         return self.state in TERMINAL_GPU_JOB_STATES
 
-    def to_public_dict(
-        self,
-        *,
-        input_upload_url: str = "",
-        output_download_url: str = "",
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "job_id": self.job_id,
-            "pool": self.pool_name,
-            "state": self.state,
-            "gpu": self.gpu.to_dict(),
-            "image": self.image,
-            "command": list(self.command),
-            "workdir": self.workdir,
-            "allow_egress": self.allow_egress,
-            "timeout_seconds": self.timeout_seconds,
-            "output_paths": list(self.output_paths),
-            "attempt": self.attempt,
-            "max_attempts": self.max_attempts,
-            "worker_id": self.worker_id,
-            "exit_code": self.exit_code,
-            "stdout_tail": self.stdout_tail,
-            "error": self.error,
+    def to_public_dict(self, *, input_upload_url="", output_download_url="") -> dict[str, Any]:
+        # Explicit allowlist keeps worker credentials, environment and caller details private.
+        payload = _command_payload(self) | {
+            "job_id": self.job_id, "pool": self.pool_name, "state": self.state, "gpu": self.gpu.to_dict(),
+            "attempt": self.attempt, "max_attempts": self.max_attempts, "worker_id": self.worker_id,
+            "exit_code": self.exit_code, "stdout_tail": self.stdout_tail, "error": self.error,
             "output_uploaded": self.output_uploaded,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
         }
+        for key in ("created_at", "updated_at", "started_at", "completed_at"):
+            value = getattr(self, key)
+            payload[key] = value.isoformat() if value else None
         if input_upload_url:
             payload["input_upload_url"] = input_upload_url
         if output_download_url:
             payload["output_download_url"] = output_download_url
         return payload
 
-    def to_worker_claim_dict(
-        self,
-        *,
-        input_download_url: str = "",
-        output_upload_url: str = "",
-    ) -> dict[str, Any]:
-        return {
-            "job_id": self.job_id,
-            "attempt": self.attempt,
-            "lease_token": self.lease_token,
-            "command": list(self.command),
-            "workdir": self.workdir,
-            "env": dict(self.env),
-            "image": self.image,
-            "timeout_seconds": self.timeout_seconds,
-            "input_download_url": input_download_url,
-            "output_upload_url": output_upload_url,
-            "output_paths": list(self.output_paths),
-            "allow_egress": self.allow_egress,
-            "gpu_count": self.gpu.count,
+    def to_worker_claim_dict(self, *, input_download_url="", output_upload_url="") -> dict[str, Any]:
+        return _command_payload(self) | {
+            "job_id": self.job_id, "attempt": self.attempt, "lease_token": self.lease_token,
+            "env": dict(self.env), "input_download_url": input_download_url,
+            "output_upload_url": output_upload_url, "gpu_count": self.gpu.count,
         }
 
 
@@ -292,38 +253,23 @@ class S3ArtifactUrlSigner:
             ),
         )
 
-    def _object_key(self, object_ref: str) -> str:
+    def _sign(self, object_ref: str, ttl_seconds: int, *, upload: bool) -> str:
         rel = object_ref.lstrip("/")
         if not rel or any(part in {"", ".", ".."} for part in rel.split("/")):
             raise ValueError(f"invalid artifact object_ref {object_ref!r}")
-        return f"{self.prefix}/{rel}" if self.prefix else rel
+        params = {"Bucket": self.bucket, "Key": f"{self.prefix}/{rel}" if self.prefix else rel}
+        if upload:
+            params["ContentType"] = "application/gzip"
+        return str(self._client.generate_presigned_url(
+            "put_object" if upload else "get_object", Params=params,
+            ExpiresIn=max(60, int(ttl_seconds)), HttpMethod="PUT" if upload else "GET",
+        ))
 
     def sign_upload(self, object_ref: str, *, ttl_seconds: int = 3600) -> str:
-        return str(
-            self._client.generate_presigned_url(
-                "put_object",
-                Params={
-                    "Bucket": self.bucket,
-                    "Key": self._object_key(object_ref),
-                    "ContentType": "application/gzip",
-                },
-                ExpiresIn=max(60, int(ttl_seconds)),
-                HttpMethod="PUT",
-            )
-        )
+        return self._sign(object_ref, ttl_seconds, upload=True)
 
     def sign_download(self, object_ref: str, *, ttl_seconds: int = 3600) -> str:
-        return str(
-            self._client.generate_presigned_url(
-                "get_object",
-                Params={
-                    "Bucket": self.bucket,
-                    "Key": self._object_key(object_ref),
-                },
-                ExpiresIn=max(60, int(ttl_seconds)),
-                HttpMethod="GET",
-            )
-        )
+        return self._sign(object_ref, ttl_seconds, upload=False)
 
 
 def artifact_signer_from_snapshot_store(
@@ -354,49 +300,21 @@ def artifact_signer_from_snapshot_store(
     )
 
 
-def _json_field(value: Any, default: Any) -> Any:
-    if isinstance(value, str):
-        return json.loads(value)
-    return default if value is None else value
+# psycopg decodes timestamps, booleans and JSONB. Only the structured columns
+# and nullable idempotency key differ from the job record.
+_JOB_COLUMNS = tuple(f.name for f in fields(GpuJobRecord)
+                     if f.name not in {"gpu", "command", "env", "output_paths", "idempotency_key"})
+
+
+def _gpu(row):
+    return GpuSpec(count=row["gpu_count"], model=row["gpu_model"], min_vram_mb=row["min_vram_mb"])
 
 
 def _record_from_pg_row(row: Mapping[str, Any]) -> GpuJobRecord:
     return GpuJobRecord(
-        job_id=str(row["job_id"]),
-        deployment_id=str(row["deployment_id"]),
-        pool_name=str(row["pool_name"] or ""),
-        caller_sandbox_id=str(row["caller_sandbox_id"] or ""),
-        caller_sandbox_generation=int(row["caller_sandbox_generation"] or 0),
-        idempotency_key=str(row["idempotency_key"] or ""),
-        request_digest=str(row["request_digest"]),
-        gpu=GpuSpec(
-            count=int(row["gpu_count"]),
-            model=str(row["gpu_model"] or ""),
-            min_vram_mb=int(row["min_vram_mb"] or 0),
-        ),
-        image=str(row["image"] or ""),
-        command=tuple(str(part) for part in _json_field(row["command_json"], ())),
-        workdir=str(row["workdir"] or "/workspace"),
-        env={str(k): str(v) for k, v in dict(_json_field(row["env_json"], {})).items()},
-        allow_egress=bool(row["allow_egress"]),
-        timeout_seconds=int(row["timeout_seconds"]),
-        input_archive_ref=str(row["input_archive_ref"] or ""),
-        output_archive_ref=str(row["output_archive_ref"] or ""),
-        output_paths=tuple(str(item) for item in _json_field(row["output_paths_json"], ())),
-        state=str(row["state"]),
-        attempt=int(row["attempt"]),
-        max_attempts=int(row["max_attempts"]),
-        worker_id=str(row["worker_id"] or ""),
-        lease_token=str(row["lease_token"] or ""),
-        lease_expires_at=row["lease_expires_at"],
-        exit_code=row["exit_code"],
-        stdout_tail=str(row["stdout_tail"] or ""),
-        error=str(row["error"] or ""),
-        output_uploaded=bool(row["output_uploaded"]),
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-        started_at=row["started_at"],
-        completed_at=row["completed_at"],
+        **{key: row[key] for key in _JOB_COLUMNS}, idempotency_key=row["idempotency_key"] or "",
+        gpu=_gpu(row), command=tuple(row["command_json"]), env=row["env_json"],
+        output_paths=tuple(row["output_paths_json"]),
     )
 
 
@@ -433,72 +351,39 @@ class PostgresGpuJobStore:
     def submit(self, spec: GpuJobSpec, *, now: datetime) -> tuple[GpuJobRecord, bool]:
         digest = spec.digest()
         job_id = f"gpujob-{uuid4().hex[:16]}"
-        input_ref = (
-            f"gpu-jobs/{self.deployment_id}/{job_id}/input.tar.gz"
-            if spec.has_input_archive
-            else ""
-        )
-        output_ref = f"gpu-jobs/{self.deployment_id}/{job_id}/output.tar.gz"
+        base = f"gpu-jobs/{self.deployment_id}/{job_id}"
         with self._db.transaction() as conn:
-            if spec.idempotency_key:
-                existing = conn.execute(
-                    """
-                    SELECT * FROM gpu_jobs
-                    WHERE deployment_id = %s
-                      AND caller_sandbox_id = %s
-                      AND idempotency_key = %s
-                    """,
-                    (self.deployment_id, spec.caller_sandbox_id, spec.idempotency_key),
-                ).fetchone()
-                if existing is not None:
-                    rec = _record_from_pg_row(existing)
-                    if rec.request_digest != digest:
-                        raise GpuJobConflictError(
-                            f"idempotency_key {spec.idempotency_key!r} already used with a different spec"
-                        )
-                    return rec, False
+            # Let the unique index arbitrate simultaneous retries. Only the
+            # winning transaction schedules the caller's acceptance hook.
             row = conn.execute(
                 """
                 INSERT INTO gpu_jobs (
-                    deployment_id, job_id, pool_name, caller_sandbox_id,
-                    caller_sandbox_generation, idempotency_key, request_digest,
-                    gpu_model, gpu_count, min_vram_mb, image, command_json,
-                    workdir, env_json, allow_egress, timeout_seconds,
-                    input_archive_ref, output_archive_ref, output_paths_json,
-                    state, attempt, max_attempts, created_at, updated_at
+                    deployment_id, job_id, pool_name, caller_sandbox_id, caller_sandbox_generation,
+                    idempotency_key, request_digest, gpu_model, gpu_count, min_vram_mb,
+                    image, command_json, workdir, env_json, allow_egress, timeout_seconds,
+                    input_archive_ref, output_archive_ref, output_paths_json, state, max_attempts, created_at, updated_at
                 ) VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
-                    %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb,
-                    'queued', 0, %s, %s, %s
-                )
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s::jsonb, %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb, 'queued', %s, %s, %s
+                ) ON CONFLICT (deployment_id, caller_sandbox_id, idempotency_key)
+                  WHERE idempotency_key IS NOT NULL AND idempotency_key <> '' DO NOTHING
                 RETURNING *
                 """,
-                (
-                    self.deployment_id,
-                    job_id,
-                    spec.pool_name,
-                    spec.caller_sandbox_id,
-                    spec.caller_sandbox_generation,
-                    spec.idempotency_key or None,
-                    digest,
-                    spec.gpu.model,
-                    spec.gpu.count,
-                    spec.gpu.min_vram_mb,
-                    spec.image,
-                    json.dumps(list(spec.command)),
-                    spec.workdir,
-                    json.dumps(dict(spec.env)),
-                    spec.allow_egress,
-                    spec.timeout_seconds,
-                    input_ref,
-                    output_ref,
-                    json.dumps(list(spec.output_paths)),
-                    spec.max_attempts,
-                    now,
-                    now,
-                ),
+                (self.deployment_id, job_id, spec.pool_name, spec.caller_sandbox_id, spec.caller_sandbox_generation,
+                 spec.idempotency_key or None, digest, spec.gpu.model, spec.gpu.count, spec.gpu.min_vram_mb,
+                 spec.image, json.dumps(spec.command), spec.workdir, json.dumps(spec.env), spec.allow_egress,
+                 spec.timeout_seconds, f"{base}/input.tar.gz" if spec.has_input_archive else "", f"{base}/output.tar.gz",
+                 json.dumps(spec.output_paths), spec.max_attempts, now, now),
             ).fetchone()
-        return _record_from_pg_row(row), True
+            created = row is not None
+            if not created:
+                row = conn.execute(
+                    "SELECT * FROM gpu_jobs WHERE deployment_id = %s AND caller_sandbox_id = %s AND idempotency_key = %s",
+                    (self.deployment_id, spec.caller_sandbox_id, spec.idempotency_key),
+                ).fetchone()
+                if row["request_digest"] != digest:
+                    raise GpuJobConflictError(f"idempotency_key {spec.idempotency_key!r} already used with a different spec")
+        return _record_from_pg_row(row), created
 
     def get(self, job_id: str) -> GpuJobRecord | None:
         with self._db.read() as conn:
@@ -548,172 +433,68 @@ class PostgresGpuJobStore:
                 WHERE (j.deployment_id, j.job_id) = (due.deployment_id, due.job_id)
                 RETURNING j.*
                 """,
-                (
-                    self.deployment_id,
-                    pool_name,
-                    gpu_model,
-                    gpu_count,
-                    gpu_vram_mb,
-                    worker_id,
-                    lease_token,
-                    lease_until,
-                    now,
-                    now,
-                ),
+                (self.deployment_id, pool_name, gpu_model, gpu_count, gpu_vram_mb,
+                 worker_id, lease_token, lease_until, now, now),
             ).fetchone()
         return _record_from_pg_row(updated) if updated is not None else None
 
-    def heartbeat(
-        self,
-        job_id: str,
-        *,
-        worker_id: str,
-        lease_token: str,
-        lease_seconds: int = DEFAULT_GPU_JOB_LEASE_SECONDS,
-        now: datetime,
-    ) -> GpuJobRecord:
-        lease_until = now + timedelta(seconds=lease_seconds)
+    def _update_leased(self, conn, job_id, worker_id, lease_token, changes, values, *, returning="*"):
+        """Every worker write must match the current owner and attempt."""
+        row = conn.execute(
+            f"UPDATE gpu_jobs SET {changes} WHERE deployment_id = %s AND job_id = %s "
+            f"AND state = 'leased' AND worker_id = %s AND lease_token = %s RETURNING {returning}",
+            (*values, self.deployment_id, job_id, worker_id, lease_token),
+        ).fetchone()
+        if row is None:
+            self._raise_missing_or_lease_error(conn, job_id)
+        return row
+
+    def heartbeat(self, job_id: str, *, worker_id: str, lease_token: str, now: datetime,
+                  lease_seconds: int = DEFAULT_GPU_JOB_LEASE_SECONDS) -> GpuJobRecord:
         with self._db.transaction() as conn:
-            row = conn.execute(
-                """
-                UPDATE gpu_jobs
-                SET lease_expires_at = %s, updated_at = %s
-                WHERE deployment_id = %s AND job_id = %s
-                  AND state = 'leased' AND worker_id = %s AND lease_token = %s
-                RETURNING *
-                """,
-                (lease_until, now, self.deployment_id, job_id, worker_id, lease_token),
-            ).fetchone()
-            if row is None:
-                self._raise_missing_or_lease_error(conn, job_id)
+            row = self._update_leased(conn, job_id, worker_id, lease_token,
+                                      "lease_expires_at = %s, updated_at = %s", (now + timedelta(seconds=lease_seconds), now))
         return _record_from_pg_row(row)
 
-    def append_event(
-        self,
-        job_id: str,
-        *,
-        worker_id: str,
-        lease_token: str,
-        stream: str,
-        data: str,
-        now: datetime,
-    ) -> GpuJobEvent:
+    def append_event(self, job_id: str, *, worker_id: str, lease_token: str, stream: str,
+                     data: str, now: datetime) -> GpuJobEvent:
         if stream not in {"stdout", "stderr", "status"}:
             raise ValueError(f"invalid event stream {stream!r}")
         with self._db.transaction() as conn:
+            # The job row serializes sequence allocation across concurrent appends.
+            self._update_leased(conn, job_id, worker_id, lease_token, "updated_at = %s", (now,), returning="job_id")
             row = conn.execute(
                 """
-                SELECT state, worker_id, lease_token FROM gpu_jobs
-                WHERE deployment_id = %s AND job_id = %s
-                FOR UPDATE
-                """,
-                (self.deployment_id, job_id),
-            ).fetchone()
-            if row is None:
-                raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
-            if (
-                row["state"] != "leased"
-                or row["worker_id"] != worker_id
-                or row["lease_token"] != lease_token
-            ):
-                raise GpuJobLeaseError("gpu job lease is no longer held by this worker")
-            seq_row = conn.execute(
-                """
-                SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
-                FROM gpu_job_events
-                WHERE deployment_id = %s AND job_id = %s
-                """,
-                (self.deployment_id, job_id),
-            ).fetchone()
-            seq = int(seq_row["next_seq"])
-            conn.execute(
-                """
                 INSERT INTO gpu_job_events (deployment_id, job_id, seq, stream, data, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                """,
-                (self.deployment_id, job_id, seq, stream, data, now),
-            )
-            conn.execute(
-                "UPDATE gpu_jobs SET updated_at = %s WHERE deployment_id = %s AND job_id = %s",
-                (now, self.deployment_id, job_id),
-            )
-        return GpuJobEvent(seq=seq, stream=stream, data=data, created_at=now)
+                SELECT %s, %s, COALESCE(MAX(seq), 0) + 1, %s, %s, %s FROM gpu_job_events
+                WHERE deployment_id = %s AND job_id = %s RETURNING seq, stream, data, created_at
+                """, (self.deployment_id, job_id, stream, data, now, self.deployment_id, job_id),
+            ).fetchone()
+        return GpuJobEvent(**row)
 
     def events(self, job_id: str, *, after: int = 0) -> list[GpuJobEvent]:
         with self._db.read() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s",
-                (self.deployment_id, job_id),
-            ).fetchone()
-            if exists is None:
+            if not conn.execute("SELECT 1 FROM gpu_jobs WHERE deployment_id = %s AND job_id = %s",
+                                (self.deployment_id, job_id)).fetchone():
                 raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
             rows = conn.execute(
-                """
-                SELECT seq, stream, data, created_at
-                FROM gpu_job_events
-                WHERE deployment_id = %s AND job_id = %s AND seq > %s
-                ORDER BY seq ASC
-                """,
+                "SELECT seq, stream, data, created_at FROM gpu_job_events "
+                "WHERE deployment_id = %s AND job_id = %s AND seq > %s ORDER BY seq",
                 (self.deployment_id, job_id, after),
             ).fetchall()
-        return [
-            GpuJobEvent(
-                seq=int(r["seq"]),
-                stream=str(r["stream"]),
-                data=str(r["data"]),
-                created_at=r["created_at"],
-            )
-            for r in rows
-        ]
+        return [GpuJobEvent(**row) for row in rows]
 
-    def commit(
-        self,
-        job_id: str,
-        *,
-        worker_id: str,
-        lease_token: str,
-        status: str,
-        exit_code: int | None,
-        stdout_tail: str = "",
-        error: str = "",
-        output_uploaded: bool = False,
-        now: datetime,
-    ) -> GpuJobRecord:
+    def commit(self, job_id: str, *, worker_id: str, lease_token: str, status: str, exit_code: int | None,
+               stdout_tail: str = "", error: str = "", output_uploaded: bool = False, now: datetime) -> GpuJobRecord:
         if status not in {"succeeded", "failed", "timed_out"}:
             raise ValueError(f"invalid terminal gpu job status {status!r}")
         with self._db.transaction() as conn:
-            row = conn.execute(
-                """
-                UPDATE gpu_jobs
-                SET state = %s,
-                    exit_code = %s,
-                    stdout_tail = %s,
-                    error = %s,
-                    output_uploaded = %s,
-                    lease_token = '',
-                    lease_expires_at = NULL,
-                    updated_at = %s,
-                    completed_at = %s
-                WHERE deployment_id = %s AND job_id = %s
-                  AND state = 'leased' AND worker_id = %s AND lease_token = %s
-                RETURNING *
-                """,
-                (
-                    status,
-                    exit_code,
-                    stdout_tail[-65536:],
-                    error[:4096],
-                    bool(output_uploaded),
-                    now,
-                    now,
-                    self.deployment_id,
-                    job_id,
-                    worker_id,
-                    lease_token,
-                ),
-            ).fetchone()
-            if row is None:
-                self._raise_missing_or_lease_error(conn, job_id)
+            row = self._update_leased(
+                conn, job_id, worker_id, lease_token,
+                "state = %s, exit_code = %s, stdout_tail = %s, error = %s, output_uploaded = %s, "
+                "lease_token = '', lease_expires_at = NULL, updated_at = %s, completed_at = %s",
+                (status, exit_code, stdout_tail[-65536:], error[:4096], bool(output_uploaded), now, now),
+            )
         return _record_from_pg_row(row)
 
     def cancel(self, job_id: str, *, now: datetime) -> tuple[GpuJobRecord, bool]:
@@ -745,44 +526,21 @@ class PostgresGpuJobStore:
 
     def reap_expired_leases(self, *, now: datetime) -> tuple[list[GpuJobRecord], list[GpuJobRecord]]:
         with self._db.transaction() as conn:
-            requeued_rows = conn.execute(
+            rows = conn.execute(
                 """
-                UPDATE gpu_jobs
-                SET state = 'queued',
-                    worker_id = '',
-                    lease_token = '',
-                    lease_expires_at = NULL,
-                    updated_at = %s
-                WHERE deployment_id = %s
-                  AND state = 'leased'
-                  AND lease_expires_at <= %s
-                  AND attempt < max_attempts
+                UPDATE gpu_jobs SET worker_id = '', lease_token = '', lease_expires_at = NULL, updated_at = %s,
+                    state = CASE WHEN attempt < max_attempts THEN 'queued' ELSE 'timed_out' END,
+                    error = CASE WHEN attempt < max_attempts THEN error ELSE 'worker lease expired after max attempts' END,
+                    completed_at = CASE WHEN attempt < max_attempts THEN completed_at ELSE %s END
+                WHERE deployment_id = %s AND state = 'leased' AND lease_expires_at <= %s
                 RETURNING *
-                """,
-                (now, self.deployment_id, now),
+                """, (now, now, self.deployment_id, now),
             ).fetchall()
-            timed_out_rows = conn.execute(
-                """
-                UPDATE gpu_jobs
-                SET state = 'timed_out',
-                    worker_id = '',
-                    lease_token = '',
-                    lease_expires_at = NULL,
-                    error = 'worker lease expired after max attempts',
-                    updated_at = %s,
-                    completed_at = %s
-                WHERE deployment_id = %s
-                  AND state = 'leased'
-                  AND lease_expires_at <= %s
-                  AND attempt >= max_attempts
-                RETURNING *
-                """,
-                (now, now, self.deployment_id, now),
-            ).fetchall()
-        return (
-            [_record_from_pg_row(r) for r in requeued_rows],
-            [_record_from_pg_row(r) for r in timed_out_rows],
-        )
+        requeued, timed_out = [], []
+        for row in rows:
+            record = _record_from_pg_row(row)
+            (timed_out if record.is_terminal else requeued).append(record)
+        return requeued, timed_out
 
     def queued_job_snapshots(self) -> list[dict[str, Any]]:
         with self._db.read() as conn:
@@ -795,19 +553,8 @@ class PostgresGpuJobStore:
                 """,
                 (self.deployment_id,),
             ).fetchall()
-        return [
-            {
-                "job_id": str(r["job_id"]),
-                "pool": str(r["pool_name"] or ""),
-                "gpu": GpuSpec(
-                    count=int(r["gpu_count"]),
-                    model=str(r["gpu_model"] or ""),
-                    min_vram_mb=int(r["min_vram_mb"] or 0),
-                ),
-                "created_at": r["created_at"].isoformat(),
-            }
-            for r in rows
-        ]
+        return [{"job_id": row["job_id"], "pool": row["pool_name"], "gpu": _gpu(row),
+                 "created_at": row["created_at"].isoformat()} for row in rows]
 
     def pool_queue_depth(self, pool_name: str, *, now: datetime) -> tuple[int, int]:
         with self._db.read() as conn:
@@ -848,174 +595,79 @@ class GpuJobService:
         self.result_notifier = result_notifier
         self._clock = clock
 
-    def submit(
-        self,
-        spec: GpuJobSpec,
-        *,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        ts = now or self._clock()
-        record, created = self.store.submit(spec, now=ts)
-        if created and self.accepted_notifier is not None and record.caller_sandbox_id:
-            self.accepted_notifier(record)
-        upload_url = (
-            self.signer.sign_upload(record.input_archive_ref)
-            if self.signer is not None and record.input_archive_ref
-            else ""
-        )
-        return record.to_public_dict(input_upload_url=upload_url)
+    def _notify(self, callback, record):
+        if callback is not None and record.caller_sandbox_id:
+            callback(record)
+
+    def _upload(self, ref):
+        return self.signer.sign_upload(ref) if ref and self.signer else ""
+
+    def _download(self, ref):
+        return self.signer.sign_download(ref) if ref and self.signer else ""
+
+    def _result(self, record):
+        url = self._download(record.output_archive_ref) if record.output_uploaded else ""
+        return record.to_public_dict(output_download_url=url)
+
+    def submit(self, spec: GpuJobSpec, *, now: datetime | None = None) -> dict[str, Any]:
+        record, created = self.store.submit(spec, now=now or self._clock())
+        if created:
+            self._notify(self.accepted_notifier, record)
+        return record.to_public_dict(input_upload_url=self._upload(record.input_archive_ref))
 
     def get(self, job_id: str) -> dict[str, Any]:
         record = self.store.get(job_id)
         if record is None:
             raise GpuJobNotFoundError(f"gpu job {job_id!r} not found")
-        download_url = (
-            self.signer.sign_download(record.output_archive_ref)
-            if self.signer is not None and record.output_uploaded and record.output_archive_ref
-            else ""
-        )
-        return record.to_public_dict(output_download_url=download_url)
+        return self._result(record)
 
-    def claim(
-        self,
-        worker_id: str,
-        *,
-        pool_name: str = "",
-        gpu_model: str = "",
-        gpu_count: int = 1,
-        gpu_vram_mb: int = 0,
-        now: datetime | None = None,
-    ) -> dict[str, Any] | None:
-        ts = now or self._clock()
+    def claim(self, worker_id: str, *, pool_name: str = "", gpu_model: str = "", gpu_count: int = 1,
+              gpu_vram_mb: int = 0, now: datetime | None = None) -> dict[str, Any] | None:
         record = self.store.claim(
-            worker_id,
-            pool_name=pool_name,
-            gpu_model=gpu_model,
-            gpu_count=gpu_count,
-            gpu_vram_mb=gpu_vram_mb,
-            lease_seconds=self.lease_seconds,
-            now=ts,
+            worker_id, pool_name=pool_name, gpu_model=gpu_model, gpu_count=gpu_count, gpu_vram_mb=gpu_vram_mb,
+            lease_seconds=self.lease_seconds, now=now or self._clock(),
         )
         if record is None:
             return None
-        input_url = (
-            self.signer.sign_download(record.input_archive_ref)
-            if self.signer is not None and record.input_archive_ref
-            else ""
-        )
-        output_url = (
-            self.signer.sign_upload(record.output_archive_ref)
-            if self.signer is not None and record.output_archive_ref
-            else ""
-        )
-        return record.to_worker_claim_dict(
-            input_download_url=input_url,
-            output_upload_url=output_url,
-        )
+        return record.to_worker_claim_dict(input_download_url=self._download(record.input_archive_ref),
+                                           output_upload_url=self._upload(record.output_archive_ref))
 
-    def heartbeat(
-        self,
-        job_id: str,
-        *,
-        worker_id: str,
-        lease_token: str,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        ts = now or self._clock()
-        record = self.store.heartbeat(
-            job_id,
-            worker_id=worker_id,
-            lease_token=lease_token,
-            lease_seconds=self.lease_seconds,
-            now=ts,
-        )
-        return record.to_public_dict()
+    def heartbeat(self, job_id: str, *, worker_id: str, lease_token: str, now=None) -> dict[str, Any]:
+        return self.store.heartbeat(
+            job_id, worker_id=worker_id, lease_token=lease_token, lease_seconds=self.lease_seconds, now=now or self._clock(),
+        ).to_public_dict()
 
-    def append_event(
-        self,
-        job_id: str,
-        *,
-        worker_id: str,
-        lease_token: str,
-        stream: str,
-        data: str,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        ts = now or self._clock()
-        event = self.store.append_event(
-            job_id,
-            worker_id=worker_id,
-            lease_token=lease_token,
-            stream=stream,
-            data=data,
-            now=ts,
-        )
-        return event.to_dict()
+    def append_event(self, job_id: str, *, worker_id: str, lease_token: str, stream: str, data: str, now=None) -> dict[str, Any]:
+        return self.store.append_event(
+            job_id, worker_id=worker_id, lease_token=lease_token, stream=stream, data=data, now=now or self._clock(),
+        ).to_dict()
 
     def events(self, job_id: str, *, after: int = 0) -> list[dict[str, Any]]:
         return [ev.to_dict() for ev in self.store.events(job_id, after=after)]
 
-    def commit(
-        self,
-        job_id: str,
-        *,
-        worker_id: str,
-        lease_token: str,
-        status: str,
-        exit_code: int | None,
-        stdout_tail: str = "",
-        error: str = "",
-        output_uploaded: bool = False,
-        now: datetime | None = None,
-    ) -> dict[str, Any]:
-        ts = now or self._clock()
+    def commit(self, job_id: str, *, worker_id: str, lease_token: str, status: str, exit_code: int | None,
+               stdout_tail: str = "", error: str = "", output_uploaded: bool = False, now=None) -> dict[str, Any]:
         record = self.store.commit(
-            job_id,
-            worker_id=worker_id,
-            lease_token=lease_token,
-            status=status,
-            exit_code=exit_code,
-            stdout_tail=stdout_tail,
-            error=error,
-            output_uploaded=output_uploaded,
-            now=ts,
+            job_id, worker_id=worker_id, lease_token=lease_token, status=status, exit_code=exit_code,
+            stdout_tail=stdout_tail, error=error, output_uploaded=output_uploaded, now=now or self._clock(),
         )
-        if self.result_notifier is not None and record.caller_sandbox_id:
-            self.result_notifier(record)
-        download_url = (
-            self.signer.sign_download(record.output_archive_ref)
-            if self.signer is not None and record.output_uploaded and record.output_archive_ref
-            else ""
-        )
-        return record.to_public_dict(output_download_url=download_url)
+        self._notify(self.result_notifier, record)
+        return self._result(record)
 
     def cancel(self, job_id: str, *, now: datetime | None = None) -> dict[str, Any]:
-        ts = now or self._clock()
-        record, transitioned = self.store.cancel(job_id, now=ts)
-        if transitioned and self.result_notifier is not None and record.caller_sandbox_id:
-            self.result_notifier(record)
+        record, transitioned = self.store.cancel(job_id, now=now or self._clock())
+        if transitioned:
+            self._notify(self.result_notifier, record)
         return record.to_public_dict()
 
-    def reap_expired_leases(
-        self,
-        *,
-        now: datetime | None = None,
-    ) -> tuple[int, int]:
-        ts = now or self._clock()
-        requeued, timed_out = self.store.reap_expired_leases(now=ts)
-        if self.result_notifier is not None:
-            for record in timed_out:
-                if record.caller_sandbox_id:
-                    self.result_notifier(record)
+    def reap_expired_leases(self, *, now: datetime | None = None) -> tuple[int, int]:
+        requeued, timed_out = self.store.reap_expired_leases(now=now or self._clock())
+        for record in timed_out:
+            self._notify(self.result_notifier, record)
         return len(requeued), len(timed_out)
 
     def queued_job_snapshots(self) -> list[dict[str, Any]]:
         return self.store.queued_job_snapshots()
 
-    def pool_queue_depth(
-        self,
-        pool_name: str,
-        *,
-        now: datetime | None = None,
-    ) -> tuple[int, int]:
+    def pool_queue_depth(self, pool_name: str, *, now: datetime | None = None) -> tuple[int, int]:
         return self.store.pool_queue_depth(pool_name, now=now or self._clock())
