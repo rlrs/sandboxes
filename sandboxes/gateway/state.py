@@ -567,10 +567,9 @@ class GatewayState:
         repository, _, digest = reference.partition("@")
         roots = getattr(self.services.registry_refs.dependency_resolver, "image_roots", None)
         host = urlparse(self.services.images.registry_url or "").netloc
-        row = roots.get(repository, digest) if roots is not None and host else None
-        if row is None or row["state"] not in ("switched", "released"):
-            return None
-        return f"{host}/{repository}@{digest}"
+        if roots and host and roots.dispatch_root(repository, digest):
+            return f"{host}/{repository}@{digest}"
+        return None
 
     def release_recipe_images(self, references: dict[str, str]) -> dict[str, str]:
         from ..chunk_migrate import release_oci
@@ -595,19 +594,16 @@ class GatewayState:
             key = (coordinates[0], digest)
             try:
                 row = roots.get(*key)
-                if row is None:
+                if row:
+                    root, source = row["new_root"], row["config_digest"]
+                else:
                     root, environment = load_image_environment(resolver.registry, *key)
                     if type(resolver.registry.load(environment.environment.base)) is not RafsEnvironmentComponent:
                         outcome[image_id] = "kept"
                         continue
-                    roots.record_converted(
-                        *key, config_digest=environment.source_image, old_root=root,
-                        new_root=root, wave="recipe", build_input=False,
-                        detail="built into the chunk store from an image recipe",
-                    )
-                    row = roots.get(*key)
-                roots.release_built_root(*key, row["state"], detail="image recipe")
-                keys[key] = image_id
+                    source = environment.source_image
+                if roots.publish(*key, root=root, config_digest=source, wave="recipe"):
+                    keys[key] = image_id
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("image recipe %s: not released yet: %s", image_id, exc)
         if not keys:
@@ -617,9 +613,8 @@ class GatewayState:
             routing_store=self.routing_store, keys=set(keys), execute=True,
         )
         done = roots.oci_released()
-        released = {key for key in keys if key in done}
         for key, image_id in keys.items():
-            outcome[image_id] = "released" if key in released else "pending"
+            outcome[image_id] = "released" if key in done else "pending"
         if summary.get("errors"):
             LOGGER.warning("image recipe release errors: %s", summary["errors"])
         return outcome
@@ -657,10 +652,8 @@ class GatewayState:
                 return Submission("queued", error=error)
             return Submission("failed", error=error)
 
-        def protect(image_id: str) -> None:
-            reference = resolve(image_id)
-            if reference is not None:
-                self.services.registry_refs.ensure_image_reference(reference, f"image-recipe-pinned:{image_id}")
+        def protect(image_id: str, reference: str) -> None:
+            self.services.registry_refs.ensure_image_reference(reference, f"image-recipe-pinned:{image_id}")
 
         return RecipeEnsurer(
             self.image_recipes, resolve=resolve, build_status=build_status,

@@ -12,12 +12,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError
+from pydantic import AfterValidator, BeforeValidator, Field, StrictBool, StrictInt, StrictStr, with_config
 
 from .managed_registry import canonical_image_digest_ref, normalize_manifest_digest
 from .models import parse_iso_datetime
+from .validation import NonNegInt, STRICT_CONFIG, validate_dict
 
 IMAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _UPLOADED_CONTEXT_IDENTITY_RE = re.compile(r"archive:sha256:[0-9a-f]{64}")
@@ -148,64 +149,40 @@ def image_build_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
-class _ImageRecordPayload(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    id: StrictStr = ""
-    tag: StrictStr = ""
-    source: StrictStr = ""
-    state: StrictStr = ""
-    created_at: Any = None
-    updated_at: Any = None
-    labels: dict[StrictStr, StrictStr] = Field(default_factory=dict)
-    pushed: StrictBool = False
-    manifest_digest: StrictStr = ""
+def _checked_digest(value: str) -> str:
+    digest = normalize_manifest_digest(value)
+    if value and not digest:
+        raise ValueError("image record has an invalid manifest digest.")
+    return digest
 
 
+# Validate the stored JSON against the records themselves. These are plain
+# dataclasses so builder-side updates do not revalidate a running job on every log flush.
+_Timestamp = Annotated[datetime, BeforeValidator(parse_iso_datetime)]
+_RequiredText = Annotated[StrictStr, Field(min_length=1)]
+
+
+@with_config(STRICT_CONFIG)
 @dataclass(frozen=True)
 class ImageRecord:
-    id: str
-    tag: str
-    source: str
-    state: str
-    created_at: datetime
-    updated_at: datetime
-    labels: dict[str, str] = field(default_factory=dict)
-    pushed: bool = False
-    manifest_digest: str = ""
+    id: StrictStr
+    tag: _RequiredText
+    source: _RequiredText
+    state: _RequiredText
+    created_at: _Timestamp
+    updated_at: _Timestamp
+    labels: dict[StrictStr, StrictStr] = field(default_factory=dict)
+    pushed: StrictBool = False
+    manifest_digest: Annotated[StrictStr, AfterValidator(_checked_digest)] = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ImageRecord":
-        unsupported = sorted(
-            set(raw) - set(cls.__dataclass_fields__) - {"available_to_sandboxes"}
-        )
-        if unsupported:
-            raise ValueError("unsupported image record fields: " + ", ".join(unsupported))
-        p = _ImageRecordPayload.model_validate(
-            {k: v for k, v in raw.items() if k in cls.__dataclass_fields__ and v is not None}
-        )
-        created_at = parse_iso_datetime(p.created_at)
-        updated_at = parse_iso_datetime(p.updated_at)
-        if created_at is None or updated_at is None:
-            raise ValueError("image record has invalid timestamps.")
-        if not IMAGE_ID_RE.fullmatch(p.id):
+        values = {k: v for k, v in raw.items() if k != "available_to_sandboxes"
+                  and (v is not None or k not in cls.__dataclass_fields__)}
+        record = validate_dict(cls, values)
+        if not IMAGE_ID_RE.fullmatch(record.id):
             raise ValueError("image record has an invalid image id.")
-        if not p.tag or not p.source or not p.state:
-            raise ValueError("image record is missing tag, source, or state.")
-        manifest_digest = normalize_manifest_digest(p.manifest_digest)
-        if p.manifest_digest and not manifest_digest:
-            raise ValueError("image record has an invalid manifest digest.")
-        return cls(
-            id=p.id,
-            tag=p.tag,
-            source=p.source,
-            state=p.state,
-            created_at=created_at,
-            updated_at=updated_at,
-            labels=dict(p.labels),
-            pushed=p.pushed,
-            manifest_digest=manifest_digest,
-        )
+        return record
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
@@ -221,98 +198,51 @@ class ImageRecord:
         return canonical_image_digest_ref(self.tag, self.manifest_digest)
 
 
-class _ImageBuildRecordPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    build_id: StrictStr = Field(min_length=1)
-    image_id: StrictStr = Field(min_length=1)
-    tag: StrictStr
-    status: StrictStr = Field(min_length=1)
-    created_at: StrictStr = Field(min_length=1)
-    updated_at: StrictStr = Field(min_length=1)
-    context_path: StrictStr
-    dockerfile: StrictStr
-    push: StrictBool
-    command: list[StrictStr]
-    push_command: list[StrictStr]
-    exit_code: StrictInt | None
-    push_exit_code: StrictInt | None
-    error: StrictStr
-    log_tail: StrictStr
-    started_at: StrictStr
-    finished_at: StrictStr
-    image: dict[StrictStr, Any]
-    timings: dict[StrictStr, Any]
-    owner_pid: StrictInt = Field(ge=0)
-    request_fingerprint: StrictStr
-    queued_at: StrictStr = ""
-    execution_started_at: StrictStr = ""
-    admission_phase: StrictStr = ""
-    environment_root: StrictStr = ""
-    source_image: StrictStr = ""
-
-
+@with_config(STRICT_CONFIG)
 @dataclass(frozen=True)
 class ImageBuildRecord:
-    build_id: str
-    image_id: str
-    tag: str
-    status: str
-    created_at: str
-    updated_at: str
-    context_path: str = ""
-    dockerfile: str = "Dockerfile"
-    push: bool = False
-    command: tuple[str, ...] = ()
-    push_command: tuple[str, ...] = ()
-    exit_code: int | None = None
-    push_exit_code: int | None = None
-    error: str = ""
-    log_tail: str = ""
-    started_at: str = ""
-    finished_at: str = ""
-    image: dict[str, Any] = field(default_factory=dict)
-    timings: dict[str, Any] = field(default_factory=dict)
-    owner_pid: int = 0
-    request_fingerprint: str = ""
-    queued_at: str = ""
-    execution_started_at: str = ""
-    admission_phase: str = ""
-    environment_root: str = ""
-    source_image: str = ""
+    build_id: _RequiredText
+    image_id: _RequiredText
+    tag: StrictStr
+    status: _RequiredText
+    created_at: _RequiredText
+    updated_at: _RequiredText
+    context_path: StrictStr = ""
+    dockerfile: StrictStr = "Dockerfile"
+    push: StrictBool = False
+    command: tuple[StrictStr, ...] = ()
+    push_command: tuple[StrictStr, ...] = ()
+    exit_code: StrictInt | None = None
+    push_exit_code: StrictInt | None = None
+    error: StrictStr = ""
+    log_tail: StrictStr = ""
+    started_at: StrictStr = ""
+    finished_at: StrictStr = ""
+    image: dict[StrictStr, Any] = field(default_factory=dict)
+    timings: dict[StrictStr, Any] = field(default_factory=dict)
+    owner_pid: NonNegInt = 0
+    request_fingerprint: StrictStr = ""
+    queued_at: StrictStr = ""
+    execution_started_at: StrictStr = ""
+    admission_phase: Literal["", "preparing_solving", "finishing", "released"] = ""
+    environment_root: StrictStr = ""
+    source_image: StrictStr = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ImageBuildRecord | None":
         try:
-            p = _ImageBuildRecordPayload.model_validate(
-                {
-                    "queued_at": "",
-                    "execution_started_at": "",
-                    "admission_phase": "",
-                    "environment_root": "",
-                    "source_image": "",
-                    **raw,
-                }
-            )
-        except ValidationError:
+            return validate_dict(cls, raw, require_all=True, optional={
+                "queued_at", "execution_started_at", "admission_phase", "environment_root", "source_image",
+            })
+        except ValueError:
             return None
-        if p.admission_phase not in {"", "preparing_solving", "finishing", "released"}:
-            return None
-        values = p.model_dump() | {
-            "command": tuple(p.command),
-            "push_command": tuple(p.push_command),
-        }
-        return cls(**values)
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
         raw.update(command=list(self.command), push_command=list(self.push_command))
-        if not self.admission_phase:
-            raw.pop("admission_phase")
-        if not self.environment_root:
-            raw.pop("environment_root")
-        if not self.source_image:
-            raw.pop("source_image")
+        for key in ("admission_phase", "environment_root", "source_image"):
+            if not raw[key]:
+                del raw[key]
         return raw
 
     @property

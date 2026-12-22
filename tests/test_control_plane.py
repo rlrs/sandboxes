@@ -23,7 +23,7 @@ from sandboxes import control_plane
 from sandboxes.control_state import ControlStateStore
 from sandboxes.gateway import image_resolution, node_rpc, placement
 from sandboxes.gateway.groups import group_budget
-from sandboxes.image_inventory_cache import ImageInventoryCache, ImageInventorySnapshot
+from sandboxes.image_inventory_cache import ImageInventorySnapshot
 from tests.gateway_support import gateway_services
 from sandboxes.control_plane import (
     build_server as _build_server,
@@ -399,7 +399,7 @@ class ControlPlaneTests(unittest.TestCase):
         )
         cache_reads = 0
 
-        def complete_empty_inventory(_ex) -> ImageInventorySnapshot:
+        def complete_empty_inventory(_ex, image_id=None) -> ImageInventorySnapshot:
             nonlocal cache_reads
             cache_reads += 1
             return ImageInventorySnapshot.from_records(
@@ -488,51 +488,22 @@ class ControlPlaneTests(unittest.TestCase):
             "true",
         )
 
-    def test_image_id_resolution_enriches_only_matching_raw_records(self) -> None:
-        images = gateway_services(
-            image_manager=Mock(get_image=Mock(return_value=None)),
-            registry_url="", registry_worker_url="",
-        ).images
-        images.inventory_cache = ImageInventoryCache(ttl_seconds=5.0, clock=lambda: 0.0)
+    def test_image_id_resolution_uses_only_matching_worker_records(self):
+        images = gateway_services(image_manager=Mock(get_image=Mock(return_value=None))).images
         records = [
-            {
-                "id": f"nonmatching-{index}",
-                "tag": f"registry.example/images/nonmatching-{index}:latest",
-                "source": "registry",
-            }
-            for index in range(100)
+            {"id": name, "tag": f"registry.example/images/{tag}:latest", "source": "registry"}
+            for name, tag in (("other", "aaa"), ("target", "second"), ("target", "first"))
         ]
-        records.append(
-            {
-                "id": "image-target",
-                "tag": "registry.example/images/target:latest",
-                "source": "registry",
-            }
-        )
-        images.load_raw_inventory = lambda _ex: (
-            ImageInventorySnapshot.from_records(records, complete=True)
-        )
-        images.managed_manifest_digest = lambda _image: ""
-        checked: list[str] = []
-        enriched: list[str] = []
-
-        def manifest_missing(record: dict[str, object]) -> bool:
-            checked.append(str(record["id"]))
-            return False
-
-        def enrich(record: dict[str, object]) -> dict[str, object]:
-            enriched.append(str(record["id"]))
-            return dict(record)
-
-        images.record_missing_manifest = manifest_missing
-        images.record_with_digest = enrich
-
-        resolved, resolution_error = images.resolve(None, "image-target", reference_kind="name")
-
-        self.assertEqual(resolved, "registry.example/images/target:latest")
-        self.assertIsNone(resolution_error)
-        self.assertEqual(checked, ["image-target"])
-        self.assertEqual(enriched, ["image-target"])
+        snapshot = ImageInventorySnapshot.from_records(records, complete=False)
+        images.inventory_cache.get_or_load(lambda: snapshot)
+        matches = images.cached_raw_inventory(None, image_id="target")
+        self.assertEqual(list(matches.records), records[1:])
+        self.assertFalse(matches.complete)
+        matches.records[0]["tag"] = "changed"
+        self.assertEqual(images.cached_raw_inventory(None).records, tuple(records))
+        resolved, error = images.resolve(None, "target", reference_kind="name")
+        self.assertEqual(resolved, "registry.example/images/first:latest")
+        self.assertIsNone(error)
 
     def test_resolve_miss_does_not_load_full_gateway_image_catalog_into_snapshot(self):
         list_calls = 0
@@ -688,15 +659,14 @@ class ControlPlaneTests(unittest.TestCase):
             )
         )
 
-    def test_gateway_hides_stale_private_registry_image_records(self) -> None:
+    def test_gateway_removes_only_confirmed_missing_registry_images(self) -> None:
         class MissingManifestRegistryHandler(BaseHTTPRequestHandler):
             def do_HEAD(self) -> None:
-                if self.path.startswith("/v2/prime-rl/missing/manifests/latest"):
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Docker-Content-Digest", "sha256:ok")
+                if "/mismatch/" in self.path:
+                    self.send_response(200)
+                    self.send_header("Docker-Content-Digest", "sha256:" + "2" * 64)
+                else:
+                    self.send_response(404 if "/missing/" in self.path else 503)
                 self.end_headers()
 
             def log_message(self, format: str, *args: object) -> None:
@@ -715,19 +685,13 @@ class ControlPlaneTests(unittest.TestCase):
             with _running_server(registry):
                 registry_host, registry_port = registry.server_address
                 now = utc_now()
-                GatewayImageStore(routing_file).upsert(
-                    ImageRecord(
-                        id="missing",
-                        tag=(
-                            f"{registry_host}:{registry_port}/prime-rl/missing:latest"
-                        ),
-                        source="build:/tmp/missing",
-                        state="available",
-                        created_at=now,
-                        updated_at=now,
-                        pushed=True,
-                    )
-                )
+                store = GatewayImageStore(routing_file)
+                for name in ("missing", "unavailable", "mismatch"):
+                    store.upsert(ImageRecord(
+                        id=name, tag=f"{registry_host}:{registry_port}/prime-rl/{name}:latest",
+                        source="build:/tmp/context", state="available", created_at=now, updated_at=now,
+                        pushed=True, manifest_digest="sha256:" + "1" * 64,
+                    ))
                 gateway = _gateway_server(self,
                     raw_path,
                     routing_file=routing_file,
@@ -737,8 +701,11 @@ class ControlPlaneTests(unittest.TestCase):
                 with _running_server(gateway) as gateway_url:
                     images = self._json_request(f"{gateway_url}/v1/images")
 
-            self.assertEqual(images["images"], [])
-            self.assertEqual(GatewayImageStore(routing_file).load(), {})
+            self.assertEqual({i["id"]: i["manifest_digest"] for i in images["images"]},
+                             {"unavailable": "", "mismatch": ""})
+            saved = store.load()
+            self.assertEqual(set(saved), {"unavailable", "mismatch"})
+            self.assertEqual({record.manifest_digest for record in saved.values()}, {"sha256:" + "1" * 64})
 
     def test_gateway_lists_sandboxes_from_cache_unless_refresh_requested(
         self,

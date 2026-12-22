@@ -120,7 +120,7 @@ class _RegistryPrune:
         for record in self.images.load().values():
             parsed = registry_repository_tag_from_image_ref(record.tag)
             if parsed in tags:
-                remove.append(record.tag)
+                remove.append(record)
             elif (check_stale and parsed and record.pushed and record.source.startswith("build:")
                   and registry_host_from_image_ref(record.tag) in hosts):
                 try:
@@ -128,8 +128,8 @@ class _RegistryPrune:
                 except (OSError, ValueError):
                     continue
                 if not exists and not released(*parsed, record.manifest_digest):
-                    remove.append(record.tag)
-        return self.images.delete_by_tags(remove)
+                    remove.append(record)
+        return self.images.delete_unchanged(remove)
 
     def age(self) -> dict[str, Any]:
         config = self.config
@@ -471,16 +471,8 @@ class _RegistryPrune:
         summary.update(candidates=len(eligible), duplicate_unannotated_candidates=len(duplicates))
 
         if self.execute and eligible:
-            detail = "auto-released RAFS image during registry prune"
             for key, (root, source) in eligible.items():
-                row = self.roots.get(*key)
-                if row is None:
-                    self.roots.record_converted(
-                        *key, config_digest=source, old_root=root, new_root=root, wave="auto",
-                        build_input=False, detail=detail,
-                    )
-                    row = self.roots.get(*key)
-                self.roots.release_built_root(*key, row["state"], detail=detail)
+                self.roots.publish(*key, root=root, config_digest=source, wave="auto")
             result = release_oci(
                 self.roots, self.client, self.usage, None, routing_store=self.routing,
                 keys=eligible, execute=True,

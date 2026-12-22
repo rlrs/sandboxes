@@ -56,11 +56,15 @@ class ImageRootsStore:
         self._routing = _resolve_routing(source)
         self.path = Path(self._routing.path)
 
+    @staticmethod
+    def _row(db, key):
+        row = db.execute(f"SELECT {', '.join(COLUMNS)} FROM image_roots WHERE repository = %s AND "
+                         "manifest_digest = %s", key).fetchone()
+        return dict(row) if row is not None else None
+
     def get(self, repository, manifest_digest):
         with self._routing.read_connection() as db:
-            row = db.execute(f"SELECT {', '.join(COLUMNS)} FROM image_roots WHERE repository = %s AND "
-                             "manifest_digest = %s", (repository, manifest_digest)).fetchone()
-        return None if row is None else dict(row)
+            return self._row(db, (repository, manifest_digest))
 
     def dispatch_root(self, repository, manifest_digest):
         """The root to dispatch, or None while the annotation still decides."""
@@ -82,38 +86,46 @@ class ImageRootsStore:
                              (repository, reference)).fetchone()
         return reference if row is not None and row[0] == "released" else ""
 
+    @staticmethod
+    def _tags(db, key, tags):
+        with db.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO image_tags (repository, tag, manifest_digest, recorded) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (repository, tag) DO UPDATE "
+                "SET manifest_digest = EXCLUDED.manifest_digest, recorded = EXCLUDED.recorded "
+                "WHERE image_tags.manifest_digest <> EXCLUDED.manifest_digest",
+                [(key[0], tag, key[1], time.time()) for tag in tags],
+            )
+
     def record_tags(self, repository, manifest_digest, tags):
-        rows = [(repository, tag, manifest_digest, time.time()) for tag in tags]
-        if not rows:
-            return
-        with self._routing.advisory_transaction("image-roots") as db:
-            with db.cursor() as cur:
-                cur.executemany(
-                    "INSERT INTO image_tags (repository, tag, manifest_digest, recorded) VALUES (%s, %s, %s, %s) "
-                    "ON CONFLICT (repository, tag) DO UPDATE "
-                    "SET manifest_digest = EXCLUDED.manifest_digest, recorded = EXCLUDED.recorded",
-                    rows,
-                )
+        if tags:
+            with self._routing.advisory_transaction("image-roots") as db:
+                self._tags(db, (repository, manifest_digest), tags)
 
     def oci_released(self):
         with self._routing.read_connection() as db:
             return {(repository, digest): layer_bytes for repository, digest, layer_bytes in db.execute(
                 "SELECT repository, manifest_digest, layer_bytes FROM image_oci_releases").fetchall()}
 
+    def _release(self, db, key, root, size, detail):
+        updated = db.execute(
+            "INSERT INTO image_oci_releases (repository, manifest_digest, layer_bytes, released) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT (repository, manifest_digest) DO UPDATE "
+            "SET layer_bytes = EXCLUDED.layer_bytes, released = EXCLUDED.released "
+            "WHERE image_oci_releases.layer_bytes <> EXCLUDED.layer_bytes",
+            (*key, int(size), time.time()),
+        )
+        if updated.rowcount:
+            self._journal(db, *key, "released", "released", root, "oci released " + detail)
+
     def mark_oci_released(self, repository, manifest_digest, *, layer_bytes, detail=""):
         """The image's OCI manifest is gone from the registry (journaled)."""
+        key = repository, manifest_digest
         with self._routing.advisory_transaction("image-roots") as db:
-            row = db.execute("SELECT state, new_root FROM image_roots WHERE repository = %s AND manifest_digest = %s",
-                             (repository, manifest_digest)).fetchone()
-            if row is None or row[0] != "released":
+            row = self._row(db, key)
+            if row is None or row["state"] != "released":
                 raise ValueError(f"{repository}@{manifest_digest} is not released")
-            db.execute(
-                "INSERT INTO image_oci_releases (repository, manifest_digest, layer_bytes, released) "
-                "VALUES (%s, %s, %s, %s) ON CONFLICT (repository, manifest_digest) DO UPDATE "
-                "SET layer_bytes = EXCLUDED.layer_bytes, released = EXCLUDED.released",
-                (repository, manifest_digest, int(layer_bytes), time.time()),
-            )
-            self._journal(db, repository, manifest_digest, "released", "released", row[1], "oci released " + detail)
+            self._release(db, key, row["new_root"], layer_bytes, detail)
 
     def live_roots(self):
         with self._routing.read_connection() as db:
@@ -128,47 +140,72 @@ class ImageRootsStore:
         with self._routing.read_connection() as db:
             return [dict(row) for row in db.execute(query + " ORDER BY repository", args).fetchall()]
 
+    def publish(self, repository, manifest_digest, *, root, config_digest, wave, direct_tag=None):
+        """Publish a verified build once. Finish interrupted legacy switches without
+        overwriting a migration or undoing an operator's revert. A direct import
+        has no registry manifest, so its alias and release must commit with its root.
+        """
+        key = repository, manifest_digest
+        for digest in (manifest_digest, config_digest, root):
+            require_digest(digest)
+        with self._routing.advisory_transaction("image-roots") as db:
+            row = self._row(db, key)
+            if row is None:
+                self._converted(db, key, None, config_digest, root, root, wave, False, wave)
+                state = "converted"
+            else:
+                state, root = row["state"], row["new_root"]
+            if state == "reverted":
+                return False
+            if state == "converted":
+                self._advance(db, key, state, "switched", root, wave)
+                state = "switched"
+            if state == "switched":
+                self._advance(db, key, state, "released", root, wave)
+            if direct_tag is not None:
+                self._tags(db, key, [direct_tag])
+                self._release(db, key, root, 0, "direct-rafs")
+            return True
+
     def record_converted(self, repository, manifest_digest, *, config_digest, old_root, new_root, wave,
                          build_input, detail=""):
-        """A verified conversion. A converted or reverted row may be replaced
-        (a reconversion); a dispatched one may not."""
+        """A migration can reconvert a converted or reverted row until dispatch."""
+        key = repository, manifest_digest
         for digest in (manifest_digest, config_digest, old_root, new_root):
             require_digest(digest)
         with self._routing.advisory_transaction("image-roots") as db:
-            current = db.execute("SELECT state FROM image_roots WHERE repository = %s AND manifest_digest = %s",
-                                 (repository, manifest_digest)).fetchone()
-            if current is not None and current[0] in DISPATCHED:
-                raise ValueError(f"{repository}@{manifest_digest} is {current[0]}; revert it first")
-            db.execute(
-                "INSERT INTO image_roots "
-                "(repository, manifest_digest, config_digest, old_root, new_root, wave, state, build_input, updated) "
-                "VALUES (%s, %s, %s, %s, %s, %s, 'converted', %s, %s) "
-                "ON CONFLICT (repository, manifest_digest) DO UPDATE SET "
-                "config_digest = EXCLUDED.config_digest, old_root = EXCLUDED.old_root, "
-                "new_root = EXCLUDED.new_root, wave = EXCLUDED.wave, state = 'converted', "
-                "build_input = EXCLUDED.build_input, updated = EXCLUDED.updated",
-                (repository, manifest_digest, config_digest, old_root, new_root, str(wave),
-                 int(bool(build_input)), time.time()),
-            )
-            self._journal(db, repository, manifest_digest, current and current[0], "converted", new_root, detail)
+            row = self._row(db, key)
+            self._converted(db, key, row and row["state"], config_digest, old_root, new_root, wave, build_input, detail)
 
-    def release_built_root(self, repository, manifest_digest, state, *, detail):
-        """Finish a verified import or recipe publication, preserving the journal."""
-        steps = {"converted": ("switched", "released"), "switched": ("released",)}
-        for next_state in steps.get(state, ()):
-            self.transition(repository, manifest_digest, next_state, detail=detail)
+    def _converted(self, db, key, state, config, old, new, wave, build_input, detail):
+        if state in DISPATCHED:
+            raise ValueError(f"{key[0]}@{key[1]} is {state}; revert it first")
+        db.execute(
+            "INSERT INTO image_roots "
+            "(repository, manifest_digest, config_digest, old_root, new_root, wave, state, build_input, updated) "
+            "VALUES (%s, %s, %s, %s, %s, %s, 'converted', %s, %s) "
+            "ON CONFLICT (repository, manifest_digest) DO UPDATE SET "
+            "config_digest = EXCLUDED.config_digest, old_root = EXCLUDED.old_root, "
+            "new_root = EXCLUDED.new_root, wave = EXCLUDED.wave, state = 'converted', "
+            "build_input = EXCLUDED.build_input, updated = EXCLUDED.updated",
+            (*key, config, old, new, str(wave), int(bool(build_input)), time.time()),
+        )
+        self._journal(db, *key, state, "converted", new, detail)
 
     def transition(self, repository, manifest_digest, to_state, *, detail=""):
+        key = repository, manifest_digest
         with self._routing.advisory_transaction("image-roots") as db:
-            row = db.execute("SELECT state, new_root FROM image_roots WHERE repository = %s AND manifest_digest = %s",
-                             (repository, manifest_digest)).fetchone()
+            row = self._row(db, key)
             if row is None:
                 raise KeyError(f"{repository}@{manifest_digest} has no image_roots row")
-            if to_state not in TRANSITIONS[row[0]]:
-                raise ValueError(f"{repository}@{manifest_digest}: {row[0]} cannot become {to_state}")
-            db.execute("UPDATE image_roots SET state = %s, updated = %s WHERE repository = %s AND manifest_digest = %s",
-                       (to_state, time.time(), repository, manifest_digest))
-            self._journal(db, repository, manifest_digest, row[0], to_state, row[1], detail)
+            self._advance(db, key, row["state"], to_state, row["new_root"], detail)
+
+    def _advance(self, db, key, state, target, root, detail):
+        if target not in TRANSITIONS[state]:
+            raise ValueError(f"{key[0]}@{key[1]}: {state} cannot become {target}")
+        db.execute("UPDATE image_roots SET state = %s, updated = %s WHERE repository = %s AND manifest_digest = %s",
+                   (target, time.time(), *key))
+        self._journal(db, *key, state, target, root, detail)
 
     def journal(self, repository=None):
         query = "SELECT seq, at, repository, manifest_digest, from_state, to_state, new_root, detail FROM " \

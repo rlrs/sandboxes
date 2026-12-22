@@ -1,5 +1,8 @@
 """Chunk store on the gateway: the image_roots table and journal, the
 resolver's dispatched root, and placement's capability requirement."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -20,6 +23,40 @@ TEST_TIER = "contract"
 D = {name: "sha256:" + name * 64 for name in "123456789"}
 
 
+class ImagePublicationTests(unittest.TestCase):
+    def test_stale_cleanup_keeps_a_replacement_with_the_same_id_and_tag(self):
+        from dataclasses import replace
+        from sandboxes.gateway.image_resolution import GatewayImageStore
+        from sandboxes.image_models import ImageRecord
+        from sandboxes.models import utc_now
+
+        root = self.enterContext(TemporaryDirectory())
+        catalog = GatewayImageStore(postgres_routing_file(self, Path(root) / "routes.sqlite"))
+        now = utc_now()
+        original = catalog.upsert(ImageRecord("a", "registry.example/a:latest", "build:a", "available",
+                                              now, now, pushed=True, manifest_digest=D["1"]))
+        replacement = catalog.upsert(replace(original, manifest_digest=D["2"]))
+        self.assertEqual(catalog.delete_unchanged([original]), [])
+        self.assertEqual(catalog.get("a"), replacement)
+
+    def test_concurrent_publications_keep_both_tags_and_one_release(self):
+        root = self.enterContext(TemporaryDirectory())
+        store = ImageRootsStore(postgres_routing_file(self, Path(root) / "routes.sqlite"))
+        key = "managed/import", D["1"]
+
+        def publish(tag):
+            return store.publish(*key, root=D["2"], config_digest=D["3"], wave="import", direct_tag=tag)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertTrue(all(pool.map(publish, ["latest", "stable"] * 4)))
+        self.assertEqual(store.dispatch_root(*key), D["2"])
+        for tag in ("latest", "stable"):
+            self.assertEqual(store.released_digest(key[0], tag), D["1"])
+        self.assertEqual(store.oci_released(), {key: 0})
+        self.assertEqual([entry[5] for entry in store.journal(key[0])],
+                         ["converted", "switched", "released", "released"])
+
+
 class ImageRootsTests(artifact_fixtures.EnvironmentArtifactTests):
     def store(self):
         return ImageRootsStore(postgres_routing_file(self, self.root / "routes.sqlite"))
@@ -35,6 +72,7 @@ class ImageRootsTests(artifact_fixtures.EnvironmentArtifactTests):
         with self.assertRaisesRegex(ValueError, "revert it first"):
             store.record_converted("managed/a", D["1"], **row)
         store.transition("managed/a", D["1"], "reverted")
+        self.assertFalse(store.publish("managed/a", D["1"], root=D["3"], config_digest=D["2"], wave="recipe"))
         self.assertIsNone(store.dispatch_root("managed/a", D["1"]))
         self.assertEqual(store.live_roots(), {D["4"]})  # Kept, so it can switch again.
         store.transition("managed/a", D["1"], "switched")

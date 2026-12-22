@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
 import json
 from pathlib import Path
 from threading import RLock
 import time
 from typing import Any, Iterable
-from urllib.parse import urlparse
 
 from ..image_inventory_cache import ImageInventoryCache, ImageInventorySnapshot
 from ..image_models import ImageRecord
 from ..managed_registry import (
     RegistryClient, RegistryRequestError, image_ref_with_manifest_digest, manifest_digest_from_image_ref,
-    normalize_manifest_digest, registry_host_from_image_ref, registry_repository_tag_from_image_ref,
+    normalize_manifest_digest, registry_repository_tag_from_image_ref,
     registry_summary,
 )
 from ..registry_disk import RegistryDiskMonitor, RegistryDiskUsage
@@ -43,57 +41,38 @@ IMAGE_EVICTED_ERROR_CODE = "image_evicted"
 IMAGE_INVENTORY_CACHE_TTL_SECONDS = 5.0
 
 
-@dataclass(frozen=True)
-class RegistryManifestResolution:
-    digest: str
-    expires_at: float
-
-
 class RegistryManifestResolutionCache:
-    """Bound repeated verification/protection work for managed manifests."""
+    """Bound verification work for immutable digests and short-lived tag mappings."""
 
-    def __init__(self, *, max_entries: int = 4096) -> None:
-        self.max_entries = max(1, int(max_entries))
+    def __init__(self, *, max_entries: int = REGISTRY_MANIFEST_CACHE_MAX_ENTRIES):
+        self.max_entries = max(1, max_entries)
         self._lock = RLock()
-        self._records: OrderedDict[tuple[str, str], RegistryManifestResolution] = (
-            OrderedDict()
-        )
+        self._records: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
 
     def get(self, repository: str, reference: str) -> str:
-        key = (repository, reference)
-        now = time.monotonic()
+        key = repository, reference
         with self._lock:
             record = self._records.get(key)
-            if record is None:
-                return ""
-            if record.expires_at <= now:
-                self._records.pop(key, None)
-                return ""
-            self._records.move_to_end(key)
-            return record.digest
+            if record and record[1] > time.monotonic():
+                self._records.move_to_end(key)
+                return record[0]
+            self._records.pop(key, None)
+            return ""
 
     def clear(self) -> None:
         with self._lock:
             self._records.clear()
 
     def put(self, repository: str, reference: str, digest: str) -> None:
-        normalized = normalize_manifest_digest(digest)
-        if not normalized:
+        if not (digest := normalize_manifest_digest(digest)):
             return
-        immutable = bool(normalize_manifest_digest(reference))
-        ttl_seconds = (
-            REGISTRY_IMMUTABLE_MANIFEST_CACHE_TTL_SECONDS
-            if immutable
-            else REGISTRY_MUTABLE_MANIFEST_CACHE_TTL_SECONDS
-        )
-        key = (repository, reference)
+        ttl = (REGISTRY_IMMUTABLE_MANIFEST_CACHE_TTL_SECONDS if normalize_manifest_digest(reference)
+               else REGISTRY_MUTABLE_MANIFEST_CACHE_TTL_SECONDS)
+        key = repository, reference
         with self._lock:
-            self._records[key] = RegistryManifestResolution(
-                digest=normalized,
-                expires_at=time.monotonic() + ttl_seconds,
-            )
+            self._records[key] = digest, time.monotonic() + ttl
             self._records.move_to_end(key)
-            while len(self._records) > self.max_entries:
+            if len(self._records) > self.max_entries:
                 self._records.popitem(last=False)
 
 
@@ -107,10 +86,6 @@ class GatewayImageStore:
             else source
         )
         self.path = Path(self._routing.path)
-
-    @property
-    def store(self) -> GatewayImageStore:
-        return self
 
     def _decode_row(self, record_id: str, record_json: str) -> ImageRecord:
         raw = json.loads(record_json)
@@ -137,64 +112,40 @@ class GatewayImageStore:
             ).fetchone()
         return None if row is None else self._decode_row(image_id, row[0])
 
-    def get_image(self, image_id: str) -> ImageRecord | None:
-        return self.get(image_id)
-
-    @staticmethod
-    def _encode(record: ImageRecord) -> str:
-        return json.dumps(record.to_dict(), separators=(",", ":"), sort_keys=True)
+    get_image = get
 
     def upsert(self, record: ImageRecord) -> ImageRecord:
-        payload = self._encode(record)
-        with self._routing.advisory_transaction("gateway-images") as conn:
-            conn.execute(
-                "INSERT INTO gateway_images (record_id, record_json) VALUES (%s, %s) "
-                "ON CONFLICT (record_id) DO UPDATE SET record_json = EXCLUDED.record_json",
-                (record.id, payload),
-            )
+        self.upsert_if_changed(record)
         return record
 
     def upsert_if_changed(self, record: ImageRecord) -> bool:
-        payload = self._encode(record)
+        payload = json.dumps(record.to_dict(), separators=(",", ":"), sort_keys=True)
+        # Repeated terminal polls normally find the same publication.
         with self._routing.read_connection() as conn:
-            row = conn.execute(
-                "SELECT record_json FROM gateway_images WHERE record_id = %s",
-                (record.id,),
-            ).fetchone()
-            if row is not None and row[0] == payload:
+            if conn.execute(
+                "SELECT 1 FROM gateway_images WHERE record_id = %s AND record_json = %s", (record.id, payload)
+            ).fetchone():
                 return False
         with self._routing.advisory_transaction("gateway-images") as conn:
-            row = conn.execute(
-                "SELECT record_json FROM gateway_images WHERE record_id = %s",
-                (record.id,),
-            ).fetchone()
-            if row is not None and row[0] == payload:
-                return False
-            conn.execute(
+            return bool(conn.execute(
                 "INSERT INTO gateway_images (record_id, record_json) VALUES (%s, %s) "
-                "ON CONFLICT (record_id) DO UPDATE SET record_json = EXCLUDED.record_json",
-                (record.id, payload),
-            )
-            return True
+                "ON CONFLICT (record_id) DO UPDATE SET record_json = EXCLUDED.record_json "
+                "WHERE gateway_images.record_json <> EXCLUDED.record_json", (record.id, payload),
+            ).rowcount)
 
-    def delete_by_tags(self, tags: Iterable[str]) -> list[ImageRecord]:
-        tag_set = {tag for tag in tags if tag}
-        if not tag_set:
+    def delete_unchanged(self, records: Iterable[ImageRecord]) -> list[ImageRecord]:
+        """A registry check can finish after a replacement build has reused the ID or tag."""
+        expected = {record.id: record for record in records}
+        if not expected:
             return []
         with self._routing.advisory_transaction("gateway-images") as conn:
             rows = conn.execute(
-                "SELECT record_id, record_json FROM gateway_images ORDER BY record_id"
+                "SELECT record_id, record_json FROM gateway_images WHERE record_id = ANY(%s) ORDER BY record_id",
+                (list(expected),),
             ).fetchall()
-            removed = [
-                record
-                for record_id, payload in rows
-                if (record := self._decode_row(record_id, payload)).tag in tag_set
-            ]
+            removed = [expected[key] for key, payload in rows if self._decode_row(key, payload) == expected[key]]
             if removed:
-                conn.execute(
-                    "DELETE FROM gateway_images WHERE record_id = ANY(%s)",
-                    ([record.id for record in removed],),
-                )
+                conn.execute("DELETE FROM gateway_images WHERE record_id = ANY(%s)", ([r.id for r in removed],))
             return removed
 
 
@@ -220,9 +171,7 @@ class ImageResolution:
         self.disk_monitor = disk_monitor
         self.fleet = fleet
         self.inventory_cache = ImageInventoryCache(ttl_seconds=IMAGE_INVENTORY_CACHE_TTL_SECONDS)
-        self.manifest_cache = RegistryManifestResolutionCache(
-            max_entries=REGISTRY_MANIFEST_CACHE_MAX_ENTRIES,
-        ) if registry_url else None
+        self.manifest_cache = RegistryManifestResolutionCache() if registry_url else None
         # The disk monitor's last eviction the manifest cache was flushed for.
         self.eviction_epoch = ""
         self._status_lock = RLock()
@@ -234,66 +183,92 @@ class ImageResolution:
             image_ref, self.registry_url, self.registry_worker_url or "") is not None)
 
     def inventory(self, ex: Any) -> dict[str, Any]:
-        control_plane = tuple(
-            {**record.to_dict(), "location": "control-plane"}
-            for record in sorted(self.image_manager.list(), key=lambda item: item.id)
-        )
         snapshot = self.cached_raw_inventory(ex)
         return {
-            "images": self.enrich_records((*control_plane, *snapshot.records)),
+            "images": self.enrich_records((*self.image_manager.list(), *snapshot.records)),
             "complete": snapshot.complete,
         }
 
-    def cached_raw_inventory(self, ex: Any) -> ImageInventorySnapshot:
-        return self.inventory_cache.get_or_load(lambda: self.load_raw_inventory(ex))
+    def cached_raw_inventory(self, ex: Any, image_id: str | None = None) -> ImageInventorySnapshot:
+        return self.inventory_cache.get_or_load(lambda: self.load_raw_inventory(ex), image_id=image_id)
 
     def invalidate_inventory(self) -> None:
         self.inventory_cache.invalidate()
 
     def load_raw_inventory(self, ex: Any) -> ImageInventorySnapshot:
-        """Load worker-resident image copies across ready nodes.
-
-        Control-plane catalog rows (``gateway_images``) are read by primary key
-        via ``image_manager.get_image`` during ``resolve`` and loaded on demand
-        for full ``GET /v1/images`` listings, avoiding caching tens of thousands
-        of catalog dicts in every gateway worker's ``ImageInventorySnapshot``.
-        """
-        images: list[dict[str, Any]] = []
+        """Only worker copies are cached. The gateway catalog supports exact ID reads."""
+        images = []
         complete = True
-        for heartbeat in self.fleet.ready_heartbeats():
-            response = ex.proxy_request(heartbeat.node_url or "", "/v1/images", method="GET")
-            if response.status >= 400:
+        for node in self.fleet.ready_heartbeats():
+            response = ex.proxy_request(node.node_url or "", "/v1/images", method="GET")
+            records = response.json().get("images") if response.status < 400 else None
+            if not isinstance(records, list):
                 complete = False
                 continue
-            payload = response.json()
-            raw_images = payload.get("images")
-            if not isinstance(raw_images, list):
-                complete = False
-                continue
-            for record in raw_images:
-                if not isinstance(record, dict):
+            for record in records:
+                if isinstance(record, dict):
+                    images.append({**record, "node": node_metadata(node)})
+                else:
                     complete = False
-                    continue
-                raw = dict(record)
-                raw["node"] = node_metadata(heartbeat)
-                images.append(raw)
-        return ImageInventorySnapshot.from_records(images, complete=complete)
+        return ImageInventorySnapshot(tuple(images), complete)
 
-    def enrich_records(
-        self, records: tuple[dict[str, Any], ...], *, image_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        images: list[dict[str, Any]] = []
-        for raw in records:
-            if image_id is not None and raw.get("id") != image_id:
-                continue
-            record = dict(raw)
-            if self.record_missing_manifest(record):
-                if record.get("location") == "control-plane":
-                    tag = str(record.get("tag") or "")
-                    if tag:
-                        self.image_manager.store.delete_by_tags([tag])
-                continue
-            images.append(self.record_with_digest(record))
+    def publish(self, build: dict[str, Any], image: Any = None) -> dict[str, Any] | None:
+        """Adopt a builder result wherever it was first observed, including a later status poll."""
+        if image is None and build.get("status") == "succeeded":
+            image = build.get("image")
+        if not isinstance(image, dict) or not image_record_available_to_sandboxes(image):
+            return None
+        root = str(build.get("environment_root") or "").strip()
+        source = str(build.get("source_image") or "").strip()
+        if self.image_roots and root and source:
+            coordinates = registry_repository_tag_from_image_ref(str(image.get("tag") or ""))
+            digest = str(image.get("manifest_digest") or "").strip()
+            if coordinates and digest:
+                repo, tag = coordinates
+                self.image_roots.publish(repo, digest, root=root, config_digest=source, wave="import", direct_tag=tag)
+        published = self._pin_record(image, publishing=True)
+        build["image"] = published
+        try:
+            record = ImageRecord.from_dict(published)
+        except ValueError:
+            return published
+        if self.image_manager.upsert_if_changed(record):
+            self.invalidate_inventory()
+        return published
+
+    def _pin_record(self, record: dict[str, Any], *, publishing: bool = False) -> dict[str, Any] | None:
+        """Check a record once. Only a definitively missing managed build leaves the inventory."""
+        tag = str(record.get("tag") or "")
+        digest = normalize_manifest_digest(str(record.get("manifest_digest") or ""))
+        reference = image_ref_with_manifest_digest(tag, digest)
+        if not self.is_managed(tag):
+            pinned = manifest_digest_from_image_ref(reference) or digest
+            return {**record, "manifest_digest": pinned} if pinned else record
+        try:
+            pinned = self.resolve_and_protect_manifest(reference)
+        except RegistryRequestError as exc:
+            if (exc.status_code == 404 and not publishing and image_record_available_to_sandboxes(record)
+                    and str(record.get("source") or "").startswith("build:")):
+                return None
+            pinned = ""
+        except (OSError, ValueError, RoutingUnavailable):
+            pinned = ""
+        # A temporary protection failure must never advertise an unprotected digest.
+        return {**record, "manifest_digest": pinned}
+
+    def enrich_records(self, records: Iterable[ImageRecord | dict[str, Any]]) -> list[dict[str, Any]]:
+        images, missing = [], []
+        for record in records:
+            local = isinstance(record, ImageRecord)
+            pinned = self._pin_record(record.to_dict() if local else record)
+            if pinned is not None:
+                if local:
+                    pinned["location"] = "control-plane"
+                images.append(pinned)
+            elif local:
+                missing.append(record)
+        if missing:
+            self.image_manager.delete_unchanged(missing)
         return images
 
     def registry_status(self) -> dict[str, Any]:
@@ -332,13 +307,9 @@ class ImageResolution:
 
     def managed_manifest_digest(self, image_ref: str) -> str:
         try:
-            digest = self.resolve_and_protect_manifest(image_ref)
-        except (OSError, ValueError, RegistryRequestError):
+            return self.resolve_and_protect_manifest(image_ref)
+        except (OSError, ValueError, RoutingUnavailable):
             return ""
-        existing = manifest_digest_from_image_ref(image_ref)
-        if existing and digest != existing:
-            return ""
-        return digest
 
     def resolve_and_protect_manifest(self, image_ref: str) -> str:
         existing = manifest_digest_from_image_ref(image_ref)
@@ -363,42 +334,17 @@ class ImageResolution:
                 return ""
             client.ensure_digest_protection_tag(repository, digest)
         except RegistryRequestError as exc:
-            # OCI release (plan §5.4) deleted the manifest and its tags: the
-            # image runs from its dispatched root, which needs no protection.
-            digest = self.released_digest(repository, reference) if exc.status_code == 404 else ""
+            # A re-pushed tag wins. Only a registry miss may fall back to a released root.
+            if exc.status_code != 404 or self.image_roots is None:
+                raise
+            digest = self.image_roots.released_digest(repository, reference)
             if not digest or (existing and digest != existing):
                 raise
         if cache is not None:
             cache.put(repository, reference, digest)
-            cache.put(repository, digest, digest)
+            if reference != digest:
+                cache.put(repository, digest, digest)
         return digest
-
-    def released_digest(self, repository: str, reference: str) -> str:
-        roots = self.image_roots
-        if roots is None:
-            return ""
-        try:
-            return roots.released_digest(repository, reference)
-        except (OSError, RoutingUnavailable):
-            return ""
-
-    def record_with_digest(self, record: dict[str, Any]) -> dict[str, Any]:
-        updated = dict(record)
-        existing = normalize_manifest_digest(str(record.get("manifest_digest") or ""))
-        tag = str(record.get("tag") or "")
-        digest = self.managed_manifest_digest(
-            image_ref_with_manifest_digest(tag, existing) if existing else tag
-        )
-        managed_record = self.is_managed(tag)
-        if not digest and not managed_record:
-            digest = existing
-        if digest:
-            updated["manifest_digest"] = digest
-        elif managed_record:
-            # Never advertise an unprotected managed digest retained in a
-            # builder/node response from before protection was established.
-            updated["manifest_digest"] = ""
-        return updated
 
     def manifest_cache_current(self) -> RegistryManifestResolutionCache | None:
         """The manifest cache, emptied after each disk-pressure eviction.
@@ -444,85 +390,44 @@ class ImageResolution:
     ) -> tuple[str, dict[str, Any] | None]:
         if reference_kind not in {"auto", "name", "registry"}:
             raise ValueError(f"unsupported image reference kind: {reference_kind!r}")
-        existing_digest = manifest_digest_from_image_ref(image)
-        if existing_digest:
-            protected_digest = self.managed_manifest_digest(image)
-            if self.is_managed(image) and protected_digest != existing_digest:
+        digest = manifest_digest_from_image_ref(image)
+        if digest or reference_kind != "name":
+            pinned = self.managed_manifest_digest(image)
+            if digest and self.is_managed(image) and pinned != digest:
                 return image, _digest_protection_unavailable(image=image)
-            return self.worker_reference(image), None
-        if reference_kind != "name":
-            direct_digest = self.managed_manifest_digest(image)
-            if direct_digest:
-                return self.worker_reference(
-                    image_ref_with_manifest_digest(image, direct_digest)
-                ), None
-            if reference_kind == "registry":
+            if digest or pinned:
+                return self.worker_reference(image if digest else image_ref_with_manifest_digest(image, pinned)), None
+            if reference_kind == "registry" or not _looks_like_image_id_reference(image):
                 return image, None
-            if not _looks_like_image_id_reference(image):
-                return image, None
-        # The gateway's published record already wins inventory selection.
-        # Read that exact row before discovering copies across the fleet.
+
+        # A published ID wins without consulting the fleet. Only a miss or an
+        # unavailable local copy needs the worker index.
         local = self.image_manager.get_image(image)
-        local_matches = (
-            self.enrich_records(
-                ({**local.to_dict(), "location": "control-plane"},), image_id=image,
-            )
-            if local is not None
-            else []
-        )
-        local_available = [
-            record for record in local_matches if image_record_available_to_sandboxes(record)
-        ]
-        if local_available:
-            inventory = ImageInventorySnapshot.from_records(local_available, complete=True)
-            matches = local_available
-        else:
-            inventory = self.cached_raw_inventory(ex)
-            matches = [
-                *local_matches,
-                *self.enrich_records(inventory.records, image_id=image),
-            ]
-        if not matches:
-            evicted = self.evicted_image_error(image)
-            if evicted is not None:
-                return image, evicted
-            if reference_kind == "name":
+        matches = self.enrich_records([local]) if local else []
+        if not matches or not image_record_available_to_sandboxes(matches[0]):
+            inventory = self.cached_raw_inventory(ex, image_id=image)
+            matches.extend(self.enrich_records(inventory.records))
+            if not matches:
+                if evicted := self.evicted_image_error(image):
+                    return image, evicted
+                if reference_kind != "name":
+                    return image, None
                 if not inventory.complete:
                     return image, _incomplete_image_inventory_error(image)
                 return image, {
                     "error": f"gateway image id was not found: {image}",
-                    "error_code": "image_id_not_found",
-                    "retryable": False,
-                    "image_id": image,
+                    "error_code": "image_id_not_found", "retryable": False, "image_id": image,
                 }
-            return image, None
-        available = [
-            record
-            for record in matches
-            if image_record_available_to_sandboxes(record)
-            and isinstance(record.get("tag"), str)
-            and record.get("tag")
-        ]
-        if available:
-            selected = sorted(
-                available,
-                key=lambda record: (
-                    0 if record.get("location") == "control-plane" else 1,
-                    str(record.get("tag") or ""),
-                ),
-            )[0]
-            selected_tag = str(selected["tag"])
+
+        available = (r for r in matches if image_record_available_to_sandboxes(r)
+                     and isinstance(r.get("tag"), str) and r["tag"])
+        selected = min(available, key=lambda r: (r.get("location") != "control-plane", r["tag"]), default=None)
+        if selected:
+            tag = selected["tag"]
             digest = normalize_manifest_digest(str(selected.get("manifest_digest") or ""))
-            if not digest and self.is_managed(selected_tag):
+            if not digest and self.is_managed(tag):
                 return image, _digest_protection_unavailable(image_id=image)
-            if digest and selected.get("location") == "control-plane":
-                try:
-                    self.image_manager.store.upsert(ImageRecord.from_dict(selected))
-                except ValueError:
-                    pass
-            return self.worker_reference(
-                image_ref_with_manifest_digest(selected_tag, digest)
-            ), None
+            return self.worker_reference(image_ref_with_manifest_digest(tag, digest)), None
         return image, {
             "error": (
                 "image id exists, but it is not available to sandbox nodes; "
@@ -539,32 +444,6 @@ class ImageResolution:
         return managed_registry_worker_reference(
             image_ref, self.registry_url, self.registry_worker_url or "",
         )
-
-    def record_missing_manifest(self, record: dict[str, Any]) -> bool:
-        tag = str(record.get("tag") or "")
-        if not self.registry_url or not _image_record_requires_registry_manifest(
-            record, self.registry_url, self.registry_worker_url or "",
-        ):
-            return False
-        parsed = registry_repository_tag_from_image_ref(tag)
-        if parsed is None:
-            return False
-        try:
-            recorded_digest = normalize_manifest_digest(str(record.get("manifest_digest") or ""))
-            resolved_digest = self.resolve_and_protect_manifest(
-                image_ref_with_manifest_digest(tag, recorded_digest) if recorded_digest else tag
-            )
-            if recorded_digest:
-                return normalize_manifest_digest(resolved_digest) != recorded_digest
-            normalized_digest = normalize_manifest_digest(resolved_digest)
-            if normalized_digest:
-                record["manifest_digest"] = normalized_digest
-                return False
-            return True
-        except RegistryRequestError as exc:
-            return exc.status_code == 404
-        except (OSError, ValueError):
-            return False
 
 
 def _digest_protection_unavailable(**identity: str) -> dict[str, Any]:
@@ -613,27 +492,6 @@ def image_record_available_to_sandboxes(record: dict[str, Any]) -> bool:
         or record.get("pushed")
         or record.get("source") == "registry"
     )
-
-
-def _image_record_requires_registry_manifest(
-    record: dict[str, Any],
-    registry_url: str,
-    registry_worker_url: str = "",
-) -> bool:
-    if not image_record_available_to_sandboxes(record):
-        return False
-    source = str(record.get("source") or "")
-    if not source.startswith("build:"):
-        return False
-    host = registry_host_from_image_ref(str(record.get("tag") or ""))
-    if not host:
-        return False
-    allowed: set[str] = set()
-    for configured_url in (registry_url, registry_worker_url):
-        configured = urlparse(configured_url).netloc
-        if configured:
-            allowed.add(configured)
-    return host in allowed
 
 
 def _image_record_summary(record: dict[str, Any]) -> dict[str, Any]:

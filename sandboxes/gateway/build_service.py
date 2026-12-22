@@ -15,8 +15,7 @@ from weakref import WeakValueDictionary
 from ..host_locks import HOST_LOCKS
 from ..build_context_store import uploaded_build_context_reference
 from ..capabilities import DIRECT_RAFS_IMPORT_CAPABILITY
-from ..image_models import ImageBuildSpec, ImageRecord, image_id_from_tag
-from ..managed_registry import registry_repository_tag_from_image_ref
+from ..image_models import ImageBuildSpec, image_id_from_tag
 from ..metrics import MetricsStore
 from ..models import NodeHeartbeat, ResourceQuantity
 from ..registry import heartbeat_from_dict
@@ -259,8 +258,7 @@ class ImageBuilds:
         if clear_pending and build.get("image_id") and image_build_payload_is_terminal({"build": build}):
             self.routing_store.clear_pending_image_build(build["image_id"])
         self._record_terminal_metrics(ex, build)
-        if build.get("status") == "succeeded":
-            self._adopt_image(build.get("image"), build)
+        self.images.publish(build)
 
     def _record_terminal_metrics(self, ex: Any, build: dict[str, Any]) -> None:
         store = self.metrics_store
@@ -273,43 +271,6 @@ class ImageBuilds:
             )
         except (OSError, RoutingUnavailable, ValueError):
             return
-
-    def _adopt_image(self, image: Any, build: dict[str, Any]) -> dict[str, Any] | None:
-        """Persist a published image so it survives the builder that produced it."""
-        if not isinstance(image, dict) or not image_record_available_to_sandboxes(image):
-            return None
-        if build.get("environment_root") and build.get("source_image"):
-            self._record_direct_rafs_root(image, build)
-        image = self.images.record_with_digest(image)
-        build["image"] = image
-        try:
-            changed = self.images.image_manager.store.upsert_if_changed(ImageRecord.from_dict(image))
-        except ValueError:
-            return image
-        if changed:
-            self.images.invalidate_inventory()
-        return image
-
-    def _record_direct_rafs_root(self, image: dict[str, Any], build: dict[str, Any]) -> None:
-        roots = self.images.image_roots
-        root = str(build["environment_root"]).strip()
-        source = str(build["source_image"]).strip()
-        digest = str(image.get("manifest_digest") or "").strip()
-        coordinates = registry_repository_tag_from_image_ref(str(image.get("tag") or "").strip())
-        if roots is None or not root or not source or not digest or coordinates is None:
-            return
-        repository, tag = coordinates
-        key = repository, digest
-        row = roots.get(*key)
-        if row is None:
-            roots.record_converted(
-                *key, config_digest=source, old_root=root, new_root=root, wave="import",
-                build_input=False, detail="direct RAFS import (no OCI push)",
-            )
-            row = roots.get(*key)
-        roots.release_built_root(*key, row["state"], detail="direct RAFS import")
-        roots.record_tags(*key, [tag])
-        roots.mark_oci_released(*key, layer_bytes=0, detail="direct-rafs")
 
     def dispatch_build(self, ex: Any, raw: dict[str, Any], *, importing: bool = False) -> GatewayResponse:
         """One dispatch path for API builds, recipes and external imports."""
@@ -406,9 +367,11 @@ class ImageBuilds:
                 if isinstance(result.get("timings"), dict):
                     span.add_event("node.timings", result["timings"])
                 if 200 <= response.status < 300:
-                    image = self._adopt_image(result.get("image"), build if isinstance(build, dict) else {})
-                    if image is not None:
-                        result["image"] = image
+                    record = build if isinstance(build, dict) else {}
+                    published = self.images.publish(record, result.get("image"))
+                    if published is not None:
+                        if "image" in result:
+                            result["image"] = published
                         response.body = json.dumps(result).encode()
                     root.set_attribute("outcome", "builder_completed")
                     root.set_attribute("node_id", node.node_id)

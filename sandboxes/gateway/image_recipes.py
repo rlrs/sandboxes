@@ -1,37 +1,14 @@
-"""Image recipes: names a trainer asks for, built on demand or ahead (C2.7).
+"""PostgreSQL index of prepared images and recipes for on-demand managed builds.
 
-Training names images (``prime/primeintellect/tmax:task_…``) and never sends
-recipes. ``image-recipes.sqlite3``, beside ``image-roots.sqlite3``, maps each
-registered name to a recipe: an uploaded build context, its Dockerfile path and
-build arguments. Identical recipes share one gateway-managed image id,
-``recipe-<sha40>``, so a recipe is built once whatever names it carries.
-
-``ensure`` reports each name as ``ready`` (with the reference a sandbox uses),
-``building``, ``queued`` (no builder slot yet), ``failed`` or ``unknown``, and
-submits builds for the missing ones through the gateway's ordinary build path,
-where prepared foundations and regenerated bases apply. It is idempotent and
-cheap, so a trainer calls it for the next step's tasks and polls it; a create
-naming a recipe that is not built calls it too and answers retryable 503.
-
-Build records live on builders and vanish with them, so the store keeps its own:
-one row per image id, claimed atomically before a submission, so the gateway's
-processes never submit one image twice.
-
-Retention: ``pinned`` images stay registry-leased (a corpus built ahead);
-``cached`` ones age out as any managed image does and are rebuilt on demand.
-
-A builder build ends in the chunk store; ensure then
-releases the image's OCI copy, as the M2 waves did for the corpus, but per
-image: it can always be rebuilt from its recipe, so no regeneration receipt.
-
-The store is also the gateway's index of training image names
-(docs/images.md). A name is either a recipe (built as above) or
-``prepared``: an image already in the chunk store, ready from registration.
-Each name carries its environment, the dataset tasks that use it and where it
-came from, so the index answers what a trainer may sample: ``task_ids``.
+Names share a row per image ID. A claim serializes build submissions across
+gateways. Pinned recipes keep a registry lease, cached recipes can be rebuilt
+from the retained context, and prepared names refer directly to signed roots.
 """
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
+from http import HTTPStatus
+from itertools import batched
 import json
 import logging
 from pathlib import Path
@@ -42,6 +19,7 @@ from typing import Any
 
 from ..chunk_index import DEADLINE_EXCEEDED, TRANSPORT_FAILURE
 from ..routing import open_routing_store
+from .state import GatewayError
 
 _LOG = logging.getLogger(__name__)
 
@@ -155,15 +133,15 @@ def validate_recipe(raw):
     if not isinstance(name, str) or len(name.encode()) > MAX_NAME_BYTES or not _NAME.fullmatch(name):
         raise RecipeError(f"recipe name {name!r} is invalid")
     index = _index_fields(raw, name)
+    retention = raw.get("retention", "cached")
+    if retention not in RETENTIONS:
+        raise RecipeError(f"{name}: retention must be one of {RETENTIONS}")
     if "prepared_reference" in raw:
         reference = raw["prepared_reference"]
         if set(raw) & {"context_archive_digest", "context_archive_size", "dockerfile", "build_args"}:
             raise RecipeError(f"{name}: a prepared image has no build inputs")
         if not isinstance(reference, str) or not _PREPARED.fullmatch(reference):
             raise RecipeError(f"{name}: prepared_reference must be <repository>@sha256:<64 hex>, without a host")
-        retention = raw.get("retention", "cached")
-        if retention not in RETENTIONS:
-            raise RecipeError(f"{name}: retention must be one of {RETENTIONS}")
         return {"name": name, "prepared_reference": reference, "retention": retention, **index}
     digest = raw.get("context_archive_digest")
     if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
@@ -178,9 +156,6 @@ def validate_recipe(raw):
     if not isinstance(build_args, dict) or not all(isinstance(k, str) and isinstance(v, str)
                                                    for k, v in build_args.items()):
         raise RecipeError(f"{name}: build_args must map strings to strings")
-    retention = raw.get("retention", "cached")
-    if retention not in RETENTIONS:
-        raise RecipeError(f"{name}: retention must be one of {RETENTIONS}")
     return {"name": name, "context_archive_digest": digest, "context_archive_size": size,
             "dockerfile": dockerfile, "build_args": dict(sorted(build_args.items())), "retention": retention, **index}
 
@@ -199,6 +174,8 @@ def _copy_context_if_missing(src, dst, digest, size, *, touch_dst: bool = False)
 def keep_context(uploads, kept, digest, size):
     """Copy an uploaded build context into the recipes' own store, which never
     expires (uploads age out after a day; a recipe may wait much longer)."""
+    if uploads.size(digest) != size:
+        raise ValueError("uploaded build context size mismatch")
     _copy_context_if_missing(uploads, kept, digest, size)
 
 
@@ -274,27 +251,24 @@ class ImageRecipeStore:
 
     def lookup(self, names):
         """{name: recipe} for the registered names among ``names``."""
-        names = list(dict.fromkeys(names))
-        if not names:
-            return {}
         found = {}
+        if not names:
+            return found
         with self._routing.read_connection() as db:
-            for start in range(0, len(names), 500):
-                chunk = names[start:start + 500]
+            for chunk in batched(dict.fromkeys(names), 500):
                 rows = db.execute(
                     "SELECT r.name, r.image_id, r.retention, i.recipe_sha256, i.recipe, i.state, i.build_id, "
                     "i.error, i.attempts, i.changed, i.oci, i.kind, r.environment, r.source, i.base "
                     "FROM recipes r JOIN recipe_images i USING (image_id) "
                     "WHERE r.name = ANY(%s)",
-                    (chunk,),
+                    (list(chunk),),
                 ).fetchall()
-                for (name, image_id, retention, sha, recipe, state, build_id, error, attempts, changed, oci, kind,
-                     environment, source, base) in rows:
-                    found[name] = {**json.loads(recipe), "name": name, "image_id": image_id, "retention": retention,
-                                   "recipe_sha256": sha, "state": state, "build_id": build_id, "error": error,
-                                   "attempts": attempts, "changed": changed, "oci": oci, "kind": kind,
-                                   "environment": environment, "source": json.loads(source or "{}"),
-                                   "base": json.loads(base) if base else None}
+                for row in rows:
+                    record = dict(row)
+                    recipe = json.loads(record.pop("recipe")) | record
+                    recipe["source"] = json.loads(recipe["source"] or "{}")
+                    recipe["base"] = json.loads(recipe["base"]) if recipe["base"] else None
+                    found[recipe["name"]] = recipe
         return found
 
     def has(self, name):
@@ -311,9 +285,7 @@ class ImageRecipeStore:
             if row is None:
                 return False
             state, attempts, changed, error = row
-            if state == "submitting" and now - changed < LOST_BUILD_SECONDS:
-                return False
-            if state == "building" and now - changed < LOST_BUILD_SECONDS:
+            if state in ("submitting", "building") and now - changed < LOST_BUILD_SECONDS:
                 return False
             if state == "failed":
                 limit, backoff = retry_policy(error, attempts)
@@ -348,14 +320,6 @@ class ImageRecipeStore:
                 "WHERE i.state = 'building' AND i.build_id IS NOT NULL GROUP BY i.image_id LIMIT %s",
                 (limit,),
             ).fetchall()]
-
-    def counts(self):
-        with self._routing.read_connection() as db:
-            return {"names": db.execute("SELECT COUNT(*) FROM recipes").fetchone()[0],
-                    "images": {row[0]: row[1] for row in db.execute(
-                        "SELECT state, COUNT(*) FROM recipe_images GROUP BY state").fetchall()}}
-
-    # --- The index's views (docs/images.md) ---
 
     def summary(self):
         """{environment: {names, tasks, prepared, recipes, states: {state: names}}};
@@ -462,7 +426,7 @@ class RecipeEnsurer:
     ``build_status(build_id)``: (status, build) from the builders, status None
     when no builder knows it. ``adopt(build)``: record a succeeded build's image
     with the gateway, so it resolves after its builder is gone.
-    ``submit(payload)``: a Submission. ``protect(image_id)``: lease a pinned image.
+    ``submit(payload)`` returns a Submission. ``protect(image_id, reference)`` pins that exact result.
     """
 
     def __init__(self, store, *, resolve, build_status, adopt, submit, protect=None, release=None, now=time.time,
@@ -533,7 +497,7 @@ class RecipeEnsurer:
         if recipe["state"] != "ready":  # Once, as it becomes ready: a durable reference for a pinned image.
             if recipe["retention"] == "pinned" and self.protect is not None:
                 try:
-                    self.protect(recipe["image_id"])
+                    self.protect(recipe["image_id"], reference)
                 except Exception:  # noqa: BLE001 - usable now; pinned on a later call, never blocking others.
                     _LOG.warning("image recipe %s: pinning failed; retried on the next ensure", recipe["image_id"],
                                  exc_info=True)
@@ -601,146 +565,83 @@ class RecipeEnsurer:
         return {"state": "queued", **({"reason": submission.error} if submission.error else {})}
 
 
-def register_image_recipes(state: Any, raw: Any) -> dict[str, Any]:
-    """POST /v1/image-recipes implementation operating on ``GatewayState``."""
-    from http import HTTPStatus
-    from ..build_context_store import uploaded_build_context_reference
-    from .state import GatewayError
-
+def _recipe_store(state):
     if state.image_recipes is None:
-        raise GatewayError(
-            HTTPStatus.BAD_REQUEST,
-            "image recipes are not available on this deployment",
-            error_code="image_recipes_unavailable",
-        )
+        raise GatewayError(HTTPStatus.BAD_REQUEST, "image recipes are not available on this deployment",
+                           error_code="image_recipes_unavailable")
+    return state.image_recipes
+
+
+def register_image_recipes(state: Any, raw: Any) -> dict[str, Any]:
+    """Validate all inputs before publishing names, unless the caller allows partial success."""
+    store = _recipe_store(state)
     try:
         rows = raw.get("recipes") if isinstance(raw, dict) and set(raw) <= {"recipes", "partial"} else None
-        partial = raw.get("partial") is True if isinstance(raw, dict) else False
         if not isinstance(rows, list) or not 0 < len(rows) <= MAX_RECIPES_PER_REQUEST:
-            raise RecipeError(
-                f'payload must be {{"recipes": [...]}} with 1-{MAX_RECIPES_PER_REQUEST} recipes'
-            )
+            raise RecipeError(f'payload must be {{"recipes": [...]}} with 1-{MAX_RECIPES_PER_REQUEST} recipes')
         recipes = [validate_recipe(row) for row in rows]
-        missing: list[str] = []
-        unprepared: list[str] = []
+        missing, unprepared = [], []
         for recipe in recipes:
-            if recipe.get("prepared_reference"):
-                if state.prepared_image_reference(recipe["prepared_reference"]) is None:
+            if reference := recipe.get("prepared_reference"):
+                if state.prepared_image_reference(reference) is None:
                     unprepared.append(recipe["name"])
-                continue
-            digest, size = recipe["context_archive_digest"], recipe["context_archive_size"]
-            try:
-                uploaded_build_context_reference(
-                    {
-                        "context_archive_digest": digest,
-                        "context_archive_size": size,
-                        "context_archive_format": "tar.gz",
-                        "context_path": ".",
-                    },
-                    state.build_context_store,
-                )
-                keep_context(state.build_context_store, state.image_recipe_contexts, digest, size)
-            except (FileNotFoundError, ValueError):
-                missing.append(recipe["name"])
-                continue
-        refused = (
+            else:
+                try:
+                    keep_context(state.build_context_store, state.image_recipe_contexts,
+                                 recipe["context_archive_digest"], recipe["context_archive_size"])
+                except (FileNotFoundError, ValueError):
+                    missing.append(recipe["name"])
+
+        partial = raw.get("partial") is True
+        if not partial:
+            if missing:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, "build contexts are not uploaded",
+                                   error_code="build_context_missing", payload={"names": missing[:100]})
+            if unprepared:
+                raise GatewayError(HTTPStatus.BAD_REQUEST, "prepared images are not in the chunk store",
+                                   error_code="image_not_prepared", payload={"names": unprepared[:100]})
+        skip = set(missing) | set(unprepared)
+        registered = store.register([r for r in recipes if r["name"] not in skip])
+    except ValueError as exc:
+        raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_image_recipe") from exc
+    result = {"registered": len(registered), "changed": sum(r["changed"] for r in registered), "recipes": registered}
+    if partial:
+        result["refused"] = (
             [{"name": name, "error_code": "build_context_missing"} for name in missing]
-            + [
-                {
-                    "name": name,
-                    "error_code": "image_not_prepared",
-                    "error": "the prepared image is not in the chunk store",
-                }
-                for name in unprepared
-            ]
+            + [{"name": name, "error_code": "image_not_prepared",
+                "error": "the prepared image is not in the chunk store"} for name in unprepared]
         )
-        if partial:
-            skip = {row["name"] for row in refused}
-            registered = state.image_recipes.register([r for r in recipes if r["name"] not in skip])
-            return {
-                "registered": len(registered),
-                "changed": sum(row["changed"] for row in registered),
-                "recipes": registered,
-                "refused": refused,
-            }
-        if missing:
-            raise GatewayError(
-                HTTPStatus.BAD_REQUEST,
-                "build contexts are not uploaded",
-                error_code="build_context_missing",
-                payload={"names": missing[:100]},
-            )
-        if unprepared:
-            raise GatewayError(
-                HTTPStatus.BAD_REQUEST,
-                "prepared images are not in the chunk store",
-                error_code="image_not_prepared",
-                payload={"names": unprepared[:100]},
-            )
-        registered = state.image_recipes.register(recipes)
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise GatewayError(
-            HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_image_recipe",
-        ) from exc
-    return {
-        "registered": len(registered),
-        "changed": sum(row["changed"] for row in registered),
-        "recipes": registered,
-    }
+    return result
 
 
 def ensure_images(state: Any, raw: Any) -> dict[str, Any]:
-    """POST /v1/images/ensure implementation operating on ``GatewayState``."""
-    from http import HTTPStatus
-    from .state import GatewayError
-
-    if state.image_recipes is None:
-        raise GatewayError(
-            HTTPStatus.BAD_REQUEST,
-            "image recipes are not available on this deployment",
-            error_code="image_recipes_unavailable",
-        )
+    _recipe_store(state)
     try:
         names = raw.get("names") if isinstance(raw, dict) and set(raw) == {"names"} else None
         if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
             raise RecipeError('payload must be {"names": [non-empty strings]}')
         images = state.recipe_ensurer().ensure(names)
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise GatewayError(
-            HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_ensure_request",
-        ) from exc
-    counts: dict[str, int] = {}
-    for status in images.values():
-        counts[status["state"]] = counts.get(status["state"], 0) + 1
-    return {"images": images, "counts": counts}
+    except ValueError as exc:
+        raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc), error_code="invalid_ensure_request") from exc
+    return {"images": images, "counts": dict(Counter(item["state"] for item in images.values()))}
 
 
 def read_image_index(state: Any, path: str, query: dict[str, str]) -> dict[str, Any]:
-    """GET /v1/image-index* implementation operating on ``GatewayState``."""
-    from http import HTTPStatus
-    import logging
-    from .state import GatewayError
-
-    if state.image_recipes is None:
-        raise GatewayError(
-            HTTPStatus.BAD_REQUEST,
-            "image recipes are not available on this deployment",
-            error_code="image_recipes_unavailable",
-        )
+    store = _recipe_store(state)
     try:
         state.recipe_ensurer().settle()
     except Exception:  # noqa: BLE001
-        logging.getLogger(__name__).warning("image index: settling finished builds failed", exc_info=True)
+        _LOG.warning("image index: settling finished builds failed", exc_info=True)
     try:
         if path == "/v1/image-index":
-            summary = state.image_recipes.summary()
+            summary = store.summary()
             totals: dict[str, int] = {}
             for row in summary.values():
                 for key in ("names", "tasks", "prepared", "recipes"):
                     totals[key] = totals.get(key, 0) + row[key]
             return {"environments": summary, "totals": totals}
         if path == "/v1/image-index/names":
-            names, cursor = state.image_recipes.names(
+            names, cursor = store.names(
                 environment=query.get("environment"),
                 state=query.get("state"),
                 after=query.get("after", ""),
@@ -748,7 +649,7 @@ def read_image_index(state: Any, path: str, query: dict[str, str]) -> dict[str, 
             )
             return {"names": names, "next": cursor}
         if path == "/v1/image-index/name":
-            detail = state.image_recipes.detail(query.get("name", ""))
+            detail = store.detail(query.get("name", ""))
             if detail is None:
                 raise GatewayError(
                     HTTPStatus.NOT_FOUND, "name is not registered", error_code="image_name_unknown",
@@ -758,7 +659,7 @@ def read_image_index(state: Any, path: str, query: dict[str, str]) -> dict[str, 
             environment = query.get("environment")
             if not environment:
                 raise RecipeError("environment is required")
-            task_ids, excluded = state.image_recipes.task_ids(environment)
+            task_ids, excluded = store.task_ids(environment)
             return {"environment": environment, "task_ids": task_ids, "excluded": excluded}
         raise GatewayError(HTTPStatus.NOT_FOUND, "not found")
     except ValueError as exc:

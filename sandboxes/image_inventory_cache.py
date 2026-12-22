@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import time
 from typing import Any, Callable, Iterable, Mapping
 
@@ -26,6 +27,14 @@ class ImageInventorySnapshot:
         complete: bool,
     ) -> "ImageInventorySnapshot":
         return cls(records=tuple(dict(record) for record in records), complete=complete)
+
+    @cached_property
+    def by_id(self) -> dict[str, list[ImageInventoryRecord]]:
+        index = {}
+        for record in self.records:
+            if isinstance(image_id := record.get("id"), str):
+                index.setdefault(image_id, []).append(record)
+        return index
 
 
 ImageInventoryLoader = Callable[[], ImageInventorySnapshot]
@@ -58,11 +67,11 @@ class ImageInventoryCache:
             ),
         )
 
-    def get_or_load(self, loader: ImageInventoryLoader) -> ImageInventorySnapshot:
-        """Return a fresh snapshot, joining any load already in progress."""
-
+    def get_or_load(self, loader: ImageInventoryLoader, *, image_id: str | None = None) -> ImageInventorySnapshot:
+        """Index once per generation. Copy only the requested records for each reader."""
         snapshot = self._cache.get_or_load(lambda: _copy_snapshot(loader()))
-        return _copy_snapshot(snapshot)
+        records = snapshot.records if image_id is None else snapshot.by_id.get(image_id, ())
+        return ImageInventorySnapshot.from_records(records, complete=snapshot.complete)
 
     def invalidate(self) -> None:
         """Fence any in-flight load and clear the published snapshot."""

@@ -13,7 +13,9 @@ from sandboxes.chunk_migrate import release_oci, release_originals
 from sandboxes.environment_artifact import publish_environment
 from sandboxes.environment_dependencies import EnvironmentDependencyResolver
 from sandboxes.environment_manifest import EnvironmentManifest
-from sandboxes.gateway.image_resolution import ImageResolution
+from sandboxes.gateway.image_resolution import GatewayImageStore, ImageResolution
+from sandboxes.image_models import ImageRecord
+from sandboxes.models import utc_now
 from sandboxes.gateway.image_roots import ImageRootsStore, released_lookup
 from sandboxes.image_rootfs import DockerImageConfig
 from sandboxes.managed_registry import (RegistryClient, RegistryRequestError, RegistryUsageStore,
@@ -49,8 +51,8 @@ class OciReleaseTests(unittest.TestCase):
         switched = self.oci.push("ucloud-managed/c", "v1", self.source)
         self.released(roots, "ucloud-managed/a", digest)
         self.released(roots, "ucloud-managed/c", switched, state="switched")
-        deleted = []
-        resolution = ImageResolution(image_manager=SimpleNamespace(store=SimpleNamespace(delete_by_tags=deleted.extend)),
+        catalog = GatewayImageStore(routing_file)
+        resolution = ImageResolution(image_manager=catalog,
                                      registry_url=self.oci.url, registry_worker_url=None, disk_monitor=None,
                                      fleet=None, image_roots=roots)
         ref = f"{self.oci.host}/ucloud-managed/a:v1"
@@ -71,11 +73,13 @@ class OciReleaseTests(unittest.TestCase):
         for image in (f"{self.oci.host}/ucloud-managed/b:v1@{other}", f"{self.oci.host}/ucloud-managed/c:v1@{switched}"):
             with self.subTest(image=image), self.assertRaises(RegistryRequestError):  # Unmapped, or not released.
                 resolution.resolve_and_protect_manifest(image)
-        record = {"id": "a", "tag": ref, "source": "build:a", "pushed": True, "location": "control-plane"}
-        missing = {**record, "id": "b", "tag": f"{self.oci.host}/ucloud-managed/b:v1", "manifest_digest": other}
-        kept = resolution.enrich_records(({**record, "manifest_digest": digest}, record, missing))
+        now = utc_now()
+        record = catalog.upsert(ImageRecord("a", ref, "build:a", "available", now, now, pushed=True))
+        missing = catalog.upsert(ImageRecord("b", f"{self.oci.host}/ucloud-managed/b:v1", "build:b",
+                                             "available", now, now, pushed=True, manifest_digest=other))
+        kept = resolution.enrich_records(({**record.to_dict(), "manifest_digest": digest}, record, missing))
         self.assertEqual([(item["id"], item["manifest_digest"]) for item in kept], [("a", digest)] * 2)
-        self.assertEqual(deleted, [missing["tag"]])  # An unmapped missing image is still forgotten.
+        self.assertEqual(set(catalog.load()), {"a"})
         released = released_lookup(routing_file)  # The hourly prune's stale-record check.
         self.assertEqual([released("ucloud-managed/a", "v1"), released("ucloud-managed/a", "v2", digest),
                           released("ucloud-managed/b", "v1", other)], [True, True, False])

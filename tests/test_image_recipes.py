@@ -53,7 +53,7 @@ class ImageRecipeTests(unittest.TestCase):
         self.builders, self.clock = Builders(), [1000.0]
         self.ensurer = RecipeEnsurer(self.store, resolve=self.builders.resolve, build_status=self.builders.build_status,
                                      adopt=self.builders.adopt, submit=self.builders.submit,
-                                     protect=self.builders.protected.append, now=lambda: self.clock[0])
+                                     protect=lambda key, ref: self.builders.protected.append((key, ref)), now=lambda: self.clock[0])
 
     def test_validation_refuses_what_a_build_could_not_use(self):
         for bad in ({"name": "x"}, {"name": "x", "context_archive_digest": "nope", "context_archive_size": 1},
@@ -87,7 +87,7 @@ class ImageRecipeTests(unittest.TestCase):
         ready = self.ensurer.ensure(["t:1"])["t:1"]
         self.assertEqual(ready["state"], "ready")
         self.assertIn("@sha256:", ready["reference"])
-        self.assertEqual(self.builders.protected, [ready["image_id"]])  # Pinned: leased.
+        self.assertEqual(self.builders.protected, [(ready["image_id"], ready["reference"])])  # Pinned: leased.
         self.builders.status.clear()  # The builder scaled down.
         self.assertEqual(self.ensurer.ensure(["t:1"])["t:1"]["state"], "ready")
 
