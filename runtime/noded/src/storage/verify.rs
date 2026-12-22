@@ -379,7 +379,7 @@ fn apply(s: ModelState, action: Action) -> Option<ModelState> {
         Action::SupersedePublish => {
             if s.vol != Some(VolumeState::Publishing)
                 || s.in_flight_pub != PubStatus::Current
-                || !action_supersedes_publication("mount")
+                || !action_supersedes_publication(&super::VolumeAction::Mount)
             {
                 return None;
             }

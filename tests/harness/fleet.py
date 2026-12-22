@@ -1,39 +1,24 @@
 """A local fleet: real gateway and direct node agents over loopback HTTP.
 
-Each node is assembled the way ``build_direct_runtime_service`` and
-``cmd_serve_direct_node_agent`` assemble one, for ``network=none`` and the
-legacy (non-split) storage layout. Production code runs everywhere except at
-these boundaries:
+Each node runs standalone Rust ``ucloud-noded`` with ``network=none`` and
+either legacy or split storage. Production code runs except at these boundaries:
 
 - ``runsc`` is ``fake_runsc.py`` behind a per-node wrapper, and the Warden's
   ``proc_root`` is a harness directory exposing the sentry's real /proc
   stat/cmdline/exe plus a faked cgroup line.
 - ``mount``/``umount``/``mountpoint`` for the sandbox overlay are
   ``fake_mount.py`` behind per-node wrappers.
-- The storage-native service is the real service and unix-socket server with
-  ``storage.FakeBlockBackend`` and ``storage.FakeStorageHost``.
+- The embedded storage engine uses directory-backed devices and fake XFS quotas.
 - Images are signed environments on a local HTTP registry
   (``environments.py``), read by the production ``EnvironmentRootfsStore``
-  through each node's ``FakeEnvironmentBackend`` and fake mounts. With
-  ``environments=False`` they come from ``images.ImageCatalog`` through
-  ``images.LocalRootfsStore``, and the node's image "pull" is
-  ``DockerImageRuntime(dry_run=True)``.
+  through each node's ``FakeEnvironmentBackend`` and fake mounts.
 - Host metrics are a sample the test sets (``FleetNode.sample_metrics``),
   and heartbeats are relayed on demand by ``LocalFleet.heartbeat()``, as the
   production heartbeat timer would.
-- The agent runs as it does behind noded, on TCP without noded in front: a
-  foreign registry writer, the exec fence, the create handoff and the pause
-  tier (relay parks may pause in place), with its internal routes off. Nothing
-  runs idle pauses, local waits or paused reclaim, which are noded's.
-- With ``rust_admission=True`` each node's admission runs in a real
-  ``ucloud-noded --admission-only`` (tests/noded_admission.py) that outlives
-  agent restarts, as noded does on a worker.
 
 The gateway uses distinct real tokens and PostgreSQL routing through the
 production descriptor, on its own schema (``UCLOUD_TEST_POSTGRES_DSN``; a
 fleet skips its test without it).
-Node agents run in the test process, or with ``node_processes=True`` each in
-its own process (``node_process.py``) so a test can SIGKILL it mid-operation.
 """
 
 from __future__ import annotations
@@ -542,6 +527,7 @@ class FleetNode:
             heartbeat_token=self.fleet.tokens.heartbeat,
             heartbeat_interval_seconds=HEARTBEAT_INTERVAL_SECONDS,
             rust_admission=True,
+            split_memory_backing=self.fleet.split_memory_backing,
             environment_registry_url=self.fleet.registry.url,
             environment_repository=self.fleet.publisher.repository,
             environment_trusted_keys={key: value.hex() for key, value in self.fleet.publisher.trusted_keys.items()},
@@ -942,6 +928,7 @@ class LocalFleet:
                  gateway_options: dict | None = None,
                  rust_admission: bool = False, environments: bool = True,
                  rafs_capable: bool = False, commit_registry: bool = True,
+                 split_memory_backing: bool = False,
                  dedicated_nodes: dict[int, dict] | None = None) -> None:
         if nodes < 1:
             raise ValueError("a fleet needs at least one node")
@@ -949,6 +936,7 @@ class LocalFleet:
         self.environments = True
         self.rafs_capable = rafs_capable
         self.commit_registry = commit_registry
+        self.split_memory_backing = split_memory_backing
         self.dedicated_nodes = dict(dedicated_nodes or {})
         self.registry: FakeOciRegistry | None = None
         self.publisher: EnvironmentPublisher | None = None

@@ -1,9 +1,4 @@
-//! Standalone Rust `LifecycleNode` implementation backed by `NodePipeline`,
-//! `HeartbeatFront`, and `RegistryHttpClient` (Wave B5).
-//!
-//! Also provides `InProcessEscalator` and `wake_hook` so `PauseRuntime`
-//! escalates paused sandboxes to RAM-only park and wakes parked sandboxes
-//! completely in-process without calling the Python node agent.
+//! Park, wake and recovery for the standalone sandbox worker.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,30 +6,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper::StatusCode;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::admission::growth::Step;
 use crate::exec_fence::ExecFence;
-use crate::fsutil::{atomic_write, ensure_private_dir};
+use crate::fsutil::{FileLock, atomic_write, ensure_private_dir, fsync_dir, read_owned_file};
 use crate::heartbeat::HeartbeatFront;
+use crate::journal::{JournalRecord, Transition};
 use crate::lifecycle_front::{BoxFuture, LifecycleError, LifecycleNode};
 use crate::node_pipeline::NodePipeline;
 use crate::pause_policy::{Escalated, Escalator};
 use crate::pause_runtime::WakeHook;
 use crate::registry::{GrowthAction, Phase, Registration};
 use crate::sandbox_record::sandbox_record_json;
-use crate::storage::{VolumeOwner, canonical_json};
-use crate::warden::Sandbox;
+use crate::storage::{VolumeAction, VolumeOwner, VolumeState, canonical_json, storage_operation_id};
+use crate::warden::{PidFd, Sandbox};
 
 const COMPLETE_MARKER: &str = "COMPLETE";
 const MANIFEST_NAME: &str = "manifest.json";
 const PARKED_MANAGED_PROCESS_FILE: &str = "managed-process.parked.json";
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(600);
-
-pub fn clear_parked_managed_process(bundle: &std::path::Path) -> std::io::Result<()> {
-    save_parked_managed_process(bundle, None)
-}
 
 pub fn load_parked_managed_process(bundle: &std::path::Path) -> Option<Value> {
     let bytes = std::fs::read(bundle.join(PARKED_MANAGED_PROCESS_FILE)).ok()?;
@@ -63,10 +55,8 @@ fn read_overlay_lowerdir(bundle: &std::path::Path) -> Option<PathBuf> {
 
 fn parked_sandbox_record(reg: &Registration) -> Value {
     let mut record = sandbox_record_json(reg, "parked");
-    if let Some(mp) = load_parked_managed_process(std::path::Path::new(&reg.bundle)) {
-        if let Some(obj) = record.as_object_mut() {
-            obj.insert("managed_process".into(), mp);
-        }
+    if reg.spec.managed_process() && let Some(mp) = load_parked_managed_process(std::path::Path::new(&reg.bundle)) {
+        record["managed_process"] = mp;
     }
     record
 }
@@ -98,33 +88,6 @@ impl NodeLifecycle {
             .cloned()
     }
 
-    fn require_node(&self) -> Result<Arc<NodePipeline>, LifecycleError> {
-        Ok(self.node.clone())
-    }
-
-    fn advance_activity_epoch(&self) -> Option<i64> {
-        self.heartbeat.as_ref().map(|hb| hb.advance_activity_epoch())
-    }
-
-    fn sandbox_of(reg: &Registration) -> Sandbox {
-        Sandbox {
-            sandbox_id: reg.sandbox_id().to_string(),
-            generation: reg.sandbox_generation as u64,
-            container_id: reg.container_id.clone(),
-            bundle: PathBuf::from(&reg.bundle),
-            memory_directory: reg.memory_directory.clone(),
-            spec_sha256: reg.spec_sha256(),
-        }
-    }
-
-    fn artifact_generation_dir(node: &NodePipeline, reg: &Registration, hib_gen: u64) -> PathBuf {
-        node.config()
-            .volume_mount_root
-            .join(&reg.memory_directory)
-            .join("hibernation")
-            .join(hib_gen.to_string())
-    }
-
     /// Build an in-process `Escalator` for `PauseRuntime` (no Python RPC).
     pub fn escalator(self: &Arc<Self>) -> Arc<dyn Escalator> {
         Arc::new(InProcessEscalator { lifecycle: self.clone() })
@@ -145,478 +108,381 @@ impl NodeLifecycle {
         })
     }
 
-    async fn park_inner(
-        &self,
-        sandbox_id: &str,
-        operation_id: &str,
-        _background: bool,
-    ) -> Result<(StatusCode, Value), LifecycleError> {
-        let node = self.require_node()?;
-        let locks_dir = node.config().exec.warden_locks_dir.clone();
-        let sid = sandbox_id.to_string();
-        let _fence = tokio::task::spawn_blocking(move || ExecFence::new(locks_dir).acquire_transition(&sid))
-            .await
-            .map_err(|e| unavailable(format!("park fence worker failed: {e}")))?
-            .map_err(|e| LifecycleError::Busy(format!("sandbox is busy: {e}")))?;
-
-        let reg_store = node.registry().clone();
-        let sid = sandbox_id.to_string();
-        let reg = tokio::task::spawn_blocking(move || reg_store.get(&sid))
-            .await
-            .map_err(|e| unavailable(format!("registry worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?
-            .ok_or_else(|| LifecycleError::NotFound(format!("sandbox {sandbox_id} not found")))?;
-
-        if reg.phase != Phase::Owned {
-            return Err(LifecycleError::Conflict(format!("sandbox is in phase {}", reg.phase.as_str())));
-        }
-        let sandbox = Self::sandbox_of(&reg);
-        let warden = node.warden().clone();
-        let warden_lock = warden.lock(&sandbox).await.map_err(|e| unavailable(e.to_string()))?;
-
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let gen_u64 = sandbox.generation;
-        let current = tokio::task::spawn_blocking(move || journal.load(&sid, gen_u64))
-            .await
-            .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?
-            .ok_or_else(|| LifecycleError::Conflict("sandbox has no lifecycle journal".into()))?;
-
-        let state = current.get("state").and_then(Value::as_str).unwrap_or("");
-        if state == "parked" {
-            let mut body = json!({
-                "sandbox": parked_sandbox_record(&reg),
-                "node_epoch": node.config().node_epoch,
-            });
-            if let Some(epoch) = self.advance_activity_epoch() {
-                body["activity_epoch"] = json!(epoch);
-            }
-            return Ok((StatusCode::OK, body));
-        }
-        if state != "running" {
-            return Err(LifecycleError::Conflict(format!("cannot park sandbox in state {state}")));
-        }
-        let revision = current.get("revision").and_then(Value::as_i64).unwrap_or(0);
-        let sentry_pid = current
-            .get("sentry_pid")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| unavailable("running journal lacks sentry_pid"))? as u32;
-        let sentry_ticks = current
-            .get("sentry_start_time_ticks")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| unavailable("running journal lacks sentry_start_time_ticks"))?;
-
-        // Open verified pidfd fence before thawing or checkpointing.
-        let pidfd = warden
-            .open_sentry_fence(&sandbox, sentry_pid, sentry_ticks)
-            .await
-            .map_err(|e| unavailable(e.to_string()))?;
-
-        // Thaw paused sandbox without prefetching pages into RAM.
-        node.pause_tier()
-            .thaw_locked(&sandbox, &warden_lock, false)
-            .await
-            .map_err(|e| unavailable(e.to_string()))?;
-
-        // Begin hibernate in journal (running -> hibernating).
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let op = operation_id.to_string();
-        let hibernating = tokio::task::spawn_blocking(move || journal.begin_hibernate(&sid, gen_u64, &op, revision))
-            .await
-            .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-            .map_err(|e| LifecycleError::Conflict(e.to_string()))?;
-        let hib_rev = hibernating.get("revision").and_then(Value::as_i64).unwrap_or(revision + 1);
-        let hib_gen = hibernating.get("hibernation_generation").and_then(Value::as_u64).unwrap_or(1);
-
-        let gen_dir = Self::artifact_generation_dir(&node, &reg, hib_gen);
-        let gen_dir_prep = gen_dir.clone();
-        tokio::task::spawn_blocking(move || ensure_private_dir(&gen_dir_prep))
-            .await
-            .map_err(|e| unavailable(format!("artifact dir worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?;
-
-        let mode = node.memory_mode_for(&reg);
-        if let Err(err) = warden.checkpoint(&sandbox, mode, &gen_dir, CAPTURE_TIMEOUT).await {
-            let journal = warden.journal().clone();
-            let sid = sandbox_id.to_string();
-            let op = operation_id.to_string();
-            let _ = tokio::task::spawn_blocking(move || journal.rollback_hibernate(&sid, gen_u64, &op, hib_rev)).await;
-            return Err(unavailable(format!("checkpoint failed: {err}")));
-        }
-
-        // Prepare storage capture if split-backed.
-        let owner = VolumeOwner {
-            volume_id: reg.workspace_volume_id(),
-            sandbox_id: sandbox_id.to_string(),
-            sandbox_generation: gen_u64,
-        };
-        let storage_rev = if reg.memory_reference().is_some() {
-            let vol = node
-                .storage()
-                .get_volume(&owner.volume_id, Map::new())
-                .await
-                .map_err(|e| unavailable(e.to_string()))?;
-            let rev = vol.get("revision").and_then(Value::as_i64).unwrap_or(0);
-            let prepared = node
-                .storage()
-                .prepare_capture(&owner, &format!("{operation_id}:workspace-prepare"), rev, Map::new())
-                .await
-                .map_err(|e| unavailable(e.to_string()))?;
-            prepared.get("revision").and_then(Value::as_i64).unwrap_or(rev + 1)
-        } else {
-            0
-        };
-
-        // Write checkpoint manifest and atomic COMPLETE marker.
-        let manifest = json!({
-            "version": 3,
-            "sandbox_id": sandbox_id,
-            "sandbox_generation": gen_u64,
-            "hibernation_generation": hib_gen,
-            "operation_id": operation_id,
-            "spec_sha256": reg.spec_sha256(),
-            "container_id": reg.container_id,
-        });
-        let manifest_bytes = canonical_json(&manifest);
-        let manifest_sha256: String = Sha256::digest(&manifest_bytes).iter().map(|b| format!("{b:02x}")).collect();
-        let gen_dir_write = gen_dir.clone();
-        let m_bytes = manifest_bytes.clone();
-        let m_sha = manifest_sha256.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            atomic_write(&gen_dir_write.join(MANIFEST_NAME), &m_bytes)?;
-            atomic_write(&gen_dir_write.join(COMPLETE_MARKER), format!("{m_sha}\n").as_bytes())?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| unavailable(format!("manifest worker failed: {e}")))?
-        .map_err(|e| unavailable(e.to_string()))?;
-
-        // COMPLETE is durable: terminate old sentry and reap runtime.
-        let stop_timeout = warden.config().stop_timeout;
-        tokio::task::spawn_blocking(move || pidfd.terminate(stop_timeout))
-            .await
-            .map_err(|e| unavailable(format!("terminate worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?;
-
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let op = operation_id.to_string();
-        let pending = tokio::task::spawn_blocking(move || journal.mark_sentry_reaped(&sid, gen_u64, &op, hib_rev))
-            .await
-            .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?;
-        let pending_rev = pending.get("revision").and_then(Value::as_i64).unwrap_or(hib_rev + 1);
-
-        warden
-            .delete_runtime(&sandbox, true)
-            .await
-            .map_err(|e| unavailable(e.to_string()))?;
-
-        // Snapshot managed-process ledger before unmounting rootfs so parked reads
-        // and heartbeats expose it even across daemon restarts.
-        let parked_managed = if reg.spec.managed_process() {
-            let bundle = sandbox.bundle.clone();
-            let sid = sandbox_id.to_string();
-            tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
-                let record = match crate::jobs::files::StateDir::open(&bundle)
-                    .and_then(|dir| dir.record(&sid, gen_u64))
-                {
-                    Ok(rec) => Some(rec.to_json()),
-                    Err(crate::jobs::files::ReadError::Missing) => None,
-                    Err(err) => return Err(err.to_string()),
-                };
-                save_parked_managed_process(&bundle, record.as_ref()).map_err(|e| e.to_string())?;
-                Ok(record)
-            })
-            .await
-            .map_err(|e| unavailable(format!("managed-process snapshot worker failed: {e}")))?
-            .map_err(unavailable)?
-        } else {
-            None
-        };
-
-        // Detach overlay, commit workspace capture, and release the volume.
-        node.overlays()
-            .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
-            .await
-            .map_err(|e| unavailable(e.to_string()))?;
-        if reg.memory_reference().is_some() {
-            node.storage()
-                .commit_capture(&owner, &format!("{operation_id}:workspace-commit"), storage_rev, Map::new())
-                .await
-                .map_err(|e| unavailable(e.to_string()))?;
-        }
-        node.storage()
-            .ensure_released(&owner, &format!("{operation_id}:storage-release"), Map::new())
-            .await
-            .map_err(|e| unavailable(e.to_string()))?;
-
-        // Commit parked in journal.
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let op = operation_id.to_string();
-        let sha = manifest_sha256.clone();
-        tokio::task::spawn_blocking(move || journal.commit_parked(&sid, gen_u64, &sha, &op, pending_rev))
-            .await
-            .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?;
-
-        drop(warden_lock);
-
-        // Notify admission ledger of park transition.
-        if let Some(admission) = node.admission() {
-            let _ = admission
-                .transition(Step {
-                    key: (sandbox_id.to_string(), gen_u64),
-                    action: GrowthAction::Park,
-                    request_id: String::new(),
-                    job_id: String::new(),
-                    launch_sha256: String::new(),
-                })
-                .await;
-        }
-
-        let mut sandbox_payload = sandbox_record_json(&reg, "parked");
-        if let Some(mp) = parked_managed {
-            if let Some(obj) = sandbox_payload.as_object_mut() {
-                obj.insert("managed_process".into(), mp);
-            }
-        }
-        let mut body = json!({
-            "sandbox": sandbox_payload,
-            "node_epoch": node.config().node_epoch,
-        });
-        if let Some(epoch) = self.advance_activity_epoch() {
-            body["activity_epoch"] = json!(epoch);
-        }
-        Ok((StatusCode::OK, body))
+    fn registration(&self, id: &str) -> LifecycleResult<Arc<Registration>> {
+        self.node.registry().get(id).map_err(failed)?
+            .ok_or_else(|| LifecycleError::NotFound(format!("sandbox {id} not found")))
     }
 
-    async fn wake_inner(
-        &self,
-        sandbox_id: &str,
-        generation: i64,
-        operation_id: &str,
-    ) -> Result<Value, LifecycleError> {
-        let node = self.require_node()?;
-        let locks_dir = node.config().exec.warden_locks_dir.clone();
-        let sid = sandbox_id.to_string();
-        let _fence = tokio::task::spawn_blocking(move || ExecFence::new(locks_dir).acquire_transition(&sid))
-            .await
-            .map_err(|e| unavailable(format!("wake fence worker failed: {e}")))?
-            .map_err(|e| LifecycleError::Busy(format!("sandbox is busy: {e}")))?;
-
-        let reg_store = node.registry().clone();
-        let sid = sandbox_id.to_string();
-        let reg = tokio::task::spawn_blocking(move || reg_store.get(&sid))
-            .await
-            .map_err(|e| unavailable(format!("registry worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?
-            .ok_or_else(|| LifecycleError::NotFound(format!("sandbox {sandbox_id} not found")))?;
-
-        if reg.sandbox_generation != generation {
+    async fn transition(&self, id: &str, request: Request<'_>) -> LifecycleResult<Value> {
+        let locks = self.node.config().exec.warden_locks_dir.clone();
+        let sid = id.to_string();
+        let _fence = tokio::task::spawn_blocking(move || ExecFence::new(locks).acquire_transition(&sid))
+            .await.map_err(failed)?.map_err(|e| LifecycleError::Busy(format!("sandbox is busy: {e}")))?;
+        let reg = self.registration(id)?;
+        if matches!(request, Request::Park(_)) && reg.phase != Phase::Owned {
+            return Err(LifecycleError::Conflict(format!("sandbox is in phase {}", reg.phase.as_str())));
+        }
+        if let Request::Wake(generation, _) = request && reg.sandbox_generation != generation {
             return Err(LifecycleError::Conflict("wake generation does not own direct sandbox".into()));
         }
-        let sandbox = Self::sandbox_of(&reg);
-        let warden = node.warden().clone();
-        let _warden_lock = warden.lock(&sandbox).await.map_err(|e| unavailable(e.to_string()))?;
-
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let gen_u64 = generation as u64;
-        let current = tokio::task::spawn_blocking(move || journal.load(&sid, gen_u64))
-            .await
-            .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-            .map_err(|e| unavailable(e.to_string()))?
-            .ok_or_else(|| LifecycleError::Conflict("sandbox has no lifecycle journal".into()))?;
-
-        let state = current.get("state").and_then(Value::as_str).unwrap_or("");
-        if state == "running" {
-            let mut body = json!({
-                "sandbox": sandbox_record_json(&reg, "running"),
-                "node_epoch": node.config().node_epoch,
-            });
-            if let Some(epoch) = self.advance_activity_epoch() {
-                body["activity_epoch"] = json!(epoch);
-            }
-            return Ok(body);
+        let mut op = Operation::open(&self.node, &reg).await?;
+        let initial_revision = op.record.revision;
+        if matches!(op.record.state.as_str(), "hibernating" | "restoring") {
+            op.recover().await?;
         }
-        if state != "parked" {
-            return Err(LifecycleError::Conflict(format!("cannot wake sandbox in state {state}")));
+        match (request, op.record.state.as_str()) {
+            (Request::Park(id), "running") => op.park(id).await?,
+            (Request::Wake(_, id), "parked") => op.wake(id).await?,
+            (Request::Park(_), "parked") | (Request::Wake(_, _), "running") => {}
+            (_, state) => return Err(LifecycleError::Conflict(format!("sandbox is in state {state}"))),
         }
-
-        let revision = current.get("revision").and_then(Value::as_i64).unwrap_or(0);
-        let hib_gen = current.get("hibernation_generation").and_then(Value::as_u64).unwrap_or(1);
-        let gen_dir = Self::artifact_generation_dir(&node, &reg, hib_gen);
-
-        let owner = VolumeOwner {
-            volume_id: reg.workspace_volume_id(),
-            sandbox_id: sandbox_id.to_string(),
-            sandbox_generation: gen_u64,
-        };
-        node.storage()
-            .ensure_mounted(&owner, &format!("{operation_id}:storage-mount"), Map::new())
-            .await
-            .map_err(|e| LifecycleError::RestoreBusy {
-                message: e.to_string(),
-                sandbox: Some(parked_sandbox_record(&reg)),
-            })?;
-        let lower_rootfs = if let Some(lower) = read_overlay_lowerdir(&sandbox.bundle) {
-            lower
-        } else {
-            node.images()
-                .lease(reg.spec.image(), reg.spec.environment_root())
-                .await
-                .map(|lease| lease.image.rootfs)
-                .unwrap_or_else(|_| {
-                    let digest = reg.image_id.strip_prefix("sha256:").unwrap_or(&reg.image_id);
-                    node.config().image_cache_root.join("images").join(digest).join("rootfs")
-                })
-        };
-        if let Err(err) = node
-            .overlays()
-            .resume_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id(), &lower_rootfs)
-            .await
-        {
-            if reg.memory_reference().is_some() {
-                let _ = node
-                    .storage()
-                    .discard_resume(&owner, &format!("{operation_id}:rollback"), Map::new())
-                    .await;
-            }
-            return Err(unavailable(err.to_string()));
+        let changed = op.record.revision != initial_revision;
+        let parked = op.record.state == "parked";
+        drop(op);
+        if changed && let Some(admission) = self.node.admission() {
+            let action = if parked { GrowthAction::Park } else { GrowthAction::Activate };
+            let _ = admission.transition(Step::new(&(id.into(), reg.sandbox_generation as u64), action)).await;
         }
-        let net_policy = crate::network::RelayPolicy::from_parts(
-            reg.spec.network_egress(),
-            reg.spec.network_relay(),
-        );
-        if let Err(err) = node.ensure_network_for(sandbox_id, gen_u64, net_policy).await {
-            return Err(unavailable(err));
-        }
-
-        // Remove stale gVisor filestore left in the merged rootfs from the parked
-        // capture before invoking `runsc restore` (DirectWarden._remove_captured_filestore).
-        let filestore_path = sandbox
-            .bundle
-            .join("rootfs")
-            .join(format!(".gvisor.filestore.{}", sandbox.container_id));
-        let filestore_remove = tokio::task::spawn_blocking(move || remove_captured_filestore(&filestore_path))
-            .await
-            .map_err(|e| unavailable(format!("filestore cleanup worker failed: {e}")))?;
-        if let Err(err) = filestore_remove {
-            let _ = node
-                .overlays()
-                .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
-                .await;
-            let _ = node
-                .storage()
-                .discard_resume(&owner, &format!("{operation_id}:rollback"), Map::new())
-                .await;
-            return Err(unavailable(err));
-        }
-
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let op = operation_id.to_string();
-        let restoring = tokio::task::spawn_blocking(move || journal.begin_restore(&sid, gen_u64, &op, revision))
-            .await
-            .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-            .map_err(|e| LifecycleError::Conflict(e.to_string()))?;
-        let restore_rev = restoring.get("revision").and_then(Value::as_i64).unwrap_or(revision + 1);
-
-        let mode = node.memory_mode_for(&reg);
-        let (pid, ticks) = match warden.restore_paused(&sandbox, mode, &gen_dir, CAPTURE_TIMEOUT).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = warden.delete_runtime(&sandbox, true).await;
-                let _ = node
-                    .overlays()
-                    .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
-                    .await;
-                let _ = node
-                    .storage()
-                    .discard_resume(&owner, &format!("{operation_id}:rollback"), Map::new())
-                    .await;
-                let journal = warden.journal().clone();
-                let sid = sandbox_id.to_string();
-                let op = operation_id.to_string();
-                let _ = tokio::task::spawn_blocking(move || journal.rollback_restore(&sid, gen_u64, &op, restore_rev)).await;
-                return Err(LifecycleError::Unavailable {
-                    message: format!("restore failed: {err}"),
-                    lifecycle_state: Some("parked".into()),
-                    sandbox: Some(parked_sandbox_record(&reg)),
-                });
-            }
-        };
-
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let op = operation_id.to_string();
-        let candidate = tokio::task::spawn_blocking(move || {
-            journal.mark_candidate(&sid, gen_u64, &op, restore_rev, pid as u64, ticks)
-        })
-        .await
-        .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-        .map_err(|e| unavailable(e.to_string()))?;
-        let cand_rev = candidate.get("revision").and_then(Value::as_i64).unwrap_or(restore_rev + 1);
-
-        if let Err(err) = warden.resume_and_verify(&sandbox, pid, ticks).await {
-            let _ = warden.delete_runtime(&sandbox, true).await;
-            let _ = node
-                .overlays()
-                .park_sandbox(sandbox_id, gen_u64, &sandbox.bundle, &reg.workspace_volume_id())
-                .await;
-            let _ = node
-                .storage()
-                .discard_resume(&owner, &format!("{operation_id}:rollback"), Map::new())
-                .await;
-            let journal = warden.journal().clone();
-            let sid = sandbox_id.to_string();
-            let op = operation_id.to_string();
-            let _ = tokio::task::spawn_blocking(move || journal.rollback_restore(&sid, gen_u64, &op, cand_rev)).await;
-            return Err(LifecycleError::Unavailable {
-                message: format!("resume verification failed: {err}"),
-                lifecycle_state: Some("parked".into()),
-                sandbox: Some(parked_sandbox_record(&reg)),
-            });
-        }
-
-        let journal = warden.journal().clone();
-        let sid = sandbox_id.to_string();
-        let op = operation_id.to_string();
-        let bundle_clear = sandbox.bundle.clone();
-        tokio::task::spawn_blocking(move || {
-            journal.commit_running(&sid, gen_u64, &op, cand_rev, pid as u64, ticks)?;
-            let _ = save_parked_managed_process(&bundle_clear, None);
-            Ok::<_, crate::journal::JournalError>(())
-        })
-        .await
-        .map_err(|e| unavailable(format!("journal worker failed: {e}")))?
-        .map_err(|e| unavailable(e.to_string()))?;
-
-        if let Some(admission) = node.admission() {
-            let _ = admission
-                .transition(Step {
-                    key: (sandbox_id.to_string(), gen_u64),
-                    action: GrowthAction::Activate,
-                    request_id: String::new(),
-                    job_id: String::new(),
-                    launch_sha256: String::new(),
-                })
-                .await;
-        }
-
-        let mut body = json!({
-            "sandbox": sandbox_record_json(&reg, "running"),
-            "node_epoch": node.config().node_epoch,
-        });
-        if let Some(epoch) = self.advance_activity_epoch() {
-            body["activity_epoch"] = json!(epoch);
+        let sandbox = if parked { parked_sandbox_record(&reg) } else { sandbox_record_json(&reg, "running") };
+        let mut body = json!({"sandbox": sandbox, "node_epoch": self.node.config().node_epoch});
+        if let Some(hb) = &self.heartbeat {
+            body["activity_epoch"] = json!(hb.advance_activity_epoch());
         }
         Ok(body)
     }
+
+    async fn publish(&self, reg: &Registration, operation: &str) -> LifecycleResult<Value> {
+        let owner = VolumeOwner::from(reg);
+        let action = VolumeAction::Publish { expected_revision: None };
+        let published = self.node.storage().converge(&owner, operation, action).await
+            .map_err(|e| LifecycleError::SnapshotPublicationPending(e.to_string()))?.to_json_value();
+        self.published_snapshots.lock().expect("not poisoned")
+            .insert((owner.sandbox_id, reg.sandbox_generation), published.clone());
+        Ok(published)
+    }
+}
+
+enum Request<'a> {
+    Park(&'a str),
+    Wake(i64, &'a str),
+}
+
+type LifecycleResult<T> = std::result::Result<T, LifecycleError>;
+
+fn failed(error: impl std::fmt::Display) -> LifecycleError {
+    unavailable(error.to_string())
+}
+
+async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    work: impl FnOnce() -> std::result::Result<T, E> + Send + 'static,
+) -> LifecycleResult<T> {
+    tokio::task::spawn_blocking(work).await.map_err(failed)?.map_err(failed)
+}
+
+/// A single sandbox generation under its warden lock. Both requests and
+/// startup recovery advance the same durable record, one fenced step at a time.
+struct Operation<'a> {
+    node: &'a NodePipeline,
+    reg: &'a Registration,
+    sandbox: Sandbox,
+    owner: VolumeOwner,
+    record: JournalRecord,
+    lock: FileLock,
+}
+
+impl<'a> Operation<'a> {
+    async fn open(node: &'a NodePipeline, reg: &'a Registration) -> LifecycleResult<Self> {
+        let sandbox = Sandbox::from(reg);
+        let lock = node.warden().lock(&sandbox).await.map_err(failed)?;
+        let journal = node.warden().journal().clone();
+        let id = sandbox.sandbox_id.clone();
+        let generation = sandbox.generation;
+        let record = blocking(move || journal.load(&id, generation)).await?
+            .ok_or_else(|| LifecycleError::Conflict("sandbox has no lifecycle journal".into()))?;
+        if record.spec_sha256 != sandbox.spec_sha256 {
+            return Err(LifecycleError::Conflict("sandbox journal identity mismatch".into()));
+        }
+        Ok(Self { node, reg, sandbox, owner: VolumeOwner::from(reg), record, lock })
+    }
+
+    async fn advance(&mut self, step: Transition) -> LifecycleResult<()> {
+        let journal = self.node.warden().journal().clone();
+        let expected = self.record.clone();
+        let starting = matches!(step, Transition::BeginHibernate(_) | Transition::BeginRestore(_));
+        self.record = tokio::task::spawn_blocking(move || journal.transition(&expected, step))
+            .await.map_err(failed)?
+            .map_err(|e| if starting { LifecycleError::Conflict(e.to_string()) } else { failed(e) })?;
+        Ok(())
+    }
+
+    fn checkpoint_dir(&self) -> PathBuf {
+        self.node.config().volume_mount_root.join(&self.sandbox.memory_directory)
+            .join("hibernation").join(self.record.hibernation_generation.to_string())
+    }
+
+    fn split(&self) -> bool {
+        !self.reg.memory_allocation_id.is_empty()
+    }
+
+    async fn detach(&self) -> LifecycleResult<()> {
+        self.node.overlays().park_sandbox(
+            self.reg.sandbox_id(), self.sandbox.generation, &self.sandbox.bundle, &self.owner.volume_id,
+        ).await.map_err(failed)
+    }
+
+    async fn park(&mut self, op: &str) -> LifecycleResult<()> {
+        let warden = self.node.warden();
+        let (pid, ticks) = self.record.sentry().ok_or_else(|| unavailable("running journal lacks sentry"))?;
+        let fence = warden.open_sentry_fence(&self.sandbox, pid, ticks).await.map_err(failed)?;
+        self.node.pause_tier().thaw_locked(&self.sandbox, &self.lock, false).await.map_err(failed)?;
+        self.advance(Transition::BeginHibernate(op.into())).await?;
+        let sha = match self.capture().await {
+            Ok(sha) => sha,
+            Err(error) => {
+                // Even a failed directory fsync can leave COMPLETE visible.
+                self.recover_park().await?;
+                if self.record.state != "parked" {
+                    return Err(error);
+                }
+                return Ok(());
+            }
+        };
+        self.finish_park(sha, Some(fence)).await
+    }
+
+    async fn capture(&self) -> LifecycleResult<String> {
+        let dir = self.checkpoint_dir();
+        let prepare = dir.clone();
+        blocking(move || ensure_private_dir(&prepare)).await?;
+        let mode = self.node.memory_mode_for(self.reg);
+        self.node.warden().checkpoint(&self.sandbox, mode, &dir, CAPTURE_TIMEOUT).await.map_err(failed)?;
+        if self.split() {
+            self.node.storage().converge(&self.owner, &self.record.operation_id, VolumeAction::PreparePark)
+                .await.map_err(failed)?;
+        }
+        let manifest = self.manifest();
+        blocking(move || {
+            let sha = format!("{:x}", Sha256::digest(&manifest));
+            atomic_write(&dir.join(MANIFEST_NAME), &manifest)?;
+            atomic_write(&dir.join(COMPLETE_MARKER), format!("{sha}\n").as_bytes())?;
+            Ok::<_, std::io::Error>(sha)
+        }).await
+    }
+
+    fn manifest(&self) -> Vec<u8> {
+        canonical_json(&json!({
+            "version": 3,
+            "sandbox_id": self.sandbox.sandbox_id,
+            "sandbox_generation": self.sandbox.generation,
+            "hibernation_generation": self.record.hibernation_generation,
+            "operation_id": self.record.operation_id,
+            "spec_sha256": self.sandbox.spec_sha256,
+            "container_id": self.sandbox.container_id,
+        }))
+    }
+
+    async fn finish_park(&mut self, sha: String, fence: Option<PidFd>) -> LifecycleResult<()> {
+        let warden = self.node.warden();
+        if self.record.authority == "live" {
+            if let Some(handle) = fence {
+                let timeout = warden.config().stop_timeout;
+                blocking(move || handle.terminate(timeout)).await?;
+            }
+            self.advance(Transition::SentryReaped).await?;
+        }
+        warden.delete_runtime(&self.sandbox, true).await.map_err(failed)?;
+        if self.reg.spec.managed_process() {
+            self.snapshot_managed_process().await?;
+        }
+        self.detach().await?;
+        let op = &self.record.operation_id;
+        if self.split() {
+            self.node.storage().converge(&self.owner, op, VolumeAction::CommitPark).await.map_err(failed)?;
+        } else {
+            self.node.storage().converge(&self.owner, &format!("{op}:storage-release"), VolumeAction::Release)
+                .await.map_err(failed)?;
+        }
+        self.advance(Transition::Park(sha)).await
+    }
+
+    async fn snapshot_managed_process(&self) -> LifecycleResult<()> {
+        let bundle = self.sandbox.bundle.clone();
+        let sid = self.sandbox.sandbox_id.clone();
+        let generation = self.sandbox.generation;
+        // A crash after detach must not erase the already captured ledger.
+        if !crate::image::mount_present(&bundle.join("rootfs"), &self.node.overlays().probe).await.map_err(failed)? {
+            return Ok(());
+        }
+        blocking(move || {
+            let record = match crate::jobs::files::StateDir::open(&bundle).and_then(|dir| dir.record(&sid, generation)) {
+                Ok(rec) => Some(rec.to_json()),
+                Err(crate::jobs::files::ReadError::Missing) => None,
+                Err(err) => return Err(err.to_string()),
+            };
+            save_parked_managed_process(&bundle, record.as_ref()).map_err(|e| e.to_string())
+        }).await
+    }
+
+    async fn recover_park(&mut self) -> LifecycleResult<()> {
+        let dir = self.checkpoint_dir();
+        let complete = blocking(move || {
+            let marker = read_owned_file(&dir.join(COMPLETE_MARKER), 128)?;
+            // The writer may have stopped between rename and directory fsync.
+            if marker.is_some() {
+                fsync_dir(&dir)?;
+            }
+            Ok::<_, std::io::Error>(marker)
+        }).await?;
+        if complete.is_none() && !self.split() && self.record.authority == "pending" {
+            // Legacy volumes contain COMPLETE itself. Only a durable release
+            // for this exact park proves the marker went away with the mount.
+            let volume = self.node.storage().get_volume(&self.owner.volume_id).await.map_err(failed)?;
+            let op = format!("{}:storage-release", self.record.operation_id);
+            if volume.owner() != self.owner || volume.state != VolumeState::Released
+                || volume.operation_id != storage_operation_id(&self.owner, &op, "release")
+            {
+                return Err(unavailable("cannot verify released checkpoint volume"));
+            }
+            let sha = format!("{:x}", Sha256::digest(self.manifest()));
+            return self.advance(Transition::Park(sha)).await;
+        }
+        let warden = self.node.warden();
+        let live = self.record.sentry().filter(|&(pid, ticks)| {
+            crate::runsc::start_time_ticks(&warden.config().proc_root, pid).is_ok_and(|now| now == ticks)
+        });
+        if let Some(bytes) = complete {
+            let sha = std::str::from_utf8(&bytes).map_err(failed)?.trim();
+            if sha != format!("{:x}", Sha256::digest(self.manifest())) {
+                return Err(unavailable("invalid COMPLETE marker"));
+            }
+            let fence = match live {
+                Some((pid, ticks)) => Some(warden.open_sentry_fence(&self.sandbox, pid, ticks).await.map_err(failed)?),
+                None => None,
+            };
+            return self.finish_park(sha.into(), fence).await;
+        }
+
+        // Without COMPLETE the original runtime is still authoritative.
+        let Some((pid, ticks)) = live else {
+            return self.advance(Transition::Quarantine("hibernation interrupted and sentry lost".into())).await;
+        };
+        if self.split() {
+            self.node.storage().converge(&self.owner, &self.record.operation_id, VolumeAction::AbortPark)
+                .await.map_err(failed)?;
+        }
+        let dir = self.checkpoint_dir();
+        blocking(move || match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }).await?;
+        let (found, status, start) = warden.inspect_live_sentry(&self.sandbox).await
+            .ok_or_else(|| unavailable("cannot verify original sentry"))?;
+        if (found, start) != (pid, ticks) {
+            return Err(unavailable("original sentry changed"));
+        }
+        match status.as_str() {
+            "paused" => warden.resume_and_verify(&self.sandbox, pid, ticks).await.map_err(failed)?,
+            "running" => {}
+            _ => return Err(unavailable("original sentry cannot resume")),
+        }
+        self.advance(Transition::RollbackHibernate).await
+    }
+
+    async fn wake(&mut self, op: &str) -> LifecycleResult<()> {
+        // A crash during mount must roll back the temporary workspace too.
+        self.advance(Transition::BeginRestore(op.into())).await?;
+        if let Err(error) = self.prepare_restore().await {
+            self.rollback_restore().await?;
+            return Err(error);
+        }
+        let mode = self.node.memory_mode_for(self.reg);
+        match self.node.warden().restore_paused(&self.sandbox, mode, &self.checkpoint_dir(), CAPTURE_TIMEOUT).await {
+            Ok((pid, ticks)) => self.finish_restore(pid, ticks, true).await,
+            Err(err) => self.restore_failed(format!("restore failed: {err}")).await,
+        }
+    }
+
+    async fn prepare_restore(&self) -> LifecycleResult<()> {
+        let reg = self.reg;
+        let sb = &self.sandbox;
+        let mount = format!("{}:storage-mount", self.record.operation_id);
+        self.node.storage().converge(&self.owner, &mount, VolumeAction::Mount)
+            .await.map_err(|e| LifecycleError::RestoreBusy {
+                message: e.to_string(), sandbox: Some(parked_sandbox_record(reg)),
+            })?;
+        let lower = match read_overlay_lowerdir(&sb.bundle) {
+            Some(lower) => lower,
+            None => self.node.images().lease(reg.spec.image(), reg.spec.environment_root()).await
+                .map(|lease| lease.image.rootfs)
+                .unwrap_or_else(|_| {
+                    let digest = reg.image_id.strip_prefix("sha256:").unwrap_or(&reg.image_id);
+                    self.node.config().image_cache_root.join("images").join(digest).join("rootfs")
+                }),
+        };
+        self.node.overlays().resume_sandbox(
+            reg.sandbox_id(), sb.generation, &sb.bundle, &self.owner.volume_id, &lower,
+        ).await.map_err(failed)?;
+        let policy = crate::network::RelayPolicy::from_parts(reg.spec.network_egress(), reg.spec.network_relay());
+        self.node.ensure_network_for(reg.sandbox_id(), sb.generation, policy).await.map_err(unavailable)?;
+        let filestore = sb.bundle.join("rootfs").join(format!(".gvisor.filestore.{}", sb.container_id));
+        blocking(move || remove_captured_filestore(&filestore)).await
+    }
+
+    async fn finish_restore(&mut self, pid: u32, ticks: u64, paused: bool) -> LifecycleResult<()> {
+        if self.record.authority != "candidate" {
+            self.advance(Transition::Candidate(pid, ticks)).await?;
+        } else if self.record.candidate_pid.zip(self.record.candidate_start_time_ticks) != Some((pid, ticks)) {
+            return Err(unavailable("restore candidate identity changed"));
+        }
+        if paused && let Err(err) = self.node.warden().resume_and_verify(&self.sandbox, pid, ticks).await {
+            return self.restore_failed(format!("resume verification failed: {err}")).await;
+        }
+        self.advance(Transition::Running(pid, ticks)).await?;
+        if self.reg.spec.managed_process() {
+            let bundle = self.sandbox.bundle.clone();
+            let _ = blocking(move || save_parked_managed_process(&bundle, None)).await;
+        }
+        Ok(())
+    }
+
+    async fn rollback_restore(&mut self) -> LifecycleResult<()> {
+        self.node.warden().delete_runtime(&self.sandbox, true).await.map_err(failed)?;
+        self.detach().await?;
+        let rollback = format!("{}:rollback", self.record.operation_id);
+        self.node.storage().converge(&self.owner, &rollback, VolumeAction::Discard).await.map_err(failed)?;
+        self.advance(Transition::RollbackRestore).await
+    }
+
+    async fn restore_failed(&mut self, message: String) -> LifecycleResult<()> {
+        self.rollback_restore().await?;
+        Err(LifecycleError::Unavailable {
+            message, lifecycle_state: Some("parked".into()), sandbox: Some(parked_sandbox_record(self.reg)),
+        })
+    }
+
+    async fn recover(&mut self) -> LifecycleResult<()> {
+        let warden = self.node.warden();
+        match self.record.state.as_str() {
+            "running" if self.record.authority == "live" && !self.record.running_and_alive(&warden.config().proc_root) => {
+                self.advance(Transition::Quarantine("sandbox sentry exited unexpectedly".into())).await
+            }
+            "hibernating" => self.recover_park().await,
+            "restoring" => match warden.inspect_live_sentry(&self.sandbox).await {
+                Some((pid, status, ticks)) if matches!(status.as_str(), "paused" | "running") => {
+                    self.finish_restore(pid, ticks, status == "paused").await
+                }
+                _ => self.rollback_restore().await,
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(crate) async fn reconcile_owned(node: &NodePipeline, reg: &Registration) -> LifecycleResult<bool> {
+    let mut op = Operation::open(node, reg).await?;
+    let revision = op.record.revision;
+    op.recover().await?;
+    Ok(op.record.revision != revision)
 }
 
 impl LifecycleNode for NodeLifecycle {
@@ -628,51 +494,30 @@ impl LifecycleNode for NodeLifecycle {
         &self,
         sandbox_id: &str,
         operation_id: &str,
-        background: bool,
+        _background: bool,
     ) -> BoxFuture<Result<(StatusCode, Value), LifecycleError>> {
         let this = self.clone();
         let sid = sandbox_id.to_string();
         let op = operation_id.to_string();
-        Box::pin(async move { this.park_inner(&sid, &op, background).await })
+        Box::pin(async move { this.transition(&sid, Request::Park(&op)).await.map(|body| (StatusCode::OK, body)) })
     }
 
     fn wake(&self, sandbox_id: &str, generation: i64, operation_id: &str) -> BoxFuture<Result<Value, LifecycleError>> {
         let this = self.clone();
         let sid = sandbox_id.to_string();
         let op = operation_id.to_string();
-        Box::pin(async move { this.wake_inner(&sid, generation, &op).await })
+        Box::pin(async move { this.transition(&sid, Request::Wake(generation, &op)).await })
     }
 
     fn request_snapshot_publication(&self, sandbox_id: &str, generation: i64) -> BoxFuture<Result<Value, LifecycleError>> {
         let this = self.clone();
         let sid = sandbox_id.to_string();
         Box::pin(async move {
-            let node = this.require_node()?;
-            let reg_store = node.registry().clone();
-            let sid_q = sid.clone();
-            let reg = tokio::task::spawn_blocking(move || reg_store.get(&sid_q))
-                .await
-                .map_err(|e| unavailable(e.to_string()))?
-                .map_err(|e| unavailable(e.to_string()))?
-                .ok_or_else(|| LifecycleError::NotFound(format!("sandbox {sid} not found")))?;
+            let reg = this.registration(&sid)?;
             if reg.sandbox_generation != generation {
                 return Err(LifecycleError::Conflict("publication generation does not own sandbox".into()));
             }
-            let owner = VolumeOwner {
-                volume_id: reg.workspace_volume_id(),
-                sandbox_id: sid.clone(),
-                sandbox_generation: generation as u64,
-            };
-            let published = node
-                .storage()
-                .ensure_published(&owner, &format!("publish:{sid}:{generation}"), None, Map::new())
-                .await
-                .map_err(|e| LifecycleError::SnapshotPublicationPending(e.to_string()))?;
-            let snapshot_val = Value::Object(published);
-            this.published_snapshots
-                .lock()
-                .expect("not poisoned")
-                .insert((sid.clone(), generation), snapshot_val.clone());
+            let snapshot_val = this.publish(&reg, &format!("publish:{sid}:{generation}")).await?;
             Ok(json!({
                 "sandbox_id": sid,
                 "generation": generation,
@@ -693,41 +538,15 @@ impl LifecycleNode for NodeLifecycle {
         let create_op = create_operation_id.to_string();
         let spec_hash = spec_hash.to_string();
         Box::pin(async move {
-            let node = this.require_node()?;
-            let reg_store = node.registry().clone();
-            let sid_q = sid.clone();
-            let reg = tokio::task::spawn_blocking(move || reg_store.get(&sid_q))
-                .await
-                .map_err(|e| unavailable(e.to_string()))?
-                .map_err(|e| unavailable(e.to_string()))?
-                .ok_or_else(|| LifecycleError::NotFound(format!("sandbox {sid} not found")))?;
+            let reg = this.registration(&sid)?;
             if reg.sandbox_generation != generation || reg.spec_sha256() != spec_hash {
                 return Err(LifecycleError::Conflict("parked sandbox identity mismatch".into()));
             }
-            let owner = VolumeOwner {
-                volume_id: reg.workspace_volume_id(),
-                sandbox_id: sid.clone(),
-                sandbox_generation: generation as u64,
-            };
-            let published = node
-                .storage()
-                .ensure_published(&owner, &format!("publish-parked:{create_op}"), None, Map::new())
-                .await
-                .map_err(|e| LifecycleError::SnapshotPublicationPending(e.to_string()))?;
-            let digest = published
-                .get("published_manifest_digest")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let snapshot_val = Value::Object(published);
-            this.published_snapshots
-                .lock()
-                .expect("not poisoned")
-                .insert((sid.clone(), generation), snapshot_val.clone());
+            let snapshot_val = this.publish(&reg, &format!("publish-parked:{create_op}")).await?;
             Ok(json!({
                 "sandbox": sandbox_record_json(&reg, "parked"),
-                "node_epoch": node.config().node_epoch,
-                "snapshot_manifest_digest": digest,
+                "node_epoch": this.node.config().node_epoch,
+                "snapshot_manifest_digest": snapshot_val["published_manifest_digest"],
                 "published": snapshot_val,
             }))
         })
@@ -737,7 +556,7 @@ impl LifecycleNode for NodeLifecycle {
         let this = self.clone();
         let sid = sandbox_id.to_string();
         Box::pin(async move {
-            let node = this.require_node()?;
+            let node = &this.node;
             this.published_snapshots
                 .lock()
                 .expect("not poisoned")
@@ -752,7 +571,7 @@ impl LifecycleNode for NodeLifecycle {
     fn import_migration(&self, raw: Value) -> BoxFuture<Result<Value, LifecycleError>> {
         let this = self.clone();
         Box::pin(async move {
-            let node = this.require_node()?;
+            let node = &this.node;
             let obj = raw
                 .as_object()
                 .ok_or_else(|| LifecycleError::BadRequest("migration import payload must be a JSON object".into()))?;
@@ -786,14 +605,16 @@ impl LifecycleNode for NodeLifecycle {
             };
             let imported = node
                 .storage()
-                .prepare_import(&owner, &format!("migration-import:{mid}"), snapshot, None, Map::new())
+                .converge(&owner, &format!("migration-import:{mid}"), VolumeAction::Import {
+                    publication: snapshot, capture_id: String::new(),
+                })
                 .await
                 .map_err(|e| unavailable(e.to_string()))?;
             Ok(json!({
                 "sandbox_id": sid,
                 "sandbox_generation": generation,
                 "migration_id": mid,
-                "imported": imported,
+                "imported": imported.to_json_value(),
             }))
         })
     }

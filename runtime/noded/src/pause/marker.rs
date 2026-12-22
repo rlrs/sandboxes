@@ -228,8 +228,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         atomic_write(&path, b"container-1").unwrap();
         assert!(exists(&path) && !thawing(&path) && settled(&path));
-        let new = ThawHold::try_acquire(&path).unwrap().unwrap().unwrap();
-        drop((old, new));
+        // A concurrent fork can briefly inherit the shared probe above.
+        // Keep the old exclusive hold until the new inode is locked.
+        assert!(eventually(|| matches!(ThawHold::try_acquire(&path), Ok(Ok(Some(_))))));
+        drop(old);
     }
 
     #[test]

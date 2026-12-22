@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use serde_json::json;
+use crate::journal::JournalRecord;
 
 use super::budget::tests::FakeNice;
 use super::engine::{Deps, PausedReclaim};
@@ -67,7 +68,7 @@ struct FakeTier {
     stats: PauseStats,
     paused: Mutex<HashSet<Key>>,
     thawing: Mutex<HashSet<Key>>,
-    journals: Mutex<HashMap<Key, Map<String, Value>>>,
+    journals: Mutex<HashMap<Key, JournalRecord>>,
     pauses: Mutex<Vec<Key>>,
     fail_pause: Mutex<bool>,
 }
@@ -102,7 +103,7 @@ impl PauseMechanism for FakeTier {
         self.is_paused(sandbox_id, generation) && !self.thawing.lock().unwrap().contains(&key)
     }
 
-    fn journal(&self, sandbox_id: &str, generation: u64) -> Result<Option<Map<String, Value>>, String> {
+    fn journal(&self, sandbox_id: &str, generation: u64) -> Result<Option<JournalRecord>, String> {
         Ok(self.journals.lock().unwrap().get(&(sandbox_id.to_string(), generation)).cloned())
     }
 
@@ -113,7 +114,7 @@ impl PauseMechanism for FakeTier {
             Err("runsc pause failed: injected".to_string())
         } else {
             match record {
-                Some(record) if record["state"] == "running" && !self.is_paused(&key.0, key.1) && check(&record) => {
+                Some(record) if record.state == "running" && !self.is_paused(&key.0, key.1) && check(&record) => {
                     self.pauses.lock().unwrap().push(key.clone());
                     self.mark(key);
                     self.stats.add(&[(Counter::Pauses, 1.0)]);
@@ -323,8 +324,8 @@ impl Fixture {
     }
 
     fn journal(&self, id: &str) {
-        let record = json!({"state": "running", "authority": "live", "sentry_pid": 4242, "sentry_start_time_ticks": 777});
-        self.tier.journals.lock().unwrap().insert(key(id), record.as_object().unwrap().clone());
+        let record = JournalRecord::running(id, 1, &"a".repeat(64), "create", 4242, 777);
+        self.tier.journals.lock().unwrap().insert(key(id), record);
     }
 
     fn stat(&self, counter: Counter) -> i64 {
@@ -732,8 +733,8 @@ impl Fixture {
         for record in self.registry.records.lock().unwrap().iter_mut().filter(|record| record.sandbox.sandbox_id == id) {
             record.sandbox.bundle = bundle.clone();
         }
-        let record = json!({"state": "running", "authority": "live", "sentry_pid": pid, "sentry_start_time_ticks": 777});
-        self.tier.journals.lock().unwrap().insert(key(id), record.as_object().unwrap().clone());
+        let record = JournalRecord::running(id, 1, &"a".repeat(64), "create", pid, 777);
+        self.tier.journals.lock().unwrap().insert(key(id), record);
     }
 }
 
@@ -786,7 +787,7 @@ fn resident_sampling_measures_managed_incarnations_too() {
     fixture.clock.advance(-10.0);
 
     // A sentry that changed, or a sandbox no longer parkable, is unknown: absent.
-    fixture.tier.journals.lock().unwrap().get_mut(&key("managed")).unwrap().insert("sentry_start_time_ticks".into(), json!(778));
+    fixture.tier.journals.lock().unwrap().get_mut(&key("managed")).unwrap().sentry_start_time_ticks = Some(778);
     fixture.registry.records.lock().unwrap()[0].parkable = false;
     fixture.clock.advance(1.0);
     engine.sample_if_due();

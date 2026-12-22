@@ -100,7 +100,7 @@ pub fn make_namespace_root_shared(root: &Path) -> io::Result<()> {
 /// failure leaves no name behind.
 pub fn create_namespace<T: Send>(path: &Path, inside: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
     let target = c_path(path)?;
-    std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0).open(path)?;
+    std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o000).open(path)?;
     let result = std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -138,7 +138,7 @@ pub fn enter_namespace<T: Send>(path: &Path, inside: impl FnOnce() -> io::Result
 
 /// Bind `source`'s namespace at `target`, as `ip netns attach` does.
 pub fn attach_namespace(source: &Path, target: &Path) -> io::Result<()> {
-    std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0).open(target)?;
+    std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o000).open(target)?;
     let result = mount(&c_path(source)?, &c_path(target)?, MS_BIND);
     if result.is_err() {
         let _ = std::fs::remove_file(target);

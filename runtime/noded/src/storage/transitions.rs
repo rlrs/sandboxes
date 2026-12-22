@@ -4,7 +4,7 @@
 //! exhaustive BFS state-space model checker (`verify.rs`) so the verified
 //! protocol rules can never drift from runtime behavior.
 
-use super::VolumeState;
+use super::{VolumeAction, VolumeState};
 
 /// Every journaled state transition that mutates a volume's `VolumeState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,6 +111,9 @@ impl TransitionKind {
     /// State entered if the external step fails cleanly.
     pub const fn failure_state(self) -> VolumeState {
         match self {
+            // Failed host cleanup keeps its intent until reconciliation.
+            TransitionKind::ReleaseRuntime | TransitionKind::DiscardMountedCow
+                | TransitionKind::DiscardFailedMount => VolumeState::Releasing,
             // Failed publication preserves immutable local sealed layers.
             TransitionKind::PublishSnapshot => VolumeState::Released,
             _ => VolumeState::Error,
@@ -131,8 +134,8 @@ pub const fn state_requires_live_device(state: VolumeState) -> bool {
 }
 
 /// Whether a foreground action supersedes an in-flight background `Publishing` transition.
-pub fn action_supersedes_publication(action: &str) -> bool {
-    matches!(action, "mount" | "discard" | "delete")
+pub fn action_supersedes_publication(action: &VolumeAction) -> bool {
+    matches!(action, VolumeAction::Mount | VolumeAction::Discard | VolumeAction::Delete { .. })
 }
 
 /// Pure startup reconciliation decision for one journaled volume.

@@ -322,14 +322,12 @@ impl ExecFront {
             let quarantined = tokio::task::spawn_blocking(move || {
                 let journal = warden.journal();
                 if let Ok(Some(rec)) = journal.load(&sb.sandbox_id, sb.generation) {
-                    let st = rec.get("state").and_then(Value::as_str).unwrap_or("");
-                    let auth = rec.get("authority").and_then(Value::as_str).unwrap_or("");
-                    let rev = rec.get("revision").and_then(Value::as_i64).unwrap_or(0);
-                    if st == "running" && auth == "live" {
-                        let _ = journal.quarantine(&sb.sandbox_id, sb.generation, "sandbox sentry exited unexpectedly", rev);
-                        return "recovery-required".to_string();
+                    if rec.state == "running" && rec.authority == "live" {
+                        let step = crate::journal::Transition::Quarantine("sandbox sentry exited unexpectedly".into());
+                        return journal.transition(&rec, step).map(|updated| updated.state)
+                            .unwrap_or_else(|_| "unavailable".to_string());
                     }
-                    return st.to_string();
+                    return rec.state;
                 }
                 "unavailable".to_string()
             })
@@ -389,17 +387,7 @@ impl ExecFront {
 /// process it names (`running_snapshot`: pid and start ticks).
 pub(crate) fn running(node: &NodePipeline, sandbox: &Sandbox) -> bool {
     let Ok(Some(journal)) = node.warden().journal().load(&sandbox.sandbox_id, sandbox.generation) else { return false };
-    let field = |name: &str| journal.get(name);
-    if field("state").and_then(Value::as_str) != Some("running") || field("authority").and_then(Value::as_str) != Some("live") {
-        return false;
-    }
-    let (Some(pid), Some(ticks)) = (
-        field("sentry_pid").and_then(Value::as_u64),
-        field("sentry_start_time_ticks").and_then(Value::as_u64),
-    ) else {
-        return false;
-    };
-    crate::runsc::start_time_ticks(&node.warden().config().proc_root, pid as u32).is_ok_and(|now| now == ticks)
+    journal.running_and_alive(&node.warden().config().proc_root)
 }
 
 fn millis(elapsed: Duration) -> f64 {

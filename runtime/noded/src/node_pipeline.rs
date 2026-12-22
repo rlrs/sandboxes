@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::admission::service::{AdmissionService, ServiceConfig, Sources};
 use crate::admission::sources::{CachedMetrics, NodeObservations};
@@ -23,7 +23,7 @@ use crate::pause::{PauseConfig, PauseTier};
 use crate::pipeline::CreateConfig;
 use crate::registry::{self, DiskClaim, MIB, Phase, PlanRequest, Quota, Registration, Registry, RegistryError, Rootfs};
 use crate::rootfs::{OverlayManager, RootfsError};
-use crate::storage::{StorageClient, StorageError, VolumeOwner};
+use crate::storage::{StorageClient, StorageError, VolumeAction, VolumeOwner, VolumeRecord};
 use crate::timings::Timings;
 use crate::warden::{MemoryMode, Sandbox, Warden, WardenConfig, WardenError};
 
@@ -197,7 +197,11 @@ impl NodePipeline {
                     // The agent validated the tmpfs at assembly; accept either swap policy.
                     ram_swappable: !tmpfs_noswap(config.application_memory_root.as_deref()),
                 },
-                Box::new(XfsMemoryQuota::new()),
+                if config.storage.mode == "fake_directory" {
+                    Box::new(crate::storage::fake::FakeMemoryQuota)
+                } else {
+                    Box::new(XfsMemoryQuota::new())
+                },
             )
             .map_err(|error| format!("memory backing: {error}"))?;
             Some(Arc::new(store))
@@ -379,6 +383,16 @@ impl NodePipeline {
         &self.warden
     }
 
+    pub fn registration_state(&self, reg: &Registration) -> String {
+        if reg.phase != Phase::Owned {
+            return reg.phase.as_str().into();
+        }
+        match self.warden.journal().load(reg.sandbox_id(), reg.sandbox_generation as u64) {
+            Ok(Some(record)) => record.state,
+            _ => "unavailable".into(),
+        }
+    }
+
     pub fn storage(&self) -> &StorageClient {
         &self.storage
     }
@@ -482,7 +496,7 @@ impl NodePipeline {
                     .load(&sid, generation as u64)
                     .ok()
                     .flatten()
-                    .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
+                    .map(|j| j.state)
                     .unwrap_or_else(|| "unavailable".to_string())
             })
             .await
@@ -555,14 +569,7 @@ impl NodePipeline {
 
         // 1. Warden + overlay teardown.
         if reg.has_direct_sandbox() {
-            let sandbox = Sandbox {
-                sandbox_id: reg.sandbox_id().to_string(),
-                generation: generation as u64,
-                container_id: reg.container_id.clone(),
-                bundle: PathBuf::from(&reg.bundle),
-                memory_directory: reg.memory_directory.clone(),
-                spec_sha256: reg.spec_sha256(),
-            };
+            let sandbox = Sandbox::from(reg.as_ref());
             self.warden
                 .delete(&sandbox)
                 .await
@@ -588,19 +595,10 @@ impl NodePipeline {
         }
 
         // 3. Storage volume teardown.
-        let volume_id = reg.workspace_volume_id();
-        let owner = VolumeOwner {
-            sandbox_id: sandbox_id.to_string(),
-            sandbox_generation: generation as u64,
-            volume_id: volume_id.clone(),
-        };
-        match self.storage.get_volume(&volume_id, Map::new()).await {
-            Ok(vol_record) => {
-                let accounting_id = vol_record
-                    .get("accounting_id")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| DeleteError::Failed("storage volume record lacks accounting_id".into()))?;
-                let mut delete_op_id = format!("quota-delete:{accounting_id}");
+        let owner = VolumeOwner::from(reg.as_ref());
+        match self.storage.get_volume(&owner.volume_id).await {
+            Ok(volume) => {
+                let mut delete_op_id = format!("quota-delete:{}", volume.accounting_id);
                 if !reg.migration_id.is_empty() {
                     delete_op_id.push(':');
                     delete_op_id.push_str(&reg.migration_id);
@@ -613,7 +611,9 @@ impl NodePipeline {
                 }
                 .map(|mb| (mb as u64) * (MIB as u64));
                 self.storage
-                    .delete_volume(&owner, &delete_op_id, reg.quota_project_id, expected_virtual, Map::new())
+                    .converge(&owner, &delete_op_id, VolumeAction::Delete {
+                        accounting_id: reg.quota_project_id, virtual_size: expected_virtual,
+                    })
                     .await
                     .map_err(|e| DeleteError::Failed(e.to_string()))?;
             }
@@ -804,9 +804,9 @@ impl NodePipeline {
             match registration.phase {
                 Phase::RootfsReady => self.own(&registration, &registration.spec, timings).await,
                 Phase::Owned => {
-                    let sandbox = self.sandbox(&registration);
+                    let sandbox = Sandbox::from(registration.as_ref());
                     let journal = self.warden.journal().load(&sandbox.sandbox_id, generation)?;
-                    match journal.as_ref().and_then(|record| record.get("state")).and_then(Value::as_str) {
+                    match journal.as_ref().map(|record| record.state.as_str()) {
                         Some("running" | "parked" | "recovery-required") => Ok(false),
                         _ => Err(unavailable("owned sandbox has no settled lifecycle journal")),
                     }
@@ -834,17 +834,6 @@ impl NodePipeline {
             }
         }
         outcome
-    }
-
-    fn sandbox(&self, registration: &Registration) -> Sandbox {
-        Sandbox {
-            sandbox_id: registration.sandbox_id().to_string(),
-            generation: registration.sandbox_generation as u64,
-            container_id: registration.container_id.clone(),
-            bundle: PathBuf::from(&registration.bundle),
-            memory_directory: registration.memory_directory.clone(),
-            spec_sha256: registration.spec_sha256(),
-        }
     }
 
     async fn ensure_network(
@@ -957,24 +946,23 @@ impl NodePipeline {
         } else {
             None
         };
-        let volume_id = registration.workspace_volume_id();
-        let owner = VolumeOwner { volume_id: volume_id.clone(), sandbox_id: id.clone(), sandbox_generation: generation as u64 };
+        let owner = VolumeOwner::from(registration);
         let virtual_size = (if split { disk_mb } else { requested_mb }) as u64 * MIB as u64;
         let granted = claim.map(|claim| claim.workspace_mb as u64 * MIB as u64).filter(|granted| *granted < virtual_size);
         let started = timings.start();
-        let record = self.storage.prepare_volume(&owner, &registration.operation_id, virtual_size, granted, Map::new()).await?;
+        let action = VolumeAction::Prepare { virtual_size, granted_size: granted };
+        let record = self.storage.converge(&owner, &registration.operation_id, action).await?;
         timings.add("volume_prepare", started);
-        let owner = (volume_id.as_str(), id.as_str(), generation as u64);
-        workspace_quota(&record, owner, virtual_size, &self.config.volume_mount_root, requested_mb)
+        workspace_quota(&record, &owner, virtual_size, &self.config.volume_mount_root, requested_mb)
     }
 
     /// S5 and S9 to S13: guest files, the runtime, then `owned`.
     async fn own(&self, registration: &Registration, spec: &registry::SandboxSpec, timings: &mut Timings) -> Result<bool, CreateError> {
-        let sandbox = self.sandbox(registration);
+        let sandbox = Sandbox::from(registration);
         let generation = sandbox.generation;
         let journaled = self.warden.journal().load(&sandbox.sandbox_id, generation)?;
         let started_runtime = journaled.is_none();
-        match journaled.as_ref().and_then(|record| record.get("state")).and_then(Value::as_str) {
+        match journaled.as_ref().map(|record| record.state.as_str()) {
             None => {
                 let rootfs = sandbox.bundle.join("rootfs");
                 // A replay after a reboot finds the overlay unmounted (spec §7).
@@ -1045,7 +1033,7 @@ impl NodePipeline {
                 };
                 let record = self.warden.create(&sandbox, &operation, mode, require, timings).await?;
                 timings.add("runtime_create", started);
-                if record.get("state").and_then(Value::as_str) != Some("running") {
+                if record.state != "running" {
                     return Err(unavailable("direct sandbox did not settle running"));
                 }
             }
@@ -1060,27 +1048,21 @@ impl NodePipeline {
     }
 }
 
-/// `_require_storage_record`: the daemon's record (StorageVolumeRecord.to_json,
-/// flat) must be this workspace's, at its size and mount path, with a project.
 fn workspace_quota(
-    record: &Map<String, Value>,
-    (volume_id, sandbox_id, generation): (&str, &str, u64),
+    record: &VolumeRecord,
+    owner: &VolumeOwner,
     virtual_size: u64,
     mount_root: &std::path::Path,
     total_mb: i64,
 ) -> Result<Quota, CreateError> {
-    let text = |name: &str| record.get(name).and_then(Value::as_str);
-    let owned = text("volume_id") == Some(volume_id)
-        && text("sandbox_id") == Some(sandbox_id)
-        && record.get("sandbox_generation").and_then(Value::as_u64) == Some(generation);
-    if !owned || record.get("virtual_size").and_then(Value::as_u64) != Some(virtual_size) {
+    if record.owner() != *owner || record.virtual_size != virtual_size {
         return Err(unavailable("storage-native volume belongs to another quota owner"));
     }
-    let expected = mount_root.join(volume_id);
-    if text("mount_path").map(std::path::Path::new) != Some(expected.as_path()) {
+    let expected = mount_root.join(&owner.volume_id);
+    if std::path::Path::new(&record.mount_path) != expected {
         return Err(unavailable("storage-native service returned an unexpected mount path"));
     }
-    let accounting_id = record.get("accounting_id").and_then(Value::as_i64).unwrap_or(0);
+    let accounting_id = record.accounting_id;
     if accounting_id <= 0 {
         return Err(unavailable("storage-native service returned an invalid accounting ID"));
     }
@@ -1110,19 +1092,20 @@ mod tests {
 
     #[test]
     fn the_storage_daemons_record_is_checked_like_python() {
-        let record: Map<String, Value> = serde_json::from_str(RECORD).unwrap();
+        let record = VolumeRecord::from_json_str(RECORD).unwrap();
+        assert_eq!(record.to_json_value(), serde_json::from_str::<Value>(RECORD).unwrap());
         let root = std::path::Path::new("/var/lib/ucloud-sandboxes/storage-native/mounts");
-        let owner = ("workspace-box.sandbox-1", "box", 1);
-        let quota = workspace_quota(&record, owner, 5120 * MIB as u64, root, 7232).unwrap();
+        let owner = VolumeOwner { volume_id: "workspace-box.sandbox-1".into(), sandbox_id: "box".into(), sandbox_generation: 1 };
+        let quota = workspace_quota(&record, &owner, 5120 * MIB as u64, root, 7232).unwrap();
         assert_eq!(quota, Quota { project_id: 1234, total_mb: 7232, path: format!("{}/workspace-box.sandbox-1", root.display()) });
         let message = |result: Result<Quota, CreateError>| match result {
             Err(CreateError::Unavailable(message)) => message,
             other => panic!("{other:?}"),
         };
-        assert_eq!(message(workspace_quota(&record, ("workspace-box.sandbox-1", "box", 2), 5120 * MIB as u64, root, 1)),
+        assert_eq!(message(workspace_quota(&record, &VolumeOwner { sandbox_generation: 2, ..owner.clone() }, 5120 * MIB as u64, root, 1)),
                    "storage-native volume belongs to another quota owner");
-        assert_eq!(message(workspace_quota(&record, owner, 1, root, 1)), "storage-native volume belongs to another quota owner");
-        assert_eq!(message(workspace_quota(&record, owner, 5120 * MIB as u64, std::path::Path::new("/elsewhere"), 1)),
+        assert_eq!(message(workspace_quota(&record, &owner, 1, root, 1)), "storage-native volume belongs to another quota owner");
+        assert_eq!(message(workspace_quota(&record, &owner, 5120 * MIB as u64, std::path::Path::new("/elsewhere"), 1)),
                    "storage-native service returned an unexpected mount path");
     }
 }

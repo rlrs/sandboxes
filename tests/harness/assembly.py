@@ -139,6 +139,7 @@ class NodeAgentConfig:
     heartbeat_token: str
     heartbeat_interval_seconds: float = 3600.0
     rust_admission: bool = True
+    split_memory_backing: bool = False
     environment_registry_url: str = ""
     environment_repository: str = ""
     environment_trusted_keys: dict = field(default_factory=dict)
@@ -270,8 +271,8 @@ def write_standalone_config(
         "dns_named_egress": False,
         "relays_configured": False,
         "relay_hosts": {},
-        "split_memory_backing": False,
-        "memory_backing_hard_capacity_bytes": 0,
+        "split_memory_backing": config.split_memory_backing,
+        "memory_backing_hard_capacity_bytes": 1 << 40 if config.split_memory_backing else 0,
         "application_memory_root": None,
         "workspace_initial_grant_mb": 0,
         "demonstrated_memory": False,

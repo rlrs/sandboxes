@@ -314,18 +314,10 @@ impl HeartbeatFront {
                 if let Some(snap) = snap {
                     for reg in snap.records.iter().filter(|r| r.phase != Phase::Deleting) {
                         count += 1;
-                        let state = if reg.phase == Phase::Owned {
-                            node.warden()
-                                .journal()
-                                .load(reg.sandbox_id(), reg.sandbox_generation as u64)
-                                .ok()
-                                .flatten()
-                                .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
-                                .unwrap_or_else(|| "unavailable".to_string())
-                        } else {
+                        if reg.phase != Phase::Owned {
                             creating += 1;
-                            reg.phase.as_str().to_string()
-                        };
+                        }
+                        let state = node.registration_state(reg);
                         if state == "running" {
                             active += 1;
                         } else if state != "parked" {
@@ -387,17 +379,7 @@ impl HeartbeatFront {
                 if let Ok(snap) = node.registry().snapshot() {
                     let claims = node.registry().disk_claims_mb().unwrap_or_default();
                     for reg in snap.records.iter().filter(|r| r.phase != Phase::Deleting) {
-                        let state = if reg.phase == Phase::Owned {
-                            node.warden()
-                                .journal()
-                                .load(reg.sandbox_id(), reg.sandbox_generation as u64)
-                                .ok()
-                                .flatten()
-                                .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
-                                .unwrap_or_else(|| "unavailable".to_string())
-                        } else {
-                            reg.phase.as_str().to_string()
-                        };
+                        let state = node.registration_state(reg);
                         let key = (reg.sandbox_id().to_string(), reg.sandbox_generation);
                         let disk_mb = claims
                             .get(&key)
@@ -462,7 +444,7 @@ impl HeartbeatFront {
         let storage_metrics = if let Some(node) = self.node.as_ref() {
             match tokio::time::timeout(
                 Duration::from_secs(5),
-                node.storage().get_metrics(serde_json::Map::new()),
+                node.storage().get_metrics(),
             )
             .await
             {

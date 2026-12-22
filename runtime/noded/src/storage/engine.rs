@@ -24,7 +24,7 @@ use super::transitions::{
 };
 use super::ublk::{UblkBackend, UblkDevice, UblkDeviceOwner};
 use super::{
-    EmbeddedStorageConfig, StorageError, VolumeOwner, VolumeRecord, VolumeState, canonical_json,
+    EmbeddedStorageConfig, StorageError, VolumeAction, VolumeOwner, VolumeRecord, VolumeState, canonical_json,
     device_owner_id, is_safe_id, now_ns, request_sha256, storage_operation_id,
 };
 
@@ -477,6 +477,8 @@ impl StorageEngine {
         Ok(record.clone())
     }
 
+    /// Until finish succeeds the journal stays Releasing. Startup can retry
+    /// either part of cleanup even if the mount or the device is already gone.
     fn unmount_and_clear_device(
         &self,
         pending: &mut VolumeRecord,
@@ -1027,19 +1029,9 @@ impl StorageEngine {
             ));
         }
 
-        let work = (|| -> Result<VolumeRecord, StorageError> {
-            let next_state = kind.success_state(!pending.published_layers.is_empty());
-            self.unmount_and_clear_device(&mut pending, recover_mount, next_state)?;
-            Ok(pending.clone())
-        })();
-
-        match work {
-            Ok(rec) => Ok(rec),
-            Err(err) => {
-                let _ = self.journal.fail(pending, err.to_string());
-                Err(err)
-            }
-        }
+        let next_state = kind.success_state(!pending.published_layers.is_empty());
+        self.unmount_and_clear_device(&mut pending, recover_mount, next_state)?;
+        Ok(pending)
     }
 
     pub fn release_runtime(
@@ -1068,28 +1060,18 @@ impl StorageEngine {
             ReserveOutcome::Reserved(rec) => rec,
         };
 
-        let work = (|| -> Result<VolumeRecord, StorageError> {
-            self.unmount_and_clear_device(&mut pending, false, VolumeState::Released)?;
-            if let Some(compactor) = &self.compactor {
-                compactor.submit(pending.clone());
-            }
-            let to_remove: Vec<PathBuf> = pending
-                .cached_layer_paths
-                .iter()
-                .filter(|p| !pending.sealed_layer_paths.contains(p))
-                .map(PathBuf::from)
-                .collect();
-            self.remove_local_layers(&to_remove);
-            Ok(pending.clone())
-        })();
-
-        match work {
-            Ok(rec) => Ok(rec),
-            Err(err) => {
-                let _ = self.journal.fail(pending, err.to_string());
-                Err(err)
-            }
+        self.unmount_and_clear_device(&mut pending, false, VolumeState::Released)?;
+        if let Some(compactor) = &self.compactor {
+            compactor.submit(pending.clone());
         }
+        let to_remove: Vec<PathBuf> = pending
+            .cached_layer_paths
+            .iter()
+            .filter(|p| !pending.sealed_layer_paths.contains(p))
+            .map(PathBuf::from)
+            .collect();
+        self.remove_local_layers(&to_remove);
+        Ok(pending)
     }
 
     fn publish_snapshot_locked(
@@ -1244,20 +1226,14 @@ impl StorageEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn converge_volume(
         &self,
         owner: &VolumeOwner,
-        action: &str,
         operation_id: &str,
-        publication: Option<&Value>,
-        virtual_size: Option<u64>,
-        expected_accounting_id: Option<i64>,
-        capture_id: &str,
-        expected_revision: Option<i64>,
-        granted_size: Option<u64>,
+        action: VolumeAction,
     ) -> Result<VolumeRecord, StorageError> {
-        let is_new_prepare = action == "prepare"
+        use VolumeAction::*;
+        let is_new_prepare = matches!(action, Prepare { .. })
             && self.journal.load(&owner.volume_id).ok().flatten().is_none();
         let _adm = if is_new_prepare {
             self.prepare_admission.acquire()
@@ -1265,148 +1241,138 @@ impl StorageEngine {
             self.lifecycle_admission.acquire()
         };
         let _gate = self.ops_gate.read().unwrap();
-
-        let attempts = if expected_revision.is_none()
-            && matches!(action, "delete" | "discard" | "mount" | "release")
-        {
-            CONVERGE_REVISION_ATTEMPTS
-        } else {
-            1
+        let attempts = match action {
+            Delete { .. } | Discard | Mount | Release => CONVERGE_REVISION_ATTEMPTS,
+            _ => 1,
         };
-
-        for attempt in 0..attempts {
-            match self.converge_volume_once_locked(
-                owner,
-                action,
-                operation_id,
-                publication,
-                virtual_size,
-                expected_accounting_id,
-                capture_id,
-                expected_revision,
-                granted_size,
-            ) {
-                Ok(rec) => return Ok(rec),
-                Err(StorageError::RevisionConflict(_)) if attempt + 1 < attempts => continue,
-                Err(err) => return Err(err),
+        for attempt in 1..=attempts {
+            match self.converge_volume_once_locked(owner, operation_id, &action) {
+                Err(StorageError::RevisionConflict(_)) if attempt < attempts => continue,
+                result => return result,
             }
         }
         unreachable!()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn converge_volume_once_locked(
         &self,
         owner: &VolumeOwner,
-        action: &str,
         operation_id: &str,
-        publication_raw: Option<&Value>,
-        virtual_size: Option<u64>,
-        expected_accounting_id: Option<i64>,
-        capture_id: &str,
-        expected_revision: Option<i64>,
-        granted_size: Option<u64>,
+        action: &VolumeAction,
     ) -> Result<VolumeRecord, StorageError> {
-        if !matches!(action, "delete" | "discard" | "import" | "mount" | "prepare" | "publish" | "release") {
-            return Err(StorageError::Conflict("unknown storage-native convergence action".into()));
-        }
-        let parsed_pub = match publication_raw {
-            Some(v) => Some(SnapshotPublication::from_value(v)?),
-            None => None,
+        use VolumeAction::*;
+        let op = |step| storage_operation_id(owner, operation_id, step);
+        let mut current = self.journal.load(&owner.volume_id)?;
+        let (size, accounting_id) = match action {
+            Prepare { virtual_size, granted_size } => {
+                if current.is_none() {
+                    current = Some(self.create_volume_locked(owner, &op("prepare-create"), *virtual_size, *granted_size)?);
+                }
+                (Some(*virtual_size), None)
+            }
+            Import { publication, capture_id } => {
+                let snapshot = SnapshotPublication::from_value(publication)?;
+                if current.as_ref().is_none_or(|r| r.state == VolumeState::Deleted) {
+                    current = Some(self.acquire_snapshot_locked(owner, &op("import-acquire"), publication, capture_id)?);
+                }
+                if current.as_ref().is_some_and(|r| r.published_manifest_digest != snapshot.manifest_digest) {
+                    return Err(StorageError::Conflict("storage-native import owns another snapshot manifest".into()));
+                }
+                (Some(snapshot.virtual_size), None)
+            }
+            Delete { accounting_id, virtual_size } => (*virtual_size, *accounting_id),
+            _ => (None, None),
         };
-
-        let mut record = self.journal.load(&owner.volume_id)?;
-        if action == "prepare" && record.is_none() {
-            let vsize = virtual_size.ok_or_else(|| StorageError::Conflict("prepared storage requires a virtual size".into()))?;
-            let op_id = storage_operation_id(owner, operation_id, "prepare-create");
-            record = Some(self.create_volume_locked(owner, &op_id, vsize, granted_size)?);
-        }
-        if action == "import"
-            && (record.is_none() || record.as_ref().is_some_and(|r| r.state == VolumeState::Deleted))
-        {
-            let pub_raw = publication_raw.ok_or_else(|| StorageError::Conflict("imported storage requires a publication".into()))?;
-            let op_id = storage_operation_id(owner, operation_id, "import-acquire");
-            record = Some(self.acquire_snapshot_locked(owner, &op_id, pub_raw, capture_id)?);
-        }
-        let mut record = record.ok_or_else(|| StorageError::Conflict("storage-native volume does not exist".into()))?;
-
-        let expected_vsize = parsed_pub.as_ref().map(|p| p.virtual_size).or(virtual_size);
+        let mut record = current.ok_or_else(|| StorageError::Conflict("storage-native volume does not exist".into()))?;
         if record.owner() != *owner
-            || expected_accounting_id.is_some_and(|a| record.accounting_id != a)
-            || expected_vsize.is_some_and(|v| record.virtual_size != v)
+            || accounting_id.is_some_and(|id| record.accounting_id != id)
+            || size.is_some_and(|v| record.virtual_size != v)
         {
             return Err(StorageError::Conflict("storage-native volume belongs to another owner".into()));
-        }
-        if let Some(exp_rev) = expected_revision {
-            if record.revision != exp_rev
-                || (action == "publish" && !matches!(record.state, VolumeState::Released | VolumeState::Published))
-            {
-                return Err(StorageError::Conflict(
-                    "storage-native snapshot changed before publication".into(),
-                ));
-            }
         }
         if action_supersedes_publication(action) && record.state == VolumeState::Publishing {
             record = self.journal.supersede_publication(owner.clone())?;
         }
-        if let Some(ref pub_meta) = parsed_pub {
-            if record.published_manifest_digest != pub_meta.manifest_digest {
-                return Err(StorageError::Conflict(
-                    "storage-native import owns another snapshot manifest".into(),
-                ));
+        match action {
+            Delete { .. } => {
+                if record.state == VolumeState::Deleted {
+                    return Ok(record);
+                }
+                return self.delete_volume_locked(owner, &op("delete"), record.revision);
             }
-        }
-        if action == "delete" {
-            if record.state != VolumeState::Deleted {
-                let op_id = storage_operation_id(owner, operation_id, "delete");
-                record = self.delete_volume_locked(owner, &op_id, record.revision)?;
+            Publish { expected_revision: Some(rev) } if record.revision != *rev
+                || !matches!(record.state, VolumeState::Released | VolumeState::Published) => {
+                return Err(StorageError::Conflict("storage-native snapshot changed before publication".into()));
             }
-            return Ok(record);
-        }
-        if matches!(action, "release" | "publish") && record.state == VolumeState::Mounted {
-            let prep_op = storage_operation_id(owner, operation_id, "seal-prepare");
-            record = self.prepare_capture_locked(owner, &prep_op, record.revision)?;
-            let commit_op = storage_operation_id(owner, operation_id, "seal-commit");
-            record = self.finish_capture_locked(owner, &commit_op, record.revision, true)?;
+            PreparePark => {
+                return self.prepare_capture_locked(owner, &format!("{operation_id}:workspace-prepare"), record.revision);
+            }
+            CommitPark | AbortPark => {
+                // A restart may find either side of the atomic capture decision.
+                // Never decide a different checkpoint's prepared workspace.
+                if record.state == VolumeState::CapturePrepared {
+                    if record.operation_id != format!("{operation_id}:workspace-prepare") {
+                        return Err(StorageError::Conflict("workspace capture belongs to another park".into()));
+                    }
+                    let commit = matches!(action, CommitPark);
+                    let suffix = if commit { "commit" } else { "abort" };
+                    let decision = format!("{operation_id}:workspace-{suffix}");
+                    record = self.finish_capture_locked(owner, &decision, record.revision, commit)?;
+                }
+                if matches!(action, AbortPark) {
+                    return (record.state == VolumeState::Mounted).then_some(record)
+                        .ok_or_else(|| StorageError::Conflict("workspace did not return to mounted".into()));
+                }
+                if record.state == VolumeState::Sealed && record.operation_id != format!("{operation_id}:workspace-commit") {
+                    return Err(StorageError::Conflict("sealed workspace belongs to another park".into()));
+                }
+            }
+            Release | Publish { .. } => {
+                if record.state == VolumeState::Mounted {
+                    record = self.prepare_capture_locked(owner, &op("seal-prepare"), record.revision)?;
+                }
+                if record.state == VolumeState::CapturePrepared && record.operation_id == op("seal-prepare") {
+                    record = self.finish_capture_locked(owner, &op("seal-commit"), record.revision, true)?;
+                }
+            }
+            _ => {}
         }
         if record.state == VolumeState::Sealed {
-            let op_id = storage_operation_id(owner, operation_id, "release");
-            record = self.release_runtime_locked(owner, &op_id, record.revision)?;
+            let release = if matches!(action, CommitPark) {
+                storage_operation_id(owner, &format!("{operation_id}:storage-release"), "release")
+            } else {
+                op("release")
+            };
+            record = self.release_runtime_locked(owner, &release, record.revision)?;
         }
-        if action == "prepare"
+        if let Prepare { granted_size, .. } = action
             && record.state == VolumeState::Error
             && record.sealed_layer_paths.is_empty()
             && record.published_layers.is_empty()
             && record.error.contains("create was interrupted")
         {
-            let op_id = storage_operation_id(owner, operation_id, "prepare-recover-create");
-            record = self.recover_interrupted_create_locked(owner, &op_id, record.revision, granted_size)?;
+            record = self.recover_interrupted_create_locked(owner, &op("prepare-recover-create"), record.revision, *granted_size)?;
         }
-        if matches!(action, "import" | "mount" | "prepare")
-            && matches!(record.state, VolumeState::Released | VolumeState::Published)
-        {
-            let op_id = storage_operation_id(owner, operation_id, "mount");
-            record = self.mount_snapshot_cow_locked(owner, &op_id, record.revision)?;
-        }
-        if action == "publish" && record.state == VolumeState::Released {
-            let op_id = storage_operation_id(owner, operation_id, "publish");
-            record = self.publish_snapshot_locked(owner, &op_id, record.revision)?;
-        }
-        if action == "discard" && matches!(record.state, VolumeState::Mounted | VolumeState::Error) {
-            let op_id = storage_operation_id(owner, operation_id, "discard");
-            record = self.discard_mounted_cow_locked(owner, &op_id, record.revision)?;
+        match action {
+            Import { .. } | Mount | Prepare { .. } if matches!(record.state, VolumeState::Released | VolumeState::Published) => {
+                record = self.mount_snapshot_cow_locked(owner, &op("mount"), record.revision)?;
+            }
+            Publish { .. } if record.state == VolumeState::Released => {
+                record = self.publish_snapshot_locked(owner, &op("publish"), record.revision)?;
+            }
+            Discard if matches!(record.state, VolumeState::Mounted | VolumeState::Error) => {
+                record = self.discard_mounted_cow_locked(owner, &op("discard"), record.revision)?;
+            }
+            _ => {}
         }
         let ok = match action {
-            "discard" | "release" => matches!(record.state, VolumeState::Released | VolumeState::Published),
-            "import" | "mount" | "prepare" => record.state == VolumeState::Mounted,
-            "publish" => record.state == VolumeState::Published,
-            _ => false,
+            Discard | Release | CommitPark => matches!(record.state, VolumeState::Released | VolumeState::Published),
+            Import { .. } | Mount | Prepare { .. } => record.state == VolumeState::Mounted,
+            Publish { .. } => record.state == VolumeState::Published,
+            Delete { .. } | PreparePark | AbortPark => unreachable!(),
         };
         if !ok {
-            return Err(StorageError::Conflict(format!(
-                "storage-native volume is {}; cannot {action}",
-                record.state.as_str()
-            )));
+            return Err(StorageError::Conflict(format!("unexpected storage-native volume state {}", record.state.as_str())));
         }
         Ok(record)
     }
@@ -1538,15 +1504,11 @@ impl StorageEngine {
                     errors.push(json!({"record": updated.to_json_value()}));
                 }
                 ReconcileDecision::FinishReleasing(settled_state) => {
-                    let _ = self.best_effort_release(&record, false);
-                    let mut updated = record;
-                    updated.state = settled_state;
-                    updated.device_owner_id.clear();
-                    updated.device_id = None;
-                    updated.device_path.clear();
-                    updated.runtime_image_config.clear();
-                    updated.updated_ns = now_ns();
-                    self.journal.finish(updated)?;
+                    // Keep the operation pending if the host cannot release the device.
+                    // Another restart can finish it without advertising a parked sandbox.
+                    if let Err(err) = self.unmount_and_clear_device(&mut record, true, settled_state) {
+                        errors.push(json!({"record": record.to_json_value(), "error": err.to_string()}));
+                    }
                 }
                 ReconcileDecision::RollbackPublishing => {
                     let updated = self.journal.fail_transition(

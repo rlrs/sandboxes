@@ -504,7 +504,11 @@ impl StorageJournal {
         let mut updated = record.clone();
         updated.revision += 1;
         updated.state = VolumeState::Error;
-        updated.operation_id = format!("reconcile:{}", updated.revision);
+        // DiscardFailedMount needs the original failed MountSnapshotCow
+        // operation to prove it may discard this workspace on wake rollback.
+        if record.state != VolumeState::Acquiring {
+            updated.operation_id = format!("reconcile:{}", updated.revision);
+        }
         updated.error = truncate_str(error, 4096);
         updated.updated_ns = now_ns();
         let prev_op = record.operation_id.clone();

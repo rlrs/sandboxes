@@ -17,7 +17,7 @@ use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::packet::Ipv4Net;
 use super::scheduler::{Actions, BoxFuture, CandidateSource, LocalWaitEvents, Outcome, Recheck, WaitCandidate, request_id};
@@ -50,10 +50,6 @@ impl WaitFence {
     pub fn try_shared(&self, sandbox_id: &str) -> io::Result<Fenced> {
         self.0.acquire(sandbox_id)
     }
-}
-
-fn live_running(record: &Map<String, Value>, proc_root: &Path) -> bool {
-    crate::pause_policy::engine::running_and_alive(record, proc_root)
 }
 
 /// Pause and thaw through the pause tier, under the fence.
@@ -94,7 +90,7 @@ impl TierActions {
             Err(error) => return Outcome::Failed(error.to_string()),
         };
         // A dead sentry or a half transition is the agent's to reconcile.
-        if !live_running(&record, &self.tier.config().warden.proc_root) || !still_waiting() {
+        if !record.running_and_alive(&self.tier.config().warden.proc_root) || !still_waiting() {
             return Outcome::Done;
         }
         match self.tier.pause_locked(sandbox, &lock, &record).await {
@@ -122,7 +118,7 @@ impl TierActions {
             return Outcome::Done;
         }
         let live = match self.tier.journal_record(sandbox).await {
-            Ok(record) => record.is_some_and(|record| live_running(&record, &self.tier.config().warden.proc_root)),
+            Ok(record) => record.is_some_and(|record| record.running_and_alive(&self.tier.config().warden.proc_root)),
             Err(error) => return Outcome::Failed(error.to_string()),
         };
         if !live {
@@ -197,17 +193,6 @@ pub fn cpu_stat_path(bundle: &Path, cgroup_root: &Path) -> Option<PathBuf> {
     Some(cgroup_root.join(relative).join("cpu.stat"))
 }
 
-fn sandbox_of(registration: &Registration) -> Sandbox {
-    Sandbox {
-        sandbox_id: registration.sandbox_id().to_string(),
-        generation: registration.sandbox_generation as u64,
-        container_id: registration.container_id.clone(),
-        bundle: PathBuf::from(&registration.bundle),
-        memory_directory: registration.memory_directory.clone(),
-        spec_sha256: registration.spec_sha256(),
-    }
-}
-
 /// Python `_local_wait_candidates`: owned parkable managed sandboxes with a
 /// network lease (relay agents), from the daemon's registry index.
 pub struct RegistryCandidates {
@@ -246,7 +231,7 @@ impl CandidateSource for RegistryCandidates {
             };
             if let Some(guest) = leases.get(&key) {
                 paths.insert(key, path.clone());
-                candidates.push(WaitCandidate { sandbox: sandbox_of(item), guest: *guest, cpu_stat: path });
+                candidates.push(WaitCandidate { sandbox: Sandbox::from(item.as_ref()), guest: *guest, cpu_stat: path });
             }
         }
         *self.paths.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = paths;

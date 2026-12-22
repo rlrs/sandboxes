@@ -81,20 +81,6 @@ impl NodeControl {
     }
 }
 
-fn registration_state(node: &NodePipeline, reg: &crate::registry::Registration) -> String {
-    if reg.phase != Phase::Owned {
-        return reg.phase.as_str().to_string();
-    }
-    match node.warden().journal().load(reg.sandbox_id(), reg.sandbox_generation as u64) {
-        Ok(Some(record)) => record
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("unavailable")
-            .to_string(),
-        _ => "unavailable".to_string(),
-    }
-}
-
 impl ControlNode for NodeControl {
     fn ready(&self) -> bool {
         true
@@ -120,7 +106,7 @@ impl ControlNode for NodeControl {
                     if is_expired_at(reg, now) {
                         continue;
                     }
-                    let state = registration_state(&node, reg);
+                    let state = node.registration_state(reg);
                     let mut record = sandbox_record_json(reg, &state);
                     if let Some(dedicated) = node
                         .dedicated_pool()
@@ -165,7 +151,7 @@ impl ControlNode for NodeControl {
                 if reg.phase == Phase::Deleting {
                     return Vec::new();
                 }
-                let state = registration_state(&node, &reg);
+                let state = node.registration_state(&reg);
                 let mut record = sandbox_record_json(&reg, &state);
                 if let Some(dedicated) = node
                     .dedicated_pool()

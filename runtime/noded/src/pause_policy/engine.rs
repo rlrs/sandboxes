@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use serde_json::{Map, Value};
+use crate::journal::JournalRecord;
 
 use super::budget::ReclaimBudget;
 use super::decision::{Decision, MemoryDemand, decide_resident_wait, swap_room_bytes};
@@ -144,22 +144,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn key_of(sandbox: &Sandbox) -> Key {
     (sandbox.sandbox_id.clone(), sandbox.generation)
-}
-
-fn is_running(record: &Map<String, Value>) -> bool {
-    record.get("state").and_then(Value::as_str) == Some("running")
-}
-
-/// The journal says RUNNING with live authority and its sentry is the
-/// process it names (pid and start ticks), as an exec start checks.
-pub fn running_and_alive(record: &Map<String, Value>, proc_root: &std::path::Path) -> bool {
-    if !is_running(record) || record.get("authority").and_then(Value::as_str) != Some("live") {
-        return false;
-    }
-    let pid = record.get("sentry_pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok());
-    let ticks = record.get("sentry_start_time_ticks").and_then(Value::as_u64);
-    let (Some(pid), Some(ticks)) = (pid, ticks) else { return false };
-    crate::runsc::start_time_ticks(proc_root, pid).is_ok_and(|now| now == ticks)
 }
 
 impl Engine {
@@ -322,8 +306,7 @@ impl Engine {
     /// bundle's cgroup path (`_sample_resident`).
     fn sample_one(&self, key: &Key, sandbox: &Sandbox) -> Option<super::resident::ResidentSample> {
         let record = self.mechanism.journal(&key.0, key.1).ok()??;
-        let pid = record.get("sentry_pid").and_then(Value::as_u64).filter(|pid| *pid != 0)?;
-        let ticks = record.get("sentry_start_time_ticks").and_then(Value::as_u64).filter(|ticks| *ticks != 0)?;
+        let (pid, ticks) = record.sentry().filter(|&(pid, ticks)| pid != 0 && ticks != 0)?;
         let cached = lock(&self.cgroup_paths).get(key).cloned();
         let path = match cached {
             Some(path) => path,
@@ -334,7 +317,7 @@ impl Engine {
             }
         };
         // Every bundle names its incarnation's cgroup; never guess one.
-        self.sampler.sample(key, u32::try_from(pid).ok()?, ticks, path.as_deref()?)
+        self.sampler.sample(key, pid, ticks, path.as_deref()?)
     }
 
     /// Sample every owned, parkable incarnation with a marker and, with
@@ -404,7 +387,7 @@ impl Engine {
         let (Some(captured), Some(sample)) = (captured, sample) else {
             return Err("paused reclaim requires a measured paused incarnation".into());
         };
-        if !is_running(&captured) {
+        if captured.state != "running" {
             return Err("paused reclaim requires a measured paused incarnation".into());
         }
         let is_current = || !self.stopping() && paused() && self.mechanism.journal(id, generation).ok().flatten().as_ref() == Some(&captured);
@@ -566,7 +549,7 @@ impl Engine {
         // Cheap before any lock: a parked, dead or reconciling runtime waits
         // for the agent (it reconciles on the next activity).
         match self.mechanism.journal(&key.0, key.1) {
-            Ok(Some(record)) if running_and_alive(&record, &proc_root) => {}
+            Ok(Some(record)) if record.running_and_alive(&proc_root) => {}
             _ => return IdleOutcome::NotRunning,
         }
         let hold = match self.fence.try_exclusive(&key.0) {
@@ -590,7 +573,7 @@ impl Engine {
         if self.idle_for(&key, self.clock.monotonic(), self.clock.wall()) < self.config.idle_park_seconds {
             return IdleOutcome::Active;
         }
-        let check = Box::new(move |record: &Map<String, Value>| running_and_alive(record, &proc_root));
+        let check = Box::new(move |record: &JournalRecord| record.running_and_alive(&proc_root));
         let outcome = match self.mechanism.pause_checked(sandbox.clone(), check).await {
             Ok(true) => {
                 let now = self.clock.monotonic();

@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value, json};
+use serde_json::json;
+use super::VolumeAction;
 
 use super::compaction::{PublishedLocalCache, snapshot_compaction_start};
 use super::engine::StorageEngine;
@@ -103,12 +104,23 @@ fn volume_record_json_roundtrip_and_charged_bytes() {
         granted_size: 1024 * 1024 * 1024,
         local_layer_bytes: 512,
     };
-    let map = rec.to_json_map();
-    assert!(!map.contains_key("capture_id"));
+    let mut value = rec.to_json_value();
+    assert!(value.get("capture_id").is_none());
     assert_eq!(rec.charged_bytes(), 1024 * 1024 * 1024 + 512);
-    let raw = String::from_utf8(canonical_json(&Value::Object(map))).unwrap();
+    let raw = String::from_utf8(canonical_json(&value)).unwrap();
     let parsed = VolumeRecord::from_json_str(&raw).unwrap();
     assert_eq!(parsed, rec);
+
+    let fields = value.as_object_mut().unwrap();
+    for key in ["published_backend", "published_layers", "local_layer_bytes", "granted_size"] {
+        fields.remove(key);
+    }
+    value["state"] = json!("sealing");
+    value["published_repo_blob_url"] = json!("s3://bucket");
+    let legacy = VolumeRecord::from_json_str(&value.to_string()).unwrap();
+    assert_eq!(legacy.state, VolumeState::PreparingCapture);
+    assert_eq!(legacy.published_backend, "s3");
+    assert_eq!(legacy.charged_bytes(), rec.virtual_size);
 }
 
 #[tokio::test]
@@ -124,10 +136,10 @@ async fn fake_directory_lifecycle_preserves_inodes_and_discards_uncommitted_cow(
     };
     let vsize = 1024 * 1024 * 1024;
 
-    let rec = client.prepare_volume(&owner, "op-create", vsize, None, Map::new()).await.unwrap();
-    assert_eq!(rec["state"], "mounted");
-    assert!(rec["accounting_id"].as_i64().unwrap() >= 200_000);
-    let mount_path = PathBuf::from(rec["mount_path"].as_str().unwrap());
+    let rec = client.converge(&owner, "op-create", VolumeAction::Prepare { virtual_size: vsize, granted_size: None }).await.unwrap();
+    assert_eq!(rec.state, VolumeState::Mounted);
+    assert!(rec.accounting_id >= 200_000);
+    let mount_path = PathBuf::from(&rec.mount_path);
 
     // Write a file and record its inode
     let f1 = mount_path.join("persisted.txt");
@@ -135,44 +147,48 @@ async fn fake_directory_lifecycle_preserves_inodes_and_discards_uncommitted_cow(
     let orig_ino = fs::metadata(&f1).unwrap().ino();
 
     // Seal & release
-    let rel = client.ensure_released(&owner, "op-park", Map::new()).await.unwrap();
-    assert_eq!(rel["state"], "released");
+    let rel = client.converge(&owner, "op-park", VolumeAction::Release).await.unwrap();
+    assert_eq!(rel.state, VolumeState::Released);
 
     // Wake (mount COW) -> persisted file & inode must survive
-    let mnt = client.ensure_mounted(&owner, "op-wake", Map::new()).await.unwrap();
-    assert_eq!(mnt["state"], "mounted");
+    let mnt = client.converge(&owner, "op-wake", VolumeAction::Mount).await.unwrap();
+    assert_eq!(mnt.state, VolumeState::Mounted);
     assert_eq!(fs::read(&f1).unwrap(), b"hello-v1");
     assert_eq!(fs::metadata(&f1).unwrap().ino(), orig_ino);
 
     // Uncommitted write, then discard resume -> must disappear on next mount
     let f2 = mount_path.join("uncommitted.txt");
     fs::write(&f2, b"discard-me").unwrap();
-    let disc = client.discard_resume(&owner, "op-discard", Map::new()).await.unwrap();
-    assert_eq!(disc["state"], "released");
+    let disc = client.converge(&owner, "op-discard", VolumeAction::Discard).await.unwrap();
+    assert_eq!(disc.state, VolumeState::Released);
 
-    let mnt2 = client.ensure_mounted(&owner, "op-wake2", Map::new()).await.unwrap();
-    assert_eq!(mnt2["state"], "mounted");
+    let mnt2 = client.converge(&owner, "op-wake2", VolumeAction::Mount).await.unwrap();
+    assert_eq!(mnt2.state, VolumeState::Mounted);
     assert!(f1.exists());
     assert!(!f2.exists());
 
     // PrepareCapture -> AbortCapture -> PrepareCapture -> CommitCapture -> DeleteVolume
-    let rev = mnt2["revision"].as_i64().unwrap();
-    let prep1 = client.prepare_capture(&owner, "op-cap1", rev, Map::new()).await.unwrap();
-    assert_eq!(prep1["state"], "capture_prepared");
-    assert!(prep1.get("capture_id").and_then(Value::as_str).is_some_and(|s| s.len() == 64));
+    let prep = client.converge(&owner, "op-cap1", VolumeAction::PreparePark).await.unwrap();
+    assert_eq!(prep.state, VolumeState::CapturePrepared);
+    assert_eq!(prep.capture_id.len(), 64);
+    for action in [VolumeAction::CommitPark, VolumeAction::AbortPark] {
+        assert!(matches!(client.converge(&owner, "other", action).await, Err(StorageError::Conflict(_))));
+    }
+    let ab = client.converge(&owner, "op-cap1", VolumeAction::AbortPark).await.unwrap();
+    assert_eq!(ab.state, VolumeState::Mounted);
 
-    let ab = client.abort_capture(&owner, "op-abort1", prep1["revision"].as_i64().unwrap(), Map::new()).await.unwrap();
-    assert_eq!(ab["state"], "mounted");
+    let prep = client.converge(&owner, "op-cap2", VolumeAction::PreparePark).await.unwrap();
+    let sealed = client.engine().commit_capture(&owner, "op-cap2:workspace-commit", prep.revision).unwrap();
+    assert_eq!(sealed.state, VolumeState::Sealed);
+    let rel = client.converge(&owner, "op-cap2", VolumeAction::CommitPark).await.unwrap();
+    assert_eq!(rel.state, VolumeState::Released);
+    assert_eq!(client.converge(&owner, "op-cap2", VolumeAction::CommitPark).await.unwrap(), rel);
 
-    let prep2 = client.prepare_capture(&owner, "op-cap2", ab["revision"].as_i64().unwrap(), Map::new()).await.unwrap();
-    let com = client.commit_capture(&owner, "op-com2", prep2["revision"].as_i64().unwrap(), Map::new()).await.unwrap();
-    assert_eq!(com["state"], "sealed");
-
-    let del = client.delete_volume(&owner, "op-del", None, None, Map::new()).await.unwrap();
-    assert_eq!(del["state"], "deleted");
+    let del = client.converge(&owner, "op-del", VolumeAction::Delete { accounting_id: None, virtual_size: None }).await.unwrap();
+    assert_eq!(del.state, VolumeState::Deleted);
 
     // Metrics show zero reserved bytes
-    let metrics = client.get_metrics(Map::new()).await.unwrap();
+    let metrics = client.get_metrics().await.unwrap();
     assert_eq!(metrics["hard_reserved_bytes"], 0);
 }
 
@@ -194,7 +210,7 @@ async fn fake_directory_hold_gate_blocks_and_releases_mount() {
     let c2 = client.clone();
     let o2 = owner.clone();
     let task = tokio::spawn(async move {
-        c2.prepare_volume(&o2, "op-hold", 1024 * 1024 * 1024, None, Map::new()).await
+        c2.converge(&o2, "op-hold", VolumeAction::Prepare { virtual_size: 1024 * 1024 * 1024, granted_size: None }).await
     });
 
     // Wait for mount.reached
@@ -207,7 +223,7 @@ async fn fake_directory_hold_gate_blocks_and_releases_mount() {
 
     fs::remove_file(&hold_file).unwrap();
     let rec = task.await.unwrap().unwrap();
-    assert_eq!(rec["state"], "mounted");
+    assert_eq!(rec.state, VolumeState::Mounted);
 }
 
 #[test]
@@ -782,7 +798,7 @@ fn randomized_stateful_crash_and_fencing_invariants() {
                         .map(|r| !matches!(r.state, VolumeState::Mounted))
                         .unwrap_or(true);
                     if engine
-                        .converge_volume(owner, "prepare", &op, None, Some(vsize), None, "", None, None)
+                        .converge_volume(owner, &op, VolumeAction::Prepare { virtual_size: vsize, granted_size: None })
                         .is_ok()
                         && was_unmounted
                     {
@@ -791,7 +807,7 @@ fn randomized_stateful_crash_and_fencing_invariants() {
                 }
                 3..=4 => {
                     // Seal + Release
-                    let _ = engine.converge_volume(owner, "release", &op, None, None, None, "", None, None);
+                    let _ = engine.converge_volume(owner, &op, VolumeAction::Release);
                 }
                 5..=6 => {
                     // Mount snapshot COW
@@ -800,7 +816,7 @@ fn randomized_stateful_crash_and_fencing_invariants() {
                         .map(|r| !matches!(r.state, VolumeState::Mounted))
                         .unwrap_or(false);
                     if engine
-                        .converge_volume(owner, "mount", &op, None, None, None, "", None, None)
+                        .converge_volume(owner, &op, VolumeAction::Mount)
                         .is_ok()
                         && was_unmounted
                     {
@@ -809,11 +825,11 @@ fn randomized_stateful_crash_and_fencing_invariants() {
                 }
                 7 => {
                     // Publish snapshot
-                    let _ = engine.converge_volume(owner, "publish", &op, None, None, None, "", None, None);
+                    let _ = engine.converge_volume(owner, &op, VolumeAction::Publish { expected_revision: None });
                 }
                 8 => {
                     // Discard resume
-                    let _ = engine.converge_volume(owner, "discard", &op, None, None, None, "", None, None);
+                    let _ = engine.converge_volume(owner, &op, VolumeAction::Discard);
                 }
                 9 => {
                     // Capture prepare + commit or abort
@@ -829,7 +845,7 @@ fn randomized_stateful_crash_and_fencing_invariants() {
                 }
                 10 => {
                     // DeleteVolume
-                    if let Ok(rec) = engine.converge_volume(owner, "delete", &op, None, None, None, "", None, None) {
+                    if let Ok(rec) = engine.converge_volume(owner, &op, VolumeAction::Delete { accounting_id: None, virtual_size: None }) {
                         if rec.state == VolumeState::Deleted {
                             deleted_vols.insert(owner.volume_id.clone());
                         }
@@ -1033,13 +1049,13 @@ fn concurrent_publication_supersession_preserves_wake_authority() {
     let engine = StorageEngine::new(cfg, journal, fake.clone(), fake, Some(slow_pub)).unwrap();
     let owner = VolumeOwner { volume_id: "vol-s".into(), sandbox_id: "sb-s".into(), sandbox_generation: 1 };
 
-    engine.converge_volume(&owner, "prepare", "op-1", None, Some(1024 * 1024 * 1024), None, "", None, None).unwrap();
-    engine.converge_volume(&owner, "release", "op-2", None, None, None, "", None, None).unwrap();
+    engine.converge_volume(&owner, "op-1", VolumeAction::Prepare { virtual_size: 1024 * 1024 * 1024, granted_size: None }).unwrap();
+    engine.converge_volume(&owner, "op-2", VolumeAction::Release).unwrap();
 
     let eng2 = engine.clone();
     let own2 = owner.clone();
     let pub_thread = std::thread::spawn(move || {
-        eng2.converge_volume(&own2, "publish", "op-pub", None, None, None, "", None, None)
+        eng2.converge_volume(&own2, "op-pub", VolumeAction::Publish { expected_revision: None })
     });
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1049,7 +1065,7 @@ fn concurrent_publication_supersession_preserves_wake_authority() {
     assert!(entered.load(Ordering::SeqCst));
 
     // Concurrent local wake supersedes the in-flight publication!
-    let mounted = engine.converge_volume(&owner, "mount", "op-wake", None, None, None, "", None, None).unwrap();
+    let mounted = engine.converge_volume(&owner, "op-wake", VolumeAction::Mount).unwrap();
     assert_eq!(mounted.state, VolumeState::Mounted);
 
     release.store(true, Ordering::SeqCst);
@@ -1132,32 +1148,36 @@ async fn grow_volume_and_acquire_snapshot_import_enforce_fences_and_capacity() {
     let v_2g = 2 * 1024 * 1024 * 1024u64;
     let g_512m = 512 * 1024 * 1024u64;
     let g_1g = 1024 * 1024 * 1024u64;
-    let rec = client.prepare_volume(&owner, "op-g1", v_2g, Some(g_512m), Map::new()).await.unwrap();
-    assert_eq!(rec["granted_size"], g_512m);
+    let rec = client.converge(&owner, "op-g1", VolumeAction::Prepare { virtual_size: v_2g, granted_size: Some(g_512m) }).await.unwrap();
+    assert_eq!(rec.granted_size, g_512m);
     let grown = client.grow_volume(&owner, g_1g).await.unwrap();
-    assert_eq!(grown["granted_size"], g_1g);
+    assert_eq!(grown.granted_size, g_1g);
     // Shrinking is a no-op keeping current grant
     let noop = client.grow_volume(&owner, g_512m).await.unwrap();
-    assert_eq!(noop["granted_size"], g_1g);
-    // Release & publish so we have a verified remote SnapshotPublication
-    client.ensure_released(&owner, "op-g2", Map::new()).await.unwrap();
-    let pub_rec = client.ensure_published(&owner, "op-g3", None, Map::new()).await.unwrap();
-    assert_eq!(pub_rec["state"], "published");
+    assert_eq!(noop.granted_size, g_1g);
+    // Failed host cleanup must retain the sealed layer and a replayable release.
+    harness.st.lock().unwrap().fail_next_unmount = true;
+    assert!(client.converge(&owner, "op-g2", VolumeAction::Release).await.is_err());
+    assert_eq!(client.get_volume(&owner.volume_id).await.unwrap().state, VolumeState::Releasing);
+    client.reconcile_blocking().unwrap();
+    assert_eq!(client.get_volume(&owner.volume_id).await.unwrap().state, VolumeState::Released);
+    let pub_rec = client.converge(&owner, "op-g3", VolumeAction::Publish { expected_revision: None }).await.unwrap();
+    assert_eq!(pub_rec.state, VolumeState::Published);
     let publication = json!({
-        "manifest_digest": pub_rec["published_manifest_digest"],
-        "tag": pub_rec["published_tag"],
-        "repository": pub_rec["published_repository"],
-        "repo_blob_url": pub_rec["published_repo_blob_url"],
-        "virtual_size": pub_rec["virtual_size"],
-        "layers": pub_rec["published_layers"],
-        "backend": pub_rec["published_backend"],
+        "manifest_digest": pub_rec.published_manifest_digest,
+        "tag": pub_rec.published_tag,
+        "repository": pub_rec.published_repository,
+        "repo_blob_url": pub_rec.published_repo_blob_url,
+        "virtual_size": pub_rec.virtual_size,
+        "layers": pub_rec.published_layers,
+        "backend": pub_rec.published_backend,
     });
 
     // 2. AcquireSnapshot (import) onto a second volume ID
     let imp_owner = VolumeOwner { volume_id: "vol-imp".into(), sandbox_id: "sb-imp".into(), sandbox_generation: 1 };
     let imported = engine.acquire_snapshot(&imp_owner, "op-imp1", &publication, "").unwrap();
     assert_eq!(imported.state, VolumeState::Published);
-    assert_eq!(imported.published_manifest_digest, pub_rec["published_manifest_digest"].as_str().unwrap());
+    assert_eq!(imported.published_manifest_digest, pub_rec.published_manifest_digest);
 
     // Delete imported volume, then re-import with exact same owner & virtual_size (tombstone reuse allowed ONLY for import)
     engine.delete_volume(&imp_owner, "op-imp-del", imported.revision).unwrap();
@@ -1262,6 +1282,13 @@ fn mid_transition_crash_and_reconcile_recovers_all_7_transitional_states() {
             Some(harness.clone()),
         )
         .unwrap();
+        if trans_state == VolumeState::Releasing {
+            harness.st.lock().unwrap().fail_next_unmount = true;
+            e2.reconcile().unwrap();
+            let pending = e2.get_volume(&owner.volume_id).unwrap();
+            assert_eq!(pending.state, VolumeState::Releasing);
+            assert_eq!(pending.device_id, rec.device_id);
+        }
         e2.reconcile().unwrap();
         let after = e2.get_volume(&owner.volume_id).unwrap();
         assert_eq!(
@@ -1273,7 +1300,7 @@ fn mid_transition_crash_and_reconcile_recovers_all_7_transitional_states() {
         // Prove forward progress: Creating crash recovers cleanly via prepare!
         if trans_state == VolumeState::Creating {
             let recovered = e2
-                .converge_volume(&owner, "prepare", &format!("op-rec-{idx}"), None, Some(vsize), None, "", None, None)
+                .converge_volume(&owner, &format!("op-rec-{idx}"), VolumeAction::Prepare { virtual_size: vsize, granted_size: None })
                 .unwrap();
             assert_eq!(recovered.state, VolumeState::Mounted);
             assert_eq!(recovered.accounting_id, rec.accounting_id);
@@ -1281,7 +1308,7 @@ fn mid_transition_crash_and_reconcile_recovers_all_7_transitional_states() {
 
         // Every recovered case can converge cleanly to Deleted with zero leaked reservation/devices!
         let del = e2
-            .converge_volume(&owner, "delete", &format!("op-final-del-{idx}"), None, None, None, "", None, None)
+            .converge_volume(&owner, &format!("op-final-del-{idx}"), VolumeAction::Delete { accounting_id: None, virtual_size: None })
             .unwrap();
         assert_eq!(del.state, VolumeState::Deleted);
         let m = e2.metrics().unwrap();

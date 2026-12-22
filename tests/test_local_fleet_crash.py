@@ -1,20 +1,11 @@
-"""S2: node-agent crash and restart replay, over the local fleet harness.
+"""Crash and restart a standalone worker over the LocalFleet harness.
 
-Tier: contract. Node agents run as their own processes
-(``LocalFleet(node_processes=True)``) and crash by SIGKILL while a create,
-delete, park or wake is blocked inside a fake runtime or storage boundary.
-The in-flight invocation then dies too (or, for the storage daemon, which
-outlives the agent, completes). The restarted agent replays the registry
-and the Warden journal: creates finish exactly once with no orphan sentry,
-deletes complete, abandoned captures resume and leave no checkpoint,
-restores settle, and a sentry that died while the agent was down is
-quarantined. The gateway reports each crash as a retryable transport error
-and recovers the route from the next heartbeat or the client's retry.
-
-Not covered: a crash between the Warden journal commit and the registry's
-owned commit, which has no fake boundary to block in.
+A SIGKILL at a fake runtime or storage boundary interrupts the worker.
+On restart it replays the registry and the lifecycle and storage journals.
+The gateway recovers the route from the next heartbeat or client retry.
 """
 
+import json
 import threading
 import unittest
 
@@ -134,6 +125,60 @@ class AgentCrashReplayTests(unittest.TestCase):
             self.assertEqual(node.live_sentries(), [healthy])
             self.assertEqual([device.volume_root.name for device in node.storage_backend.devices.values()],
                              ["healthy.sandbox-1"])
+
+    def test_split_park_replays_after_complete_and_failed_cleanup(self):
+        with LocalFleet(node_processes=True, split_memory_backing=True) as fleet:
+            node = fleet.nodes[0]
+            fleet.create("split", parkable=True)
+            self.assertEqual(fleet.write_file("split", "/workspace/disk.txt", b"disk").status, 200)
+            self.assertEqual(fleet.write_file("split", "/tmp/memory.txt", b"memory").status, 200)
+
+            # Runtime deletion happens after COMPLETE and before workspace commit.
+            node.arm_fault("delete", "hang", sandbox_id="split")
+            thread, result = in_background(lambda: fleet.park("split"))
+            node.wait_hung("delete")
+            node.crash()
+            thread.join(15)
+            self.assert_transport_error(result["response"])
+            node.kill_hung()
+
+            node.arm_fault("umount", "fail", sandbox_id="split")
+            node.start()
+            journal = node.state_root / "journals" / "split.sandbox-1.json"
+            self.assertEqual(json.loads(journal.read_text())["state"], "hibernating")
+            node.crash()
+            node.start()
+            fleet.heartbeat()
+            self.assertEqual(fleet.route("split").state, "parked")
+            self.assertEqual(node.storage_backend.devices, {})
+            self.assertEqual(fleet.wake("split", generation=1).status, 200)
+            self.assertEqual(fleet.exec("split", ["cat", "/tmp/memory.txt", "/workspace/disk.txt"]).stdout, "memorydisk")
+            self.assertEqual(len(node.live_sentries()), 1)
+
+    def test_restart_during_checkpoint_volume_release_and_mount(self):
+        with LocalFleet(node_processes=True) as fleet:
+            node = fleet.nodes[0]
+            fleet.create("shared", parkable=True)
+            self.assertEqual(fleet.write_file("shared", "/tmp/memory.txt", b"checkpoint").status, 200)
+
+            # The checkpoint lives inside the volume. A crash during release
+            # finishes parking, while one during mount rolls the wake back.
+            for operation, call in (("release", lambda: fleet.park("shared")),
+                                    ("mount", lambda: fleet.wake("shared", generation=1))):
+                with self.subTest(operation=operation):
+                    hold = node.storage_host.hold(operation)
+                    thread, result = in_background(call)
+                    self.assertTrue(hold.reached.wait(15))
+                    node.crash()
+                    thread.join(15)
+                    self.assert_transport_error(result["response"])
+                    hold.release.set()
+                    node.start()
+                    fleet.heartbeat()
+                    self.assertEqual(fleet.route("shared").state, "parked")
+                    self.assertEqual(node.storage_backend.devices, {})
+            self.assertEqual(fleet.wake("shared", generation=1).status, 200)
+            self.assertEqual(fleet.exec("shared", ["cat", "/tmp/memory.txt"]).stdout, "checkpoint")
 
     def test_interrupted_park_and_wake_settle_at_restart(self):
         with LocalFleet(node_processes=True) as fleet:

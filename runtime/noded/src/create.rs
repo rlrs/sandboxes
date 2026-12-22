@@ -373,7 +373,7 @@ impl CreateFront {
             .load(&sandbox_id, generation)
             .ok()
             .flatten()
-            .and_then(|j| j.get("state").and_then(Value::as_str).map(str::to_string))
+            .map(|j| j.state)
             .unwrap_or_else(|| "running".to_string());
         let mut record = crate::sandbox_record::sandbox_record_json(&reg, &state);
         if let Some(obj) = record.as_object_mut() {

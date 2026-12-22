@@ -605,6 +605,10 @@ def _checkpoint(runtime: _Runtime, args: list[str]) -> int:
         fake["status"] = "paused"
         runtime.kill_execs(state)
         runtime.save(cid, state)
+        import fake_mount
+
+        table = Path(json.loads(Path(runtime.config["mount_config"]).read_text(encoding="utf-8"))["table"])
+        fake_mount.flush_overlay(json.loads(fake_mount.mount_entry(table, fake["rootfs"]).read_text(encoding="utf-8")))
         config = runtime.bundle_config(Path(fake["bundle"]))
         active = runtime.application_memory(config)
         archive = io.BytesIO()
@@ -702,7 +706,7 @@ def _tar(runtime: _Runtime, args: list[str]) -> int:
         merged = state["fake"]["rootfs"]
         table = Path(json.loads(Path(runtime.config["mount_config"]).read_text(encoding="utf-8"))["table"])
         try:
-            lower = Path(json.loads(fake_mount._entry(table, merged).read_text(encoding="utf-8"))["lowers"][0])
+            lower = Path(json.loads(fake_mount.mount_entry(table, merged).read_text(encoding="utf-8"))["lowers"][0])
         except FileNotFoundError:
             raise RunscError("the container rootfs is not an overlay mount") from None
         with tempfile.TemporaryDirectory(dir=output.parent) as staging:

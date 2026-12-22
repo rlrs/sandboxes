@@ -37,7 +37,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Map, Value};
+use crate::journal::JournalRecord;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -93,7 +93,7 @@ impl Clock for SystemClock {
 }
 
 /// The recheck a pause runs under the warden flock, on the journal record.
-pub type PauseCheck = Box<dyn FnOnce(&Map<String, Value>) -> bool + Send>;
+pub type PauseCheck = Box<dyn FnOnce(&JournalRecord) -> bool + Send>;
 
 /// The pause mechanism the policy drives (`PauseTier`; fakes in tests).
 pub trait PauseMechanism: Send + Sync + 'static {
@@ -104,7 +104,7 @@ pub trait PauseMechanism: Send + Sync + 'static {
     /// Paused and no thaw in progress in any process.
     fn settled(&self, sandbox_id: &str, generation: u64) -> bool;
     /// The incarnation's lifecycle journal record (blocking; small).
-    fn journal(&self, sandbox_id: &str, generation: u64) -> Result<Option<Map<String, Value>>, String>;
+    fn journal(&self, sandbox_id: &str, generation: u64) -> Result<Option<JournalRecord>, String>;
     /// Under the warden flock: pause when the journal is RUNNING, there is no
     /// marker and `check` accepts the record. `Ok(false)`: nothing changed.
     fn pause_checked(&self, sandbox: Sandbox, check: PauseCheck) -> BoxFuture<Result<bool, String>>;
@@ -127,7 +127,7 @@ impl PauseMechanism for PauseTier {
         PauseTier::settled(self, sandbox_id, generation)
     }
 
-    fn journal(&self, sandbox_id: &str, generation: u64) -> Result<Option<Map<String, Value>>, String> {
+    fn journal(&self, sandbox_id: &str, generation: u64) -> Result<Option<JournalRecord>, String> {
         JournalStore::new(self.config().warden.journal_root.clone()).load(sandbox_id, generation).map_err(|error| error.to_string())
     }
 
@@ -138,7 +138,7 @@ impl PauseMechanism for PauseTier {
             // behind an operation that runs a guest command under it.
             let Some(lock) = tier.try_lock(&sandbox).await.map_err(|error| error.to_string())? else { return Ok(false) };
             let Some(record) = tier.journal_record(&sandbox).await.map_err(|error| error.to_string())? else { return Ok(false) };
-            let running = record.get("state").and_then(Value::as_str) == Some("running");
+            let running = record.state == "running";
             if !running || tier.is_paused(&sandbox.sandbox_id, sandbox.generation) || !check(&record) {
                 return Ok(false);
             }
@@ -160,16 +160,9 @@ pub struct Candidate {
 impl Candidate {
     pub fn from_registration(registration: &Registration) -> Candidate {
         Candidate {
-            sandbox: Sandbox {
-                sandbox_id: registration.sandbox_id().to_string(),
-                generation: registration.sandbox_generation as u64,
-                container_id: registration.container_id.clone(),
-                bundle: PathBuf::from(&registration.bundle),
-                memory_directory: registration.memory_directory.clone(),
-                spec_sha256: registration.spec_sha256(),
-            },
+            sandbox: Sandbox::from(registration),
             parkable: registration.spec.parkable(),
-            managed: registration.spec.to_dict().get("managed_process").and_then(Value::as_bool).unwrap_or(false),
+            managed: registration.spec.managed_process(),
         }
     }
 }

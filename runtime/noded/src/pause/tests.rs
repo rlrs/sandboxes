@@ -124,7 +124,7 @@ impl Fake {
         make(&root.join("cgroup/ucloud-sandboxes").join(&sandbox.container_id));
         std::fs::write(root.join("zswap_enabled"), "N\n").unwrap();
         JournalStore::new(root.join("journals"))
-            .initialize_running(&sandbox.sandbox_id, sandbox.generation, &sandbox.spec_sha256, "create-1", PID as u64, TICKS)
+            .initialize_running(&sandbox.sandbox_id, sandbox.generation, &sandbox.spec_sha256, "create-1", PID, TICKS)
             .unwrap();
         let application_memory_root = ram.then(|| root.join("ram"));
         if let Some(ram) = &application_memory_root {

@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use crate::journal::JournalRecord;
 
 pub use cgroup::{ZSWAP_SHARE_OF_BOUND, cap_zswap, cgroup_swap_bytes};
 pub use prefetch::{PREFETCH_MIN_SWAP_BYTES, PREFETCH_NODE_THREADS, PREFETCH_SECONDS, Slots, memory_pieces};
@@ -116,16 +116,6 @@ struct Inner {
     read_at: Arc<ReadAt>,
 }
 
-/// The journal fields a pause needs: (sentry pid, its start ticks).
-fn sentry(record: &Map<String, Value>) -> (Option<u32>, Option<u64>) {
-    let pid = record.get("sentry_pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok());
-    (pid, record.get("sentry_start_time_ticks").and_then(Value::as_u64))
-}
-
-fn is_running(record: &Map<String, Value>) -> bool {
-    record.get("state").and_then(Value::as_str) == Some("running")
-}
-
 impl PauseTier {
     /// `modes`: the memory-backing store when this node has one.
     pub fn new(config: PauseConfig, modes: Option<Arc<dyn ModeSource>>) -> Self {
@@ -199,7 +189,7 @@ impl PauseTier {
     }
 
     /// The incarnation's journal record. Call it under `lock`.
-    pub async fn journal_record(&self, sandbox: &Sandbox) -> Result<Option<Map<String, Value>>, WardenError> {
+    pub async fn journal_record(&self, sandbox: &Sandbox) -> Result<Option<JournalRecord>, WardenError> {
         let (inner, id, generation) = (self.inner.clone(), sandbox.sandbox_id.clone(), sandbox.generation);
         blocking(move || Ok(inner.warden.journal().load(&id, generation)?)).await
     }
@@ -226,7 +216,7 @@ impl PauseTier {
     pub async fn pause(&self, sandbox: &Sandbox) -> Result<bool, WardenError> {
         let lock = self.lock(sandbox).await?;
         match self.journal_record(sandbox).await? {
-            Some(record) if is_running(&record) => {
+            Some(record) if record.state == "running" => {
                 self.pause_locked(sandbox, &lock, &record).await?;
                 Ok(true)
             }
@@ -238,9 +228,9 @@ impl PauseTier {
     /// `record`: marker, zswap cap, `runsc pause`. A failure leaves the runtime
     /// running and the marker gone, unless `runsc state` proves that a crashed
     /// predecessor already paused this very sentry.
-    pub async fn pause_locked(&self, sandbox: &Sandbox, lock: &FileLock, record: &Map<String, Value>) -> Result<(), WardenError> {
+    pub async fn pause_locked(&self, sandbox: &Sandbox, lock: &FileLock, record: &JournalRecord) -> Result<(), WardenError> {
         let path = self.marker(sandbox)?;
-        let (pid, ticks) = sentry(record);
+        let (pid, ticks) = (record.sentry_pid, record.sentry_start_time_ticks);
         let (inner, container_id) = (self.inner.clone(), sandbox.container_id.clone());
         blocking(move || {
             let directory = path.parent().expect("a marker has a directory");
@@ -388,8 +378,8 @@ impl Inner {
     /// charges page cache to the reader's cgroup, whereas a swapped tmpfs page
     /// returns to the cgroup its swap entry names, the sandbox's. Skipped
     /// unless that cgroup holds PREFETCH_MIN_SWAP_BYTES of swap.
-    fn prefetch_memory(&self, sandbox: &Sandbox, record: &Map<String, Value>) {
-        let (Some(pid), ticks) = sentry(record) else { return };
+    fn prefetch_memory(&self, sandbox: &Sandbox, record: &JournalRecord) {
+        let (Some(pid), ticks) = (record.sentry_pid, record.sentry_start_time_ticks) else { return };
         if self.mode(sandbox) != MemoryMode::Ram {
             return;
         }

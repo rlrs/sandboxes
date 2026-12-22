@@ -3,7 +3,7 @@
 //! Absorbs the privileged worker storage daemon directly into `ucloud-noded`,
 //! eliminating the root Python `ucloud-storage-native.service` process and its
 //! Unix-socket JSON-RPC hop while preserving the exact SQLite WAL v4 journal,
-//! fencing semantics, S3/OCI snapshot publishers, and `StorageClient` async API.
+//! fencing semantics and S3/OCI snapshot publishers.
 
 pub mod compaction;
 pub mod engine;
@@ -87,6 +87,31 @@ pub struct VolumeOwner {
     pub sandbox_generation: u64,
 }
 
+impl From<&crate::registry::Registration> for VolumeOwner {
+    fn from(reg: &crate::registry::Registration) -> Self {
+        Self {
+            volume_id: reg.workspace_volume_id(),
+            sandbox_id: reg.sandbox_id().into(),
+            sandbox_generation: reg.sandbox_generation as u64,
+        }
+    }
+}
+
+/// A desired volume state, with only the inputs needed to reach it.
+pub enum VolumeAction {
+    Prepare { virtual_size: u64, granted_size: Option<u64> },
+    Delete { accounting_id: Option<i64>, virtual_size: Option<u64> },
+    Import { publication: Value, capture_id: String },
+    Publish { expected_revision: Option<i64> },
+    Mount,
+    Discard,
+    Release,
+    // Split workspaces seal before the checkpoint's COMPLETE marker.
+    PreparePark,
+    CommitPark,
+    AbortPark,
+}
+
 impl VolumeOwner {
     pub fn to_json_value(&self) -> Value {
         json!({
@@ -104,6 +129,7 @@ pub enum VolumeState {
     Importing,
     Acquiring,
     Mounted,
+    #[serde(alias = "sealing")] // Older v4 journals.
     PreparingCapture,
     CapturePrepared,
     Sealed,
@@ -136,33 +162,12 @@ impl VolumeState {
         }
     }
 
-    pub fn parse(s: &str) -> Result<Self, StorageError> {
-        match s {
-            "creating" => Ok(VolumeState::Creating),
-            "importing" => Ok(VolumeState::Importing),
-            "acquiring" => Ok(VolumeState::Acquiring),
-            "mounted" => Ok(VolumeState::Mounted),
-            // Legacy v4 journal alias for retired single-step sealing transition.
-            "sealing" | "preparing_capture" => Ok(VolumeState::PreparingCapture),
-            "capture_prepared" => Ok(VolumeState::CapturePrepared),
-            "sealed" => Ok(VolumeState::Sealed),
-            "releasing" => Ok(VolumeState::Releasing),
-            "released" => Ok(VolumeState::Released),
-            "publishing" => Ok(VolumeState::Publishing),
-            "published" => Ok(VolumeState::Published),
-            "deleting" => Ok(VolumeState::Deleting),
-            "deleted" => Ok(VolumeState::Deleted),
-            "error" => Ok(VolumeState::Error),
-            other => Err(StorageError::Node(format!("unknown storage volume state: {other}"))),
-        }
-    }
-
     pub fn charges_capacity(&self) -> bool {
         !matches!(self, VolumeState::Deleted | VolumeState::Importing | VolumeState::Published)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeRecord {
     pub volume_id: String,
     pub sandbox_id: String,
@@ -178,20 +183,27 @@ pub struct VolumeRecord {
     pub device_id: Option<i64>,
     pub device_path: String,
     pub runtime_image_config: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub capture_id: String,
     pub sealed_layer_bytes: u64,
     pub sealed_layer_paths: Vec<String>,
     pub cached_layer_paths: Vec<String>,
+    #[serde(default)]
     pub published_manifest_digest: String,
     pub published_tag: String,
     pub published_repository: String,
+    #[serde(default)]
     pub published_repo_blob_url: String,
+    #[serde(default)]
     pub published_backend: String,
+    #[serde(default)]
     pub published_layers: Vec<PublishedLayer>,
     pub accounting_id: i64,
     pub error: String,
     pub updated_ns: i64,
+    #[serde(default)]
     pub granted_size: u64,
+    #[serde(default)]
     pub local_layer_bytes: u64,
 }
 
@@ -209,139 +221,32 @@ impl VolumeRecord {
         }
     }
 
-    pub fn to_json_map(&self) -> Map<String, Value> {
-        let mut m = Map::new();
-        m.insert("accounting_id".into(), json!(self.accounting_id));
-        m.insert("cached_layer_paths".into(), json!(self.cached_layer_paths));
-        if !self.capture_id.is_empty() {
-            m.insert("capture_id".into(), json!(self.capture_id));
-        }
-        m.insert("device_id".into(), match self.device_id {
-            Some(id) => json!(id),
-            None => Value::Null,
-        });
-        m.insert("device_owner_id".into(), json!(self.device_owner_id));
-        m.insert("device_path".into(), json!(self.device_path));
-        m.insert("error".into(), json!(self.error));
-        m.insert("granted_size".into(), json!(if self.granted_size == 0 { self.virtual_size } else { self.granted_size }));
-        m.insert("local_layer_bytes".into(), json!(self.local_layer_bytes));
-        m.insert("mount_path".into(), json!(self.mount_path));
-        m.insert("operation_id".into(), json!(self.operation_id));
-        m.insert("published_backend".into(), json!(self.published_backend));
-        m.insert("published_layers".into(), json!(self.published_layers));
-        m.insert("published_manifest_digest".into(), json!(self.published_manifest_digest));
-        m.insert("published_repo_blob_url".into(), json!(self.published_repo_blob_url));
-        m.insert("published_repository".into(), json!(self.published_repository));
-        m.insert("published_tag".into(), json!(self.published_tag));
-        m.insert("revision".into(), json!(self.revision));
-        m.insert("runtime_dir".into(), json!(self.runtime_dir));
-        m.insert("runtime_image_config".into(), json!(self.runtime_image_config));
-        m.insert("sandbox_generation".into(), json!(self.sandbox_generation));
-        m.insert("sandbox_id".into(), json!(self.sandbox_id));
-        m.insert("sealed_layer_bytes".into(), json!(self.sealed_layer_bytes));
-        m.insert("sealed_layer_paths".into(), json!(self.sealed_layer_paths));
-        m.insert("source_image_config".into(), json!(self.source_image_config));
-        m.insert("state".into(), json!(self.state.as_str()));
-        m.insert("updated_ns".into(), json!(self.updated_ns));
-        m.insert("virtual_size".into(), json!(self.virtual_size));
-        m.insert("volume_id".into(), json!(self.volume_id));
-        m
-    }
-
     pub fn to_json_value(&self) -> Value {
-        Value::Object(self.to_json_map())
+        let mut record = json!(self);
+        if self.granted_size == 0 {
+            record["granted_size"] = json!(self.virtual_size);
+        }
+        record
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, StorageError> {
-        let v: Value = serde_json::from_str(raw)
+        let mut record: Self = serde_json::from_str(raw)
             .map_err(|e| StorageError::Node(format!("invalid journal record json: {e}")))?;
-        let Value::Object(obj) = v else {
-            return Err(StorageError::Node("journal record is not an object".into()));
-        };
-        let get_str = |k: &str| -> Result<String, StorageError> {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| StorageError::Node(format!("journal record missing string {k}")))
-        };
-        let get_u64 = |k: &str| -> Result<u64, StorageError> {
-            obj.get(k)
-                .and_then(Value::as_u64)
-                .ok_or_else(|| StorageError::Node(format!("journal record missing u64 {k}")))
-        };
-        let get_i64 = |k: &str| -> Result<i64, StorageError> {
-            obj.get(k)
-                .and_then(Value::as_i64)
-                .ok_or_else(|| StorageError::Node(format!("journal record missing i64 {k}")))
-        };
-        let virtual_size = get_u64("virtual_size")?;
-        let granted_size = obj.get("granted_size").and_then(Value::as_u64).unwrap_or(virtual_size);
-        let granted_size = if granted_size == 0 { virtual_size } else { granted_size };
-        let local_layer_bytes = obj.get("local_layer_bytes").and_then(Value::as_u64).unwrap_or(0);
-        let published_repo_blob_url = get_str("published_repo_blob_url").unwrap_or_default();
-        let published_manifest_digest = get_str("published_manifest_digest").unwrap_or_default();
-        let published_backend = obj
-            .get("published_backend")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if published_repo_blob_url.starts_with("s3://") {
-                    "s3".into()
-                } else if !published_manifest_digest.is_empty() {
-                    "registry".into()
-                } else {
-                    String::new()
-                }
-            });
-        let parse_str_list = |k: &str| -> Result<Vec<String>, StorageError> {
-            let arr = obj
-                .get(k)
-                .and_then(Value::as_array)
-                .ok_or_else(|| StorageError::Node(format!("journal record missing array {k}")))?;
-            arr.iter()
-                .map(|x| x.as_str().map(str::to_string).ok_or_else(|| StorageError::Node(format!("invalid {k} entry"))))
-                .collect()
-        };
-        let published_layers: Vec<PublishedLayer> = match obj.get("published_layers") {
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|e| StorageError::Node(format!("invalid published_layers: {e}")))?,
-            None => Vec::new(),
-        };
-        let accounting_id = get_i64("accounting_id")?;
-        if accounting_id <= 0 {
+        if record.accounting_id <= 0 {
             return Err(StorageError::Node("journaled storage volumes require a positive accounting ID".into()));
         }
-        Ok(VolumeRecord {
-            volume_id: get_str("volume_id")?,
-            sandbox_id: get_str("sandbox_id")?,
-            sandbox_generation: get_u64("sandbox_generation")?,
-            revision: get_i64("revision")?,
-            state: VolumeState::parse(&get_str("state")?)?,
-            operation_id: get_str("operation_id")?,
-            virtual_size,
-            runtime_dir: get_str("runtime_dir")?,
-            mount_path: get_str("mount_path")?,
-            source_image_config: get_str("source_image_config")?,
-            device_owner_id: get_str("device_owner_id")?,
-            device_id: obj.get("device_id").and_then(Value::as_i64),
-            device_path: get_str("device_path")?,
-            runtime_image_config: get_str("runtime_image_config")?,
-            capture_id: obj.get("capture_id").and_then(Value::as_str).unwrap_or("").to_string(),
-            sealed_layer_bytes: get_u64("sealed_layer_bytes")?,
-            sealed_layer_paths: parse_str_list("sealed_layer_paths")?,
-            cached_layer_paths: parse_str_list("cached_layer_paths")?,
-            published_manifest_digest,
-            published_tag: get_str("published_tag")?,
-            published_repository: get_str("published_repository")?,
-            published_repo_blob_url,
-            published_backend,
-            published_layers,
-            accounting_id,
-            error: get_str("error")?,
-            updated_ns: get_i64("updated_ns")?,
-            granted_size,
-            local_layer_bytes,
-        })
+        // Records written before separate grants and publisher selection.
+        if record.granted_size == 0 {
+            record.granted_size = record.virtual_size;
+        }
+        if record.published_backend.is_empty() {
+            if record.published_repo_blob_url.starts_with("s3://") {
+                record.published_backend = "s3".into();
+            } else if !record.published_manifest_digest.is_empty() {
+                record.published_backend = "registry".into();
+            }
+        }
+        Ok(record)
     }
 }
 
@@ -638,215 +543,29 @@ impl StorageClient {
             .map_err(StorageError::into_public)
     }
 
-    /// `PrepareVolume`: create/mount a writable workspace volume.
-    pub async fn prepare_volume(
+    pub async fn converge(
         &self,
         owner: &VolumeOwner,
         operation_id: &str,
-        virtual_size: u64,
-        granted_size: Option<u64>,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
+        action: VolumeAction,
+    ) -> Result<VolumeRecord, StorageError> {
         let owner = owner.clone();
         let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.converge_volume(&owner, "prepare", &op, None, Some(virtual_size), None, "", None, granted_size)
-                .map(|r| r.to_json_map())
-        })
-        .await
+        self.run_blocking(move |eng| eng.converge_volume(&owner, &op, action)).await
     }
 
-    /// `GetVolume`: `Conflict` means the volume does not exist.
-    pub async fn get_volume(
-        &self,
-        volume_id: &str,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
+    pub async fn get_volume(&self, volume_id: &str) -> Result<VolumeRecord, StorageError> {
         let vid = volume_id.to_string();
-        self.run_blocking(move |eng| eng.get_volume(&vid).map(|r| r.to_json_map()))
-            .await
+        self.run_blocking(move |eng| eng.get_volume(&vid)).await
     }
 
-    /// `GetMetrics`: node-wide storage-native capacity, reservations, and pool counters.
-    pub async fn get_metrics(
-        &self,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
+    pub async fn get_metrics(&self) -> Result<Map<String, Value>, StorageError> {
         self.run_blocking(move |eng| eng.metrics()).await
     }
 
-    /// `DeleteVolume`: tear down the workspace volume and release its quota.
-    pub async fn delete_volume(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_accounting_id: Option<i64>,
-        expected_virtual_size: Option<u64>,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
+    pub async fn grow_volume(&self, owner: &VolumeOwner, granted_size: u64) -> Result<VolumeRecord, StorageError> {
         let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.converge_volume(
-                &owner,
-                "delete",
-                &op,
-                None,
-                expected_virtual_size,
-                expected_accounting_id,
-                "",
-                None,
-                None,
-            )
-            .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `PrepareCapture`: flush/sync the mounted workspace before sealing.
-    pub async fn prepare_capture(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: i64,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.prepare_capture(&owner, &op, expected_revision)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `CommitCapture`: seal the prepared workspace capture into a local layer.
-    pub async fn commit_capture(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: i64,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.commit_capture(&owner, &op, expected_revision)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `AbortCapture`: roll back a prepared capture if checkpointing failed.
-    pub async fn abort_capture(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: i64,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.abort_capture(&owner, &op, expected_revision)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `EnsureReleased`: unmount workspace ublk device and release its active lease.
-    pub async fn ensure_released(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.converge_volume(&owner, "release", &op, None, None, None, "", None, None)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `EnsureMounted`: attach and mount a parked workspace volume for resume.
-    pub async fn ensure_mounted(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.converge_volume(&owner, "mount", &op, None, None, None, "", None, None)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `EnsurePublished`: push sealed workspace layers to the snapshot store.
-    pub async fn ensure_published(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        expected_revision: Option<i64>,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.converge_volume(&owner, "publish", &op, None, None, None, "", expected_revision, None)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `PrepareImport`: stage a published workspace snapshot on this destination node.
-    pub async fn prepare_import(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        publication: Value,
-        capture_id: Option<&str>,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        let cap = capture_id.unwrap_or("").to_string();
-        self.run_blocking(move |eng| {
-            eng.converge_volume(&owner, "import", &op, Some(&publication), None, None, &cap, None, None)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `DiscardResume`: detach a mounted resume workspace if restore rolls back.
-    pub async fn discard_resume(
-        &self,
-        owner: &VolumeOwner,
-        operation_id: &str,
-        _trace_context: Map<String, Value>,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        let op = operation_id.to_string();
-        self.run_blocking(move |eng| {
-            eng.converge_volume(&owner, "discard", &op, None, None, None, "", None, None)
-                .map(|r| r.to_json_map())
-        })
-        .await
-    }
-
-    /// `GrowVolume`: grow a mounted workspace filesystem online toward its virtual ceiling.
-    pub async fn grow_volume(
-        &self,
-        owner: &VolumeOwner,
-        granted_size: u64,
-    ) -> Result<Map<String, Value>, StorageError> {
-        let owner = owner.clone();
-        self.run_blocking(move |eng| eng.grow_volume(&owner, granted_size).map(|r| r.to_json_map()))
-            .await
+        self.run_blocking(move |eng| eng.grow_volume(&owner, granted_size)).await
     }
 }
 

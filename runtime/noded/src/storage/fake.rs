@@ -3,7 +3,7 @@
 //!
 //! Models hardlink COW snapshots, inode preservation across park/wake,
 //! exclusive device ownership, and an optional file-based hold gate
-//! (`<hold_dir>/mount.hold` + `<hold_dir>/mount.reached`) for crash tests.
+//! for mount and release crash tests.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -18,6 +18,17 @@ use serde_json::{Value, json};
 use super::host::StorageHost;
 use super::ublk::{SealedLayerDescriptor, UblkBackend, UblkDevice, UblkDeviceOwner};
 use super::{StorageError, random_hex32};
+use crate::memory_backing::{MemoryQuota, Result as QuotaResult};
+
+/// LocalFleet keeps real allocation journals and directories on a non-XFS host.
+pub(crate) struct FakeMemoryQuota;
+
+impl MemoryQuota for FakeMemoryQuota {
+    fn validate_root(&mut self, _: &Path) -> QuotaResult<()> { Ok(()) }
+    fn validate_active_root(&self, _: &Path, _: bool) -> QuotaResult<()> { Ok(()) }
+    fn provision(&self, _: &Path, _: i64, _: i64) -> QuotaResult<()> { Ok(()) }
+    fn validate_project(&self, _: &Path, _: i64) -> QuotaResult<()> { Ok(()) }
+}
 
 const LAYER_FORMAT: &str = "fake-storage-layer-v1";
 const SEALED: &str = ".fake-sealed";
@@ -277,6 +288,7 @@ impl UblkBackend for FakeDirectoryStorage {
     }
 
     fn release(&self, device_id: i64) -> Result<(), StorageError> {
+        self.wait_hold("release");
         let content = {
             let mut st = self.state.lock().unwrap();
             let dev = st

@@ -1,8 +1,4 @@
-//! The create half of the Warden (sandboxes/direct_warden.py): the
-//! per-incarnation warden lock, `discard_unjournaled`, the runtime delete with
-//! its metadata fence, and `create` (runsc create, start, state, sentry
-//! verification, lifecycle journal). Everything after a sandbox runs stays with
-//! the Python agent, which reads the same journal, locks and runsc state.
+//! Runtime creation, sentry verification, and teardown under the per-incarnation lock.
 
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -10,10 +6,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::fsutil::{FileLock, atomic_write, ensure_private_dir};
-use crate::journal::{JournalError, JournalStore};
+use crate::journal::{JournalError, JournalRecord, JournalStore};
 use crate::runsc::{self, Role, RunscError, SentryOwner};
 
 #[derive(Debug)]
@@ -88,6 +84,19 @@ pub struct Sandbox {
     pub bundle: PathBuf,
     pub memory_directory: String,
     pub spec_sha256: String,
+}
+
+impl From<&crate::registry::Registration> for Sandbox {
+    fn from(reg: &crate::registry::Registration) -> Self {
+        Self {
+            sandbox_id: reg.sandbox_id().into(),
+            generation: reg.sandbox_generation as u64,
+            container_id: reg.container_id.clone(),
+            bundle: PathBuf::from(&reg.bundle),
+            memory_directory: reg.memory_directory.clone(),
+            spec_sha256: reg.spec_sha256(),
+        }
+    }
 }
 
 /// Cheap to clone: blocking steps run on a clone in `spawn_blocking`.
@@ -313,27 +322,27 @@ impl Warden {
         }
     }
 
-    /// The per-incarnation warden flock, shared with the Python agent.
-    pub async fn lock(&self, sandbox: &Sandbox) -> Result<FileLock, WardenError> {
-        let directory = self.config.runtime_root.join("warden-locks");
-        let name = format!(".{}.sandbox-{}.warden.lock", sandbox.sandbox_id, sandbox.generation);
-        blocking(move || {
-            ensure_private_dir(&directory)?;
-            Ok(FileLock::acquire(&directory.join(name), false)?)
-        })
-        .await
+    pub(crate) fn lock_path(&self, sandbox: &Sandbox) -> PathBuf {
+        self.config.runtime_root.join("warden-locks")
+            .join(format!(".{}.sandbox-{}.warden.lock", sandbox.sandbox_id, sandbox.generation))
     }
 
-    /// `lock` without waiting: `None` while another operation holds it (a
-    /// Python download or commit export runs its guest command under it).
+    pub(crate) fn lock_blocking(path: &Path) -> Result<FileLock, WardenError> {
+        ensure_private_dir(path.parent().expect("warden lock directory"))?;
+        Ok(FileLock::acquire(path, false)?)
+    }
+
+    pub async fn lock(&self, sandbox: &Sandbox) -> Result<FileLock, WardenError> {
+        let path = self.lock_path(sandbox);
+        blocking(move || Self::lock_blocking(&path)).await
+    }
+
     pub async fn try_lock(&self, sandbox: &Sandbox) -> Result<Option<FileLock>, WardenError> {
-        let directory = self.config.runtime_root.join("warden-locks");
-        let name = format!(".{}.sandbox-{}.warden.lock", sandbox.sandbox_id, sandbox.generation);
+        let path = self.lock_path(sandbox);
         blocking(move || {
-            ensure_private_dir(&directory)?;
-            Ok(FileLock::try_acquire(&directory.join(name), false)?)
-        })
-        .await
+            ensure_private_dir(path.parent().expect("warden lock directory"))?;
+            Ok(FileLock::try_acquire(&path, false)?)
+        }).await
     }
 
     async fn journaled(&self, sandbox: &Sandbox) -> Result<bool, WardenError> {
@@ -384,7 +393,7 @@ impl Warden {
         mode: MemoryMode,
         require_memory: impl FnOnce() -> Result<(), WardenError> + Send + 'static,
         timings: &mut crate::timings::Timings,
-    ) -> Result<Map<String, Value>, WardenError> {
+    ) -> Result<JournalRecord, WardenError> {
         let _lock = self.lock(sandbox).await?;
         // Under the lock: an incarnation someone already journaled is never
         // created again, nor deleted by this create's cleanup.
@@ -434,7 +443,7 @@ impl Warden {
         sandbox: &Sandbox,
         operation_id: &str,
         timings: &mut crate::timings::Timings,
-    ) -> Result<Map<String, Value>, WardenError> {
+    ) -> Result<JournalRecord, WardenError> {
         let mut start = self.prefix();
         start.extend(["start".into(), sandbox.container_id.clone()]);
         let started = timings.start();
@@ -458,7 +467,7 @@ impl Warden {
         let (journal, journaled, operation_id) = (self.journal.clone(), sandbox.clone(), operation_id.to_string());
         let record = blocking(move || {
             Ok(journal.initialize_running(
-                &journaled.sandbox_id, journaled.generation, &journaled.spec_sha256, &operation_id, pid as u64, ticks)?)
+                &journaled.sandbox_id, journaled.generation, &journaled.spec_sha256, &operation_id, pid, ticks)?)
         })
         .await?;
         timings.add("journal_commit", started);
@@ -497,17 +506,13 @@ impl Warden {
             );
             return Ok(());
         };
-        let state = record.get("state").and_then(Value::as_str).unwrap_or("");
-        let authority = record.get("authority").and_then(Value::as_str).unwrap_or("");
-        let revision = record.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        let state = record.state.as_str();
+        let authority = record.authority.as_str();
+        let revision = record.revision;
         let reaped_capture = state == "hibernating" && authority == "pending";
-        let aborted_restore = state == "restoring"
-            && authority == "artifact"
-            && record.get("candidate_pid").and_then(Value::as_u64).is_none();
+        let aborted_restore = state == "restoring" && authority == "artifact" && record.candidate_pid.is_none();
         if reaped_capture || aborted_restore {
-            if record.get("sentry_pid").and_then(Value::as_u64).is_some()
-                || record.get("candidate_pid").and_then(Value::as_u64).is_some()
-            {
+            if record.sentry_pid.is_some() || record.candidate_pid.is_some() {
                 return Err(fail("reaped capture still has a runtime identity"));
             }
             self.delete_runtime(sandbox, false).await?;
@@ -516,15 +521,9 @@ impl Warden {
         }
         if matches!(authority, "live" | "candidate") {
             let (pid, ticks) = if authority == "live" {
-                (
-                    record.get("sentry_pid").and_then(Value::as_u64),
-                    record.get("sentry_start_time_ticks").and_then(Value::as_u64),
-                )
+                (record.sentry_pid, record.sentry_start_time_ticks)
             } else {
-                (
-                    record.get("candidate_pid").and_then(Value::as_u64),
-                    record.get("candidate_start_time_ticks").and_then(Value::as_u64),
-                )
+                (record.candidate_pid, record.candidate_start_time_ticks)
             };
             let (Some(pid), Some(ticks)) = (pid, ticks) else {
                 return Err(fail("live delete authority lacks a process identity"));
@@ -543,8 +542,8 @@ impl Warden {
                     bundle: &owner_bundle,
                     container_id: &owner_cid,
                 };
-                if runsc::owned_sentry_ticks(&owner, pid as u32, Some(ticks)).is_ok() {
-                    if let Ok(handle) = PidFd::open(&proc_root, pid as u32, ticks) {
+                if runsc::owned_sentry_ticks(&owner, pid, Some(ticks)).is_ok() {
+                    if let Ok(handle) = PidFd::open(&proc_root, pid, ticks) {
                         handle.terminate(stop_timeout)?;
                     }
                 }

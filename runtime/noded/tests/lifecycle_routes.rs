@@ -15,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 
-use ucloud_noded::journal::JournalStore;
+use ucloud_noded::journal::{JournalStore, Transition};
 use ucloud_noded::lifecycle_front::{BoxFuture, LifecycleError, LifecycleFront, LifecycleNode};
 use ucloud_noded::{Config, Fronts, serve_with};
 
@@ -157,44 +157,46 @@ fn journal_full_hibernate_and_restore_state_machine() {
     let manifest = "b".repeat(64);
 
     let r0 = store.initialize_running("sb-1", 1, &spec, "op-create", 1000, 5000).unwrap();
-    assert_eq!(r0["state"], "running");
-    assert_eq!(r0["revision"], 0);
+    assert_eq!(r0.state, "running");
+    assert_eq!(r0.revision, 0);
 
     // Running -> Hibernating -> Rollback -> Running
-    let h1 = store.begin_hibernate("sb-1", 1, "op-park-fail", 0).unwrap();
-    assert_eq!(h1["state"], "hibernating");
-    assert_eq!(h1["hibernation_generation"], 1);
-    let rolled = store.rollback_hibernate("sb-1", 1, "op-park-fail", 1).unwrap();
-    assert_eq!(rolled["state"], "running");
-    assert_eq!(rolled["revision"], 2);
+    let h1 = store.transition(&r0, Transition::BeginHibernate("op-park-fail".into())).unwrap();
+    assert_eq!(h1.state, "hibernating");
+    assert_eq!(h1.hibernation_generation, 1);
+    let rolled = store.transition(&h1, Transition::RollbackHibernate).unwrap();
+    assert_eq!(rolled.state, "running");
+    assert_eq!(rolled.revision, 2);
 
     // Running -> Hibernating -> Reaped -> Parked
-    let h2 = store.begin_hibernate("sb-1", 1, "op-park-ok", 2).unwrap();
-    assert_eq!(h2["hibernation_generation"], 2);
-    let reaped = store.mark_sentry_reaped("sb-1", 1, "op-park-ok", 3).unwrap();
-    assert_eq!(reaped["authority"], "pending");
-    assert!(reaped["sentry_pid"].is_null());
-    let parked = store.commit_parked("sb-1", 1, &manifest, "op-park-ok", 4).unwrap();
-    assert_eq!(parked["state"], "parked");
-    assert_eq!(parked["authority"], "parked");
-    assert_eq!(parked["manifest_sha256"], manifest);
+    let h2 = store.transition(&rolled, Transition::BeginHibernate("op-park-ok".into())).unwrap();
+    assert_eq!(h2.hibernation_generation, 2);
+    assert!(store.transition(&h1, Transition::SentryReaped).is_err());
+    let reaped = store.transition(&h2, Transition::SentryReaped).unwrap();
+    assert_eq!(reaped.authority, "pending");
+    assert!(reaped.sentry_pid.is_none());
+    let parked = store.transition(&reaped, Transition::Park(manifest.clone())).unwrap();
+    assert_eq!(parked.state, "parked");
+    assert_eq!(parked.authority, "parked");
+    assert_eq!(parked.manifest_sha256, manifest);
 
     // Parked -> Restoring -> Candidate -> Running
-    let restoring = store.begin_restore("sb-1", 1, "op-wake-1", 5).unwrap();
-    assert_eq!(restoring["state"], "restoring");
-    let cand = store.mark_candidate("sb-1", 1, "op-wake-1", 6, 2000, 9000).unwrap();
-    assert_eq!(cand["authority"], "candidate");
-    assert_eq!(cand["candidate_pid"], 2000);
-    let running = store.commit_running("sb-1", 1, "op-wake-1", 7, 2000, 9000).unwrap();
-    assert_eq!(running["state"], "running");
-    assert_eq!(running["authority"], "live");
-    assert_eq!(running["sentry_pid"], 2000);
-    assert!(running["candidate_pid"].is_null());
+    let restoring = store.transition(&parked, Transition::BeginRestore("op-wake-1".into())).unwrap();
+    assert_eq!(restoring.state, "restoring");
+    let cand = store.transition(&restoring, Transition::Candidate(2000, 9000)).unwrap();
+    assert_eq!(cand.authority, "candidate");
+    assert_eq!(cand.candidate_pid, Some(2000));
+    assert!(store.transition(&cand, Transition::Running(2000, 9001)).is_err());
+    let running = store.transition(&cand, Transition::Running(2000, 9000)).unwrap();
+    assert_eq!(running.state, "running");
+    assert_eq!(running.authority, "live");
+    assert_eq!(running.sentry_pid, Some(2000));
+    assert!(running.candidate_pid.is_none());
 
     // Quarantine
-    let q = store.quarantine("sb-1", 1, "test reason", 8).unwrap();
-    assert_eq!(q["state"], "recovery-required");
-    assert_eq!(q["recovery_reason"], "test reason");
+    let q = store.transition(&running, Transition::Quarantine("test reason".into())).unwrap();
+    assert_eq!(q.state, "recovery-required");
+    assert_eq!(q.recovery_reason, "test reason");
 
     store.remove("sb-1", 1, 9).unwrap();
     assert!(store.load("sb-1", 1).unwrap().is_none());

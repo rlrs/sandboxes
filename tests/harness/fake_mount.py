@@ -6,8 +6,7 @@ the invocations ``OverlayRootfsManager`` and ``EnvironmentRootfsStore`` issue.
 ``mount -t overlay`` with an upper materializes lower + upper into the merged
 directory. ``umount`` writes the merged tree's difference from lower back into
 a fresh upper (deletions as ``.wh.<name>`` whiteouts) and empties the merged
-directory. Between the two, upper is stale: writes reach it only on unmount,
-which is when the real stack seals it.
+directory. A checkpoint also flushes the diff before a split workspace seal.
 
 A read-only overlay (``-o ro,lowerdir=top:...:bottom``, an image's stacked
 components; relative lowers resolve against the working directory) merges
@@ -69,13 +68,13 @@ def _dispatch(kind: str, table: Path, argv: list[str]) -> int:
     raise MountError(f"unsupported fake mount command: {kind}", 2)
 
 
-def _entry(table: Path, merged: str) -> Path:
+def mount_entry(table: Path, merged: str) -> Path:
     key = hashlib.sha256(os.path.abspath(merged).encode("utf-8")).hexdigest()
     return table / f"{key}.json"
 
 
 def _require_mountpoint(table: Path, merged: Path, sources: list[Path]) -> Path:
-    entry = _entry(table, str(merged))
+    entry = mount_entry(table, str(merged))
     if entry.exists():
         raise MountError(f"{merged} is already mounted")
     for path in (*sources, merged):
@@ -144,7 +143,7 @@ def _mount_bind(table: Path, source: Path, target: Path) -> int:
 def _umount(table: Path, args: list[str]) -> int:
     if len(args) != 1:
         raise MountError(f"unsupported umount invocation: {args}", 2)
-    entry = _entry(table, args[0])
+    entry = mount_entry(table, args[0])
     try:
         record = json.loads(entry.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -154,6 +153,14 @@ def _umount(table: Path, args: list[str]) -> int:
         _empty(merged, record["merged_mode"])
         entry.unlink()
         return 0
+    flush_overlay(record)
+    _empty(merged, record["merged_mode"])
+    entry.unlink()
+    return 0
+
+
+def flush_overlay(record: dict) -> None:
+    merged = Path(record["merged"])
     lower, upper = Path(record["lowers"][0]), Path(record["upper"])
     staging = upper.parent / f".fake-upper-{uuid.uuid4().hex}"
     staging.mkdir(mode=0o700)
@@ -163,9 +170,6 @@ def _umount(table: Path, args: list[str]) -> int:
     os.rename(upper, retired)
     os.rename(staging, upper)
     shutil.rmtree(retired)
-    _empty(merged, record["merged_mode"])
-    entry.unlink()
-    return 0
 
 
 def _empty(merged: Path, mode: int) -> None:
@@ -177,7 +181,7 @@ def _empty(merged: Path, mode: int) -> None:
 def _mountpoint(table: Path, args: list[str]) -> int:
     if len(args) != 2 or args[0] != "--quiet":
         raise MountError(f"unsupported mountpoint invocation: {args}", 2)
-    return 0 if _entry(table, args[1]).exists() else 32
+    return 0 if mount_entry(table, args[1]).exists() else 32
 
 
 def has_dependents(table: Path, path: Path) -> bool:
