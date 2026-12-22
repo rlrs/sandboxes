@@ -8,6 +8,8 @@ The service runs untrusted code in gVisor containers on a pool of worker VMs. On
 
 See [api.md](api.md) for HTTP endpoints and [operations.md](operations.md) for deployment and recovery. Run `uv run sandboxes sample-config` or read [config.py](../sandboxes/config.py) for all configuration options.
 
+See [Sandbox density for RL workloads](sandbox-density.md) for capacity estimates and the staging benchmark plan.
+
 ## Components
 
 | Host | Programs | Responsibility |
