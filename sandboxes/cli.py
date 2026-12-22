@@ -2847,240 +2847,69 @@ def vm_init_options_for_job(
 ) -> VmInitOptions:
     if role not in {"sandbox", "builder", "store"}:
         raise ValueError("VM init role must be sandbox, builder or store")
-    heartbeat_token_file = config.heartbeat_token_file()
-    node_control_token_file = config.node_control_token_file()
-    resolved_node_id = node_id or job.hostname or f"ucloud-vm-{job.id}"
-    effective_labels = dict(labels if labels is not None else job.labels)
-    dedicated_cfg = (
-        config.dedicated_sandbox
-        if role == "sandbox"
-        and effective_labels.get(DEDICATED_LABEL) == "true"
-        and config.dedicated_sandbox is not None
-        and config.dedicated_sandbox.enabled
-        else None
-    )
-    fallback_resources = (
-        dedicated_cfg.resources if dedicated_cfg is not None else config.sandbox.resources
-    )
-    resources = resources_from_vm_job(job, fallback_resources)
-    if role == "builder" and resources.disk_mb > 0:
-        resources = replace(
-            resources,
-            disk_mb=min(
-                resources.disk_mb,
-                config.builder.docker_quota_image_gb * 1024,
-            ),
-        )
-    authorized_key_file = config.init_authorized_key_file()
-    authorized_keys = (
-        (read_public_ssh_key_file(authorized_key_file),)
-        if authorized_key_file.is_file()
-        else ()
-    )
-    host_alias = config.registry_host_alias
-    snapshot_store = config.snapshot_store
-    runtime_profile = vm_runtime_profile(config.provider.kind)
-    environment_options = {}
-    selected_environment = config.immutable_environments
-    if selected_environment is not None and (
-        role == "sandbox" or (role == "builder" and selected_environment.builder_enabled)
-    ):
-        from .environment_config import load_trusted_keys
-        import base64
-        import stat
-        trusted_keys = load_trusted_keys(selected_environment.trusted_keys_file)
-        environment_cache_bytes = selected_environment.cache_bytes
-        if dedicated_cfg is not None:
-            environment_cache_bytes = min(
-                environment_cache_bytes,
-                dedicated_cfg.direct_disk_headroom_mb * 1024 ** 2 // 2,
-            )
-        environment_options = {
-            "environment_registry_url": config.registry_worker_url,
-            "environment_repository": selected_environment.repository,
-            "environment_trusted_keys_json": json.dumps({key: base64.b64encode(value).decode("ascii") for key, value in trusted_keys.items()}),
-            "environment_cache_bytes": environment_cache_bytes,
-            "environment_attach_concurrency": selected_environment.attach_concurrency,
-            "environment_device_budget_percent": selected_environment.device_budget_percent,
-        }
-        chunk_store = selected_environment.chunk_store
-        if chunk_store is not None and role == "sandbox":
-            from .environment_config import read_token
-            environment_options["environment_chunk_index_url"] = chunk_store.index_url
-            environment_options["environment_chunk_index_token"] = read_token(chunk_store.read_token_file).decode()
-            environment_options["environment_chunk_concurrent_misses"] = chunk_store.concurrent_misses
-            if chunk_store.store_node is not None:
-                environment_options["environment_chunk_store_url"] = chunk_store.store_node.url
-            if chunk_store.nydusd is not None:
-                environment_options["environment_chunk_nydusd"] = chunk_store.nydusd.path
-                environment_options["environment_chunk_nydusd_sha256"] = chunk_store.nydusd.sha256
-        if role == "builder":
-            # Only the owned builder receives private material; workers get public trust alone.
-            descriptor = os.open(selected_environment.signing_key_file, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                    raise ValueError("environment signing key must be a private owned file")
-                payload = stream.read(16385)
-            if len(payload) > 16384:
-                raise ValueError("environment signing key is too large")
-            environment_options["environment_signing_key_pem"] = payload.decode("ascii")
-            # Builds end in the chunk store: the block, the write token and the S3 key.
-            from .environment_config import read_token
-            key, secret = chunk_store.credentials()
-            environment_options.update(
-                chunk_store_config_json=json.dumps(chunk_store.to_dict(), sort_keys=True),
-                chunk_store_write_token=read_token(chunk_store.write_token_file).decode(),
-                chunk_store_s3_access_key_id=key, chunk_store_s3_secret_access_key=secret)
-    if role == "store":
-        # A chunk store node: the block, both index tokens (the gateway makes
-        # them) and the S3 key from this process's environment.
-        from .environment_config import read_token
-        store = selected_environment.chunk_store if selected_environment is not None else None
-        if store is None or store.store_node is None:
-            raise ValueError("the store role needs immutable_environments.chunk_store.store_node")
-        key, secret = store.credentials()
-        try:  # The gateway's ucloud-sandbox-chunk-index unit makes them as the service user.
-            tokens = [read_token(path).decode() for path in (store.read_token_file, store.write_token_file)]
-        except FileNotFoundError:
-            raise ValueError("chunk index tokens are missing: start ucloud-sandbox-chunk-index on the gateway "
-                             "first") from None
-        environment_options = {
-            "chunk_store_config_json": json.dumps(store.to_dict(), sort_keys=True),
-            "chunk_store_read_token": tokens[0], "chunk_store_write_token": tokens[1],
-            "chunk_store_s3_access_key_id": key, "chunk_store_s3_secret_access_key": secret}
+    from .environment_bootstrap import options_for_role
+
+    sandbox, builder = config.sandbox, config.builder
+    is_worker, is_builder = role == "sandbox", role == "builder"
+    labels = dict(job.labels if labels is None else labels)
+    dedicated = config.dedicated_sandbox
+    if not (is_worker and labels.get(DEDICATED_LABEL) == "true" and dedicated and dedicated.enabled):
+        dedicated = None
+    pool = dedicated or sandbox
+    resources = resources_from_vm_job(job, pool.resources)
+    if is_builder and resources.disk_mb > 0:
+        resources = replace(resources, disk_mb=min(resources.disk_mb, builder.docker_quota_image_gb * 1024))
+
+    authorized = config.init_authorized_key_file()
+    heartbeat = config.heartbeat_token_file()
+    control = config.node_control_token_file()
+    cache_ref = builder.buildx_cache_ref if is_builder else ""
     return VmInitOptions(
-        **environment_options,
-        job_id=job.id,
-        heartbeat_url=config.heartbeat_url,
-        role=role,
-        heartbeat_bearer_token_file=str(heartbeat_token_file),
-        heartbeat_bearer_token=read_bearer_token_source(
-            token_file=str(heartbeat_token_file),
-            source_file=heartbeat_token_file,
-        ),
-        node_control_bearer_token_file=str(node_control_token_file),
-        node_control_bearer_token=read_bearer_token_source(
-            token_file=str(node_control_token_file),
-            source_file=node_control_token_file,
-        ),
-        init_authorized_keys=authorized_keys,
-        node_id=resolved_node_id,
-        work_dir=DEFAULT_INSTALL_ROOT,
-        state_dir=runtime_profile.state_dir,
-        package_spec=package_spec,
-        package_sha256=package_sha256,
-        deployment_id=config.deployment_id,
-        telemetry_otlp_endpoint=config.telemetry.endpoint,
-        telemetry_cloud_provider=config.provider.kind,
-        telemetry_cloud_machine_type=job.product_id,
-        telemetry_trace_sample_ratio=config.telemetry.trace_sample_ratio,
-        telemetry_export_interval_ms=config.telemetry.export_interval_ms,
-        telemetry_export_timeout_ms=config.telemetry.export_timeout_ms,
-        telemetry_max_queue_size=config.telemetry.max_queue_size,
-        telemetry_max_export_batch_size=config.telemetry.max_export_batch_size,
-        total_resources=resources,
-        docker_quota_image_gb=(
-            config.builder.docker_quota_image_gb
-            if role == "builder"
-            else (
-                dedicated_cfg.docker_quota_image_gb
-                if dedicated_cfg is not None
-                else config.sandbox.docker_quota_image_gb
-            )
-        ),
-        swap_gb=(
-            0
-            if role == "builder" or dedicated_cfg is not None
-            else config.sandbox.swap_gb
-        ),
-        docker_insecure_registries=(
-            f"{config.registry_endpoint_host}:{config.registry_port}",
-        ),
+        job_id=job.id, role=role, node_id=node_id or job.hostname or f"ucloud-vm-{job.id}",
+        labels=labels, deployment_id=config.deployment_id, total_resources=resources,
+        work_dir=DEFAULT_INSTALL_ROOT, state_dir=vm_runtime_profile(config.provider.kind).state_dir,
+        package_spec=package_spec, package_sha256=package_sha256,
+        init_authorized_keys=(read_public_ssh_key_file(authorized),) if authorized.is_file() else (),
+        heartbeat_url=config.heartbeat_url, heartbeat_interval_seconds=config.heartbeat_interval_seconds,
+        heartbeat_bearer_token_file=str(heartbeat), heartbeat_bearer_token=read_bearer_token_source(heartbeat),
+        node_control_bearer_token_file=str(control), node_control_bearer_token=read_bearer_token_source(control),
+        telemetry=config.telemetry, telemetry_cloud_provider=config.provider.kind, telemetry_cloud_machine_type=job.product_id,
+        docker_quota_image_gb=builder.docker_quota_image_gb if is_builder else pool.docker_quota_image_gb,
+        swap_gb=0 if is_builder or dedicated else sandbox.swap_gb,
+        docker_insecure_registries=(f"{config.registry_endpoint_host}:{config.registry_port}",),
         registry_mirrors=tuple(f"{r}={a}" for r, a in config.upstream_mirror_authorities().items()),
-        host_aliases=(host_alias,) if host_alias else (),
-        buildx_cache_ref=(config.builder.buildx_cache_ref if role == "builder" else ""),
-        build_execution_timeout_seconds=config.builder.build_execution_timeout_seconds,
-        max_finishing_image_builds=config.builder.max_finishing_builds if role == "builder" else 0,
-        buildx_cache_registry_url=(
-            config.registry_worker_url if role == "builder" and config.builder.buildx_cache_ref else ""
-        ),
-        direct_runsc_commit=(
-            config.sandbox.direct_runsc_commit if role == "sandbox" else ""
-        ),
-        direct_network="sandbox" if role == "sandbox" else "none",
-        direct_network_allow_tcp=(
-            config.sandbox.direct_network_allow_tcp if role == "sandbox" else ()
-        ),
-        network_relays=(config.sandbox.network_relays if role == "sandbox" else {}),
-        storage_native_registry_url=(
-            config.registry_worker_url if role == "sandbox" else ""
-        ),
-        storage_native_repository=config.sandbox.storage_native_repository,
-        storage_native_snapshot_backend=(
-            snapshot_store.kind if role == "sandbox" else "registry"
-        ),
-        storage_native_cache_gb=(
-            dedicated_cfg.storage_native_cache_gb
-            if dedicated_cfg is not None
-            else config.sandbox.storage_native_cache_gb
-        ),
-        storage_native_pool_low_watermark=(
-            config.sandbox.storage_native_pool_low_watermark
-        ),
-        storage_native_pool_high_watermark=(
-            config.sandbox.storage_native_pool_high_watermark
-        ),
-        storage_native_max_ublk_devices=(
-            config.sandbox.storage_native_max_ublk_devices
-            if role == "sandbox"
-            else DEFAULT_STORAGE_NATIVE_MAX_UBLK_DEVICES
-        ),
-        storage_native_max_concurrent_publications=(
-            config.sandbox.storage_native_max_concurrent_publications
-        ),
-        storage_native_max_concurrent_prepares=(
-            config.sandbox.storage_native_max_concurrent_prepares
-        ),
-        direct_disk_headroom_mb=(
-            dedicated_cfg.direct_disk_headroom_mb
-            if dedicated_cfg is not None
-            else config.sandbox.direct_disk_headroom_mb
-        ),
-        direct_max_concurrent_restores=(config.sandbox.direct_max_concurrent_restores),
+        host_aliases=(alias,) if (alias := config.registry_host_alias) else (),
+        max_concurrent_image_pulls=(builder if is_builder else sandbox).max_concurrent_image_pulls,
+        buildx_cache_ref=cache_ref, buildx_cache_registry_url=config.registry_worker_url if cache_ref else "",
+        build_execution_timeout_seconds=builder.build_execution_timeout_seconds,
+        max_finishing_image_builds=builder.max_finishing_builds if is_builder else 0,
+        direct_runsc_commit=sandbox.direct_runsc_commit if is_worker else "",
+        direct_network="sandbox" if is_worker else "none",
+        direct_network_allow_tcp=sandbox.direct_network_allow_tcp if is_worker else (),
+        network_relays=sandbox.network_relays if is_worker else {},
+        storage_native_registry_url=config.registry_worker_url if is_worker else "",
+        storage_native_repository=sandbox.storage_native_repository,
+        storage_native_snapshot_backend=config.snapshot_store.kind if is_worker else "registry",
+        storage_native_cache_gb=pool.storage_native_cache_gb,
+        storage_native_pool_low_watermark=sandbox.storage_native_pool_low_watermark,
+        storage_native_pool_high_watermark=sandbox.storage_native_pool_high_watermark,
+        storage_native_max_ublk_devices=sandbox.storage_native_max_ublk_devices if is_worker else DEFAULT_STORAGE_NATIVE_MAX_UBLK_DEVICES,
+        storage_native_max_concurrent_publications=sandbox.storage_native_max_concurrent_publications,
+        storage_native_max_concurrent_prepares=sandbox.storage_native_max_concurrent_prepares,
+        direct_disk_headroom_mb=pool.direct_disk_headroom_mb,
+        direct_max_concurrent_restores=sandbox.direct_max_concurrent_restores,
         direct_max_concurrent_startups=config.policy.create_target_concurrency_per_node,
-        direct_idle_park_seconds=(
-            0.0 if dedicated_cfg is not None else config.sandbox.direct_idle_park_seconds
-        ),
-        direct_ram_memory_backing=(
-            role == "sandbox" and config.sandbox.direct_ram_memory_backing
-        ),
-        direct_pause_tier_zswap=role == "sandbox" and config.sandbox.direct_pause_tier_zswap,
-        direct_node_standalone_rust=role == "sandbox",
-        direct_workspace_initial_grant_mb=(
-            config.sandbox.direct_workspace_initial_grant_mb if role == "sandbox" else 0
-        ),
-        direct_quota_dir_workspaces=(
-            role == "sandbox" and config.sandbox.direct_quota_dir_workspaces
-        ),
-        max_concurrent_image_pulls=(
-            config.builder.max_concurrent_image_pulls
-            if role == "builder"
-            else config.sandbox.max_concurrent_image_pulls
-        ),
-        heartbeat_interval_seconds=config.heartbeat_interval_seconds,
-        labels=effective_labels,
-        dedicated_enabled=dedicated_cfg is not None,
-        dedicated_only=dedicated_cfg is not None,
-        dedicated_host_reserved_cores=(
-            dedicated_cfg.host_reserved_cores if dedicated_cfg is not None else 1
-        ),
-        dedicated_host_reserved_memory_mb=(
-            dedicated_cfg.host_reserved_memory_mb if dedicated_cfg is not None else 2048
-        ),
-        dedicated_max_sandboxes_per_node=(
-            dedicated_cfg.max_sandboxes_per_node if dedicated_cfg is not None else 0
-        ),
+        direct_idle_park_seconds=0.0 if dedicated else sandbox.direct_idle_park_seconds,
+        direct_ram_memory_backing=is_worker and sandbox.direct_ram_memory_backing,
+        direct_pause_tier_zswap=is_worker and sandbox.direct_pause_tier_zswap,
+        direct_node_standalone_rust=is_worker,
+        direct_workspace_initial_grant_mb=sandbox.direct_workspace_initial_grant_mb if is_worker else 0,
+        direct_quota_dir_workspaces=is_worker and sandbox.direct_quota_dir_workspaces,
+        dedicated_enabled=bool(dedicated), dedicated_only=bool(dedicated),
+        dedicated_host_reserved_cores=dedicated.host_reserved_cores if dedicated else 1,
+        dedicated_host_reserved_memory_mb=dedicated.host_reserved_memory_mb if dedicated else 2048,
+        dedicated_max_sandboxes_per_node=dedicated.max_sandboxes_per_node if dedicated else 0,
+        **options_for_role(config, role, dedicated),
     )
 
 
@@ -3088,9 +2917,7 @@ _VM_INIT_PUBLIC_FIELDS = (
     "job_id", "heartbeat_url", "heartbeat_bearer_token_file", "node_control_bearer_token_file",
     "service_user", "init_authorized_keys", "work_dir", "state_dir", "package_spec",
     "package_sha256", "node_agent_host", "node_agent_port", "deployment_id",
-    "telemetry_otlp_endpoint", "telemetry_cloud_provider", "telemetry_cloud_machine_type",
-    "telemetry_trace_sample_ratio", "telemetry_export_interval_ms", "telemetry_export_timeout_ms",
-    "telemetry_max_queue_size", "telemetry_max_export_batch_size", "docker_quota_image_gb",
+    "docker_quota_image_gb",
     "swap_gb", "docker_insecure_registries", "registry_mirrors", "host_aliases", "role",
     "direct_runsc_commit", "direct_network", "direct_network_allow_tcp",
     "direct_ram_memory_backing", "direct_pause_tier_zswap", "direct_node_standalone_rust",
@@ -3110,6 +2937,7 @@ def vm_init_options_to_dict(options: VmInitOptions) -> dict[str, Any]:
         for val in (getattr(options, name),)
     }
     raw.update({
+        **{_camel_key("telemetry_" + k): v for k, v in options.telemetry_fields().items()},
         "nodeId": options.normalized_node_id(),
         "nodeUrl": options.advertised_node_url(),
         "totalResources": options.total_resources.to_dict(),

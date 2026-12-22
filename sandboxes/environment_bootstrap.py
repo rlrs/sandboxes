@@ -16,6 +16,58 @@ WRITE_TOKEN_FILE = "/etc/ucloud-sandboxes/environment/chunk-index-write.token"  
 BUNDLED_NYDUS_IMAGE = "runtime/nydus/nydus-image"  # In the builder bundle.
 
 
+def options_for_role(config, role, dedicated):
+    """Only builders get signing keys. Workers get public trust and read access."""
+    from .environment_config import load_trusted_keys, read_signing_key_pem, read_token
+
+    env = config.immutable_environments
+    store = env.chunk_store if env else None
+    if role == "store":
+        if not store or not store.store_node:
+            raise ValueError("the store role needs immutable_environments.chunk_store.store_node")
+        try:
+            return {**_writer_options(store), "chunk_store_read_token": read_token(store.read_token_file).decode()}
+        except FileNotFoundError:
+            raise ValueError("chunk index tokens are missing: start ucloud-sandbox-chunk-index on the gateway first") from None
+    if not env or (role == "builder" and not env.builder_enabled):
+        return {}
+
+    trusted = load_trusted_keys(env.trusted_keys_file)
+    cache = env.cache_bytes
+    if dedicated:
+        cache = min(cache, dedicated.direct_disk_headroom_mb * 1024**2 // 2)
+    options = dict(
+        environment_registry_url=config.registry_worker_url, environment_repository=env.repository,
+        environment_trusted_keys_json=json.dumps({k: base64.b64encode(v).decode("ascii") for k, v in trusted.items()}),
+        environment_cache_bytes=cache, environment_attach_concurrency=env.attach_concurrency,
+        environment_device_budget_percent=env.device_budget_percent,
+    )
+    if role == "builder":
+        options["environment_signing_key_pem"] = read_signing_key_pem(env.signing_key_file).decode("ascii")
+        options.update(_writer_options(store))
+    elif store:
+        options.update(
+            environment_chunk_index_url=store.index_url,
+            environment_chunk_index_token=read_token(store.read_token_file).decode(),
+            environment_chunk_concurrent_misses=store.concurrent_misses,
+            environment_chunk_store_url=store.store_node.url if store.store_node else "",
+            environment_chunk_nydusd=store.nydusd.path if store.nydusd else "",
+            environment_chunk_nydusd_sha256=store.nydusd.sha256 if store.nydusd else "",
+        )
+    return options
+
+
+def _writer_options(store):
+    from .environment_config import read_token
+
+    key, secret = store.credentials()
+    return dict(
+        chunk_store_config_json=json.dumps(store.to_dict(), sort_keys=True),
+        chunk_store_write_token=read_token(store.write_token_file).decode(),
+        chunk_store_s3_access_key_id=key, chunk_store_s3_secret_access_key=secret,
+    )
+
+
 def settings(options):
     if not options.environment_registry_url:
         return "", "", ""

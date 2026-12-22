@@ -9,12 +9,13 @@ Matches `runtime/noded/src/standalone.rs::StandaloneConfig`,
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 from uuid import UUID, uuid4
 
 from .capabilities import (
@@ -112,53 +113,107 @@ def _host_boot_epoch(boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id"
         return uuid4().hex
 
 
-def build_standalone_noded_config(
+@dataclass(frozen=True, kw_only=True)
+class SnapshotConfig:
+    backend: str
+    max_concurrent_publications: int = 4
+    registry_url: str = ""
+    registry_repository: str = ""
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_region: str = ""
+    s3_prefix: str = ""
+    s3_credential_process: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class StorageConfig:
+    """The storage block consumed by ucloud-noded, with paths resolved by the caller."""
+
+    backend_socket: str
+    global_config_path: str
+    journal_path: str
+    runtime_root: str
+    mount_root: str
+    hard_capacity_bytes: int
+    snapshot: SnapshotConfig | None = None
+    mode: str = "real"
+    upper_mode: str = "hybridLogStructured"
+    max_concurrent_operations: int = 8
+    max_concurrent_prepares: int = 32
+    max_ublk_devices: int = 0
+    device_pool_enabled: bool = True
+    quota_dir_workspaces: bool = False
+    device_pool_low_watermark: int = 64
+    device_pool_high_watermark: int = 64
+    snapshot_compaction_max_layers: int = 8
+    snapshot_compaction_max_delta_bytes: int = 4 * 1024**3
+    published_local_cache_bytes: int = 4 * 1024**3
+    trim_before_seal_bytes: int = 256 * 1024**2
+    publication_stream_root: str | None = "/run/ucloud/storage-native-publication"
+
+
+@dataclass(frozen=True, kw_only=True)
+class HeartbeatConfig:
+    job_id: str
+    node_id: str
+    node_url: str
+    deployment_id: str
+    agent_version: str
+    init_version: str
+    total_vcpu: float
+    total_memory_mb: int
+    total_disk_mb: int
+    labels: dict[str, str] | None = None
+    push_url: str | None = None
+    push_bearer_token: str | None = None
+    push_bearer_token_file: str | None = None
+    push_interval_secs: float = 20.0
+
+
+def build_standalone_noded_config(**spec: Any) -> dict[str, Any]:
+    """Translate the original flat JSON input, including numbers encoded as strings."""
+    def block(cls: type, prefix: str = "", **aliases: str) -> dict[str, Any]:
+        values = {}
+        for name, kind in get_type_hints(cls).items():
+            key = aliases.get(name, prefix + name)
+            if key in spec:
+                value = spec.pop(key)
+                values[name] = kind(value) if kind in (float, int, bool) else value
+        return values
+
+    snapshot = block(
+        SnapshotConfig, "storage_snapshot_", s3_endpoint_url="storage_snapshot_s3_endpoint",
+        registry_repository="storage_snapshot_repository",
+    )
+    storage = block(
+        StorageConfig, "storage_", mount_root="volume_mount_root", global_config_path="storage_backend_global_config",
+        snapshot_compaction_max_layers="storage_compact_after_layers",
+        snapshot_compaction_max_delta_bytes="storage_compact_after_bytes",
+    )
+    storage["snapshot"] = SnapshotConfig(**snapshot) if snapshot.get("backend") else None
+    if storage.get("publication_stream_root") == "":
+        storage["publication_stream_root"] = None
+    heartbeat = block(
+        HeartbeatConfig, push_url="heartbeat_url", push_bearer_token="heartbeat_bearer_token",
+        push_bearer_token_file="heartbeat_bearer_token_file", push_interval_secs="heartbeat_interval_seconds",
+    )
+    for key in ("push_url", "push_bearer_token", "push_bearer_token_file"):
+        heartbeat[key] = heartbeat.get(key) or None
+    return render_node_config(storage=StorageConfig(**storage), heartbeat=HeartbeatConfig(**heartbeat), **spec)
+
+
+def render_node_config(
     *,
-    job_id: str,
-    node_id: str,
-    node_url: str,
-    deployment_id: str,
-    agent_version: str,
-    init_version: str,
+    heartbeat: HeartbeatConfig,
     state_root: str,
     image_cache_root: str,
-    volume_mount_root: str,
-    storage_backend_socket: str,
-    storage_backend_global_config: str,
-    storage_journal_path: str,
-    storage_runtime_root: str,
-    storage_hard_capacity_bytes: int,
-    storage_mode: str = "real",
-    storage_upper_mode: str = "hybridLogStructured",
-    storage_max_concurrent_operations: int = 8,
-    storage_max_concurrent_prepares: int = 32,
-    storage_max_ublk_devices: int = 0,
-    storage_device_pool_enabled: bool = True,
-    storage_quota_dir_workspaces: bool = False,
-    storage_device_pool_low_watermark: int = 64,
-    storage_device_pool_high_watermark: int = 64,
-    storage_compact_after_layers: int = 8,
-    storage_compact_after_bytes: int = 4 * 1024 * 1024 * 1024,
-    storage_published_local_cache_bytes: int = 4 * 1024 * 1024 * 1024,
-    storage_trim_before_seal_bytes: int = 256 * 1024 * 1024,
-    storage_snapshot_backend: str = "",
-    storage_snapshot_max_concurrent_publications: int = 4,
-    storage_snapshot_registry_url: str = "",
-    storage_snapshot_repository: str = "",
-    storage_snapshot_s3_endpoint: str = "",
-    storage_snapshot_s3_bucket: str = "",
-    storage_snapshot_s3_region: str = "",
-    storage_snapshot_s3_prefix: str = "",
-    storage_snapshot_s3_credential_process: str = "",
-    storage_publication_stream_root: str = "/run/ucloud/storage-native-publication",
+    storage: StorageConfig,
     runsc: str,
     runsc_commit: str = "",
     init_binary: str,
     managed_init_binary: str,
     network: str,
-    total_vcpu: float,
-    total_memory_mb: int,
-    total_disk_mb: int,
     memory_backing_hard_capacity_bytes: int,
     application_memory_root: str | None = None,
     workspace_initial_grant_mb: int = 512,
@@ -175,11 +230,6 @@ def build_standalone_noded_config(
     trusted_keys_file: str | None = None,
     checkpoint_registry_url: str | None = None,
     checkpoint_registry_repository: str | None = None,
-    heartbeat_url: str | None = None,
-    heartbeat_bearer_token: str | None = None,
-    heartbeat_bearer_token_file: str | None = None,
-    heartbeat_interval_seconds: float = 20.0,
-    labels: dict[str, str] | None = None,
     node_epoch: str | None = None,
     runtime_compatibility_sha256: str = "",
     cpu_features_sha256: str = "",
@@ -190,6 +240,10 @@ def build_standalone_noded_config(
     dedicated_host_reserved_memory_mb: int = 2048,
     dedicated_max_sandboxes_per_node: int = 0,
 ) -> dict[str, Any]:
+    capacity = None
+    if heartbeat.total_vcpu > 0 and heartbeat.total_memory_mb > 0:
+        capacity = {"vcpu": heartbeat.total_vcpu, "memory_mb": heartbeat.total_memory_mb}
+    memory_backing_hard_capacity_bytes = int(memory_backing_hard_capacity_bytes)
     state_path = Path(state_root)
     runtime_root = str(state_path / "runsc-root")
     bundle_root = str(state_path / "bundles")
@@ -223,7 +277,7 @@ def build_standalone_noded_config(
             resolved_compat = fp.node_compatibility_sha256
             resolved_cpu = resolved_cpu or fp.cpu_features_sha256
         if not resolved_compat:
-            resolved_compat = hashlib.sha256(f"{runsc}:{agent_version}".encode("utf-8")).hexdigest()
+            resolved_compat = hashlib.sha256(f"{runsc}:{heartbeat.agent_version}".encode("utf-8")).hexdigest()
 
     allow_tcp_entries = []
     for raw_ep in direct_network_allow_tcp:
@@ -232,29 +286,17 @@ def build_standalone_noded_config(
             allow_tcp_entries.append({"ip": parsed.address, "port": parsed.port})
 
     parsed_relays = parse_network_relays(network_relays or {})
-    relay_hosts = {
-        relay.host: relay.virtual_ip
-        for _, relay in sorted(parsed_relays.items())
-        if relay.virtual_ip != relay.host
-    }
     network_relays_cfg = {
-        name: {
-            "name": relay.name,
-            "host": relay.host,
-            "port": relay.port,
-            "virtual_ip": relay.virtual_ip,
-        }
+        name: {**asdict(relay), "virtual_ip": relay.virtual_ip}
         for name, relay in sorted(parsed_relays.items())
     }
-    local_wait_endpoints = []
-    for relay in parsed_relays.values():
-        try:
-            import ipaddress
-
-            ipaddress.IPv4Address(relay.host)
-        except ValueError:
-            continue
-        local_wait_endpoints.append({"ip": relay.host, "port": relay.port})
+    relay_hosts = {
+        entry["host"]: entry["virtual_ip"] for entry in network_relays_cfg.values()
+        if entry["virtual_ip"] != entry["host"]
+    }
+    local_wait_endpoints = [
+        {"ip": r.host, "port": r.port} for r in parsed_relays.values() if r.host not in relay_hosts
+    ]
 
     environment_cfg: dict[str, Any] | None = None
     if environment_registry_url and environment_backend_socket:
@@ -277,7 +319,7 @@ def build_standalone_noded_config(
         "direct-runsc-v1",
         *(relay.capability for relay in parsed_relays.values()),
         MANAGED_PRIMARY_CAPABILITY,
-    MANAGED_PRIMARY_UNPARKABLE_CAPABILITY,
+        MANAGED_PRIMARY_UNPARKABLE_CAPABILITY,
         STATIC_FILE_MANAGEMENT_CAPABILITY,
         STORAGE_NATIVE_CAPABILITY,
         STORAGE_NATIVE_DETACH_CAPABILITY,
@@ -298,50 +340,11 @@ def build_standalone_noded_config(
         if dedicated_only:
             capabilities.append(DEDICATED_ONLY_CAPABILITY)
 
-    snapshot_cfg: dict[str, Any] | None = None
-    if storage_snapshot_backend:
-        snapshot_cfg = {
-            "backend": storage_snapshot_backend,
-            "max_concurrent_publications": int(storage_snapshot_max_concurrent_publications),
-            "s3_endpoint_url": storage_snapshot_s3_endpoint,
-            "s3_bucket": storage_snapshot_s3_bucket,
-            "s3_region": storage_snapshot_s3_region,
-            "s3_prefix": storage_snapshot_s3_prefix,
-            "s3_credential_process": storage_snapshot_s3_credential_process,
-            "registry_url": storage_snapshot_registry_url,
-            "registry_repository": storage_snapshot_repository,
-        }
-
-    storage_cfg: dict[str, Any] = {
-        "mode": storage_mode,
-        "backend_socket": storage_backend_socket,
-        "global_config_path": storage_backend_global_config,
-        "journal_path": storage_journal_path,
-        "runtime_root": storage_runtime_root,
-        "mount_root": volume_mount_root,
-        "hard_capacity_bytes": int(storage_hard_capacity_bytes),
-        "upper_mode": storage_upper_mode,
-        "max_concurrent_operations": int(storage_max_concurrent_operations),
-        "max_concurrent_prepares": int(storage_max_concurrent_prepares),
-        "max_ublk_devices": int(storage_max_ublk_devices),
-        "device_pool_enabled": bool(storage_device_pool_enabled),
-        "quota_dir_workspaces": bool(storage_quota_dir_workspaces),
-        "device_pool_low_watermark": int(storage_device_pool_low_watermark),
-        "device_pool_high_watermark": int(storage_device_pool_high_watermark),
-        "snapshot_compaction_max_layers": int(storage_compact_after_layers),
-        "snapshot_compaction_max_delta_bytes": int(storage_compact_after_bytes),
-        "local_compaction_enabled": True,
-        "published_local_cache_bytes": int(storage_published_local_cache_bytes),
-        "trim_before_seal_bytes": int(storage_trim_before_seal_bytes),
-        "publication_stream_root": storage_publication_stream_root or None,
-        "snapshot": snapshot_cfg,
-    }
-
     create_cfg: dict[str, Any] = {
         "state_root": state_root,
         "image_cache_root": image_cache_root,
-        "volume_mount_root": volume_mount_root,
-        "storage": storage_cfg,
+        "volume_mount_root": storage.mount_root,
+        "storage": {**asdict(storage), "local_compaction_enabled": True},
         "runsc": runsc,
         "runtime_root": runtime_root,
         "bundle_root": bundle_root,
@@ -355,7 +358,7 @@ def build_standalone_noded_config(
         "network_relays": network_relays_cfg,
         "relay_hosts": relay_hosts,
         "split_memory_backing": memory_backing_hard_capacity_bytes > 0,
-        "memory_backing_hard_capacity_bytes": int(memory_backing_hard_capacity_bytes),
+        "memory_backing_hard_capacity_bytes": memory_backing_hard_capacity_bytes,
         "application_memory_root": application_memory_root or None,
         "workspace_initial_grant_mb": int(workspace_initial_grant_mb),
         "demonstrated_memory": True,
@@ -369,7 +372,7 @@ def build_standalone_noded_config(
             "runtime_root": runtime_root,
             "warden_locks_dir": str(Path(runtime_root) / "warden-locks"),
             "warden_paused_dir": str(Path(runtime_root) / "warden-paused"),
-            "active_capacity_configured": total_vcpu > 0 and total_memory_mb > 0,
+            "active_capacity_configured": capacity is not None,
             "memory_floor_mib": PHYSICAL_MEMORY_FLOOR_MB,
             "sessions": {
                 "max_sessions": 1024,
@@ -392,11 +395,7 @@ def build_standalone_noded_config(
             "max_concurrent_startups": int(max_concurrent_startups),
             "max_concurrent_restores": int(max_concurrent_restores),
             "admission_wait_seconds": 30.0,
-            "active_capacity": (
-                {"vcpu": float(total_vcpu), "memory_mb": int(total_memory_mb)}
-                if total_vcpu > 0 and total_memory_mb > 0
-                else None
-            ),
+            "active_capacity": capacity,
             "physical_memory_floor_mb": PHYSICAL_MEMORY_FLOOR_MB,
             "growth_observation_max_age_seconds": _GROWTH_OBSERVATION_MAX_AGE_SECONDS,
             "prefetch_max_bytes": PREFETCH_MAX_BYTES,
@@ -414,35 +413,15 @@ def build_standalone_noded_config(
             "host_reserved_memory_mb": max(0, int(dedicated_host_reserved_memory_mb)),
             "max_sandboxes_per_node": max(0, int(dedicated_max_sandboxes_per_node)),
         }
-    digest = hashlib.sha256(
-        json.dumps(create_cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    create_cfg["config_sha256"] = digest
+    create_cfg["config_sha256"] = _canonical_sha256(create_cfg)
 
-    heartbeat_labels = dict(labels or {})
+    heartbeat_labels = dict(heartbeat.labels or {})
     if dedicated_enabled and int(dedicated_max_sandboxes_per_node) > 0:
-        heartbeat_labels[DEDICATED_MAX_SANDBOXES_LABEL] = str(
-            int(dedicated_max_sandboxes_per_node)
-        )
-
-    heartbeat_cfg: dict[str, Any] = {
-        "job_id": job_id,
-        "node_id": node_id,
-        "node_url": node_url,
-        "agent_version": agent_version,
-        "deployment_id": deployment_id,
-        "init_version": init_version,
-        "node_epoch": resolved_epoch,
-        "capabilities": capabilities,
-        "total_vcpu": float(total_vcpu),
-        "total_memory_mb": int(total_memory_mb),
-        "total_disk_mb": int(total_disk_mb),
-        "physical_disk_path": volume_mount_root,
+        heartbeat_labels[DEDICATED_MAX_SANDBOXES_LABEL] = str(int(dedicated_max_sandboxes_per_node))
+    heartbeat_cfg = {
+        **asdict(heartbeat), "node_epoch": resolved_epoch, "capabilities": capabilities,
+        "physical_disk_path": storage.mount_root,
         "labels": heartbeat_labels,
-        "push_url": heartbeat_url or None,
-        "push_bearer_token": heartbeat_bearer_token or None,
-        "push_bearer_token_file": heartbeat_bearer_token_file or None,
-        "push_interval_secs": float(heartbeat_interval_seconds),
     }
 
     return {
@@ -458,39 +437,6 @@ def build_standalone_noded_config(
     }
 
 
-_INT_FIELDS = frozenset({
-    "storage_hard_capacity_bytes",
-    "storage_max_concurrent_operations",
-    "storage_max_concurrent_prepares",
-    "storage_max_ublk_devices",
-    "storage_device_pool_low_watermark",
-    "storage_device_pool_high_watermark",
-    "storage_compact_after_layers",
-    "storage_compact_after_bytes",
-    "storage_published_local_cache_bytes",
-    "storage_trim_before_seal_bytes",
-    "storage_snapshot_max_concurrent_publications",
-    "total_memory_mb",
-    "total_disk_mb",
-    "memory_backing_hard_capacity_bytes",
-    "workspace_initial_grant_mb",
-    "max_concurrent_startups",
-    "max_concurrent_restores",
-    "max_concurrent_image_pulls",
-    "dedicated_host_reserved_cores",
-    "dedicated_host_reserved_memory_mb",
-    "dedicated_max_sandboxes_per_node",
-})
-_FLOAT_FIELDS = frozenset({"total_vcpu", "idle_park_seconds", "heartbeat_interval_seconds"})
-_NULLABLE_STR_FIELDS = frozenset({
-    "application_memory_root",
-    "trusted_keys_file",
-    "checkpoint_registry_url",
-    "checkpoint_registry_repository",
-    "heartbeat_url",
-})
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Write standalone ucloud-noded JSON configuration")
     parser.add_argument("--output", type=Path, required=True)
@@ -503,17 +449,6 @@ def main(argv: list[str] | None = None) -> int:
     token_file = spec.pop("heartbeat_bearer_token_file", "")
     if token_file and not spec.get("heartbeat_bearer_token"):
         spec["heartbeat_bearer_token"] = Path(token_file).read_text(encoding="utf-8").strip()
-    for key in _INT_FIELDS:
-        if key in spec and isinstance(spec[key], str):
-            spec[key] = int(spec[key])
-    for key in _FLOAT_FIELDS:
-        if key in spec and isinstance(spec[key], str):
-            spec[key] = float(spec[key])
-    for key in _NULLABLE_STR_FIELDS:
-        if key in spec and spec[key] == "":
-            spec[key] = None
-    if isinstance(spec.get("direct_network_allow_tcp"), list):
-        spec["direct_network_allow_tcp"] = tuple(spec["direct_network_allow_tcp"])
     payload = build_standalone_noded_config(**spec)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.output.with_suffix(".tmp")

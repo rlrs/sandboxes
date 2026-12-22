@@ -64,10 +64,8 @@ def environment_registry_from_args(args):
         getattr(args, "environment_registry_repository", ""), getattr(args, "environment_trusted_keys", None))
 
 
-def load_signing_key(key_path):
-    """The Ed25519 environment signing key: a private, owned regular file."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+def read_signing_key_pem(key_path) -> bytes:
+    """Read only a private, owned regular file, including when staging a builder."""
     descriptor = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -76,6 +74,14 @@ def load_signing_key(key_path):
         payload = stream.read(16 * 1024 + 1)
     if len(payload) > 16 * 1024:
         raise ValueError("environment signing key is too large")
+    return payload
+
+
+def load_signing_key(key_path):
+    """The Ed25519 environment signing key: a private, owned regular file."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    payload = read_signing_key_pem(key_path)
     key = load_pem_private_key(payload, password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("environment signing requires an Ed25519 key")

@@ -83,6 +83,11 @@ class SplitMemoryWiringTests(unittest.TestCase):
                 "storage_journal_path": "/tmp/journal.sqlite",
                 "storage_runtime_root": "/tmp/mounts/.runtime",
                 "storage_hard_capacity_bytes": "123456",
+                "storage_compact_after_layers": "12",
+                "storage_snapshot_backend": "registry",
+                "storage_snapshot_repository": "snapshots/volumes",
+                "storage_snapshot_max_concurrent_publications": "6",
+                "heartbeat_interval_seconds": "12.5",
                 "runsc": "/tmp/runsc",
                 "runsc_commit": "a" * 40,
                 "init_binary": "/tmp/init",
@@ -100,6 +105,12 @@ class SplitMemoryWiringTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             cfg = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(cfg["create"]["application_memory_root"], "/run/test-memory")
+        storage = cfg["create"]["storage"]
+        self.assertEqual(storage["hard_capacity_bytes"], 123456)
+        self.assertEqual(storage["snapshot_compaction_max_layers"], 12)
+        self.assertEqual(storage["snapshot"]["registry_repository"], "snapshots/volumes")
+        self.assertEqual(storage["snapshot"]["max_concurrent_publications"], 6)
+        self.assertEqual(cfg["heartbeat"]["push_interval_secs"], 12.5)
         self.assertEqual(cfg["create"]["memory_backing_hard_capacity_bytes"], 123456)
         self.assertTrue(cfg["create"]["split_memory_backing"])
         self.assertEqual(cfg["checkpoint_registry_url"], "http://registry:5000")
