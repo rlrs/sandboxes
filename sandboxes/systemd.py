@@ -155,35 +155,14 @@ def run_registry_gc(
     lock_timeout_seconds: float = REGISTRY_MAINTENANCE_WAIT_SECONDS,
     writer_lock: Path = REGISTRY_WRITER_LOCK,
 ) -> bool:
-    """Offline Distribution GC: stops the registry for the whole run.
-
-    Only S3 registry stores and explicit operator requests use this; the
-    filesystem store uses the grace-aware quiescent collector.
-    """
-
+    """Explicit offline Distribution GC. An empty filesystem store needs no scan."""
     with registry_maintenance_lock(lock_file, timeout_seconds=lock_timeout_seconds):
-        # Distribution exits non-zero when its repository tree has never been
-        # created. That is the normal state of a fresh deployment, not a GC
-        # failure. Check under the maintenance fence so the empty-registry
-        # decision cannot race another maintenance run.
         if config.registry_store.kind == "filesystem":
-            repositories_dir = (
-                config.registry_data_dir()
-                / "docker"
-                / "registry"
-                / "v2"
-                / "repositories"
-            )
-            if not repositories_dir.exists():
+            if not (config.registry_data_dir() / "docker/registry/v2/repositories").exists():
                 return False
         environment = registry_process_environment(config, environ=environ)
         with stopped_registry(runner=runner, writer_lock=writer_lock):
-            runner(
-                registry_gc_command(config),
-                check=True,
-                text=True,
-                env=environment,
-            )
+            runner(registry_gc_command(config), check=True, text=True, env=environment)
         if maintenance_state_file is not None:
             record_registry_gc(maintenance_state_file, kind="offline")
         return True
@@ -202,20 +181,11 @@ def run_registry_sweep_locked(
 
     if config.registry_store.kind != "filesystem":
         return None
-    effective_grace = (
-        config.registry_blob_grace_seconds
-        if grace_seconds is None
-        else grace_seconds
-    )
+    grace = config.registry_blob_grace_seconds if grace_seconds is None else grace_seconds
     with stopped_registry(runner=runner, writer_lock=writer_lock):
-        result = sweep(config.registry_data_dir(), grace_seconds=effective_grace,
-                       writers_stopped=True)
+        result = sweep(config.registry_data_dir(), grace_seconds=grace, writers_stopped=True)
     if maintenance_state_file is not None:
-        record_registry_gc(
-            maintenance_state_file,
-            kind="quiescent",
-            deleted_bytes=result.deleted_bytes,
-        )
+        record_registry_gc(maintenance_state_file, kind="quiescent", deleted_bytes=result.deleted_bytes)
     return result
 
 
@@ -230,14 +200,8 @@ def run_registry_sweep(
     writer_lock: Path = REGISTRY_WRITER_LOCK,
 ) -> RegistrySweepResult | None:
     with registry_maintenance_lock(lock_file, timeout_seconds=lock_timeout_seconds):
-        return run_registry_sweep_locked(
-            config=config,
-            maintenance_state_file=maintenance_state_file,
-            sweep=sweep,
-            runner=runner,
-            writer_lock=writer_lock,
-        )
-
+        return run_registry_sweep_locked(config=config, maintenance_state_file=maintenance_state_file,
+                                         sweep=sweep, runner=runner, writer_lock=writer_lock)
 
 
 def run_registry_pressure_cleanup(
@@ -353,49 +317,26 @@ def _reference_summary(plan: dict[str, Any]) -> list[dict[str, Any]]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="UCloud systemd service helpers")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    registry_gc = subparsers.add_parser(
-        "registry-gc",
-        help=(
-            "reclaim unreferenced registry blobs with registry writers stopped: filesystem "
-            "store, offline Distribution GC for S3 or with --offline"
-        ),
-    )
-    registry_gc.add_argument("--config", type=Path, required=True)
-    registry_gc.add_argument(
-        "--offline",
-        action="store_true",
-        help="stop the registry and run Distribution garbage-collect",
-    )
-    registry_pressure = subparsers.add_parser(
-        "registry-pressure",
-        help="prune, evict, and garbage collect above the registry disk cleanup threshold",
-    )
-    registry_pressure.add_argument("--config", type=Path, required=True)
-    for maintenance in (registry_gc, registry_pressure):
-        maintenance.add_argument(
-            "--allow-service-interruption", action="store_true",
-            help="explicit maintenance window: allow collection to stop the live registry",
-        )
-        maintenance.add_argument(
-            "--when-idle", action="store_true",
-            help="allow collection when the gateway reports zero active sandboxes and zero active/pending builds",
-        )
-    registry = subparsers.add_parser(
-        "registry",
-        help="run the deployment Docker Distribution service",
-    )
-    registry.add_argument("--config", type=Path, required=True)
+    def command(name, help_text):
+        sub = subparsers.add_parser(name, help=help_text)
+        sub.add_argument("--config", type=Path, required=True)
+        return sub
+
+    gc = command("registry-gc", "reclaim unreferenced registry blobs with registry writers stopped: filesystem "
+                 "store, offline Distribution GC for S3 or with --offline")
+    gc.add_argument("--offline", action="store_true", help="stop the registry and run Distribution garbage-collect")
+    pressure = command("registry-pressure", "prune, evict, and garbage collect above the registry disk cleanup threshold")
+    for maintenance in (gc, pressure):
+        maintenance.add_argument("--allow-service-interruption", action="store_true",
+                                 help="explicit maintenance window: allow collection to stop the live registry")
+        maintenance.add_argument("--when-idle", action="store_true",
+                                 help="allow collection when the gateway reports zero active sandboxes and zero active/pending builds")
+    command("registry", "run the deployment Docker Distribution service")
     subparsers.add_parser("registry-recover", help="restart a registry stopped by interrupted collection")
-    reconcile = subparsers.add_parser(
-        "gateway-reconcile",
-        help="converge and health-check the common gateway services",
-    )
-    reconcile.add_argument("--config", type=Path, required=True)
-    mirror = subparsers.add_parser("upstream-mirror", help="run one pull-through mirror (C2.15)")
-    mirror.add_argument("--config", type=Path, required=True)
+    command("gateway-reconcile", "converge and health-check the common gateway services")
+    mirror = command("upstream-mirror", "run one pull-through mirror (C2.15)")
     mirror.add_argument("--upstream", required=True, help="configured upstream registry, e.g. docker.io")
-    trim = subparsers.add_parser("upstream-mirror-trim", help="empty mirror caches above upstream_mirror.max_bytes")
-    trim.add_argument("--config", type=Path, required=True)
+    command("upstream-mirror-trim", "empty mirror caches above upstream_mirror.max_bytes")
     return parser
 
 
@@ -481,82 +422,54 @@ def reconcile_gateway_services(
             wait_for("chunk index", chunk_store.index_url.rstrip("/") + "/healthz")
 
 
-def registry_run_command(config: DeploymentConfig) -> list[str]:
-    """Build the registry command without Docker's kernel port-publish path."""
+def _registry_settings(config: DeploymentConfig, environ=None) -> dict[str, str]:
+    """Docker receives the keys of this exact mapping. Resolve credentials only for execution."""
+    store = config.registry_store
+    settings = {
+        "REGISTRY_STORAGE_DELETE_ENABLED": "true", "REGISTRY_HTTP_ADDR": f"0.0.0.0:{config.registry_port}",
+        "REGISTRY_HTTP_DEBUG_ADDR": "127.0.0.1:5001", "REGISTRY_LOG_LEVEL": "info",
+        "OTEL_TRACES_EXPORTER": "none", "REGISTRY_STORAGE": store.kind,
+    }
+    if store.kind == "filesystem":
+        return settings | {"REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY": "/var/lib/registry",
+                           REGISTRY_BLOB_CACHE_ENV: REGISTRY_BLOB_CACHE_DISABLED}
 
-    return [
-        "docker",
-        "run",
-        "--rm",
-        "--name",
-        "ucloud-sandbox-registry",
-        "--network",
-        "host",
-        *_registry_storage_docker_args(config),
-        *_registry_forwarded_environment_args(config),
-        REGISTRY_IMAGE,
-    ]
+    access = secret = ""
+    if environ is not None:
+        access = environ.get(store.access_key_id_env, "").strip()
+        secret = environ.get(store.secret_access_key_env, "").strip()
+        if not access or not secret:
+            raise RuntimeError(f"S3 registry credentials are missing from {store.access_key_id_env} and {store.secret_access_key_env}")
+    return settings | {
+        "REGISTRY_STORAGE_S3_ACCESSKEY": access, "REGISTRY_STORAGE_S3_SECRETKEY": secret,
+        "REGISTRY_STORAGE_S3_REGION": store.region, "REGISTRY_STORAGE_S3_REGIONENDPOINT": store.endpoint,
+        "REGISTRY_STORAGE_S3_FORCEPATHSTYLE": str(store.force_path_style).lower(),
+        "REGISTRY_STORAGE_S3_BUCKET": store.bucket, "REGISTRY_STORAGE_S3_ROOTDIRECTORY": store.prefix,
+        "REGISTRY_STORAGE_S3_SECURE": str(store.endpoint.startswith("https://")).lower(),
+        "REGISTRY_STORAGE_S3_V4AUTH": "true", "REGISTRY_STORAGE_S3_CHUNKSIZE": str(REGISTRY_S3_CHUNK_BYTES),
+    }
+
+
+def registry_process_environment(config: DeploymentConfig, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    source = dict(os.environ if environ is None else environ)
+    return source | _registry_settings(config, source)
+
+
+def _registry_command(config: DeploymentConfig, *options: str) -> list[str]:
+    cmd = ["docker", "run", "--rm", *options]
+    if config.registry_store.kind == "filesystem":
+        cmd.extend(("-v", f"{config.registry_data_dir()}:/var/lib/registry"))
+    for name in _registry_settings(config):
+        cmd.extend(("-e", name))
+    return [*cmd, REGISTRY_IMAGE]
+
+
+def registry_run_command(config: DeploymentConfig) -> list[str]:
+    return _registry_command(config, "--name", "ucloud-sandbox-registry", "--network", "host")
 
 
 def registry_gc_command(config: DeploymentConfig) -> list[str]:
-    return [
-        "docker",
-        "run",
-        "--rm",
-        *_registry_storage_docker_args(config),
-        *_registry_forwarded_environment_args(config),
-        REGISTRY_IMAGE,
-        "garbage-collect",
-        "--delete-untagged",
-        REGISTRY_CONFIG_PATH,
-    ]
-
-
-def registry_process_environment(
-    config: DeploymentConfig,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Resolve registry settings without exposing S3 secrets in process args."""
-
-    result = dict(os.environ if environ is None else environ)
-    result["REGISTRY_STORAGE_DELETE_ENABLED"] = "true"
-    result["REGISTRY_HTTP_ADDR"] = f"0.0.0.0:{config.registry_port}"
-    result["REGISTRY_HTTP_DEBUG_ADDR"] = "127.0.0.1:5001"
-    result["REGISTRY_LOG_LEVEL"] = "info"
-    result["OTEL_TRACES_EXPORTER"] = "none"
-    store = config.registry_store
-    result["REGISTRY_STORAGE"] = store.kind
-    if store.kind == "filesystem":
-        result["REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY"] = "/var/lib/registry"
-        result[REGISTRY_BLOB_CACHE_ENV] = REGISTRY_BLOB_CACHE_DISABLED
-        return result
-    access_key = result.get(store.access_key_id_env, "").strip()
-    secret_key = result.get(store.secret_access_key_env, "").strip()
-    if not access_key or not secret_key:
-        raise RuntimeError(
-            "S3 registry credentials are missing from "
-            f"{store.access_key_id_env} and {store.secret_access_key_env}"
-        )
-    result.update(
-        {
-            "REGISTRY_STORAGE_S3_ACCESSKEY": access_key,
-            "REGISTRY_STORAGE_S3_SECRETKEY": secret_key,
-            "REGISTRY_STORAGE_S3_REGION": store.region,
-            "REGISTRY_STORAGE_S3_REGIONENDPOINT": store.endpoint,
-            "REGISTRY_STORAGE_S3_FORCEPATHSTYLE": str(
-                store.force_path_style
-            ).lower(),
-            "REGISTRY_STORAGE_S3_BUCKET": store.bucket,
-            "REGISTRY_STORAGE_S3_ROOTDIRECTORY": store.prefix,
-            "REGISTRY_STORAGE_S3_SECURE": str(
-                store.endpoint.startswith("https://")
-            ).lower(),
-            "REGISTRY_STORAGE_S3_V4AUTH": "true",
-            "REGISTRY_STORAGE_S3_CHUNKSIZE": str(REGISTRY_S3_CHUNK_BYTES),
-        }
-    )
-    return result
+    return [*_registry_command(config), "garbage-collect", "--delete-untagged", REGISTRY_CONFIG_PATH]
 
 
 UPSTREAM_MIRROR_UNIT = "ucloud-sandbox-upstream-mirror@{}.service"
@@ -667,41 +580,6 @@ def trim_upstream_mirrors(config: DeploymentConfig, *, runner=subprocess.run, me
     return {"bytes": sizes, "max_bytes": mirror.max_bytes, "purged": purged}
 
 
-def _registry_storage_docker_args(config: DeploymentConfig) -> list[str]:
-    if config.registry_store.kind == "filesystem":
-        return ["-v", f"{config.registry_data_dir()}:/var/lib/registry"]
-    return []
-
-
-def _registry_forwarded_environment_args(config: DeploymentConfig) -> list[str]:
-    names = [
-        "REGISTRY_STORAGE_DELETE_ENABLED",
-        "REGISTRY_HTTP_ADDR",
-        "REGISTRY_HTTP_DEBUG_ADDR",
-        "REGISTRY_LOG_LEVEL",
-        "OTEL_TRACES_EXPORTER",
-        "REGISTRY_STORAGE",
-    ]
-    if config.registry_store.kind == "filesystem":
-        names.extend(("REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY", REGISTRY_BLOB_CACHE_ENV))
-    else:
-        names.extend(
-            (
-                "REGISTRY_STORAGE_S3_ACCESSKEY",
-                "REGISTRY_STORAGE_S3_SECRETKEY",
-                "REGISTRY_STORAGE_S3_REGION",
-                "REGISTRY_STORAGE_S3_REGIONENDPOINT",
-                "REGISTRY_STORAGE_S3_FORCEPATHSTYLE",
-                "REGISTRY_STORAGE_S3_BUCKET",
-                "REGISTRY_STORAGE_S3_ROOTDIRECTORY",
-                "REGISTRY_STORAGE_S3_SECURE",
-                "REGISTRY_STORAGE_S3_V4AUTH",
-                "REGISTRY_STORAGE_S3_CHUNKSIZE",
-            )
-        )
-    return [item for name in names for item in ("-e", name)]
-
-
 def cluster_is_idle_for_registry_gc(
     config: DeploymentConfig,
     *,
@@ -781,6 +659,78 @@ def cluster_is_idle_for_registry_gc(
     return True, "idle"
 
 
+def _maintenance_deferral(config, args):
+    """Report why a timer must skip physical collection, or allow the requested maintenance."""
+    if args.allow_service_interruption or getattr(args, "offline", False):
+        return None
+    pressure = args.command == "registry-pressure"
+    disk = registry_disk_usage(config)
+    needed = bool(disk and disk.cleanup_needed)
+
+    def report(action, reason):
+        return {"action": action, "reason": reason, "registry_disk": disk.to_dict() if disk else None}
+
+    if not args.when_idle:
+        return report("deferred" if needed or not pressure else "none",
+                      "physical collection requires an explicit maintenance window")
+    if not needed:
+        if pressure:
+            return report("none", "registry disk below cleanup threshold" if disk else "registry store has no local filesystem")
+        pending = read_registry_maintenance_state(config.registry_maintenance_state_file()).get("deleted_since_gc")
+        if not isinstance(pending, int) or pending <= 0:
+            return report("none", "no deleted manifests awaiting collection")
+    if pressure:
+        idle, reason = cluster_is_idle_for_registry_gc(config, for_pressure=True, refusing_writes=disk.refusing_writes)
+    else:
+        idle, reason = cluster_is_idle_for_registry_gc(config)
+    return None if idle else report("deferred", reason)
+
+
+def _registry_maintenance(config, args):
+    require_registry_mount(config)
+    if deferred := _maintenance_deferral(config, args):
+        print(json.dumps(deferred, sort_keys=True))
+        return 0
+    # The mount can disappear while the gateway answers the idle probes.
+    require_registry_mount(config)
+    state = config.registry_maintenance_state_file()
+    if args.command == "registry-gc":
+        if args.offline or config.registry_store.kind != "filesystem":
+            run_registry_gc(config=config, lock_file=REGISTRY_MAINTENANCE_LOCK, maintenance_state_file=state)
+        else:
+            sweep = run_registry_sweep(config=config, lock_file=REGISTRY_MAINTENANCE_LOCK, maintenance_state_file=state)
+            print(json.dumps(sweep.to_dict() if sweep else None, sort_keys=True))
+        return 0
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    def prune(evict_lru: bool) -> dict[str, Any]:
+        if os.geteuid() == 0 and shutil.which("runuser"):
+            command = ["runuser", "-u", "ucloud", "--", sys.executable, "-m", "sandboxes.cli",
+                       "registry-prune", "--config", str(args.config), "--execute"]
+            if evict_lru:
+                command.append("--evict-lru")
+            return json.loads(subprocess.run(command, check=True, text=True, capture_output=True).stdout)
+        from .cli import run_registry_prune
+        return run_registry_prune(config, execute=True, evict_lru=evict_lru)
+
+    def sweep_under_pressure() -> bool:
+        first = run_registry_sweep_locked(config=config, maintenance_state_file=state)
+        if first is None:
+            return False
+        after = registry_disk_usage(config)
+        if after and after.refusing_writes and first.skipped_recent > 0 and config.registry_blob_grace_seconds > 300:
+            run_registry_sweep_locked(config=config, maintenance_state_file=state, grace_seconds=300)
+        return True
+
+    result = run_registry_pressure_cleanup(
+        config=config, lock_file=REGISTRY_MAINTENANCE_LOCK, prune=prune, gc=sweep_under_pressure,
+        usage=lambda: registry_disk_usage(config), maintenance_state_file=state,
+    )
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "registry-recover":
@@ -789,134 +739,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     config = DeploymentConfig.from_file(args.config)
     if args.command in {"registry-gc", "registry-pressure"}:
-        require_registry_mount(config)
-        # A timer is not a maintenance window. Even a read-only mark phase
-        # fences Distribution and interrupts reads/uploads for the full scan.
-        # Keep online age/reference pruning in its separate prune unit; don't
-        # evict live artifacts when physical reclamation cannot follow safely.
-        allowed = args.allow_service_interruption or getattr(args, "offline", False)
-        if not allowed and getattr(args, "when_idle", False):
-            disk = registry_disk_usage(config)
-            if args.command == "registry-pressure":
-                if disk is None or not disk.cleanup_needed:
-                    print(json.dumps({
-                        "action": "none",
-                        "reason": "registry disk below cleanup threshold" if disk else "registry store has no local filesystem",
-                        "registry_disk": disk.to_dict() if disk else None,
-                    }, sort_keys=True))
-                    return 0
-            else:
-                state = read_registry_maintenance_state(config.registry_maintenance_state_file())
-                pending_deleted = state.get("deleted_since_gc")
-                has_pending = isinstance(pending_deleted, int) and pending_deleted > 0
-                if not has_pending and (disk is None or not disk.cleanup_needed):
-                    print(json.dumps({
-                        "action": "none",
-                        "reason": "no deleted manifests awaiting collection",
-                        "registry_disk": disk.to_dict() if disk else None,
-                    }, sort_keys=True))
-                    return 0
-            if args.command == "registry-pressure":
-                idle, idle_reason = cluster_is_idle_for_registry_gc(
-                    config,
-                    for_pressure=True,
-                    refusing_writes=bool(disk and disk.refusing_writes),
-                )
-            else:
-                idle, idle_reason = cluster_is_idle_for_registry_gc(config)
-            if not idle:
-                print(json.dumps({
-                    "action": "deferred",
-                    "reason": idle_reason,
-                    "registry_disk": disk.to_dict() if disk else None,
-                }, sort_keys=True))
-                return 0
-            allowed = True
-        if not allowed:
-            disk = registry_disk_usage(config)
-            print(json.dumps({
-                "action": "deferred" if args.command == "registry-gc" or (disk and disk.cleanup_needed) else "none",
-                "reason": "physical collection requires an explicit maintenance window",
-                "registry_disk": disk.to_dict() if disk else None,
-            }, sort_keys=True))
-            return 0
-    if args.command == "registry-gc":
-        require_registry_mount(config)
-        if args.offline or config.registry_store.kind != "filesystem":
-            run_registry_gc(
-                config=config,
-                lock_file=REGISTRY_MAINTENANCE_LOCK,
-                maintenance_state_file=config.registry_maintenance_state_file(),
-            )
-            return 0
-        sweep = run_registry_sweep(
-            config=config,
-            lock_file=REGISTRY_MAINTENANCE_LOCK,
-            maintenance_state_file=config.registry_maintenance_state_file(),
-        )
-        print(json.dumps(sweep.to_dict() if sweep else None, sort_keys=True))
-        return 0
-    if args.command == "registry-pressure":
-        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-        require_registry_mount(config)
-
-        def prune(evict_lru: bool) -> dict[str, Any]:
-            if os.geteuid() == 0 and shutil.which("runuser"):
-                command = [
-                    "runuser",
-                    "-u",
-                    "ucloud",
-                    "--",
-                    sys.executable,
-                    "-m",
-                    "sandboxes.cli",
-                    "registry-prune",
-                    "--config",
-                    str(args.config),
-                    "--execute",
-                ]
-                if evict_lru:
-                    command.append("--evict-lru")
-                completed = subprocess.run(
-                    command, check=True, text=True, capture_output=True
-                )
-                return json.loads(completed.stdout)
-            from .cli import run_registry_prune
-
-            return run_registry_prune(config, execute=True, evict_lru=evict_lru)
-
-        def sweep_under_pressure() -> bool:
-            first = run_registry_sweep_locked(
-                config=config,
-                maintenance_state_file=config.registry_maintenance_state_file(),
-            )
-            if first is None:
-                return False
-            after = registry_disk_usage(config)
-            short_grace = min(config.registry_blob_grace_seconds, 300)
-            if (
-                after is not None
-                and after.refusing_writes
-                and first.skipped_recent > 0
-                and short_grace < config.registry_blob_grace_seconds
-            ):
-                run_registry_sweep_locked(
-                    config=config,
-                    maintenance_state_file=config.registry_maintenance_state_file(),
-                    grace_seconds=short_grace,
-                )
-            return True
-
-        result = run_registry_pressure_cleanup(
-            config=config,
-            lock_file=REGISTRY_MAINTENANCE_LOCK,
-            prune=prune,
-            gc=sweep_under_pressure,
-            usage=lambda: registry_disk_usage(config),
-            maintenance_state_file=config.registry_maintenance_state_file(),
-        )
-        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
-        return 0
+        return _registry_maintenance(config, args)
     if args.command == "registry":
         require_registry_mount(config)
         if config.registry_store.kind == "filesystem":
