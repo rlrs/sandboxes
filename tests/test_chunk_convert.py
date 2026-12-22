@@ -2,6 +2,7 @@
 write-path step (design §3), granularity, and the tree verifier."""
 import dataclasses
 import hashlib
+import json
 from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
@@ -14,10 +15,10 @@ from unittest.mock import patch
 from tests.chunk_store_support import (REPOSITORY, ChunkStoreFixture, layer, pseudo_random, push_image,
                                        sample_images, signing)
 from sandboxes import chunk_convert, chunk_index, chunk_store
-from sandboxes.chunk_convert import (STEPS, overlay_whiteouts,
-                                            path_ordered_layer, strip_environment_annotation)
-from sandboxes.environment_artifact import (ENVIRONMENT_ANNOTATION, RafsEnvironmentComponent, load_environment,
-                                                   load_image_environment)
+from sandboxes.chunk_convert import STEPS, overlay_whiteouts, path_ordered_layer
+from sandboxes.environment_artifact import (
+    ENVIRONMENT_ANNOTATION, RafsEnvironmentComponent, annotated_image_manifest, load_environment, load_image_environment,
+)
 
 TEST_TIER = "contract"
 
@@ -192,6 +193,18 @@ class ConverterTests(unittest.TestCase):
             for tag in ("a", "b"):
                 store.converter.convert(REPOSITORY, tag)
 
+    def test_repeated_uncompressed_blob_must_match_each_declared_diff_id(self):
+        store = self.store()
+        blob, diff_id = layer([("data", b"uncompressed")], compress=False)
+        media_type = "application/vnd.oci.image.layer.v1.tar"
+        push_image(store.client, "invalid", [(blob, diff_id), (blob, "sha256:" + "0" * 64)], media_type=media_type)
+        with self.assertRaises(ValueError):
+            store.converter.convert(REPOSITORY, "invalid")
+        self.assertEqual(store.roots(), [])
+        push_image(store.client, "valid", [(blob, diff_id)], media_type=media_type)
+        result = store.converter.convert(REPOSITORY, "valid")
+        self.assertEqual(load_environment(store.registry, result["root"]).source_image, result["source_image"])
+
     def test_zstd_oci_layers_convert_and_deduplicate_with_gzip(self):
         from compression import zstd as zstd_stream
 
@@ -310,6 +323,15 @@ class ConverterTests(unittest.TestCase):
         self.assertTrue(result["image_manifest"].startswith("sha256:"))
         # No OCI blobs or manifests were pushed to the image repository.
         self.assertEqual(store.client.tags.get(REPOSITORY, {}), {})
+        self.assertNotIn(layer_digest, store.client.blobs)
+        # A registry-backed build of the same input must have the same immutable identities.
+        store.client.blobs[config_digest] = config_bytes
+        store.client.blobs[layer_digest] = layer_blob
+        store.client.put_manifest(REPOSITORY, "original", manifest_bytes, media_type=OCI_IMAGE)
+        attached = store.converter.convert(REPOSITORY, "original", attach_tag="copy")
+        for field in ("root", "image_manifest", "source_image", "components"):
+            self.assertEqual(attached[field], result[field])
+
         # BuildKit command for direct-RAFS exports local OCI tar without --push.
         rt = DockerImageRuntime(dry_run=True, buildx_direct_push=True, buildx_builder="ucloud")
         cmd = rt.build_command(
@@ -404,8 +426,10 @@ class TreeTests(unittest.TestCase):
 
     def test_derived_manifests_drop_the_old_root_annotation(self):
         document = {"schemaVersion": 2, "annotations": {ENVIRONMENT_ANNOTATION: "sha256:" + "1" * 64, "keep": "1"}}
-        self.assertEqual(strip_environment_annotation(document), {"schemaVersion": 2, "annotations": {"keep": "1"}})
-        self.assertEqual(strip_environment_annotation({"annotations": {ENVIRONMENT_ANNOTATION: "x"}}), {})
+        root = "sha256:" + "2" * 64
+        derived = json.loads(annotated_image_manifest(document, root))
+        self.assertEqual(derived, {"schemaVersion": 2, "annotations": {"keep": "1", ENVIRONMENT_ANNOTATION: root}})
+        self.assertEqual(document["annotations"][ENVIRONMENT_ANNOTATION], "sha256:" + "1" * 64)
 
 
 if __name__ == "__main__":

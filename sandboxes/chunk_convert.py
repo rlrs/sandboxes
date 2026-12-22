@@ -33,10 +33,10 @@ from .chunk_index import BUSY, KNOWN, RESERVED
 from .chunk_store import (MAX_BOOTSTRAP_BYTES, Locator, PackWriter, bootstrap_key, chunk_map_from_bootstrap,
                           blob_layout, chunk_map_key, decode_chunk, encode_tail, pack_key, parse_bootstrap,
                           RAW, ZSTD, store_encoding, tail_key, zstd_compress, zstd_content_size, zstd_decompress)
-from .environment_artifact import (EMPTY_LAYER_DIFF_ID, ENVIRONMENT_ANNOTATION, OCI_IMAGE, RAFS_CONVERTER,
-                                   canonical_bytes, content_digest, publish_environment, require_digest,
-                                   sign_rafs_component)
-from .managed_registry import RegistryRequestError
+from .environment_artifact import (
+    EMPTY_LAYER_DIFF_ID, OCI_IMAGE, RAFS_CONVERTER, annotated_image_manifest, attach_converted_environment,
+    canonical_bytes, content_digest, publish_environment, require_digest, sign_rafs_component,
+)
 
 _LOG = logging.getLogger(__name__)
 DOCKER_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
@@ -45,7 +45,6 @@ STEPS = ("layer_converted", "pack_put", "pack_committed", "layer_bootstrap_put",
 _OPAQUE = ".wh..wh..opq"
 _OVERLAY_OPAQUE = "SCHILY.xattr.trusted.overlay.opaque"
 MAX_LAYERS_PER_ROOT = 33  # The base and 32 toolkits (ImmutableEnvironment).
-IMAGE_CONFIG_KEYS = ("Entrypoint", "Cmd", "Env", "WorkingDir", "User")
 LOOKUP_BATCH = 256  # Chunk ids per index reservation while packing: about one 64 MiB pack.
 UPLOADS_IN_FLIGHT = 4  # Filled packs uploading while the next fills: Hetzner gives about 11 MB/s per stream, 66 with four.
 RESERVE_RETRY_SECONDS = 1.0  # First wait for chunks another builder holds; doubles to 30 s.
@@ -67,15 +66,6 @@ def blob_tail(bootstrap, blob):
     if not 0 < len(tail) <= MAX_BOOTSTRAP_BYTES:
         raise ValueError("nydus blob tail is missing or too large")
     return encode_tail(layout, tail)
-
-
-def strip_environment_annotation(document):
-    """A manifest derived from an annotated one must not name its old root
-    (nydusify copies source annotations, S10)."""
-    annotations = {name: value for name, value in (document.get("annotations") or {}).items()
-                   if name != ENVIRONMENT_ANNOTATION}
-    stripped = {name: value for name, value in document.items() if name != "annotations"}
-    return stripped | ({"annotations": annotations} if annotations else {})
 
 
 def _normal(name):
@@ -232,178 +222,73 @@ class RafsConverter:
             self._count(name + "_s", round(time.monotonic() - started, 3))
 
     def convert(self, repository, reference, *, attach_tag=None, delete_replaced=False):
-        """Convert one image already in our registry; returns its root digest.
-
-        ``attach_tag`` also tags a copy of the image manifest annotated with
-        the new root (replacing any old one), so workers can run it before
-        M2's dispatched roots; the source tag is never rewritten unless
-        ``attach_tag == reference``. When ``delete_replaced`` is set and
-        ``attach_tag == reference`` (a tag owned by the build), delete the
-        replaced pre-annotation manifest revision so it does not pin OCI layers.
-        """
-        result = self._convert(repository, reference)
+        """Read a registry image and optionally attach the root under a build-owned tag."""
+        client = self.registry.client
+        document, _ = client.manifest_document(repository, reference)
+        result = self._convert(
+            document, lambda digest, size: client.blob_bytes(repository, digest, max_bytes=size),
+            lambda digest: client.open_blob(repository, digest),
+        )
         if attach_tag is not None:
             result["image_manifest"] = attach_converted_environment(
-                self.registry.client,
-                repository,
-                reference,
-                attach_tag=attach_tag,
-                root_digest=result["root"],
-                source_image=result["source_image"],
-                delete_replaced=delete_replaced,
+                client, repository, reference, attach_tag=attach_tag, root_digest=result["root"],
+                source_image=result["source_image"], delete_replaced=delete_replaced,
             )
         return result
 
-    def _convert(self, repository, reference):
+    def convert_oci_tar(self, oci_tar_path):
+        """Publish from BuildKit's local OCI layout without pushing the image to the registry."""
+        with tarfile.open(oci_tar_path, "r:*") as archive:
+            members = {m.name.removeprefix("./"): m for m in archive.getmembers() if m.isfile()}
+
+            def member(name, size=None):
+                if name not in members:
+                    raise ValueError(f"OCI layout tar is missing {name}")
+                if size is not None and members[name].size != size:
+                    raise ValueError("image config size mismatch")
+                return archive.extractfile(members[name])
+
+            def open_blob(digest, size=None):
+                return member("blobs/sha256/" + require_digest(digest)[7:], size)
+
+            def read_config(digest, size):
+                with open_blob(digest, size) as stream:
+                    return stream.read()
+
+            with member("index.json") as index:
+                document = json.load(index)
+            # BuildKit can wrap the platform manifest in a second index.
+            for _ in range(2):
+                manifests = document.get("manifests")
+                if not isinstance(manifests, list) or not manifests:
+                    raise ValueError("OCI layout index has no manifests")
+                selected = next((m for m in manifests
+                                 if (m.get("platform") or {}).get("os") == "linux"
+                                 and m["platform"].get("architecture") == "amd64"), manifests[0])
+                digest = require_digest(selected.get("digest"))
+                with open_blob(digest) as stream:
+                    data = stream.read()
+                if content_digest(data) != digest:
+                    raise ValueError("OCI layout manifest identity mismatch")
+                document = json.loads(data)
+                if "manifests" not in document:
+                    break
+            result = self._convert(document, read_config, open_blob)
+        result["image_manifest"] = content_digest(annotated_image_manifest(document, result["root"]))
+        return result
+
+    def _convert(self, document, read_config, open_blob):
         if self.layout not in ("image", "layer"):
             raise ValueError("unknown RAFS mount granularity")
-        client = self.registry.client
-        document, _ = client.manifest_document(repository, reference)
         descriptor, layers = document.get("config"), document.get("layers")
         if (document.get("mediaType") not in (OCI_IMAGE, DOCKER_MANIFEST) or not isinstance(descriptor, dict)
                 or not isinstance(layers, list) or type(descriptor.get("size")) is not int):
             raise ValueError("chunk-store conversion needs one OCI or Docker image manifest")
         config_digest = require_digest(descriptor.get("digest"))
-        payload = client.blob_bytes(repository, config_digest, max_bytes=descriptor["size"])
+        payload = read_config(config_digest, descriptor["size"])
         if content_digest(payload) != config_digest:
             raise ValueError("image config identity mismatch")
-        return self._convert_manifest(
-            repository,
-            layers,
-            config_digest,
-            json.loads(payload),
-        )
-
-    def convert_oci_tar(self, oci_tar_path):
-        """Convert a local OCI image layout tar directly into the chunk store
-        without pushing OCI layers to the private registry.
-
-        Returns the published root, source config digest, and the canonical
-        annotated OCI manifest digest for ``image_roots`` dispatch.
-        """
-        if self.layout not in ("image", "layer"):
-            raise ValueError("unknown RAFS mount granularity")
-        with tarfile.open(Path(oci_tar_path), "r:*") as archive:
-            members = {
-                member.name[2:] if member.name.startswith("./") else member.name: member
-                for member in archive.getmembers()
-                if member.isfile()
-            }
-
-            def read_member(name: str) -> bytes:
-                member = members.get(name)
-                if member is None:
-                    raise ValueError(f"OCI layout tar is missing {name}")
-                handle = archive.extractfile(member)
-                if handle is None:
-                    raise ValueError(f"OCI layout tar entry {name} is unreadable")
-                with handle:
-                    return handle.read()
-
-            def read_blob(digest: str) -> bytes:
-                normalized = require_digest(digest)
-                data = read_member("blobs/sha256/" + normalized[7:])
-                if content_digest(data) != normalized:
-                    raise ValueError(f"OCI layout blob {normalized} identity mismatch")
-                return data
-
-            index_doc = json.loads(read_member("index.json"))
-            manifests = index_doc.get("manifests")
-            if not isinstance(manifests, list) or not manifests:
-                raise ValueError("OCI layout index.json has no manifests")
-            selected = manifests[0]
-            if len(manifests) > 1:
-                for item in manifests:
-                    plat = item.get("platform") or {}
-                    if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
-                        selected = item
-                        break
-            manifest_bytes = read_blob(require_digest(selected.get("digest")))
-            document = json.loads(manifest_bytes)
-            if isinstance(document.get("manifests"), list):
-                nested = document["manifests"]
-                chosen = nested[0]
-                for item in nested:
-                    plat = item.get("platform") or {}
-                    if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
-                        chosen = item
-                        break
-                manifest_bytes = read_blob(require_digest(chosen.get("digest")))
-                document = json.loads(manifest_bytes)
-            descriptor, layers = document.get("config"), document.get("layers")
-            if (document.get("mediaType") not in (OCI_IMAGE, DOCKER_MANIFEST) or not isinstance(descriptor, dict)
-                    or not isinstance(layers, list) or type(descriptor.get("size")) is not int):
-                raise ValueError("chunk-store conversion needs one OCI or Docker image manifest")
-            config_digest = require_digest(descriptor.get("digest"))
-            config_bytes = read_blob(config_digest)
-            if len(config_bytes) != descriptor["size"]:
-                raise ValueError("image config size mismatch")
-
-            def fetch_local_layer(layer_desc, diff_id, scratch):
-                return self._extract_oci_layer(archive, members, layer_desc, diff_id, scratch)
-
-            result = self._convert_manifest(
-                "",
-                layers,
-                config_digest,
-                json.loads(config_bytes),
-                fetch_layer=fetch_local_layer,
-            )
-        annotated = strip_environment_annotation(document)
-        annotated["annotations"] = {**annotated.get("annotations", {}), ENVIRONMENT_ANNOTATION: result["root"]}
-        result["image_manifest"] = content_digest(canonical_bytes(annotated))
-        return result
-
-    def _extract_oci_layer(self, archive, members, descriptor, diff_id, scratch):
-        blob_digest = require_digest(descriptor.get("digest"))
-        media = descriptor.get("mediaType", "")
-        target = scratch / (blob_digest[7:] + ".layer")
-        if target.exists():
-            return target
-        member = members.get("blobs/sha256/" + blob_digest[7:])
-        if member is None:
-            raise ValueError(f"OCI layout tar is missing layer blob {blob_digest}")
-        handle = archive.extractfile(member)
-        if handle is None:
-            raise ValueError(f"OCI layout layer blob {blob_digest} is unreadable")
-        is_zstd = "zstd" in media
-        part = Path(str(target) + (".zst.part" if is_zstd else ".part"))
-        digest = hashlib.sha256()
-        with handle, open(part, "wb") as stream:
-            while chunk := handle.read(1 << 20):
-                digest.update(chunk)
-                stream.write(chunk)
-        if "sha256:" + digest.hexdigest() != blob_digest:
-            part.unlink(missing_ok=True)
-            raise ValueError("layer blob identity mismatch")
-        diff = hashlib.sha256()
-        if is_zstd:
-            unpacked = Path(str(target) + ".part")
-            try:
-                with zstd_stream.open(part, "rb") as reader, open(unpacked, "wb") as writer:
-                    while chunk := reader.read(1 << 20):
-                        diff.update(chunk)
-                        writer.write(chunk)
-            except zstd_stream.ZstdError as exc:
-                unpacked.unlink(missing_ok=True)
-                raise ValueError(f"invalid zstd OCI layer: {exc}") from exc
-            finally:
-                part.unlink(missing_ok=True)
-            if "sha256:" + diff.hexdigest() != diff_id:
-                unpacked.unlink(missing_ok=True)
-                raise ValueError("layer diff_id does not match the image config")
-            os.replace(unpacked, target)
-            return target
-        with (gzip.open if media.endswith(("gzip", "tar.gzip")) else open)(part, "rb") as stream:
-            while chunk := stream.read(1 << 20):
-                diff.update(chunk)
-        if "sha256:" + diff.hexdigest() != diff_id:
-            part.unlink(missing_ok=True)
-            raise ValueError("layer diff_id does not match the image config")
-        os.replace(part, target)
-        return target
-
-    def _convert_manifest(self, repository, layers, config_digest, config, *, fetch_layer=None):
+        config = json.loads(payload)
         diff_ids = list(config.get("rootfs", {}).get("diff_ids") or ())
         if len(diff_ids) != len(layers) or not diff_ids:
             raise ValueError("image config and manifest list different layers")
@@ -414,9 +299,7 @@ class RafsConverter:
             for layer, diff_id in zip(layers, diff_ids):
                 if diff_id == EMPTY_LAYER_DIFF_ID:
                     continue
-                result, tar = self._layer(
-                    repository, layer, require_digest(diff_id), scratch, fetch_layer=fetch_layer
-                )
+                result, tar = self._layer(open_blob, layer, require_digest(diff_id), scratch)
                 results.append(result)
                 tars.append(tar)
             if not results or (self.layout == "layer" and len(results) > MAX_LAYERS_PER_ROOT):
@@ -441,9 +324,8 @@ class RafsConverter:
         except Exception as exc:  # noqa: BLE001 - best-effort cleanup on failure
             _LOG.warning("could not release layer claim for %s: %s", diff_id, exc)
 
-    def _layer(self, repository, descriptor, diff_id, scratch, *, local=None, fetch_layer=None):
-        """Claim, convert, pack and commit one layer, or reuse its bootstrap.
-        ``local`` is the layer as an uncompressed tar already on disk."""
+    def _layer(self, open_blob, descriptor, diff_id, scratch):
+        """Claim, convert, pack and commit one layer, or reuse its bootstrap."""
         converter = converter_identity(self.layout, self.nydusd_blobs)
         while True:
             claim = self.index.claim_layer(diff_id, converter, self.owner)
@@ -453,11 +335,7 @@ class RafsConverter:
         claimed = claim["state"] == "claimed"
         try:
             need_tar = self.verifier is not None or claim["state"] != "complete"
-            fetcher = fetch_layer or (lambda desc, did, scr: self._download(repository, desc, did, scr))
-            if local is not None:
-                tar, descriptor = Path(local), {"mediaType": "application/vnd.oci.image.layer.v1.tar"}
-            else:
-                tar = fetcher(descriptor, diff_id, scratch) if need_tar else None
+            tar = self._read_layer(open_blob, descriptor, diff_id, scratch) if need_tar else None
             if claim["state"] == "complete":
                 key = bootstrap_key(self.store.prefix, require_digest(claim["bootstrap"])[7:])
                 compressed = self.store.get(key, MAX_BOOTSTRAP_BYTES)
@@ -471,10 +349,10 @@ class RafsConverter:
                 # Converted before its chunks' encodings were checked: convert it again.
                 self._count("layers_repaired")
                 if tar is None:
-                    tar = fetcher(descriptor, diff_id, scratch)
+                    tar = self._read_layer(open_blob, descriptor, diff_id, scratch)
             work = scratch / diff_id[7:19]
             (work / "blobs").mkdir(parents=True)
-            layer, gzipped = tar, descriptor.get("mediaType", "").endswith(("gzip", "tar.gzip"))
+            layer, gzipped = tar, descriptor.get("mediaType", "").endswith("gzip")
             with self._timed("layer_order"):
                 if path_ordered_layer(tar, work / "ordered.tar"):  # The verifier still reads the original.
                     layer, gzipped = work / "ordered.tar", False
@@ -516,48 +394,43 @@ class RafsConverter:
                 self._release_layer(diff_id, converter)
             raise
 
-    def _download(self, repository, descriptor, diff_id, scratch):
-        """The layer from our registry (no upstream pulls), digest and diff_id checked."""
+    @staticmethod
+    def _read_layer(open_blob, descriptor, diff_id, scratch):
+        """Verify the compressed blob digest and the uncompressed layer identity."""
+        def copy_digest(stream, path):
+            digest = hashlib.sha256()
+            with path.open("wb") as output:
+                while chunk := stream.read(1 << 20):
+                    digest.update(chunk)
+                    output.write(chunk)
+            return "sha256:" + digest.hexdigest()
+
         media = descriptor.get("mediaType", "")
-        target = scratch / (require_digest(descriptor.get("digest"))[7:] + ".layer")
+        blob = require_digest(descriptor.get("digest"))
+        # Scratch belongs to this conversion. Only reuse a verified pair of identities.
+        target = scratch / f"{blob[7:]}-{diff_id[7:]}.layer"
         if target.exists():
             return target
-        is_zstd = "zstd" in media
-        part = Path(str(target) + (".zst.part" if is_zstd else ".part"))
-        digest = hashlib.sha256()
-        with self.registry.client.open_blob(repository, descriptor["digest"]) as response, \
-                open(part, "wb") as stream:
-            while chunk := response.read(1 << 20):
-                digest.update(chunk)
-                stream.write(chunk)
-        if "sha256:" + digest.hexdigest() != descriptor["digest"]:
-            part.unlink(missing_ok=True)
-            raise ValueError("layer blob identity mismatch")
-        diff = hashlib.sha256()
-        if is_zstd:
-            unpacked = Path(str(target) + ".part")
+        source = target.with_suffix(".zst") if "zstd" in media else target
+        with open_blob(blob) as stream:
+            if copy_digest(stream, source) != blob:
+                raise ValueError("layer blob identity mismatch")
+
+        # nydus-image can consume gzip directly. Only zstd needs an unpacked copy.
+        if "zstd" in media:
             try:
-                with zstd_stream.open(part, "rb") as reader, open(unpacked, "wb") as writer:
-                    while chunk := reader.read(1 << 20):
-                        diff.update(chunk)
-                        writer.write(chunk)
+                with zstd_stream.open(source, "rb") as stream:
+                    actual = copy_digest(stream, target)
             except zstd_stream.ZstdError as exc:
-                unpacked.unlink(missing_ok=True)
                 raise ValueError(f"invalid zstd OCI layer: {exc}") from exc
-            finally:
-                part.unlink(missing_ok=True)
-            if "sha256:" + diff.hexdigest() != diff_id:
-                unpacked.unlink(missing_ok=True)
-                raise ValueError("layer diff_id does not match the image config")
-            os.replace(unpacked, target)
-            return target
-        with (gzip.open if media.endswith(("gzip", "tar.gzip")) else open)(part, "rb") as stream:
-            while chunk := stream.read(1 << 20):
-                diff.update(chunk)
-        if "sha256:" + diff.hexdigest() != diff_id:
-            part.unlink(missing_ok=True)
+            source.unlink()
+        elif media.endswith("gzip"):
+            with gzip.open(source, "rb") as stream:
+                actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+        else:
+            actual = blob
+        if actual != diff_id:
             raise ValueError("layer diff_id does not match the image config")
-        os.replace(part, target)
         return target
 
     def _pack(self, bootstrap, blob, work, diff_id):
@@ -724,56 +597,6 @@ class RafsConverter:
         return {"root": root, "components": digests, "source_image": config_digest, "metrics": dict(self.metrics)}
 
 
-
-def attach_converted_environment(
-    client,
-    repository,
-    reference,
-    *,
-    attach_tag,
-    root_digest,
-    source_image,
-    delete_replaced=False,
-):
-    """Tag an annotated copy of ``repository:reference`` and optionally delete the replaced manifest."""
-    document, headers = client.manifest_document(repository, reference)
-    if document.get("config", {}).get("digest") != source_image:
-        raise ValueError("the image changed during conversion")
-    old_digest = next(
-        (
-            str(value).strip()
-            for key, value in (headers or {}).items()
-            if key.lower() == "docker-content-digest" and str(value).strip()
-        ),
-        "",
-    )
-    if not old_digest and delete_replaced:
-        old_digest = content_digest(canonical_bytes(document))
-    annotated = strip_environment_annotation(document)
-    annotated["annotations"] = {**annotated.get("annotations", {}), ENVIRONMENT_ANNOTATION: root_digest}
-    payload = canonical_bytes(annotated)
-    new_digest = content_digest(payload)
-    client.put_manifest(repository, attach_tag, payload, media_type=document["mediaType"])
-    if (
-        delete_replaced
-        and attach_tag == reference
-        and old_digest
-        and old_digest != new_digest
-        and not str(reference).startswith("sha256:")
-    ):
-        try:
-            client.delete_manifest(repository, old_digest)
-        except RegistryRequestError as exc:
-            if exc.status_code != 404:
-                _LOG.warning(
-                    "could not delete replaced pre-annotation manifest %s@%s: %s",
-                    repository,
-                    old_digest,
-                    exc,
-                )
-    return new_digest
-
-
 def rafs_build_publisher(registry, store, index, signing_key, work_root):
     """A builder's last step: the built image converted into the chunk store.
 
@@ -785,47 +608,32 @@ def rafs_build_publisher(registry, store, index, signing_key, work_root):
     from .build_deadline import _measure
     from .managed_registry import registry_repository_tag_from_image_ref
 
-    class _RafsBuildPublisher:
-        def _converter(self):
-            return RafsConverter(
-                registry,
-                store.object_store(),
-                index,
-                signing_key,
-                Path(work_root),
-                nydus_image=store.nydus_image,
-                layout=store.mount_granularity,
-                nydusd_blobs=store.nydusd is not None,
-            )
+    def publish(spec, archive=None):
+        coordinates = registry_repository_tag_from_image_ref(spec.tag)
+        if coordinates is None:
+            raise ValueError("chunk-store publication needs an image in the managed registry")
+        started = time.monotonic()
+        converter = RafsConverter(
+            registry, store.object_store(), index, signing_key, Path(work_root), nydus_image=store.nydus_image,
+            layout=store.mount_granularity, nydusd_blobs=store.nydusd is not None,
+        )
+        if archive is None:
+            result = converter.convert(*coordinates, attach_tag=coordinates[1], delete_replaced=True)
+        else:
+            result = converter.convert_oci_tar(archive)
+        _measure("rafs_convert_ms", round((time.monotonic() - started) * 1000, 3))
+        for name, value in result["metrics"].items():
+            _measure("rafs_" + name, value)
+        return result
 
+    class _RafsBuildPublisher:
         def __call__(self, spec):
-            coordinates = registry_repository_tag_from_image_ref(spec.tag)
-            if coordinates is None:
-                raise ValueError("chunk-store publication needs an image in the managed registry")
-            repository, tag = coordinates
-            started = time.monotonic()
-            result = self._converter().convert(
-                repository, tag, attach_tag=tag, delete_replaced=True
-            )  # The build owns its tag.
-            _measure("rafs_convert_ms", round((time.monotonic() - started) * 1000, 3))
-            for name, value in result["metrics"].items():
-                _measure("rafs_" + name, value)
-            return result["image_manifest"]
+            return publish(spec)["image_manifest"]
 
         def publish_oci_tar(self, spec, oci_tar: Path) -> dict:
-            coordinates = registry_repository_tag_from_image_ref(spec.tag)
-            if coordinates is None:
-                raise ValueError("chunk-store publication needs an image in the managed registry")
-            started = time.monotonic()
-            result = self._converter().convert_oci_tar(Path(oci_tar))
-            _measure("rafs_convert_ms", round((time.monotonic() - started) * 1000, 3))
-            for name, value in result["metrics"].items():
-                _measure("rafs_" + name, value)
-            return {
-                "image_manifest": result["image_manifest"],
-                "environment_root": result["root"],
-                "source_image": result["source_image"],
-            }
+            result = publish(spec, oci_tar)
+            return {"image_manifest": result["image_manifest"], "environment_root": result["root"],
+                    "source_image": result["source_image"]}
 
     return _RafsBuildPublisher()
 

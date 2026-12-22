@@ -376,53 +376,41 @@ def load_environment(registry, digest):
     return ImmutableEnvironment.from_dict(json.loads(data)).authenticate(registry.trusted_keys)
 
 
-def attach_environment_to_image(
-    registry,
-    *,
-    image_repository,
-    image_reference,
-    environment_digest,
-    delete_replaced=False,
-):
-    """Add metadata to the existing OCI image; Docker's config/layers stay intact."""
+def annotated_image_manifest(document, root):
+    """Replace any inherited root while retaining unrelated OCI annotations."""
+    annotations = {**(document.get("annotations") or {}), ENVIRONMENT_ANNOTATION: root}
+    return canonical_bytes({**document, "annotations": annotations})
+
+
+def attach_environment_to_image(registry, *, image_repository, image_reference, environment_digest,
+                                delete_replaced=False):
     environment = load_environment(registry, environment_digest)
-    document, headers = registry.client.manifest_document(image_repository, image_reference)
-    if document.get("config", {}).get("digest") != environment.source_image:
-        raise ValueError("immutable environment does not match source OCI image")
-    old_digest = next(
-        (
-            str(value).strip()
-            for key, value in (headers or {}).items()
-            if key.lower() == "docker-content-digest" and str(value).strip()
-        ),
-        "",
+    return attach_converted_environment(
+        registry.client, image_repository, image_reference, attach_tag=image_reference,
+        root_digest=environment_digest, source_image=environment.source_image, delete_replaced=delete_replaced,
     )
-    if not old_digest and delete_replaced:
-        old_digest = content_digest(canonical_bytes(document))
-    annotations = dict(document.get("annotations") or {})
-    annotations[ENVIRONMENT_ANNOTATION] = environment_digest
-    document = document | {"annotations": annotations}
-    payload = canonical_bytes(document)
-    new_digest = content_digest(payload)
-    registry.client.put_manifest(image_repository, image_reference, payload,
-                                 media_type=document.get("mediaType", OCI_IMAGE))
-    if (
-        delete_replaced
-        and old_digest
-        and old_digest != new_digest
-        and not _DIGEST.fullmatch(image_reference)
-    ):
-        try:
-            registry.client.delete_manifest(image_repository, old_digest)
-        except RegistryRequestError as exc:
-            if exc.status_code != 404:
-                _LOG.warning(
-                    "could not delete replaced pre-annotation manifest %s@%s: %s",
-                    image_repository,
-                    old_digest,
-                    exc,
-                )
-    return new_digest
+
+
+def attach_converted_environment(client, repository, reference, *, attach_tag, root_digest, source_image,
+                                 delete_replaced=False):
+    """Re-read the source after conversion. Only replace a tag owned by this build."""
+    document, headers = client.manifest_document(repository, reference)
+    if document.get("config", {}).get("digest") != source_image:
+        raise ValueError("immutable environment does not match source OCI image")
+    payload = annotated_image_manifest(document, root_digest)
+    digest = content_digest(payload)
+    client.put_manifest(repository, attach_tag, payload, media_type=document.get("mediaType", OCI_IMAGE))
+    if delete_replaced and attach_tag == reference and not reference.startswith("sha256:"):
+        old = next((str(v).strip() for k, v in (headers or {}).items()
+                    if k.lower() == "docker-content-digest" and str(v).strip()), "")
+        old = old or content_digest(canonical_bytes(document))
+        if old != digest:
+            try:
+                client.delete_manifest(repository, old)
+            except RegistryRequestError as exc:
+                if exc.status_code != 404:
+                    _LOG.warning("could not delete replaced pre-annotation manifest %s@%s: %s", repository, old, exc)
+    return digest
 
 
 def load_image_environment(registry, repository, reference, *, required=True):
