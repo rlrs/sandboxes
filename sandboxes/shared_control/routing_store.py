@@ -423,6 +423,22 @@ class RoutingStore(RoutingDemandMixin, RoutingGroupsMixin, RoutingTxBase):
         )
         return self._memoized_routes(rows, replace_all=False)
 
+    def _lock_creates(self, conn, sandbox_ids: list[str]) -> dict[str, _routing.SandboxRoute]:
+        # Lock missing IDs too. All creates acquire keys and rows in the same
+        # order, in two round trips regardless of the number of members.
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(key,0)) FROM unnest(%s::text[]) AS key",
+            ([self.schema + "/create/" + sid for sid in sorted(sandbox_ids)],),
+        )
+        return self._lock_sandbox_rows(conn, sandbox_ids)
+
+    def _lock_sandbox_rows(self, conn, sandbox_ids: list[str]) -> dict[str, _routing.SandboxRoute]:
+        rows = conn.execute(
+            f'{SANDBOXES_TABLE.select_sql} WHERE sandbox_id = ANY(%s) ORDER BY sandbox_id COLLATE "C" FOR UPDATE',
+            (sandbox_ids,),
+        )
+        return {row["sandbox_id"]: _routing._sandbox_route_from_row(row) for row in rows}
+
     def sandbox_routes_by_id_readonly(
         self, sandbox_ids: list[str]
     ) -> dict[str, _routing.SandboxRoute]:
@@ -712,15 +728,19 @@ class RoutingStore(RoutingDemandMixin, RoutingGroupsMixin, RoutingTxBase):
         """Apply a worker receipt only to the still-owned, non-deleting route."""
         with self._transaction() as conn:
             current = self._get_sandbox_unlocked(conn, route.sandbox_id)
-            if (
-                current is None
-                or current.delete_operation_id
-                or not _routing._same_sandbox_route_incarnation(current, route)
-            ):
-                return None
-            return self.upsert_sandbox(
-                route, allow_node_epoch_adoption=allow_node_epoch_adoption
-            )
+            return self._confirm_observation(conn, current, route, allow_node_epoch_adoption)
+
+    def _confirm_observation(
+        self, conn: Any, current: _routing.SandboxRoute | None,
+        route: _routing.SandboxRoute, allow_node_epoch_adoption: bool = True,
+    ) -> _routing.SandboxRoute | None:
+        if (
+            current is None
+            or current.delete_operation_id
+            or not _routing._same_sandbox_route_incarnation(current, route)
+        ):
+            return None
+        return self._upsert_sandbox(conn, current, route, allow_node_epoch_adoption)
 
     @transactional
     def upsert_sandbox(
@@ -729,35 +749,41 @@ class RoutingStore(RoutingDemandMixin, RoutingGroupsMixin, RoutingTxBase):
         *,
         allow_node_epoch_adoption: bool = True,
     ) -> _routing.SandboxRoute:
-        now = _routing.utc_now().isoformat()
         with self._transaction() as conn:
             existing = self._get_sandbox_unlocked(conn, route.sandbox_id)
-            if existing is not None and not _routing.route_update_is_current(
-                existing,
-                route,
-                allow_node_epoch_adoption=allow_node_epoch_adoption,
-            ):
-                return existing
-            activity_epoch = route.activity_epoch
-            if existing is not None and route.node_epoch == existing.node_epoch:
-                activity_epoch = max(activity_epoch, existing.activity_epoch)
-            route_epoch = max(1, route.route_epoch)
-            if existing is not None and route.generation == existing.generation:
-                route_epoch = max(route_epoch, existing.route_epoch)
-            stored = replace(
-                route,
-                activity_epoch=max(0, activity_epoch),
-                route_epoch=route_epoch,
-                created_at=(
-                    route.created_at
-                    or (existing.created_at if existing is not None else now)
-                ),
-                updated_at=now,
-            )
-            self._write_sandbox(conn, stored)
-            conn.execute(
-                "DELETE FROM pending WHERE sandbox_id = %s", (route.sandbox_id,)
-            )
+            return self._upsert_sandbox(conn, existing, route, allow_node_epoch_adoption)
+
+    def _upsert_sandbox(
+        self, conn: Any, existing: _routing.SandboxRoute | None,
+        route: _routing.SandboxRoute, allow_node_epoch_adoption: bool,
+    ) -> _routing.SandboxRoute:
+        now = _routing.utc_now().isoformat()
+        if existing is not None and not _routing.route_update_is_current(
+            existing,
+            route,
+            allow_node_epoch_adoption=allow_node_epoch_adoption,
+        ):
+            return existing
+        activity_epoch = route.activity_epoch
+        if existing is not None and route.node_epoch == existing.node_epoch:
+            activity_epoch = max(activity_epoch, existing.activity_epoch)
+        route_epoch = max(1, route.route_epoch)
+        if existing is not None and route.generation == existing.generation:
+            route_epoch = max(route_epoch, existing.route_epoch)
+        stored = replace(
+            route,
+            activity_epoch=max(0, activity_epoch),
+            route_epoch=route_epoch,
+            created_at=(
+                route.created_at
+                or (existing.created_at if existing is not None else now)
+            ),
+            updated_at=now,
+        )
+        self._write_sandbox_change(conn, existing, stored)
+        conn.execute(
+            "DELETE FROM pending WHERE sandbox_id = %s", (route.sandbox_id,)
+        )
         return stored
 
     @transactional
@@ -892,18 +918,21 @@ class RoutingStore(RoutingDemandMixin, RoutingGroupsMixin, RoutingTxBase):
             if delete_operation_id and existing.delete_operation_id != delete_operation_id:
                 return None
             self._delete_sandbox_unlocked(conn, existing)
-            if command is not None and command["kind"] != "group":
-                if command["kind"] != "create" or command["sandbox_id"] != sandbox_id:
-                    raise _routing.PlacementCommandRejected(
-                        "placement command cannot release this route"
-                    )
-                # Canonical create releases a provisional route only after a
-                # proven rejection/absence so this command may re-place it.
-                conn.execute(
-                    "UPDATE gateway_commands SET generation=NULL WHERE command_id=%s",
-                    (command["command_id"],),
-                )
+            self._release_create_command(conn, command, sandbox_id)
         return existing
+
+    def _release_create_command(self, conn, command, sandbox_id: str) -> None:
+        if command is not None and command["kind"] != "group":
+            if command["kind"] != "create" or command["sandbox_id"] != sandbox_id:
+                raise _routing.PlacementCommandRejected(
+                    "placement command cannot release this route"
+                )
+            # Canonical create releases a provisional route only after a
+            # proven rejection/absence so this command may re-place it.
+            conn.execute(
+                "UPDATE gateway_commands SET generation=NULL WHERE command_id=%s",
+                (command["command_id"],),
+            )
 
     @transactional
     def reconcile_sandboxes_for_node(
@@ -1310,18 +1339,26 @@ class RoutingStore(RoutingDemandMixin, RoutingGroupsMixin, RoutingTxBase):
         )
 
     def _write_sandbox(self, conn: Any, route: _routing.SandboxRoute) -> None:
-        previous = self._get_sandbox_unlocked(conn, route.sandbox_id)
+        self._write_sandbox_change(conn, self._get_sandbox_unlocked(conn, route.sandbox_id), route)
+
+    def _write_sandbox_change(
+        self, conn: Any, previous: _routing.SandboxRoute | None, route: _routing.SandboxRoute,
+    ) -> None:
         identities = [(route.node_id, route.job_id, route.node_url)]
         if previous is not None:
             identities.append((previous.node_id, previous.job_id, previous.node_url))
         if not self._same_capacity_projection(previous, route):
             self._capacity_fence(conn, *identities)
         SANDBOXES_TABLE.upsert(conn, route)
+        self._upsert_storage_dependency(conn, route)
+        # Assignment already advanced the high-water mark and cleared older
+        # storage dependencies. Receipts for that generation do neither.
+        if previous is not None and previous.generation == route.generation:
+            return
         conn.execute(
             "DELETE FROM sandbox_storage_dependencies WHERE sandbox_id = %s AND generation != %s",
             (route.sandbox_id, route.generation),
         )
-        self._upsert_storage_dependency(conn, route)
         conn.execute(
             """INSERT INTO sandbox_generation_hwm (sandbox_id, generation) VALUES (%s, %s)
             ON CONFLICT(sandbox_id) DO UPDATE SET generation =

@@ -18,26 +18,13 @@ from http import HTTPStatus
 import json
 import re
 from typing import Any, Callable
-from uuid import uuid4
 
-from ..control_state import detached_heartbeat
-from ..metrics import record_sandbox_scheduled
 from ..models import NodeHeartbeat
 from ..placement_choice import FleetView, PlacementRequest
-from ..routing import (
-    PendingSandboxDemand, SandboxGroup, SandboxGroupDeletedError, SandboxRoute, SandboxRouteAllocation,
-)
+from ..routing import SandboxGroup, SandboxGroupDeletedError, SandboxRoute
 from ..sandbox import SandboxSpec, sandbox_spec_fingerprint
-from ..worker_receipts import (
-    route_with_sandbox_record, sandbox_create_request_body, sandbox_record_matches_route,
-)
-from .create import (
-    SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS, CreatePlacement, sandbox_incarnation,
-    image_check_rejection_reason, is_duplicate_sandbox_response, node_create_may_still_be_running,
-    node_create_rejection_reason,
-)
+from .create import Created, CreateMember, CreatePlacement, placement_request
 from .fleet import heartbeat_has_image
-from .placement import sandbox_required_capabilities
 
 GROUP_PATH = "/v1/sandboxes:batch"
 # A member id appends "-dddd", within the 64 characters of a sandbox id.
@@ -92,17 +79,6 @@ def parse_group_request(raw: object) -> GroupRequest:
     return request
 
 
-@dataclass(eq=False)
-class _Member:
-    spec: SandboxSpec
-    route: SandboxRoute | None = None  # Its intent, once it has one.
-    pending: PendingSandboxDemand | None = None
-
-    @property
-    def id(self) -> str:
-        return self.spec.id
-
-
 # placement_queue finishes a group command whose 503 delivered members (same name there).
 GROUP_DELIVERED_HEADER = "X-UCloud-Group-Delivered"
 
@@ -126,63 +102,64 @@ class GroupCreate:
     def create(
         self, ex: Any, group: SandboxGroup, policy: str, root: Any,
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
-        specs = [SandboxSpec.from_dict({**group.spec, "id": member}) for member in group.member_ids()]
-        routes = self.store.sandbox_routes_by_id_readonly([spec.id for spec in specs])
+        ids = group.member_ids()
+        template = SandboxSpec.from_dict({**group.spec, "id": ids[0]})
+        routes = self.store.sandbox_routes_by_id_readonly(ids)
         results: dict[str, dict[str, Any]] = {}
-        unplaced: list[_Member] = []
-        replays: dict[str, list[_Member]] = {}
-        for spec in specs:
-            route = routes.get(spec.id)
+        unplaced: list[CreateMember] = []
+        replays: dict[str, list[CreateMember]] = {}
+        for sid in ids:
+            spec = replace(template, id=sid)
+            route = routes.get(sid)
             if route is None and spec.id not in group.placed:
-                unplaced.append(_Member(spec))
+                unplaced.append(CreateMember(spec))
             elif route is None or route.delete_operation_id:  # Deleted since the group confirmed it.
                 results[spec.id] = _result(spec.id, "deleted")
             elif route.spec_hash != sandbox_spec_fingerprint(spec):
                 results[spec.id] = _conflict(spec.id)
             elif route.state.lower() in {"creating", "unknown"}:
                 # An ambiguous earlier attempt: replay that incarnation where it is.
-                replays.setdefault(route.job_id, []).append(_Member(spec, route))
+                replays.setdefault(route.job_id, []).append(CreateMember(spec, route, replay=True))
             else:
                 results[spec.id] = _result(spec.id, route.state.lower(), route)
-        spec_dict = specs[0].to_dict()
-        request = PlacementRequest(
-            specs[0].requested_resources(), capabilities=sandbox_required_capabilities(spec_dict),
-            image=specs[0].image, spec=spec_dict,
-        )
+        request = placement_request(template)
         root.set_attribute("sandbox.group.unplaced", len(unplaced))
         excluded: set[str] = set()
         reason = ""
-        view = self.creates.view()
         for round_index in range(GROUP_ROUNDS):
-            batches: list[tuple[NodeHeartbeat, list[_Member]]] = []
-            ready = {node.job_id: node for node in view.nodes}
-            for job_id, members in replays.items() if round_index == 0 else ():
-                if job_id in ready:
-                    batches.append((ready[job_id], members))
-                else:
-                    results.update({m.id: _result(m.id, "creating", m.route) for m in members})
+            if not unplaced and not replays:
+                break
+            view = self.creates.view()
             try:
                 planned, unplaced = self._plan(view, request, unplaced, excluded, policy, group, results)
             except SandboxGroupDeletedError:
-                for member in unplaced:  # Intents written before the delete are its to remove.
+                for member in unplaced:  # Delete owns any intents already written.
                     if member.route is not None:
-                        self.creates.overlay.release(member.route.job_id, sandbox_incarnation(member.route))
-                results.update({m.id: _result(m.id, "deleted") for m in unplaced})
-                planned, unplaced = [], []
-            if not batches + planned:
+                        self.creates.release(member.route)
+                results.update({sid: _result(sid, "deleted") for sid in ids})
+                unplaced = []
                 break
-            for outcome, rejected in self._run(ex, group, request, batches + planned):
+
+            # Fresh placements and replays on the same worker share its image check.
+            ready = {node.job_id: node for node in view.nodes}
+            for job_id, members in replays.items():
+                if job_id in ready:
+                    planned.setdefault(job_id, []).extend(members)
+                else:
+                    results.update({m.id: _result(m.id, "creating", m.route) for m in members})
+            replays.clear()
+            if not planned:
+                break
+            batches = [(ready[job_id], members) for job_id, members in planned.items()]
+            for outcome, rejected in self._run(ex, group, batches):
                 results.update(outcome)
                 for member, reason in rejected:
                     excluded.add(member.route.job_id)
                     unplaced.append(member)
             root.set_attribute("sandbox.group.rounds", round_index + 1)
-            if not unplaced:
-                break
-            view = self.creates.view()
-        for member in unplaced:
-            results[member.id] = self._leave_pending(member, reason or "no_ready_node")
-        members = [results[spec.id] for spec in specs]
+        if unplaced:
+            results.update(self._leave_pending(group, unplaced, reason or "no_ready_node"))
+        members = [results[sid] for sid in ids]
         counts: dict[str, int] = {}
         for item in members:
             counts[item["status"]] = counts.get(item["status"], 0) + 1
@@ -209,14 +186,14 @@ class GroupCreate:
         return (HTTPStatus.CREATED if created else HTTPStatus.OK), payload, {}
 
     def _plan(
-        self, view: FleetView, request: PlacementRequest, members: list[_Member],
+        self, view: FleetView, request: PlacementRequest, members: list[CreateMember],
         excluded: set[str], policy: str, group: SandboxGroup, results: dict[str, dict[str, Any]],
-    ) -> tuple[list[tuple[NodeHeartbeat, list[_Member]]], list[_Member]]:
+    ) -> tuple[dict[str, list[CreateMember]], list[CreateMember]]:
         """Pack ``members`` and write each worker's intents in one transaction.
         Returns the batches and the members the view fits nowhere."""
 
         if not members:
-            return [], []
+            return {}, []
         require_digest = self.creates.registry_refs.requires_digest_identity(request.image)
         resident = frozenset(
             node.job_id for node in view.nodes
@@ -231,171 +208,83 @@ class GroupCreate:
             )
             holds = [(item.heartbeat.job_id, self.creates.overlay.hold(item.heartbeat, request))
                      for item in slices for _member in range(item.count)]
+        batches = {}
         try:
-            return self._write_plan(slices, request, members, group, results)
+            for item in slices:
+                chosen, members = members[:item.count], members[item.count:]
+                placed = self.creates.assign(chosen, item.heartbeat, request, group_id=group.group_id)
+                for member in set(chosen).difference(placed):
+                    # Another request won this id, or the route changed during a move.
+                    results[member.id] = (_conflict(member.id) if member.route is None
+                                          else _result(member.id, "creating", member.route))
+                if placed:
+                    batches[item.heartbeat.job_id] = placed
+            return batches, members
         finally:
-            for hold in holds:  # Each placed member holds its own reservation by now.
+            for hold in holds:
                 self.creates.overlay.release(*hold)
 
-    def _write_plan(
-        self, slices: tuple[Any, ...], request: PlacementRequest, members: list[_Member], group: SandboxGroup,
-        results: dict[str, dict[str, Any]],
-    ) -> tuple[list[tuple[NodeHeartbeat, list[_Member]]], list[_Member]]:
-        batches, remaining = [], list(members)
-        for item in slices:
-            chosen, remaining = remaining[:item.count], remaining[item.count:]
-            heartbeat = detached_heartbeat(item.heartbeat)
-            fresh = [member for member in chosen if member.route is None]
-            moving = [member for member in chosen if member.route is not None]
-            operations = {member.id: f"create-{uuid4().hex}" for member in chosen}
-            placed: list[_Member] = []
-            for member, intent in zip(fresh, self.store.reserve_create_intents(
-                [self._allocation(member.spec, heartbeat) for member in fresh],
-                spec_hashes=[sandbox_spec_fingerprint(member.spec) for member in fresh],
-                operation_ids=[operations[member.id] for member in fresh], group_id=group.group_id,
-            ) if fresh else ()):
-                if intent is None:
-                    results[member.id] = _conflict(member.id)
-                elif intent[0].create_operation_id != operations[member.id]:
-                    # Another create holds this id; a repeat of the request replays it.
-                    results[member.id] = _result(member.id, "creating", intent[0])
-                else:
-                    member.route, member.pending = intent
-                    self.creates._ensure_reference(member.spec, member.route)
-                    placed.append(member)
-            for member, route in zip(moving, self.store.retarget_create_intents(
-                [(member.route, self._allocation(member.spec, heartbeat), operations[member.id])
-                 for member in moving], group_id=group.group_id,
-            ) if moving else ()):
-                if route is None:  # Deleted or answered since: a repeat reports it.
-                    results[member.id] = _result(member.id, "creating", member.route)
-                    continue
-                previous, member.route = member.route, route
-                try:
-                    self.creates._ensure_reference(member.spec, route)
-                finally:
-                    self.creates.registry_refs.release_route_reference(previous)
-                placed.append(member)
-            for member in placed:
-                self.creates.overlay.reserve(item.heartbeat, sandbox_incarnation(member.route), request)
-            if placed:
-                batches.append((item.heartbeat, placed))
-        return batches, remaining
-
-    @staticmethod
-    def _allocation(spec: SandboxSpec, heartbeat: NodeHeartbeat) -> SandboxRouteAllocation:
-        return SandboxRouteAllocation(
-            sandbox_id=spec.id, node_id=heartbeat.node_id, job_id=heartbeat.job_id,
-            node_url=heartbeat.node_url or "", resources=spec.requested_resources(),
-            spec=spec.to_dict(), node_epoch=heartbeat.node_epoch,
-            activity_epoch=heartbeat.activity_epoch,
-        )
-
-    def _run(self, ex: Any, group: SandboxGroup, request: PlacementRequest,
-             batches: list[tuple[NodeHeartbeat, list[_Member]]]) -> list[Any]:
+    def _run(self, ex: Any, group: SandboxGroup,
+             batches: list[tuple[NodeHeartbeat, list[CreateMember]]]) -> list[Any]:
         """Each worker's batch on its own thread; member POSTs share one pool."""
 
         width = min(MAX_GROUP_DISPATCH, sum(len(members) for _node, members in batches))
         with ThreadPoolExecutor(len(batches)) as workers, ThreadPoolExecutor(width) as posts:
             return [future.result() for future in [
-                workers.submit(in_context(self._run_batch), ex, group, request, shared, members, posts)
+                workers.submit(in_context(self._run_batch), ex, group, shared, members, posts)
                 for shared, members in batches
             ]]
 
     def _run_batch(
-        self, ex: Any, group: SandboxGroup, request: PlacementRequest,
-        shared: NodeHeartbeat, members: list[_Member], posts: ThreadPoolExecutor,
-    ) -> tuple[dict[str, dict[str, Any]], list[tuple[_Member, str]]]:
-        """One worker's members: their results, and the definitely rejected."""
-
-        heartbeat, node_url = detached_heartbeat(shared), shared.node_url or ""
+        self, ex: Any, group: SandboxGroup, shared: NodeHeartbeat,
+        members: list[CreateMember], posts: ThreadPoolExecutor,
+    ) -> tuple[dict[str, dict[str, Any]], list[tuple[CreateMember, str]]]:
+        """One image check and confirmation transaction for all members on a worker."""
         results: dict[str, dict[str, Any]] = {}
-        rejected: list[tuple[_Member, str]] = []
-        image_response = ex.ensure_image_for_create(heartbeat, request.image)  # Once per worker.
-        if image_response is not None and image_response.json().get("error_code") == "image_warmup_pending":
-            # The pull continues; the members keep their incarnations here.
-            return {m.id: _result(m.id, "creating", m.route, error_code="image_warmup_pending")
-                    for m in members}, []
-        if image_response is not None and image_response.status >= 400:
-            reason = image_check_rejection_reason(image_response)
-            for member in members:
-                if reason is not None:
-                    self.creates.overlay.release(member.route.job_id, sandbox_incarnation(member.route))
-                    rejected.append((member, reason))
-                else:
-                    self.creates._abandon(member.spec, member.route, f"image_pull_http_{image_response.status}")
-                    results[member.id] = _result(member.id, "failed", error_code="image_pull_failed",
-                                                 pull=image_response.json())
-            return results, rejected
-        responses = [posts.submit(
-            in_context(ex.proxy_request), node_url, "/v1/sandboxes", method="POST",
-            body=sandbox_create_request_body(member.spec, member.route),
-            timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
-        ) for member in members]
-        accepted: list[tuple[_Member, dict[str, Any]]] = []
-        for member, future in zip(members, responses):
-            response, route = future.result(), member.route
-            duplicate = is_duplicate_sandbox_response(response, member.id)
-            record = (ex.sandbox_record_on_node(node_url, member.id) if duplicate
-                      else response.json().get("sandbox") if 200 <= response.status < 300 else None)
-            reason = node_create_rejection_reason(response)
-            if isinstance(record, dict) and sandbox_record_matches_route(record, route, member.spec):
-                accepted.append((member, record))
-            elif reason is not None:
-                self.creates.overlay.release(route.job_id, sandbox_incarnation(route))
-                rejected.append((member, reason))
-            elif (
-                duplicate
-                and isinstance(record, dict)
-                and int(record.get("generation") or 0) < route.generation
-            ):
-                # The worker still holds an older superseded incarnation rather
-                # than this route's generation; reject this node so we never
-                # pin the newer generation as `creating` in a 409 deadlock.
-                self.creates.overlay.release(route.job_id, sandbox_incarnation(route))
-                rejected.append((member, "node_superseded_incarnation"))
-            elif duplicate or 200 <= response.status < 300 or node_create_may_still_be_running(response):
-                # The worker may hold this incarnation: keep its route and charge.
-                results[member.id] = _result(member.id, "creating", route,
-                                             error_code=str(response.json().get("error_code") or ""))
+        rejected: list[tuple[CreateMember, str]] = []
+        try:
+            outcomes = self.creates.dispatch(ex, shared, members, group_id=group.group_id, posts=posts)
+        except SandboxGroupDeletedError:
+            return {m.id: _result(m.id, "deleted") for m in members}, []
+        accepted: list[tuple[CreateMember, Created]] = []
+        for member, result in outcomes.items():
+            if isinstance(result, Created):
+                accepted.append((member, result))
+            elif result.kind == "rejected":
+                rejected.append((member, result.reason))
+            elif result.kind == "image_failed":
+                results[member.id] = _result(member.id, "failed", error_code="image_pull_failed",
+                                             pull=result.response.json())
+            elif result.kind == "failed":
+                results[member.id] = _result(member.id, "failed", status_code=int(result.response.status),
+                                             error=result.response.json().get("error") or "node create failed")
             else:
-                self.creates.overlay.release(route.job_id, sandbox_incarnation(route))
-                removed = self.store.delete_sandbox_if_current(
-                    member.id, generation=route.generation, create_operation_id=route.create_operation_id)
-                if removed is not None:
-                    self.creates.registry_refs.release_route_reference(removed)
-                results[member.id] = _result(member.id, "failed", status_code=int(response.status),
-                                             error=response.json().get("error") or "node create failed")
-        confirmed = self.store.confirm_creates(
-            [route_with_sandbox_record(member.route, record) for member, record in accepted],
-            group_id=group.group_id,
-        ) if accepted else []
-        for (member, record), route in zip(accepted, confirmed):
-            if route is None:  # Deleted while it was being created.
-                ex.delete_unowned_create(route_with_sandbox_record(member.route, record))
-                results[member.id] = _result(member.id, "deleted")
-                continue
-            record_sandbox_scheduled(
-                self.creates.metrics_store, sandbox_id=member.id, route=route,
-                resources=member.spec.requested_resources(), pending=member.pending,
+                results[member.id] = _result(member.id, "creating", member.route, error_code=result.reason)
+        if accepted:
+            confirmed = self.store.confirm_creates(
+                [receipt.route for _, receipt in accepted], group_id=group.group_id,
             )
-            results[member.id] = _result(member.id, route.state.lower(), route, sandbox=record)
+            for (member, receipt), route in zip(accepted, confirmed, strict=True):
+                if route is None:
+                    ex.delete_unowned_create(receipt.route)
+                    results[member.id] = _result(member.id, "deleted")
+                else:
+                    self.creates.scheduled(member, route)
+                    results[member.id] = _result(member.id, route.state.lower(), route, sandbox=receipt.record)
         return results, rejected
 
-    def _leave_pending(self, member: _Member, reason: str) -> dict[str, Any]:
-        """No worker took it: drop its intent, if any, and queue fenced demand."""
-
-        if member.route is None:
-            self.store.upsert_pending(
-                member.id,
-                member.spec.requested_resources(),
-                failure_reason=reason,
-                resource_class=member.spec.resource_class,
-                gpu=member.spec.gpu,
-            )
-        elif self.creates._abandon(member.spec, member.route, reason) is None:
-            return _result(member.id, "creating", member.route)  # Its route changed meanwhile.
-        return _result(member.id, "pending", error_code=reason)
+    def _leave_pending(
+        self, group: SandboxGroup, members: list[CreateMember], reason: str,
+    ) -> dict[str, dict[str, Any]]:
+        try:
+            deferred, _ = self.creates.release_intents(members, reason, group_id=group.group_id)
+        except SandboxGroupDeletedError:
+            return {m.id: _result(m.id, "deleted") for m in members}
+        return {
+            m.id: (_result(m.id, "pending", error_code=reason) if m.id in deferred
+                   else _result(m.id, "creating", m.route))
+            for m in members
+        }
 
     def status(self, group_id: str) -> tuple[int, dict[str, Any]]:
         group = self.store.sandbox_group(group_id)
@@ -428,8 +317,6 @@ class GroupCreate:
         if group is None:
             return HTTPStatus.NOT_FOUND, {"error": "sandbox group not found"}, {}
         routed = sorted(self.store.sandbox_routes_by_id_readonly(group.member_ids()))
-        for member in set(group.member_ids()) - set(routed):
-            self.store.clear_pending(member)
         with ThreadPoolExecutor(MEMBER_DELETE_CONCURRENCY) as pool:
             answers = list(pool.map(in_context(delete_sandbox), routed))
         outcomes = [{"id": member, "status_code": status, **({"error": body.get("error")} if status >= 300 else {})}

@@ -10,30 +10,29 @@ incarnation on the same worker.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 import json
 import random
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from ..admission import ADMISSION_WAIT_HEADER
 from ..control_state import ControlStateStore, detached_heartbeat
 from ..metrics import MetricsStore, record_sandbox_scheduled
-from ..models import NodeHeartbeat, ResourceQuantity, sandbox_route_state_from_observation, utc_now
+from ..models import NodeHeartbeat, ResourceQuantity, SandboxDemand, utc_now
 from ..placement_choice import (
     DEFAULT_K, FleetView, InflightOverlay, PlacementRequest, PowerOfKChooser, SandboxIncarnation,
     node_fits,
 )
 from ..routing import (
-    PendingSandboxDemand, RoutingStore, SandboxGroup, SandboxRoute, SandboxRouteAllocation,
-    SandboxRouteConflictError,
+    CreateIntent, PendingSandboxDemand, RoutingStore, SandboxGroup, SandboxRoute, SandboxRouteAllocation,
 )
 from ..sandbox import SandboxSpec, sandbox_spec_fingerprint, sandbox_specs_match
 from ..telemetry import Telemetry
-from ..worker_receipts import (
-    route_with_sandbox_record, sandbox_create_request_body, sandbox_record_matches_route,
-)
+from ..worker_receipts import matching_sandbox_route, record_generation, sandbox_create_request_body
 from .node_rpc import ProxiedResponse
 from .placement import sandbox_required_capabilities
 from .registry_refs import RegistryImageReferenceUnavailable, RegistryReferences
@@ -71,6 +70,52 @@ class SandboxShapeUnschedulableError(ValueError):
         self.maximum = maximum
 
 
+@dataclass(eq=False)
+class CreateMember:
+    spec: SandboxSpec
+    route: SandboxRoute | None = None
+    pending: PendingSandboxDemand | None = None
+    replay: bool = False  # A previous POST may have reached this worker.
+
+    @property
+    def id(self) -> str:
+        return self.spec.id
+
+    def intent(self, node: NodeHeartbeat) -> CreateIntent:
+        allocation = SandboxRouteAllocation(
+            sandbox_id=self.id, node_id=node.node_id, job_id=node.job_id, node_url=node.node_url or "",
+            resources=self.spec.requested_resources(), spec=self.spec.to_dict(),
+            node_epoch=node.node_epoch, activity_epoch=node.activity_epoch,
+        )
+        return CreateIntent(allocation, sandbox_spec_fingerprint(self.spec), f"create-{uuid4().hex}", self.route)
+
+
+@dataclass(frozen=True)
+class Created:
+    route: SandboxRoute
+    record: dict[str, Any]
+    response: ProxiedResponse | None = None  # Absent on recovery by GET.
+
+
+@dataclass(frozen=True)
+class CreateFailure:
+    kind: Literal["rejected", "pending", "invalid", "failed", "image_failed"]
+    response: ProxiedResponse
+    reason: str = ""
+
+
+def placement_request(spec: SandboxSpec) -> PlacementRequest:
+    raw = spec.to_dict()
+    return PlacementRequest(
+        spec.requested_resources(), capabilities=sandbox_required_capabilities(raw), image=spec.image, spec=raw,
+    )
+
+
+def _receipt(member: CreateMember, record: Any, response: ProxiedResponse | None = None) -> Created | None:
+    route = matching_sandbox_route(record, member.route, member.spec)
+    return Created(route, record, response) if route else None
+
+
 class CreatePlacement:
     """One overlay and chooser per process, shared by every request thread.
 
@@ -99,335 +144,331 @@ class CreatePlacement:
             ttl_seconds=self.heartbeat_ttl_seconds,
         )
 
-    def create(
-        self,
-        state: Any,
-        spec: SandboxSpec,
-        root: Any,
-        *,
-        headers: Any = None,
-        excluded_job_ids: tuple[str, ...] = (),
-        last_failure_reason: str = "",
-    ) -> GatewayResponse:
-        spec_dict = spec.to_dict()
-        request = PlacementRequest(
-            spec.requested_resources(), capabilities=sandbox_required_capabilities(spec_dict),
-            image=spec.image, spec=spec_dict,
+    def assign(
+        self, members: list[CreateMember], node: NodeHeartbeat, request: PlacementRequest, *, group_id: str = "",
+    ) -> list[CreateMember]:
+        """Only charge and dispatch intents won by this request."""
+        intents = [member.intent(node) for member in members]
+        assigned = self.routing_store.assign_creates(intents, group_id=group_id)
+        owned = []
+        for member, intent, result in zip(members, intents, assigned, strict=True):
+            member.replay = False
+            if result is None:  # Spec conflict or lost ownership while moving.
+                continue
+            route, pending = result
+            member.route = route
+            if route.create_operation_id != intent.operation_id:
+                member.replay = True
+                continue
+            if intent.previous is None:
+                member.pending = pending
+            try:
+                self.registry_refs.ensure_route_reference(route, touch=True)
+            except RegistryImageReferenceUnavailable:
+                self.release_intents([member], "registry_lease_unavailable", group_id=group_id)
+                raise
+            finally:
+                if intent.previous is not None:
+                    self.registry_refs.release_route_reference(intent.previous)
+            self.overlay.reserve(node, sandbox_incarnation(route), request)
+            owned.append(member)
+        return owned
+
+    def release(self, route: SandboxRoute) -> None:
+        self.overlay.release(route.job_id, sandbox_incarnation(route))
+
+    def release_intents(
+        self, members: list[CreateMember], reason: str | None, *, group_id: str = "",
+    ) -> tuple[dict[str, SandboxRoute | None], SandboxDemand | None]:
+        """Only release registry leases for intents removed by the committed transaction."""
+        for member in members:
+            if member.route is not None:
+                self.release(member.route)
+        spec = members[0].spec
+        deferred, demand = self.routing_store.release_create_intents(
+            group_id, {m.id: m.route for m in members}, spec.requested_resources(),
+            failure_reason=reason, resource_class=spec.resource_class, gpu=spec.gpu,
         )
-        spec_hash = sandbox_spec_fingerprint(spec)
-        excluded, reason, rejections = set(excluded_job_ids), last_failure_reason, 0
-        route: SandboxRoute | None = None
-        pending: PendingSandboxDemand | None = None
-        root.set_attribute("sandbox.placement.mode", "power_of_k")
-        holds: list[tuple[str, Any]] = []  # This choice's provisional overlay charge.
+        for route in deferred.values():
+            if route is not None:
+                self.registry_refs.release_route_reference(route)
+        return deferred, demand
 
-        def release_hold():
-            while holds:
-                self.overlay.release(*holds.pop())
+    def dispatch(
+        self, state: Any, node: NodeHeartbeat, members: list[CreateMember], *,
+        group_id: str = "", posts: ThreadPoolExecutor | None = None,
+        headers: Any = None, short_wait: bool = False,
+    ) -> dict[CreateMember, Created | CreateFailure]:
+        """Run one worker's batch. Singles run inline, groups share a bounded POST pool."""
+        for member in members:
+            if member.replay:  # A previous process may have crashed before acquiring the lease.
+                self.registry_refs.ensure_route_reference(member.route, touch=True)
+        image = self._check_image(state, node, members[0].spec)
+        results: dict[CreateMember, Created | CreateFailure]
+        if image is not None:
+            # Even a definitive pull failure says nothing about an earlier POST.
+            waiting = replace(image, kind="pending")
+            results = {m: waiting if m.replay else image for m in members}
+        elif posts is None:
+            member, = members
+            results = {member: self._post(state, member, headers=headers, short_wait=short_wait)}
+        else:
+            futures = {m: posts.submit(copy_context().run, self._post, state, m) for m in members}
+            results = {m: future.result() for m, future in futures.items()}
 
-        try:
-            for _round in range(CREATE_ROUNDS):
-                with self.telemetry.span("gateway.sandbox_select_node", attributes={
-                    "container.image.name": spec.image,
-                }) as span:
-                    view = self.view()  # I/O, outside the planning lock.
-                    with self.chooser.planning:
-                        candidates = self.chooser.choose(
-                            view, replace(request, excluded_job_ids=frozenset(excluded)),
-                        )
-                        if candidates:
-                            holds.append((candidates[0].job_id, self.overlay.hold(candidates[0], request)))
-                    span.set_attribute("candidate_count", len(candidates))
-                if not candidates:
-                    break
-                for index, shared in enumerate(candidates):
-                    excluded.add(shared.job_id)
-                    if index:
-                        # Fit when chosen, but concurrent creates may have filled it since.
-                        with self.chooser.planning:
-                            if not node_fits(shared, request.resources,
-                                             [*view.routes.routes_for(shared), *self.overlay.records(shared)],
-                                             dedicated=spec.resource_class == "dedicated",
-                                             gpu=spec.gpu):
-                                continue
-                            holds.append((shared.job_id, self.overlay.hold(shared, request)))
-                    heartbeat = detached_heartbeat(shared)
-                    allocation = SandboxRouteAllocation(
-                        sandbox_id=spec.id, node_id=heartbeat.node_id, job_id=heartbeat.job_id,
-                        node_url=heartbeat.node_url or "", resources=request.resources,
-                        spec=dict(spec_dict), node_epoch=heartbeat.node_epoch,
-                        activity_epoch=heartbeat.activity_epoch,
-                    )
-                    operation_id = f"create-{uuid4().hex}"
-                    if route is None:
-                        try:
-                            route, pending = self.routing_store.reserve_create_intent(
-                                allocation, spec_hash=spec_hash, create_operation_id=operation_id,
-                            )
-                        except SandboxRouteConflictError as exc:
-                            root.status = "error"
-                            root.set_attribute("outcome", "concurrent_spec_conflict")
-                            raise GatewayError(
-                                HTTPStatus.CONFLICT,
-                                f"sandbox already exists with different spec: {spec.id}",
-                            ) from exc
-                        if route.create_operation_id != operation_id:
-                            root.set_attribute("outcome", "concurrent_route_won")
-                            return retry_sandbox_create_on_assigned_node(
-                                state, route, spec, headers=headers,
-                            )
-                        self._ensure_reference(spec, route)
-                        root.set_attribute("reserved_route", True)
-                    else:
-                        moved = self.routing_store.retarget_create_intent(
-                            route, allocation, create_operation_id=operation_id,
-                        )
-                        if moved is None:
-                            root.status = "error"
-                            root.set_attribute("outcome", "route_changed_during_reselect")
-                            raise create_in_progress_error(spec.id)
-                        route, previous = moved, route
-                        try:
-                            self._ensure_reference(spec, route)
-                        finally:
-                            self.registry_refs.release_route_reference(previous)
-                    self.overlay.reserve(shared, sandbox_incarnation(route), request)
-                    release_hold()
-                    result = self._attempt(
-                        state, spec, route, heartbeat, pending, root,
-                        headers=headers, last=index == len(candidates) - 1,
-                    )
-                    if isinstance(result, GatewayResponse):
-                        return result
-                    self.overlay.release(route.job_id, sandbox_incarnation(route))
-                    reason, rejections = result, rejections + 1
-                    root.set_attribute("rejected_jobs", rejections)
-        finally:
-            release_hold()  # Early returns and every rejected round.
-        demand_fence: dict[str, Any] = {}
-        if route is not None:
-            removed = self.routing_store.delete_sandbox_if_current(
-                spec.id, generation=route.generation, create_operation_id=route.create_operation_id,
-            )
-            if removed is None:
-                root.status = "error"
-                root.set_attribute("outcome", "route_changed_during_reselect")
-                raise create_in_progress_error(spec.id)
-            self.registry_refs.release_route_reference(removed)
-            demand_fence = {"generation": route.generation, "operation_id": route.create_operation_id,
-                            "spec_hash": route.spec_hash}
-        _pending, demand = self.routing_store.upsert_pending_with_demand(
-            spec.id, request.resources, failure_reason=reason,
-            resource_class=spec.resource_class, gpu=spec.gpu, **demand_fence,
-        )
-        root.status = "deferred"
-        root.set_attribute("outcome", "queued_no_ready_node" if route is None else "rejected_by_all")
-        root.set_attribute("pending_resources", demand.pending_resources.to_dict())
-        raise GatewayError(
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            "no ready node has resources for sandbox request",
-            error_code=reason or "no_ready_node",
-            payload={
-                "pending_resources": demand.pending_resources.to_dict(),
-                "oldest_pending_seconds": demand.oldest_pending_seconds,
-            },
-            retryable=True,
-            retry_after=SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS,
-        )
+        failed: list[CreateMember] = []
+        for member, result in results.items():
+            if isinstance(result, Created):
+                continue
+            if result.kind == "rejected":
+                self.release(member.route)
+            elif result.kind in {"image_failed", "failed"}:
+                failed.append(member)
+        if failed:
+            # The entire batch either failed before POST or received worker answers.
+            released, _ = self.release_intents(failed, image.reason if image else None, group_id=group_id)
+            for member in failed:
+                if member.id not in released:  # A concurrent request already changed this route.
+                    results[member] = replace(results[member], kind="pending")
+        return results
 
-    def _attempt(
-        self,
-        state: Any,
-        spec: SandboxSpec,
-        route: SandboxRoute,
-        heartbeat: NodeHeartbeat,
-        pending: PendingSandboxDemand | None,
-        root: Any,
-        *,
-        headers: Any = None,
-        last: bool,
-    ) -> GatewayResponse | str:
-        """Dispatch to one candidate: a definite reject's reason, else a GatewayResponse."""
-
+    def _check_image(self, state: Any, node: NodeHeartbeat, spec: SandboxSpec) -> CreateFailure | None:
+        """One image check per worker batch, including dispatched environment roots."""
         with self.telemetry.span("gateway.sandbox_ensure_image", attributes={
-            "node.id": heartbeat.node_id, "container.image.name": spec.image,
+            "node.id": node.node_id, "container.image.name": spec.image,
         }) as span:
-            image_response = state.ensure_image_for_create(heartbeat, spec.image, spec.environment_root)
-            span.set_attribute("pulled", image_response is not None)
-            if image_response is not None:
-                span.set_attribute("status_code", int(image_response.status))
-        if image_response is not None:
-            if image_response.json().get("error_code") == "image_warmup_pending":
-                # Retain the assigned generation while its pull continues.
-                root.set_attribute("outcome", "image_warmup_pending")
-                return GatewayResponse.from_proxied(image_response)
-            if image_response.status >= 400:
-                rejected = image_check_rejection_reason(image_response)
-                if rejected is not None:
-                    return rejected  # No create was dispatched.
-                self._abandon(spec, route, f"image_pull_http_{image_response.status}")
-                root.status = "error"
-                root.set_attribute("outcome", "image_pull_failed")
-                raise GatewayError(
-                    HTTPStatus.BAD_GATEWAY,
-                    "image is not available on selected sandbox node; pull failed. "
-                    "For gateway-managed images, resubmit the build by image id "
-                    "before creating sandboxes.",
-                    payload={"pull": image_response.json()},
-                )
-        wait = None if last else SHORT_ADMISSION_WAIT_SECONDS
-        create_headers: dict[str, str] = {}
-        if wait is not None:
-            create_headers[ADMISSION_WAIT_HEADER] = f"{wait:g}"
+            response = state.ensure_image_for_create(
+                detached_heartbeat(node, include_inventory=False), spec.image, spec.environment_root,
+            )
+            span.set_attribute("pulled", response is not None)
+            if response is None:
+                return None
+            span.set_attribute("status_code", int(response.status))
+        payload = response.json()
+        if payload.get("error_code") == "image_warmup_pending":
+            return CreateFailure("pending", response, "image_warmup_pending")
+        if response.status >= 400:
+            reason = _admission_rejection(response, payload)
+            if not reason and response.status >= 500 and payload.get("retryable") is True:
+                reason = str(payload.get("error_code") or payload.get("code") or f"image_pull_http_{response.status}")
+            if reason:
+                return CreateFailure("rejected", response, reason)
+            return CreateFailure("image_failed", response, f"image_pull_http_{response.status}")
+        return None
+
+    def _post(
+        self, state: Any, member: CreateMember, *, headers: Any = None, short_wait: bool = False,
+    ) -> Created | CreateFailure:
+        """One worker POST. Only a proven rejection authorizes another assignment."""
+        route = member.route
+        extra = {}
+        if short_wait:
+            extra[ADMISSION_WAIT_HEADER] = f"{SHORT_ADMISSION_WAIT_SECONDS:g}"
         if route.node_epoch:
-            create_headers["X-UCloud-Expected-Node-Epoch"] = route.node_epoch
+            extra["X-UCloud-Expected-Node-Epoch"] = route.node_epoch
         with self.telemetry.span("gateway.sandbox_proxy_create", attributes={
-            "node.id": heartbeat.node_id, "admission_wait_seconds": wait or 0.0,
+            "node.id": route.node_id, "admission_wait_seconds": SHORT_ADMISSION_WAIT_SECONDS if short_wait else 0.0,
         }) as span:
             response = state.proxy_request(
-                heartbeat.node_url or "", "/v1/sandboxes", method="POST",
-                body=sandbox_create_request_body(spec, route),
+                route.node_url, "/v1/sandboxes", method="POST",
+                body=sandbox_create_request_body(member.spec, route),
                 timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
-                forwarded_headers=headers,
-                extra_headers=create_headers or None,
+                forwarded_headers=headers, extra_headers=extra or None,
             )
             span.set_attribute("status_code", int(response.status))
             payload = response.json()
             if isinstance(payload.get("timings"), dict):
                 span.add_event("node.timings", payload["timings"])
-        if is_duplicate_sandbox_response(response, spec.id):
-            existing_resp = send_existing_sandbox_response(
-                state, route, spec, status=HTTPStatus.CREATED, pending=pending,
-            )
-            if existing_resp is not None:
-                root.set_attribute("outcome", "recovered_duplicate")
-                return existing_resp
         if 200 <= response.status < 300:
-            record = payload.get("sandbox")
-            if not isinstance(record, dict) or not sandbox_record_matches_route(record, route, spec):
-                root.status = "error"
-                root.set_attribute("outcome", "invalid_create_confirmation")
-                raise GatewayError(
-                    HTTPStatus.BAD_GATEWAY,
-                    "node create response did not confirm the assigned sandbox generation and spec hash",
-                    retryable=True,
-                )
-            confirmed = state.confirm_sandbox_observation(
-                route_with_sandbox_record(route, record), self.routing_store.confirm_create,
-            )
-            record_sandbox_scheduled(
-                self.metrics_store, sandbox_id=spec.id, route=confirmed,
-                resources=spec.requested_resources(), pending=pending,
-            )
-            self.registry_refs.record_image_used(spec.image)
-            root.set_attribute("outcome", "scheduled")
-            root.set_attribute("node_id", heartbeat.node_id)
-            from .sandbox_proxy import gateway_route_hint_headers
-            return GatewayResponse.from_proxied(
-                response, extra_headers=gateway_route_hint_headers(headers, confirmed),
-            )
-        rejected = node_create_rejection_reason(response)
-        if rejected is not None:
-            return rejected
-        root.status = "error"
-        root.set_attribute("outcome", "node_create_failed")
-        root.set_attribute("status_code", int(response.status))
-        if node_create_may_still_be_running(response):
-            root.set_attribute("kept_durable_route", True)
-        else:
-            self.overlay.release(route.job_id, sandbox_incarnation(route))
-            removed = self.routing_store.delete_sandbox_if_current(
-                spec.id, generation=route.generation, create_operation_id=route.create_operation_id,
-            )
-            if removed is not None:
-                self.registry_refs.release_route_reference(removed)
-        return GatewayResponse.from_proxied(response)
+            return _receipt(member, payload.get("sandbox"), response) or CreateFailure("invalid", response)
+        error = str(payload.get("error") or "").lower()
+        if response.status in {400, 409} and "already exists" in error and member.id.lower() in error:
+            record = state.sandbox_record_on_node(route.node_url, member.id)
+            generation = record_generation(record)
+            if generation is not None and generation < route.generation:
+                return CreateFailure("rejected", response, "node_superseded_incarnation")
+            return _receipt(member, record) or CreateFailure("pending", response)
+        reason = _admission_rejection(response, payload)
+        if reason:
+            return CreateFailure("rejected", response, reason)
+        # A boot mismatch prevents this POST, but cannot disprove a previous POST.
+        if not member.replay and response.status == 409 and payload.get("error_code") == "node_epoch_mismatch":
+            return CreateFailure("rejected", response, "node_epoch_mismatch")
+        uncertain = response.status in {408, 425, 429, 500, 502, 503, 504} and response.transport_error_kind != "dns"
+        if member.replay or uncertain:
+            return CreateFailure("pending", response, str(payload.get("error_code") or ""))
+        return CreateFailure("failed", response)
 
-    def _ensure_reference(self, spec: SandboxSpec, route: SandboxRoute) -> None:
-        try:
-            self.registry_refs.ensure_route_reference(route, touch=True)
-        except RegistryImageReferenceUnavailable:
-            # Nothing was dispatched for this incarnation: fail closed and
-            # keep the demand. A retry allocates a new route incarnation.
-            self._abandon(spec, route, "registry_lease_unavailable")
-            raise
-
-    def _abandon(self, spec: SandboxSpec, route: SandboxRoute, reason: str) -> SandboxRoute | None:
-        self.overlay.release(route.job_id, sandbox_incarnation(route))
-        removed = self.routing_store.delete_sandbox_if_current(
-            spec.id, generation=route.generation, create_operation_id=route.create_operation_id,
+    def scheduled(self, member: CreateMember, route: SandboxRoute) -> None:
+        record_sandbox_scheduled(
+            self.metrics_store, sandbox_id=member.id, route=route,
+            resources=member.spec.requested_resources(), pending=member.pending,
         )
-        if removed is not None:
-            self.registry_refs.release_route_reference(removed)
-            self.routing_store.upsert_pending(
-                spec.id, spec.requested_resources(), generation=route.generation,
-                operation_id=route.create_operation_id, spec_hash=route.spec_hash,
-                failure_reason=reason, resource_class=spec.resource_class, gpu=spec.gpu,
+
+    def create(
+        self, state: Any, spec: SandboxSpec, root: Any, *, headers: Any = None,
+        existing: SandboxRoute | None = None,
+    ) -> GatewayResponse:
+        member = CreateMember(spec, existing, replay=existing is not None)
+        excluded: set[str] = set()
+        reason = ""
+        if existing is not None:
+            result = self._attempt(state, member, root, headers)
+            if isinstance(result, GatewayResponse):
+                return result
+            reason = result
+            excluded.add(existing.job_id)
+
+        request = placement_request(spec)
+        rejections = len(excluded)
+        root.set_attribute("sandbox.placement.mode", "power_of_k")
+        for _round in range(CREATE_ROUNDS):
+            with self.telemetry.span("gateway.sandbox_select_node", attributes={
+                "container.image.name": spec.image,
+            }) as span:
+                view = self.view()
+                with self.chooser.planning:
+                    candidates = self.chooser.choose(view, replace(request, excluded_job_ids=frozenset(excluded)))
+                    if candidates:
+                        hold = self.overlay.hold(candidates[0], request)
+                span.set_attribute("candidate_count", len(candidates))
+            if not candidates:
+                break
+            for index, node in enumerate(candidates):
+                if node.job_id in excluded:  # A concurrent winner already rejected it.
+                    continue
+                excluded.add(node.job_id)
+                if index:
+                    # Another create may have filled this candidate since the choice.
+                    with self.chooser.planning:
+                        if not node_fits(node, request.resources,
+                                         [*view.routes.routes_for(node), *self.overlay.records(node)],
+                                         dedicated=spec.resource_class == "dedicated", gpu=spec.gpu):
+                            continue
+                        hold = self.overlay.hold(node, request)
+                try:
+                    owned = self.assign([member], node, request)
+                finally:
+                    self.overlay.release(node.job_id, hold)
+                if not owned:
+                    if member.route is None:
+                        root.status = "error"
+                        root.set_attribute("outcome", "concurrent_spec_conflict")
+                        raise GatewayError(HTTPStatus.CONFLICT, f"sandbox already exists with different spec: {spec.id}")
+                    if not member.replay:
+                        raise create_in_progress_error(spec.id)
+                    root.set_attribute("outcome", "concurrent_route_won")
+                else:
+                    root.set_attribute("reserved_route", True)
+                result = self._attempt(state, member, root, headers, node, short_wait=index + 1 < len(candidates))
+                if isinstance(result, GatewayResponse):
+                    return result
+                excluded.add(member.route.job_id)
+                reason = result
+                rejections += 1
+                root.set_attribute("rejected_jobs", rejections)
+
+        deferred, demand = self.release_intents([member], reason)
+        if spec.id not in deferred:
+            root.status = "error"
+            root.set_attribute("outcome", "route_changed_during_reselect")
+            raise create_in_progress_error(spec.id)
+        root.status = "deferred"
+        root.set_attribute("outcome", "queued_no_ready_node" if member.route is None else "rejected_by_all")
+        root.set_attribute("pending_resources", demand.pending_resources.to_dict())
+        raise GatewayError(
+            HTTPStatus.SERVICE_UNAVAILABLE, "no ready node has resources for sandbox request",
+            error_code=reason or "no_ready_node", retryable=True, retry_after=SANDBOX_CREATE_BUSY_RETRY_AFTER_SECONDS,
+            payload={"pending_resources": demand.pending_resources.to_dict(),
+                     "oldest_pending_seconds": demand.oldest_pending_seconds},
+        )
+
+    def _attempt(
+        self, state: Any, member: CreateMember, root: Any, headers: Any,
+        node: NodeHeartbeat | None = None, *, short_wait: bool = False,
+    ) -> GatewayResponse | str:
+        """A single member either returns its HTTP response or rejects this worker."""
+        route = member.route
+        if member.replay:
+            fresh = state.route_worker_is_fresh(route)
+            if fresh:
+                found = _receipt(member, state.sandbox_record_on_node(route.node_url, member.id))
+                if found is not None:
+                    root.set_attribute("outcome", "recovered_existing")
+                    return self._created(state, member, found, headers)
+            if route.delete_operation_id or route.state.lower() not in {"creating", "unknown"}:
+                root.status = "error"
+                root.set_attribute("outcome", "route_pending")
+                raise create_in_progress_error(member.id)
+            root.set_attribute("outcome", "retry_same_generation")
+            if not fresh and not state.route_worker_is_fresh(route, pull=True):
+                raise route_worker_unreachable_error(route)
+            node = state.heartbeat_for_route(job_id=route.job_id, include_inventory=False)
+            if node is None:
+                raise route_worker_unreachable_error(route)
+        result = self.dispatch(
+            state, node, [member], headers=headers, short_wait=short_wait and not member.replay,
+        )[member]
+        if isinstance(result, Created):
+            root.set_attribute("outcome", "recovered_duplicate" if result.response is None else "scheduled")
+            root.set_attribute("node_id", route.node_id)
+            return self._created(state, member, result, headers)
+        if result.kind == "rejected":
+            return result.reason
+        if result.reason == "image_warmup_pending":
+            root.set_attribute("outcome", result.reason)
+            return GatewayResponse.from_proxied(result.response)
+        root.status = "error"
+        if result.kind == "image_failed":
+            root.set_attribute("outcome", "image_pull_failed")
+            raise GatewayError(
+                HTTPStatus.BAD_GATEWAY,
+                "image is not available on selected sandbox node; pull failed. "
+                "For gateway-managed images, resubmit the build by image id before creating sandboxes.",
+                payload={"pull": result.response.json()},
             )
-        return removed
+        if result.kind == "invalid":
+            root.set_attribute("outcome", "invalid_create_confirmation")
+            raise GatewayError(
+                HTTPStatus.BAD_GATEWAY,
+                "node create response did not confirm the assigned sandbox generation and spec hash",
+                retryable=True,
+            )
+        root.set_attribute("outcome", "node_create_failed")
+        root.set_attribute("status_code", int(result.response.status))
+        root.set_attribute("kept_durable_route", result.kind == "pending")
+        return GatewayResponse.from_proxied(result.response)
+
+    def _created(self, state: Any, member: CreateMember, result: Created, headers: Any) -> GatewayResponse:
+        confirmed = state.confirm_sandbox_observation(result.route, self.routing_store.confirm_create)
+        recovered = member.replay or result.response is None
+        if recovered:
+            self.registry_refs.ensure_route_reference(confirmed, touch=True)
+        if not recovered or member.pending is not None:
+            self.scheduled(member, confirmed)
+        self.registry_refs.record_image_used(member.spec.image)
+        if recovered:
+            return GatewayResponse.json(
+                {"sandbox": result.record, "recovered": True},
+                status=HTTPStatus.OK if member.replay else HTTPStatus.CREATED,
+            )
+        from .sandbox_proxy import gateway_route_hint_headers
+        return GatewayResponse.from_proxied(
+            result.response, extra_headers=gateway_route_hint_headers(headers, confirmed),
+        )
+
+
+def _admission_rejection(response: ProxiedResponse, payload: dict[str, Any]) -> str:
+    code = str(payload.get("error_code") or "")
+    if response.status == 503 and code in {"node_admission_closed", "node_active_admission_deferred"}:
+        return code
+    return ""
 
 
 def sandbox_incarnation(route: SandboxRoute) -> SandboxIncarnation:
     return SandboxIncarnation(
         route.sandbox_id, route.generation, route.spec_hash, route.create_operation_id,
     )
-
-
-def is_duplicate_sandbox_response(response: ProxiedResponse, sandbox_id: str) -> bool:
-    if response.status not in {HTTPStatus.BAD_REQUEST, HTTPStatus.CONFLICT}:
-        return False
-    error_message = str(response.json().get("error") or "").lower()
-    return "already exists" in error_message and sandbox_id.lower() in error_message
-
-
-def node_create_may_still_be_running(response: ProxiedResponse) -> bool:
-    if response.transport_error_kind == "dns":
-        # DNS lookup failed before an HTTP connection could be established, so
-        # the node cannot have received or persisted this create operation.
-        return False
-    return response.status in {408, 425, 429, 500, 502, 503, 504}
-
-
-def node_create_rejection_reason(response: ProxiedResponse) -> str | None:
-    if response.status != HTTPStatus.SERVICE_UNAVAILABLE:
-        return None
-    payload = response.json()
-    error_code = str(payload.get("error_code") or "")
-    if error_code in {
-        "node_admission_closed",
-        "node_active_admission_deferred",
-    }:
-        return error_code
-    return None
-
-
-def image_check_rejection_reason(response: ProxiedResponse) -> str | None:
-    """The image check runs before any create is dispatched, so a refusal there,
-    explicit or retryable (the worker unreachable, timed out, busy), moves the
-    create to another worker or back to pending. Other errors fail it."""
-
-    reason = node_create_rejection_reason(response)
-    if reason is not None:
-        return reason
-    payload = response.json()
-    if response.status >= HTTPStatus.INTERNAL_SERVER_ERROR and payload.get("retryable") is True:
-        return str(payload.get("error_code") or payload.get("code") or f"image_pull_http_{response.status}")
-    return None
-
-
-def _placement_headers(headers: Any) -> dict[str, str]:
-    if not headers:
-        return {}
-    return {
-        key: headers[key]
-        for key in (
-            "X-UCloud-Image-Reference-Kind",
-            "X-UCloud-Request-Timeout-Seconds",
-            "traceparent",
-            "tracestate",
-        )
-        if key in headers
-    }
 
 
 def _shape_unschedulable_error(exc: SandboxShapeUnschedulableError) -> GatewayError:
@@ -547,116 +588,11 @@ def resolve_create_spec(state: Any, spec: SandboxSpec, root: Any, *, headers: An
     return spec
 
 
-def send_existing_sandbox_response(
-    state: Any,
-    route: SandboxRoute,
-    spec: SandboxSpec,
-    *,
-    status: HTTPStatus,
-    pending: PendingSandboxDemand | None = None,
-) -> GatewayResponse | None:
-    if not state.route_worker_is_fresh(route):
-        return None
-    record = state.sandbox_record_on_node(route.node_url, spec.id)
-    if (
-        record is None
-        or not sandbox_record_matches_route(record, route, spec)
-        or sandbox_route_state_from_observation(record.get("state")) is None
-    ):
-        return None
-    confirmed = state.confirm_sandbox_observation(route_with_sandbox_record(route, record))
-    state.services.registry_refs.ensure_route_reference(confirmed, touch=True)
-    if pending is not None:
-        record_sandbox_scheduled(
-            state.metrics_store,
-            sandbox_id=spec.id,
-            route=confirmed,
-            resources=spec.requested_resources(),
-            pending=pending,
-        )
-    state.services.registry_refs.record_image_used(spec.image)
-    return GatewayResponse.json({"sandbox": record, "recovered": True}, status=status)
-
-
-def retry_sandbox_create_on_assigned_node(
-    state: Any,
-    route: SandboxRoute,
-    spec: SandboxSpec,
-    *,
-    headers: Any = None,
-) -> GatewayResponse:
-    if route.spec_hash != sandbox_spec_fingerprint(spec):
-        raise GatewayError(
-            HTTPStatus.CONFLICT, f"sandbox already exists with different spec: {spec.id}",
-        )
-    if not state.route_worker_is_fresh(route, pull=True):
-        raise route_worker_unreachable_error(route)
-    state.services.registry_refs.ensure_route_reference(route, touch=True)
-    heartbeat = state.heartbeat_for_route(job_id=route.job_id)
-    if heartbeat is None:
-        raise route_worker_unreachable_error(route)
-    image_response = state.ensure_image_for_create(heartbeat, spec.image, spec.environment_root)
-    if image_response is not None and image_response.status >= 400:
-        return GatewayResponse.from_proxied(image_response)
-    response = state.proxy_request(
-        route.node_url,
-        "/v1/sandboxes",
-        method="POST",
-        body=sandbox_create_request_body(spec, route),
-        timeout_seconds=SANDBOX_CREATE_PROXY_TIMEOUT_SECONDS,
-        forwarded_headers=headers,
-    )
-    payload = response.json()
-    record = payload.get("sandbox")
-    if 200 <= response.status < 300:
-        if not isinstance(record, dict) or not sandbox_record_matches_route(record, route, spec):
-            raise GatewayError(
-                HTTPStatus.BAD_GATEWAY,
-                "node create response did not confirm the assigned sandbox generation and spec hash",
-                retryable=True,
-            )
-        stored = state.confirm_sandbox_observation(route_with_sandbox_record(route, record))
-        state.services.registry_refs.ensure_route_reference(stored, touch=True)
-        state.services.registry_refs.record_image_used(spec.image)
-        return GatewayResponse.json({"sandbox": record, "recovered": True}, status=HTTPStatus.OK)
-    if is_duplicate_sandbox_response(response, spec.id):
-        existing_resp = send_existing_sandbox_response(state, route, spec, status=HTTPStatus.OK)
-        if existing_resp is not None:
-            return existing_resp
-    rejection_reason = node_create_rejection_reason(response)
-    if rejection_reason is not None:
-        removed = state.routing_store.delete_sandbox_if_current(
-            spec.id, generation=route.generation, create_operation_id=route.create_operation_id,
-        )
-        if removed is not None:
-            state.services.registry_refs.release_route_reference(removed)
-            state.routing_store.upsert_pending(
-                spec.id,
-                spec.requested_resources(),
-                generation=route.generation,
-                operation_id=route.create_operation_id,
-                spec_hash=route.spec_hash,
-                failure_reason=rejection_reason,
-            )
-            return create_sandbox_locked(
-                state,
-                spec,
-                headers=headers,
-                excluded_job_ids=(route.job_id,),
-                last_failure_reason=rejection_reason,
-                image_resolved=True,
-            )
-    return GatewayResponse.from_proxied(response)
-
-
 def create_sandbox_locked(
     state: Any,
     spec: SandboxSpec,
     *,
     headers: Any = None,
-    excluded_job_ids: tuple[str, ...] = (),
-    last_failure_reason: str = "",
-    image_resolved: bool = False,
 ) -> GatewayResponse:
     requested = spec.requested_resources()
     with state.telemetry.span(
@@ -667,11 +603,9 @@ def create_sandbox_locked(
             "sandbox.request.vcpu": requested.vcpu,
             "sandbox.request.memory_mb": requested.memory_mb,
             "sandbox.request.disk_mb": requested.disk_mb,
-            "sandbox.placement.excluded_jobs": len(excluded_job_ids),
         },
     ) as root:
-        if not image_resolved:
-            spec = resolve_create_spec(state, spec, root, headers=headers)
+        spec = resolve_create_spec(state, spec, root, headers=headers)
         with state.telemetry.span("gateway.sandbox_existing_route_check") as span:
             existing = state.routing_store.get_sandbox_readonly(spec.id)
             span.set_attribute("existing_route", existing is not None)
@@ -683,38 +617,18 @@ def create_sandbox_locked(
                     ref.split("@")[0] for ref in spec.toolkits
                 ]:
                     spec = replace(spec, toolkits=pinned_toolkits)
-                requested_hash = sandbox_spec_fingerprint(spec)
-                existing_spec_matches = True
-                if existing.spec:
-                    try:
-                        existing_spec_matches = sandbox_specs_match(
-                            SandboxSpec.from_dict(existing.spec), spec,
-                        )
-                    except (TypeError, ValueError):
-                        existing_spec_matches = False
-                if (existing.spec_hash and existing.spec_hash != requested_hash) or not existing_spec_matches:
+                try:
+                    matches = not existing.spec or sandbox_specs_match(SandboxSpec.from_dict(existing.spec), spec)
+                except (TypeError, ValueError):
+                    matches = False
+                if not matches or existing.spec_hash != sandbox_spec_fingerprint(spec):
                     root.status = "error"
                     root.set_attribute("outcome", "generation_spec_conflict")
                     raise GatewayError(
                         HTTPStatus.CONFLICT,
                         f"sandbox already exists with different spec: {spec.id}",
                     )
-                existing_resp = send_existing_sandbox_response(
-                    state, existing, spec, status=HTTPStatus.OK,
-                )
-                if existing_resp is not None:
-                    root.set_attribute("outcome", "recovered_existing")
-                    return existing_resp
-                if existing.spec_hash == requested_hash and existing.state.lower() in {"creating", "unknown"}:
-                    root.set_attribute("outcome", "retry_same_generation")
-                    return retry_sandbox_create_on_assigned_node(state, existing, spec, headers=headers)
-                root.status = "error"
-                root.set_attribute("outcome", "route_pending")
-                raise create_in_progress_error(spec.id)
-        return state.services.creates.create(
-            state, spec, root, headers=headers,
-            excluded_job_ids=excluded_job_ids, last_failure_reason=last_failure_reason,
-        )
+        return state.services.creates.create(state, spec, root, headers=headers, existing=existing)
 
 
 def create_sandbox_request(
@@ -741,7 +655,7 @@ def create_sandbox_request(
         except (json.JSONDecodeError, ValueError) as exc:
             raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
         if not placement_worker and state.placement_queue is not None:
-            return PlacementWait("create", spec.id, "/v1/sandboxes", _placement_headers(headers), body)
+            return PlacementWait.from_request("create", spec.id, "/v1/sandboxes", headers, body)
         return create_sandbox_locked(state, spec, headers=headers)
 
 
@@ -764,7 +678,7 @@ def create_sandbox_group_request(
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
     if not placement_worker and state.placement_queue is not None:
-        return PlacementWait("group", group_request.group_id, GROUP_PATH, _placement_headers(headers), body)
+        return PlacementWait.from_request("group", group_request.group_id, GROUP_PATH, headers, body)
     limiter = state.sandbox_create_limiter
     weight = min(group_request.count, limiter.capacity) if limiter is not None else 1
     with state.startup_request_admission(creating=True, weight=weight):

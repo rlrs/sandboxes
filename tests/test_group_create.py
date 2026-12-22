@@ -16,13 +16,16 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from tests.gateway_support import gateway_services
 from tests.harness import LocalFleet
 from tests.harness.assembly import fixed_metrics
 from tests.test_placement_choice import SHAPE, FakeClock, heartbeat
+from sandboxes.control_state import ControlStateStore
 from sandboxes.gateway.node_rpc import ProxiedResponse
 from sandboxes.models import ResourceQuantity
 from sandboxes.placement_choice import FleetView, InflightOverlay, PlacementRequest, PowerOfKChooser
-from sandboxes.routing import RoutingStore, SandboxGroup, SandboxGroupDeletedError, SandboxRouteAllocation
+from sandboxes.routing import CreateIntent, RoutingStore, SandboxGroup, SandboxGroupDeletedError, SandboxRouteAllocation
+from sandboxes.telemetry import Telemetry
 
 TEST_TIER = "contract"
 DSN = os.environ.get("UCLOUD_TEST_POSTGRES_DSN")
@@ -187,9 +190,14 @@ class GroupIntentFences:
         )
 
     def reserve(self, node, *members, spec_hash=HASH):
-        return self.store.reserve_create_intents(
-            [self.allocation(node, member) for member in members], spec_hashes=[spec_hash] * len(members),
-            operation_ids=[f"create-{uuid4().hex}" for _ in members], group_id="g")
+        return self.store.assign_creates([
+            CreateIntent(self.allocation(node, member), spec_hash, f"create-{uuid4().hex}") for member in members
+        ], group_id="g")
+
+    def move(self, route, node):
+        intent = CreateIntent(self.allocation(node, route.sandbox_id), route.spec_hash, "create-m", route)
+        result, = self.store.assign_creates([intent], group_id="g")
+        return result[0] if result else None
 
     def test_group_intents_keep_the_incarnation_fences(self):
         group = self.store.ensure_sandbox_group(SandboxGroup("g", HASH, {"image": "i"}, 2))
@@ -200,8 +208,7 @@ class GroupIntentFences:
         # Another spec on a member's id spares the rest of the transaction.
         self.assertEqual(self.reserve("b", "g-0000", "g-x", spec_hash="b" * 64)[0], None)
         self.assertIsNotNone(self.store.get_sandbox("g-x"))
-        moved, = self.store.retarget_create_intents([(second, self.allocation("b", "g-0001"), "create-m")],
-                                                    group_id="g")
+        moved = self.move(second, "b")
         self.assertEqual((moved.generation, moved.job_id), (2, "job-b"))
         confirmed = self.store.confirm_creates(
             [replace(first, state="running"), replace(second, state="running")], group_id="g")
@@ -211,7 +218,7 @@ class GroupIntentFences:
         with self.assertRaises(SandboxGroupDeletedError):
             self.reserve("a", "g-0002")
         with self.assertRaises(SandboxGroupDeletedError):
-            self.store.retarget_create_intents([(moved, self.allocation("a", "g-0001"), "x")], group_id="g")
+            self.move(moved, "a")
 
 
 @unittest.skipUnless(DSN, "requires real PostgreSQL (UCLOUD_TEST_POSTGRES_DSN)")
@@ -234,6 +241,44 @@ class PostgresGroupFenceTests(GroupIntentFences, unittest.TestCase):
         with psycopg.connect(DSN, autocommit=True) as conn:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(self.schema)))
         self.temp.cleanup()
+
+    def test_group_delete_clears_demand_and_fences_an_inflight_retry(self):
+        groups = gateway_services(store=ControlStateStore(self.store), routing_store=self.store).groups
+        group = self.store.ensure_sandbox_group(SandboxGroup("g", HASH, {**SPEC, "image": "i"}, 8))
+        with Telemetry.disabled().span("group") as root:
+            for attempt in (1, 2):
+                status, payload, _ = groups.create(None, group, "pack", root)
+                self.assertEqual((status, payload["counts"]), (503, {"pending": 8}))
+                pending = self.store.pending_sandboxes()
+                self.assertEqual(len(pending), 8)
+                self.assertEqual({item.attempts for item in pending}, {attempt})
+
+            # A request already read the active group when DELETE committed.
+            self.assertEqual(groups.delete(None, "g")[0], 200)
+            self.assertEqual(self.store.pending_demand().pending_count, 0)
+            _, payload, _ = groups.create(None, group, "pack", root)
+            self.assertEqual(self.store.pending_demand().pending_count, 0)
+            self.assertEqual(payload["counts"], {"deleted": 8})
+
+    def test_group_deferral_only_releases_still_unplaced_incarnations(self):
+        group = self.store.ensure_sandbox_group(SandboxGroup("g", HASH, {}, 5))
+        ids = group.member_ids()
+        rejected, stale, placed = (route for route, _ in self.reserve("a", *ids[:3]))
+        moved = self.move(stale, "b")
+        self.store.confirm_creates([replace(placed, state="running")], group_id="g")
+        self.store.delete_sandbox_if_current(placed.sandbox_id, generation=placed.generation)
+        concurrent = self.reserve("a", ids[3])[0][0]
+        members = dict(zip(ids, [rejected, stale, None, None, None]))
+        deferred, _ = self.store.release_create_intents(
+            "g", members, rejected.resources, failure_reason="node_admission_closed",
+            resource_class="shared", gpu=None,
+        )
+        self.assertEqual(deferred, {ids[0]: rejected, ids[4]: None})
+        self.assertEqual(self.store.sandbox_routes_by_id_readonly(ids), {ids[1]: moved, ids[3]: concurrent})
+        pending = self.store.load().pending
+        self.assertEqual(set(pending), {ids[0], ids[4]})
+        self.assertEqual(pending[ids[0]].operation_id, rejected.create_operation_id)
+        self.assertEqual(pending[ids[4]].generation, 0)
 
     def test_a_group_command_claim_authorizes_member_intents(self):
         self.store.ensure_sandbox_group(SandboxGroup("g", HASH, {}, 1))

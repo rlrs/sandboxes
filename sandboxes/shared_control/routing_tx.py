@@ -414,15 +414,6 @@ class RoutingTxBase:
             (route.generation, command["command_id"]),
         )
 
-    def _lock_create(self, conn, sandbox_id: str) -> None:
-        # C4.3 creates run under READ COMMITTED: row locks, not a snapshot, make
-        # each read-check-write atomic, so no fleet-wide write can abort them.
-        conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
-            (self.schema + "/create/" + sandbox_id,),
-        )
-        conn.execute("SELECT 1 FROM sandboxes WHERE sandbox_id=%s FOR UPDATE", (sandbox_id,))
-
     def migrate(self) -> None:
         """Explicit offline initialization; constructing the store never runs DDL."""
         with self.pool.connection() as conn, conn.transaction():

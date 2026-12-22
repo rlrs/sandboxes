@@ -28,11 +28,12 @@ from tests.test_placement_choice import heartbeat
 from sandboxes.admission import ADMISSION_WAIT_HEADER, parse_admission_wait
 from sandboxes.capabilities import ENVIRONMENT_RAFS_CAPABILITY, ENVIRONMENT_ROOT_CAPABILITY
 from sandboxes.config import DeploymentConfig
-from sandboxes.gateway.create import CreatePlacement
+from sandboxes.gateway.create import CreatePlacement, create_sandbox_locked
+from sandboxes.gateway.groups import GroupCreate
 from sandboxes.gateway.node_rpc import ProxiedResponse
 from sandboxes.gateway.registry_refs import RegistryReferences
 from sandboxes.models import ResourceQuantity
-from sandboxes.routing import RoutingStore, SandboxRouteAllocation, SandboxRouteConflictError
+from sandboxes.routing import RoutingStore, SandboxGroup, SandboxRouteAllocation, SandboxRouteConflictError
 from sandboxes.sandbox import SandboxSpec
 from sandboxes.telemetry import Telemetry
 from tests.support import routing_store_for
@@ -46,6 +47,20 @@ HASH = "a" * 64
 
 
 class TwoGatewayTests(unittest.TestCase):
+    def test_atomic_allocation_spec_conflict_never_dispatches_to_node(self):
+        with LocalFleet(nodes=1) as fleet:
+            fleet.create("raced")
+            winner = fleet.route("raced")
+            routes = fleet.gateway.RequestHandlerClass.routing_store
+            # The preflight read missed the concurrent winner. The real reservation must see it.
+            with patch.object(routes, "get_sandbox_readonly", return_value=None):
+                response = fleet.request("POST", "/v1/sandboxes", token="sandbox", payload={
+                    "id": "raced", "image": fleet.image, **SPEC, "memory_mb": 512,
+                })
+            self.assertEqual(response.status, 409)
+            self.assertEqual(fleet.route("raced"), winner)
+            self.assertEqual(fleet.nodes[0].requests.count(("POST", "/v1/sandboxes")), 1)
+
     def test_creates_place_from_either_gateway(self):
         with LocalFleet(nodes=2, gateways=2) as fleet:
             names = [f"sbx-{index}" for index in range(6)]
@@ -239,6 +254,53 @@ class CreateLoopTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def scripted_state(self, worker):
+        return SimpleNamespace(
+            services=SimpleNamespace(creates=self.placement, registry_refs=self.placement.registry_refs),
+            routing_store=self.store, telemetry=self.placement.telemetry, metrics_store=None,
+            image_recipes=None, dispatch_environment_roots=False,
+            resolve_request_image_reference=lambda image, **kwargs: (image, None),
+            external_image_import=lambda image, **kwargs: (image, None),
+            proxy_request=worker, sandbox_record_on_node=lambda *_: None,
+            route_worker_is_fresh=lambda *args, **kwargs: True,
+            heartbeat_for_route=lambda job_id, **kwargs: next(node for node in self.nodes if node.job_id == job_id),
+            ensure_image_for_create=lambda *_: None,
+            confirm_sandbox_observation=lambda route, confirm=None: (confirm or self.store.confirm_create)(route),
+        )
+
+    def test_replays_keep_the_assignment_through_an_image_failure_and_require_the_same_boot(self):
+        template = {"image": "harness/base:1", **SPEC}
+        group = self.store.ensure_sandbox_group(SandboxGroup("g", HASH, template, 1))
+        groups = GroupCreate(self.placement, target_creates_per_node=8)
+        single = SandboxSpec.from_dict({"id": "s", **template})
+        timeout = ProxiedResponse(504, {}, b'{"retryable":true}')
+
+        def worker(url, path, *, body, extra_headers=None, **kwargs):
+            if (extra_headers or {}).get(EXPECTED_NODE_EPOCH_HEADER) != "epoch-1":
+                return ProxiedResponse(409, {}, b'{"error_code":"node_epoch_mismatch"}')
+            return accepted(body) if available else timeout
+
+        state = self.scripted_state(worker)
+        state.ensure_image_for_create = lambda *_: image_failure
+        with state.telemetry.span("group") as root:
+            available, image_failure = False, None
+            self.assertEqual(create_sandbox_locked(state, single).status, 504)
+            self.assertEqual(groups.create(state, group, "pack", root)[1]["counts"], {"creating": 1})
+            routes = self.store.sandbox_routes_by_id_readonly(["s", "g-0000"])
+            self.assertEqual(len(routes), 2)
+            image_failure = timeout
+            self.assertEqual(create_sandbox_locked(state, single).status, 504)
+            self.assertEqual(groups.create(state, group, "pack", root)[1]["counts"], {"creating": 1})
+            self.assertEqual(self.store.sandbox_routes_by_id_readonly(list(routes)), routes)
+            available, image_failure = True, None
+            recovered = create_sandbox_locked(state, single)
+            self.assertEqual((recovered.status, json.loads(recovered.body)["recovered"]), (200, True))
+            self.assertEqual(groups.create(state, group, "pack", root)[1]["counts"], {"running": 1})
+            for sid, original in routes.items():
+                route = self.store.get_sandbox(sid)
+                self.assertEqual((route.job_id, route.generation, route.create_operation_id, route.state),
+                                 (original.job_id, original.generation, original.create_operation_id, "running"))
+
     def run_create(self, answers, **spec):
         calls, written = [], []
 
@@ -249,16 +311,10 @@ class CreateLoopTests(unittest.TestCase):
             return answer(body) if callable(answer) else answer
 
         from sandboxes.gateway.state import GatewayError
-        state = SimpleNamespace(
-            ensure_image_for_create=lambda *_args: None,
-            proxy_request=proxy,
-            confirm_sandbox_observation=lambda route, confirm: confirm(route),
-        )
-        root = SimpleNamespace(set_attribute=lambda *_args: None, status="ok")
+        state = self.scripted_state(proxy)
         try:
-            resp = self.placement.create(
-                state, SandboxSpec.from_dict({"id": "s", "image": "harness/base:1", **SPEC, **spec}), root,
-            )
+            sandbox = SandboxSpec.from_dict({"id": "s", "image": "harness/base:1", **SPEC, **spec})
+            resp = create_sandbox_locked(state, sandbox)
             written.append(resp.status)
         except GatewayError as exc:
             written.append((exc.status, exc.payload.get("error_code") or exc.payload))
@@ -301,6 +357,76 @@ class CreateLoopTests(unittest.TestCase):
         route = self.store.get_sandbox("s")
         self.assertEqual((route.job_id, route.generation, route.state), ("job-a", 1, "creating"))
         self.assertEqual(self.placement.overlay.reservation_count(), 1)
+
+    def test_a_rejected_replay_moves_once_and_releases_the_original_charge(self):
+        self.run_create({"a": ProxiedResponse(504, {}, b"{}")})
+        _, written = self.run_create({"a": refused("node_admission_closed"), "b": accepted})
+        route = self.store.get_sandbox("s")
+        self.assertEqual((written, route.job_id, route.generation, route.state), ([201], "job-b", 2, "running"))
+        self.assertEqual(self.placement.overlay.reservation_count(), 1)
+        self.assertIsNone(self.store.get_pending("s"))
+
+    def test_a_rejected_replay_without_another_worker_records_demand_once(self):
+        self.nodes = self.nodes[:1]
+        self.run_create({"a": ProxiedResponse(504, {}, b"{}")})
+        original = self.store.get_sandbox("s")
+        _, written = self.run_create({"a": refused("node_admission_closed")})
+        self.assertEqual(written, [(503, "node_admission_closed")])
+        self.assertIsNone(self.store.get_sandbox("s"))
+        pending = self.store.get_pending("s")
+        self.assertEqual((pending.generation, pending.operation_id, pending.attempts),
+                         (original.generation, original.create_operation_id, 1))
+        self.assertEqual(self.placement.overlay.reservation_count(), 0)
+
+    def test_a_late_refusal_cannot_remove_a_concurrently_confirmed_route(self):
+        def late_refusal(body):
+            route = self.store.get_sandbox("s")
+            self.store.confirm_create(replace(route, state="running", activity_epoch=2))
+            return ProxiedResponse(400, {}, b'{"error":"refused"}')
+
+        self.run_create({"a": late_refusal})
+        self.assertEqual(self.store.get_sandbox("s").state, "running")
+        self.assertIsNone(self.store.get_pending("s"))
+
+    def test_reboot_can_reject_a_fresh_post_but_cannot_disprove_an_earlier_one(self):
+        changed = ProxiedResponse(409, {}, b'{"error_code":"node_epoch_mismatch"}')
+        _, written = self.run_create({"a": changed, "b": ProxiedResponse(504, {}, b"{}")})
+        route = self.store.get_sandbox("s")
+        self.assertEqual((written, route.job_id, route.generation), ([504], "job-b", 2))
+        self.assertEqual(self.run_create({"b": changed})[1], [409])
+        self.assertEqual(self.store.get_sandbox("s"), route)
+
+    def test_mixed_group_receipts_only_confirm_the_exact_assignment(self):
+        self.nodes = [replace(self.nodes[0], capabilities=(
+            *self.nodes[0].capabilities, ENVIRONMENT_ROOT_CAPABILITY, ENVIRONMENT_RAFS_CAPABILITY))]
+        template = {"image": "harness/base:1", "environment_root": ROOT, **SPEC}
+        group = self.store.ensure_sandbox_group(SandboxGroup("mixed", HASH, template, 4))
+        groups = GroupCreate(self.placement, target_creates_per_node=8)
+        records = {}
+
+        def worker(url, path, *, body, **kwargs):
+            record = accepted(body).json()["sandbox"]
+            sid = record["spec"]["id"]
+            if sid == "mixed-0002":
+                return ProxiedResponse(201, {}, json.dumps({"sandbox": dict(record, operation_id="wrong")}).encode())
+            if sid == "mixed-0003":
+                return ProxiedResponse(400, {}, b'{"error":"refused"}')
+            records[sid] = record if sid == "mixed-0000" else dict(record, generation="bad")
+            return ProxiedResponse(409, {}, json.dumps({"error": f"{sid} already exists"}).encode())
+
+        state = self.scripted_state(worker)
+        state.ensure_image_for_create = lambda node, image, root=None: (
+            None if root == ROOT else ProxiedResponse(404, {}, b"{}")
+        )
+        state.sandbox_record_on_node = lambda url, sid: records[sid]
+        with state.telemetry.span("group") as root:
+            status, payload, _ = groups.create(state, group, "pack", root)
+        self.assertEqual((status, payload["counts"]), (502, {"running": 1, "creating": 2, "failed": 1}))
+        self.assertEqual(self.store.sandbox_group("mixed").placed, {"mixed-0000"})
+        self.assertEqual([self.store.get_sandbox(sid).state for sid in group.member_ids()[:3]],
+                         ["running", "creating", "creating"])
+        self.assertIsNone(self.store.get_sandbox("mixed-0003"))
+        self.assertEqual(self.placement.overlay.reservation_count(), 3)
 
     def test_every_rejection_queues_demand_and_releases_the_charge(self):
         calls, written = self.run_create({node: refused("node_admission_closed") for node in "ab"})

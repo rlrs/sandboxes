@@ -61,7 +61,7 @@ from ..wake_placement import WakePlaced, WakePlacement, WakePlacementPorts, Wake
 from ..worker_receipts import (
     record_generation,
     route_with_sandbox_record,
-    sandbox_record_matches_route,
+    matching_sandbox_route,
 )
 from .fleet import FleetView
 from .heartbeats import HeartbeatIngest, PULL_TIMEOUT_SECONDS
@@ -850,7 +850,7 @@ class SandboxProxy:
         if (
             routed_spec is None
             or record is None
-            or not sandbox_record_matches_route(record, route, routed_spec)
+            or not matching_sandbox_route(record, route, routed_spec)
             or not sandbox_record_is_ready(record)
         ):
             ex._write_create_in_progress_response(route.sandbox_id)
@@ -1499,7 +1499,7 @@ class SandboxProxy:
         record = payload.get("sandbox")
         if not isinstance(record, dict) or record.get("state") != "parked":
             return None
-        if not sandbox_record_matches_route(
+        if not matching_sandbox_route(
             record, route, SandboxSpec.from_dict(route.spec)
         ):
             return None

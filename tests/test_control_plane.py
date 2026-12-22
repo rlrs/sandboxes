@@ -50,10 +50,8 @@ from sandboxes.builder_agent import (
     build_builder_node_agent_server as _build_builder_node_agent_server,
 )
 from sandboxes.routing import (
-    RoutingStore,
     RoutingUnavailable,
     SandboxRoute,
-    SandboxRouteConflictError,
 )
 from sandboxes.sandbox import (
     SandboxSpec,
@@ -1291,74 +1289,6 @@ class ControlPlaneTests(unittest.TestCase):
 
         self.assertEqual(response.status, 502)
         self.assertEqual(payload["max_bytes"], 8)
-
-    def test_atomic_allocation_spec_conflict_never_dispatches_to_node(self) -> None:
-        class CountingNode(BaseHTTPRequestHandler):
-            creates = 0
-
-            def do_GET(self) -> None:
-                body = json.dumps({"sandboxes": []}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_POST(self) -> None:
-                type(self).creates += 1
-                self.send_response(500)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
-
-        with _temporary_root() as raw_path:
-            node = ThreadingHTTPServer(("127.0.0.1", 0), CountingNode)
-            gateway = _gateway_server(self,
-                raw_path,
-                routing_file=raw_path / "routes.sqlite",
-            )
-            with (
-                _running_server(node) as node_url,
-                _running_server(gateway) as base,
-            ):
-                self.assertEqual(
-                    post_heartbeat(
-                        f"{base}/v1/nodes/heartbeat",
-                        build_heartbeat(
-                            job_id="job-1",
-                            node_id="node-1",
-                            node_url=node_url,
-                            capabilities=("sandbox", "image-cache", "disk-quota"),
-                            cached_images=("busybox",),
-                            total_resources=ResourceQuantity(
-                                vcpu=4, memory_mb=4096, disk_mb=8192
-                            ),
-                        ),
-                    ).status,
-                    200,
-                )
-                with patch.object(
-                    RoutingStore,
-                    "allocate_sandbox_create_with_pending",
-                    side_effect=SandboxRouteConflictError("different spec"),
-                ):
-                    response = self._json_request(
-                        f"{base}/v1/sandboxes",
-                        method="POST",
-                        payload={
-                            "id": "raced",
-                            "image": "busybox",
-                            "cpus": 1,
-                            "memory_mb": 512,
-                            "disk_mb": 1024,
-                        },
-                        allow_error=True,
-                    )
-
-        self.assertEqual(response["status"], 409)
-        self.assertEqual(CountingNode.creates, 0)
 
     def _json_request(
         self,

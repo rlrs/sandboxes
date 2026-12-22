@@ -7,8 +7,20 @@ import json
 from uuid import uuid4
 
 from .. import routing as _routing
+from ..models import GpuSpec, ResourceQuantity, SandboxDemand
 from .routing_demand import DEMAND_TABLES
 from .routing_tx import transactional
+
+
+def _can_reassign_create(
+    current: _routing.SandboxRoute | None, expected: _routing.SandboxRoute,
+) -> bool:
+    return (
+        current is not None
+        and not current.delete_operation_id
+        and current.state.lower() in {"creating", "unknown"}
+        and _routing._same_sandbox_route_incarnation(current, expected)
+    )
 
 
 class RoutingGroupsMixin:
@@ -47,158 +59,97 @@ class RoutingGroupsMixin:
                 )
             ]
 
-    @transactional
-    def allocate_sandbox_create_with_pending(
-        self,
-        allocation: _routing.SandboxRouteAllocation,
-        *,
-        spec_hash: str,
-        create_operation_id: str | None = None,
+    def reserve_create_intent(
+        self, allocation: _routing.SandboxRouteAllocation, *, spec_hash: str, create_operation_id: str,
     ) -> tuple[_routing.SandboxRoute, _routing.PendingSandboxDemand | None]:
-        """Allocate a route, bind any active placement command, and return consumed demand."""
-        operation_id = (
-            f"create-{uuid4().hex}"
-            if create_operation_id is None
-            else create_operation_id.strip()
-        )
-        if not operation_id or not spec_hash.strip():
-            raise ValueError("create operation id and spec hash are required")
-        with self._transaction() as conn:
-            command = self._command_row(conn)
-            result = self._allocate_create_unlocked(conn, allocation, spec_hash, operation_id)
-            self._bind_command(conn, command, result[0])
-            return result
+        result, = self.assign_creates([_routing.CreateIntent(allocation, spec_hash, create_operation_id)])
+        if result is None:
+            raise _routing.SandboxRouteConflictError(
+                f"sandbox route already exists with a different spec: {allocation.sandbox_id}"
+            )
+        return result
 
-    def _allocate_create_unlocked(
-        self,
-        conn,
-        allocation: _routing.SandboxRouteAllocation,
-        spec_hash: str,
-        operation_id: str,
+    def allocate_sandbox_create_with_pending(
+        self, allocation: _routing.SandboxRouteAllocation, *, spec_hash: str, create_operation_id: str | None = None,
     ) -> tuple[_routing.SandboxRoute, _routing.PendingSandboxDemand | None]:
-        now = _routing.utc_now().isoformat()
-        pending = DEMAND_TABLES["pending"].get(conn, allocation.sandbox_id)
-        existing = self._get_sandbox_unlocked(conn, allocation.sandbox_id)
-        if existing is not None:
-            if (existing.spec_hash and existing.spec_hash != spec_hash) or (
-                existing.spec
-                and allocation.spec
-                and existing.spec != allocation.spec
-            ):
-                raise _routing.SandboxRouteConflictError(
-                    f"sandbox route already exists with a different spec: "
-                    f"{allocation.sandbox_id}"
-                )
-            return existing, pending
+        return self.reserve_create_intent(
+            allocation, spec_hash=spec_hash,
+            create_operation_id=f"create-{uuid4().hex}" if create_operation_id is None else create_operation_id.strip(),
+        )
+
+    def retarget_create_intent(
+        self, route: _routing.SandboxRoute, allocation: _routing.SandboxRouteAllocation, *, create_operation_id: str,
+    ) -> _routing.SandboxRoute | None:
+        result, = self.assign_creates([_routing.CreateIntent(allocation, route.spec_hash, create_operation_id, route)])
+        return result[0] if result else None
+
+    @transactional("READ COMMITTED")
+    def assign_creates(
+        self, intents: list[_routing.CreateIntent], *, group_id: str = "",
+    ) -> list[tuple[_routing.SandboxRoute, _routing.PendingSandboxDemand | None] | None]:
+        """Reserve new and move rejected creates in one worker transaction.
+
+        An existing same-spec route wins a race. A spec conflict or a move
+        that lost ownership returns None without affecting the other members.
+        """
+        with self._transaction() as conn:
+            ids = [item.allocation.sandbox_id for item in intents]
+            if len(set(ids)) != len(ids):
+                raise ValueError("duplicate create intent")
+            current = self._lock_creates(conn, ids)
+            if any(item.previous is None for item in intents):
+                conn.execute("SELECT 1 FROM prepared_capacity ORDER BY prepare_id FOR UPDATE")
+            command = self._command_row(conn)
+            self._require_active_group(conn, group_id)
+            results = []
+            for item in intents:
+                result = self._assign_create(conn, item, current.get(item.allocation.sandbox_id))
+                if result is not None:
+                    self._bind_command(conn, command, result[0])
+                results.append(result)
+            return results
+
+    def _assign_create(
+        self, conn, intent: _routing.CreateIntent, current: _routing.SandboxRoute | None,
+    ) -> tuple[_routing.SandboxRoute, _routing.PendingSandboxDemand | None] | None:
+        allocation = intent.allocation
+        sid = allocation.sandbox_id
+        if not intent.operation_id.strip() or not intent.spec_hash.strip():
+            raise ValueError("create operation id and spec hash are required")
+        pending = None
+        if intent.previous is not None:
+            if not _can_reassign_create(current, intent.previous) or current.spec_hash != intent.spec_hash:
+                return None
+        else:
+            pending = DEMAND_TABLES["pending"].get(conn, sid)
+            if current is not None:
+                if ((current.spec_hash and current.spec_hash != intent.spec_hash)
+                        or (current.spec and current.spec != allocation.spec)):
+                    return None
+                return current, pending
+
         row = conn.execute(
-            "SELECT generation FROM sandbox_generation_hwm WHERE sandbox_id = %s",
-            (allocation.sandbox_id,),
+            "SELECT generation FROM sandbox_generation_hwm WHERE sandbox_id = %s", (sid,),
         ).fetchone()
-        high_water = int(row["generation"]) if row is not None else 0
-        stored = _routing.SandboxRoute(
-            sandbox_id=allocation.sandbox_id,
-            node_id=allocation.node_id,
-            job_id=allocation.job_id,
-            node_url=allocation.node_url,
-            resources=allocation.resources,
-            spec=dict(allocation.spec),
-            state="creating",
-            generation=high_water + 1,
-            create_operation_id=operation_id,
-            spec_hash=spec_hash.strip(),
-            node_epoch=allocation.node_epoch,
-            activity_epoch=max(0, allocation.activity_epoch),
-            created_at=now,
-            updated_at=now,
+        now = _routing.utc_now().isoformat()
+        assignment = dict(
+            node_id=allocation.node_id, job_id=allocation.job_id, node_url=allocation.node_url,
+            node_epoch=allocation.node_epoch, activity_epoch=max(0, allocation.activity_epoch),
+            generation=max(current.generation if current else 0, int(row["generation"]) if row else 0) + 1,
+            create_operation_id=intent.operation_id, created_at=now, updated_at=now,
         )
-        self._write_sandbox(conn, stored)
-        conn.execute(
-            "DELETE FROM pending WHERE sandbox_id = %s",
-            (allocation.sandbox_id,),
+        stored = replace(current, **assignment) if current else _routing.SandboxRoute(
+            sandbox_id=sid, resources=allocation.resources, spec=dict(allocation.spec),
+            state="creating", spec_hash=intent.spec_hash.strip(), **assignment,
         )
-        self._claim_prepared_capacity_unlocked(conn, stored)
+        self._write_sandbox_change(conn, current, stored)
+        if current is None:
+            conn.execute("DELETE FROM pending WHERE sandbox_id = %s", (sid,))
+            self._claim_prepared_capacity_unlocked(conn, stored)
         return stored, pending
 
-    # C4.3 power-of-k creates (docs/architecture.md): READ COMMITTED with
-    # explicit row locks makes each read-check-write atomic without fleet-wide
-    # SSI conflicts; writes still fence worker revisions for wake snapshots.
-    @transactional("READ COMMITTED")
-    def reserve_create_intent(
-        self,
-        allocation: _routing.SandboxRouteAllocation,
-        *,
-        spec_hash: str,
-        create_operation_id: str,
-    ) -> tuple[_routing.SandboxRoute, _routing.PendingSandboxDemand | None]:
-        """The route intent, or the route another create already holds."""
-        with self._transaction() as conn:
-            self._lock_create(conn, allocation.sandbox_id)
-            # A claim rewrites prepared counts it read.
-            conn.execute("SELECT 1 FROM prepared_capacity ORDER BY prepare_id FOR UPDATE")
-            return self.allocate_sandbox_create_with_pending(
-                allocation, spec_hash=spec_hash, create_operation_id=create_operation_id,
-            )
-
-    @transactional("READ COMMITTED")
-    def retarget_create_intent(
-        self,
-        route: _routing.SandboxRoute,
-        allocation: _routing.SandboxRouteAllocation,
-        *,
-        create_operation_id: str,
-    ) -> _routing.SandboxRoute | None:
-        """Move a create its worker definitively rejected to ``allocation``'s worker."""
-        with self._transaction() as conn:
-            self._lock_create(conn, route.sandbox_id)
-            command = self._command_row(conn)
-            moved = self._retarget_create_unlocked(conn, route, allocation, create_operation_id)
-            if moved is not None:
-                self._bind_command(conn, command, moved)
-            return moved
-
-    def _retarget_create_unlocked(
-        self,
-        conn,
-        route: _routing.SandboxRoute,
-        allocation: _routing.SandboxRouteAllocation,
-        operation_id: str,
-    ) -> _routing.SandboxRoute | None:
-        current = self._get_sandbox_unlocked(conn, route.sandbox_id)
-        if (
-            current is None
-            or current.delete_operation_id
-            or current.state.lower() not in {"creating", "unknown"}
-            or not _routing._same_sandbox_route_incarnation(current, route)
-        ):
-            return None
-        row = conn.execute(
-            "SELECT generation FROM sandbox_generation_hwm WHERE sandbox_id = %s",
-            (route.sandbox_id,),
-        ).fetchone()
-        now = _routing.utc_now().isoformat()
-        stored = replace(
-            current,
-            node_id=allocation.node_id,
-            job_id=allocation.job_id,
-            node_url=allocation.node_url,
-            node_epoch=allocation.node_epoch,
-            activity_epoch=max(0, allocation.activity_epoch),
-            generation=max(current.generation, int(row["generation"]) if row else 0) + 1,
-            create_operation_id=operation_id,
-            created_at=now,
-            updated_at=now,
-        )
-        self._write_sandbox(conn, stored)
-        return stored
-
-    @transactional("READ COMMITTED")
     def confirm_create(self, route: _routing.SandboxRoute) -> _routing.SandboxRoute | None:
-        """A worker's create receipt, applied only to the exact incarnation."""
-        with self._transaction() as conn:
-            conn.execute(
-                "SELECT 1 FROM sandboxes WHERE sandbox_id=%s FOR UPDATE", (route.sandbox_id,)
-            )
-            return self.confirm_sandbox_observation(route)
+        return self.confirm_creates([route])[0]
 
     # C3.2 group create: one transaction per worker for a group's members. A
     # deleted group refuses new intents, and members the group confirmed are
@@ -214,70 +165,65 @@ class RoutingGroupsMixin:
             raise _routing.SandboxGroupDeletedError(group_id)
 
     @transactional("READ COMMITTED")
-    def reserve_create_intents(
-        self,
-        allocations: list[_routing.SandboxRouteAllocation],
-        *,
-        spec_hashes: list[str],
-        operation_ids: list[str],
-        group_id: str = "",
-    ) -> list[tuple[_routing.SandboxRoute, _routing.PendingSandboxDemand | None] | None]:
-        """Each member's intent, or the route it already has; None on spec conflict."""
-        with self._transaction() as conn:
-            for sandbox_id in sorted(item.sandbox_id for item in allocations):
-                self._lock_create(conn, sandbox_id)
-            conn.execute("SELECT 1 FROM prepared_capacity ORDER BY prepare_id FOR UPDATE")
-            self._command_row(conn)
-            self._require_active_group(conn, group_id)
-            reserved: list[tuple[_routing.SandboxRoute, _routing.PendingSandboxDemand | None] | None] = []
-            for allocation, spec_hash, operation_id in zip(allocations, spec_hashes, operation_ids):
-                try:
-                    reserved.append(self._allocate_create_unlocked(conn, allocation, spec_hash, operation_id))
-                except _routing.SandboxRouteConflictError:
-                    reserved.append(None)  # Raised before any write for this member.
-            return reserved
+    def release_create_intents(
+        self, group_id: str, members: dict[str, _routing.SandboxRoute | None],
+        resources: ResourceQuantity, *, failure_reason: str | None, resource_class: str, gpu: GpuSpec | None,
+    ) -> tuple[dict[str, _routing.SandboxRoute | None], SandboxDemand | None]:
+        """Release unconfirmed intents and optionally replace them with demand.
 
-    @transactional("READ COMMITTED")
-    def retarget_create_intents(
-        self,
-        moves: list[tuple[_routing.SandboxRoute, _routing.SandboxRouteAllocation, str]],
-        *,
-        group_id: str = "",
-    ) -> list[_routing.SandboxRoute | None]:
+        A terminal worker refusal (failure_reason=None) creates no demand.
+
+        Return removed routes for lease cleanup and aggregate demand for single requests.
+        A concurrent placement or deletion must not be undone by this attempt.
+        """
         with self._transaction() as conn:
-            for sandbox_id in sorted(route.sandbox_id for route, _allocation, _operation in moves):
-                self._lock_create(conn, sandbox_id)
-            self._command_row(conn)
-            self._require_active_group(conn, group_id)
-            return [self._retarget_create_unlocked(conn, *move) for move in moves]
+            ids = sorted(members)
+            current = self._lock_creates(conn, ids)
+            command = self._command_row(conn)
+            # Terminal refusals add no demand. Mixed batches must still process
+            # successful receipts when a group delete races their POSTs.
+            if failure_reason is not None:
+                self._require_active_group(conn, group_id)
+            placed = {row["sandbox_id"] for row in conn.execute(
+                "SELECT sandbox_id FROM sandbox_group_members WHERE group_id = %s", (group_id,),
+            )} if group_id else set()
+            deferred = {}
+            for sandbox_id in ids:
+                previous, route = members[sandbox_id], current.get(sandbox_id)
+                if sandbox_id in placed:
+                    continue
+                if previous is not None:
+                    if not _can_reassign_create(route, previous):
+                        continue
+                    self._delete_sandbox_unlocked(conn, route)
+                    self._release_create_command(conn, command, sandbox_id)
+                elif route is not None:
+                    continue
+                deferred[sandbox_id] = route
+            if failure_reason is None:
+                return deferred, None
+            if deferred:
+                self._upsert_create_demand(
+                    conn, deferred, resources, failure_reason=failure_reason, resource_class=resource_class, gpu=gpu,
+                )
+            # The demand projection skips expired rows. Leave physical pruning to load().
+            return deferred, None if group_id else self._sandbox_demand_unlocked(conn, _routing.utc_now())
 
     @transactional("READ COMMITTED")
     def confirm_creates(
-        self,
-        routes: list[_routing.SandboxRoute],
-        *,
-        group_id: str = "",
+        self, routes: list[_routing.SandboxRoute], *, group_id: str = "",
     ) -> list[_routing.SandboxRoute | None]:
+        """Lock in the same order as assignment, then apply exact-incarnation receipts."""
         with self._transaction() as conn:
-            for sandbox_id in sorted(route.sandbox_id for route in routes):
-                conn.execute("SELECT 1 FROM sandboxes WHERE sandbox_id=%s FOR UPDATE", (sandbox_id,))
-            confirmed: list[_routing.SandboxRoute | None] = []
-            for route in routes:
-                current = self._get_sandbox_unlocked(conn, route.sandbox_id)
-                if (
-                    current is None
-                    or current.delete_operation_id
-                    or not _routing._same_sandbox_route_incarnation(current, route)
-                ):
-                    confirmed.append(None)
-                    continue
-                confirmed.append(self.upsert_sandbox(route))
-                if group_id:
-                    conn.execute(
+            current = self._lock_sandbox_rows(conn, [route.sandbox_id for route in routes])
+            confirmed = [self._confirm_observation(conn, current.get(route.sandbox_id), route) for route in routes]
+            if group_id:
+                with conn.cursor() as cursor:
+                    cursor.executemany(
                         """INSERT INTO sandbox_group_members(sandbox_id, group_id, generation)
                         VALUES (%s, %s, %s) ON CONFLICT(sandbox_id) DO UPDATE SET
                         group_id = excluded.group_id, generation = excluded.generation""",
-                        (route.sandbox_id, group_id, route.generation),
+                        ((route.sandbox_id, group_id, route.generation) for route in confirmed if route),
                     )
             return confirmed
 
@@ -360,7 +306,16 @@ class RoutingGroupsMixin:
                     SET state = 'deleted', updated_at = EXCLUDED.updated_at""",
                     (group_id, member_count, now, now),
                 )
-            return self._sandbox_group_unlocked(conn, group_id)
+            group = self._sandbox_group_unlocked(conn, group_id)
+            if group is not None:
+                # The tombstone and cleanup commit together. Routed members go
+                # through the ordinary generation-fenced sandbox delete.
+                conn.execute(
+                    """DELETE FROM pending p WHERE p.sandbox_id = ANY(%s)
+                    AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.sandbox_id = p.sandbox_id)""",
+                    (group.member_ids(),),
+                )
+            return group
 
     def _sandbox_group_unlocked(self, conn, group_id: str) -> _routing.SandboxGroup | None:
         row = conn.execute(

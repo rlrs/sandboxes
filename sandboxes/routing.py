@@ -203,6 +203,15 @@ class SandboxRouteAllocation:
             raise ValueError("sandbox allocation resources are invalid")
 
 
+@dataclass(frozen=True)
+class CreateIntent:
+    """One assignment, optionally replacing a definitively rejected incarnation."""
+    allocation: SandboxRouteAllocation
+    spec_hash: str
+    operation_id: str
+    previous: SandboxRoute | None = None
+
+
 def is_portable_parked_route(route: SandboxRoute) -> bool:
     """Return whether a route is recoverable without its former node.
 

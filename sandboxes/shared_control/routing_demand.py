@@ -367,10 +367,42 @@ class RoutingDemandMixin:
         )
 
     def _upsert_pending_unlocked(
-        self,
-        conn: Any,
-        sandbox_id: str,
-        resources: ResourceQuantity,
+        self, conn: Any, sandbox_id: str, resources: ResourceQuantity, **kwargs: Any,
+    ) -> _routing.PendingSandboxDemand:
+        spec = DEMAND_TABLES["pending"]
+        stored = self._pending_update(spec.get(conn, sandbox_id), sandbox_id, resources, **kwargs)
+        spec.upsert(conn, stored)
+        return stored
+
+    def _upsert_create_demand(
+        self, conn: Any, members: dict[str, _routing.SandboxRoute | None],
+        resources: ResourceQuantity, **kwargs: Any,
+    ) -> None:
+        spec = DEMAND_TABLES["pending"]
+        rows = conn.execute(
+            f"{spec.select_sql} WHERE sandbox_id = ANY(%s) ORDER BY sandbox_id FOR UPDATE",
+            (list(members),),
+        )
+        existing = {row["sandbox_id"]: spec.from_row(row) for row in rows}
+        now = _routing.utc_now()
+        updates = (
+            self._pending_update(
+                existing.get(sid), sid, resources, now=now,
+                generation=route.generation if route else 0,
+                operation_id=route.create_operation_id if route else "",
+                spec_hash=route.spec_hash if route else "", **kwargs,
+            )
+            for sid, route in members.items()
+        )
+        if len(members) == 1:
+            spec.upsert(conn, next(updates))
+        else:
+            with conn.cursor() as cursor:
+                cursor.executemany(spec.upsert_sql, (spec.params(item) for item in updates))
+
+    @staticmethod
+    def _pending_update(
+        existing: _routing.PendingSandboxDemand | None, sandbox_id: str, resources: ResourceQuantity,
         *,
         now: datetime,
         generation: int = 0,
@@ -381,8 +413,6 @@ class RoutingDemandMixin:
         gpu: GpuSpec | None = None,
     ) -> _routing.PendingSandboxDemand:
         timestamp = now.isoformat()
-        spec = DEMAND_TABLES["pending"]
-        existing = spec.get(conn, sandbox_id)
         same_incarnation = bool(
             existing is not None
             and existing.generation == max(0, generation)
@@ -392,7 +422,7 @@ class RoutingDemandMixin:
         normalized_class = (
             resource_class.strip() if resource_class and resource_class.strip() else "shared"
         )
-        stored = _routing.PendingSandboxDemand(
+        return _routing.PendingSandboxDemand(
             sandbox_id=sandbox_id,
             resources=resources,
             created_at=(
@@ -407,5 +437,3 @@ class RoutingDemandMixin:
             resource_class=normalized_class,
             gpu=gpu,
         )
-        spec.upsert(conn, stored)
-        return stored

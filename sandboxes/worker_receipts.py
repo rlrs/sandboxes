@@ -10,12 +10,17 @@ from .models import SandboxInventoryEntry
 from .routing import SandboxRoute
 from .sandbox import SandboxSpec, sandbox_spec_fingerprint, sandbox_specs_match
 
-def sandbox_inventory_from_record(record: dict[str, Any]) -> SandboxInventoryEntry:
+
+def sandbox_inventory_from_record(
+    record: dict[str, Any], *, requested: SandboxSpec | None = None,
+) -> SandboxInventoryEntry:
     spec = record.get("spec")
     if not isinstance(spec, dict):
         raise ValueError("sandbox record is missing its spec")
     parsed_spec = SandboxSpec.from_dict(spec)
     parsed_spec.validate()
+    if requested is not None and not sandbox_specs_match(parsed_spec, requested):
+        raise ValueError("sandbox record spec does not match the request")
     generation = record_generation(record)
     operation_id = record.get("operation_id")
     spec_hash = record.get("spec_hash")
@@ -39,8 +44,9 @@ def sandbox_inventory_from_record(record: dict[str, Any]) -> SandboxInventoryEnt
 def route_with_sandbox_record(
     route: SandboxRoute,
     record: dict[str, Any],
+    *, requested: SandboxSpec | None = None,
 ) -> SandboxRoute:
-    observation = sandbox_inventory_from_record(record)
+    observation = sandbox_inventory_from_record(record, requested=requested)
     if observation.sandbox_id != route.sandbox_id:
         raise ValueError("sandbox record id does not match its route")
     route_state = observation.route_state
@@ -99,19 +105,6 @@ def route_with_sandbox_record(
     )
 
 
-def sandbox_record_matches_spec(
-    record: dict[str, Any], requested: SandboxSpec
-) -> bool:
-    raw_spec = record.get("spec")
-    if not isinstance(raw_spec, dict):
-        return False
-    try:
-        existing = SandboxSpec.from_dict(raw_spec)
-    except (TypeError, ValueError):
-        return False
-    return sandbox_specs_match(existing, requested)
-
-
 def record_generation(record: object) -> int | None:
     if not isinstance(record, dict):
         return None
@@ -131,23 +124,24 @@ def create_incarnation_unowned(current: SandboxRoute | None, created: SandboxRou
     return current is None or bool(current.delete_operation_id) or current.generation > created.generation
 
 
-def sandbox_record_matches_route(
-    record: dict[str, Any],
-    route: SandboxRoute,
-    requested: SandboxSpec,
-) -> bool:
-    if not sandbox_record_matches_spec(record, requested):
-        return False
+def matching_sandbox_route(
+    record: object, route: SandboxRoute, requested: SandboxSpec,
+) -> SandboxRoute | None:
+    """Validate a worker receipt once and return the exact route it confirms."""
+    if not isinstance(record, dict):
+        return None
     try:
-        confirmed = route_with_sandbox_record(route, record)
+        confirmed = route_with_sandbox_record(route, record, requested=requested)
     except (TypeError, ValueError):
-        return False
-    return (
-        confirmed.generation == route.generation
-        and confirmed.create_operation_id == route.create_operation_id
-        and confirmed.spec_hash == route.spec_hash
-        and route.spec_hash == sandbox_spec_fingerprint(requested)
-    )
+        return None
+    if (
+        confirmed.generation != route.generation
+        or confirmed.create_operation_id != route.create_operation_id
+        or confirmed.spec_hash != route.spec_hash
+        or route.spec_hash != sandbox_spec_fingerprint(requested)
+    ):
+        return None
+    return confirmed
 
 
 def sandbox_create_request_body(spec: SandboxSpec, route: SandboxRoute) -> bytes:

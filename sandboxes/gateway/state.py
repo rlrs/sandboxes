@@ -96,6 +96,14 @@ class PlacementWait:
     headers: dict[str, str]
     body: bytes
 
+    @classmethod
+    def from_request(cls, kind: str, sandbox_id: str, path: str, headers: Any, body: bytes) -> PlacementWait:
+        keys = ("X-UCloud-Image-Reference-Kind", "traceparent", "tracestate")
+        if kind != "wake":
+            keys += ("X-UCloud-Request-Timeout-Seconds",)
+        forwarded = {key: headers[key] for key in keys if headers and key in headers}
+        return cls(kind, sandbox_id, path, forwarded, body)
+
 
 class GatewayError(Exception):
     """Structured HTTP error raised by gateway routes and services."""
