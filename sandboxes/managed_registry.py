@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import astuple, dataclass, field
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
 from urllib import error, request
 from urllib.parse import quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
-from .models import parse_iso_datetime
+from .models import parse_iso_datetime, utc_now
 from .build_deadline import remaining_build_execution_seconds
 from .routing import RoutingUnavailable, open_routing_store
 
@@ -98,13 +98,7 @@ class RegistryTag:
         return self.repository, self.digest
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "repository": self.repository,
-            "tag": self.tag,
-            "digest": self.digest,
-            "created_at": self.created_at,
-            "last_used_at": self.last_used_at,
-        }
+        return vars(self).copy()
 
 
 @dataclass(frozen=True)
@@ -188,8 +182,6 @@ class RegistryMaintenanceBusy(RuntimeError):
     pass
 
 
-
-
 class RegistryRequestError(ValueError):
     def __init__(
         self,
@@ -233,22 +225,11 @@ class RegistryClient:
         return self._paginate("/v2/_catalog?" + urlencode({"n": 1000}), "repositories", "catalog")
 
     def tags(self, repository: str) -> list[str]:
-        return self._paginate(
-            f"/v2/{_quote_repository(repository)}/tags/list?" + urlencode({"n": 1000}),
-            "tags",
-            "tags",
-        )
+        return self._paginate(f"/v2/{_quote_repository(repository)}/tags/list?n=1000", "tags", "tags")
 
     def tag_record(self, repository: str, tag: str) -> RegistryTag | None:
         digest = self.manifest_digest(repository, tag)
-        if not digest:
-            return None
-        return RegistryTag(
-            repository=repository,
-            tag=tag,
-            digest=digest,
-            created_at=self.created_at(repository, tag),
-        )
+        return RegistryTag(repository, tag, digest, self.created_at(repository, tag)) if digest else None
 
     def tag_exists(self, repository: str, tag: str) -> bool:
         try:
@@ -260,82 +241,48 @@ class RegistryClient:
 
     def manifest_digest(self, repository: str, tag: str) -> str:
         path = f"/v2/{_quote_repository(repository)}/manifests/{quote(tag, safe='')}"
-        response = self._request(
-            path, method="HEAD", headers={"Accept": MANIFEST_ACCEPT}
-        )
-        try:
-            digest = response.headers.get("Docker-Content-Digest")
-        finally:
-            response.close()
-        if digest:
-            return digest
-        _body, headers = self._json_request(path, headers={"Accept": MANIFEST_ACCEPT})
+        headers = self._headers(path, method="HEAD", headers={"Accept": MANIFEST_ACCEPT})
+        if not headers.get("Docker-Content-Digest"):
+            _, headers = self._json_request(path, headers={"Accept": MANIFEST_ACCEPT})
         return headers.get("Docker-Content-Digest", "")
 
-    def manifest_layers(
-        self,
-        repository: str,
-        reference: str,
-    ) -> RegistryManifestLayers:
-        """Return compressed layer digests and sizes for one Linux/amd64 image."""
-
-        return self._manifest_layers(repository, reference, depth=0)
-
-    def manifest_document(
-        self,
-        repository: str,
-        reference: str,
-        *,
-        timeout_seconds: float | None = None,
-    ) -> tuple[dict[str, Any], dict[str, str]]:
-        return self._json_request(
-            (
-                f"/v2/{_quote_repository(repository)}/manifests/"
-                f"{quote(reference, safe=':')}"
-            ),
-            headers={"Accept": MANIFEST_ACCEPT},
-            timeout_seconds=timeout_seconds,
-        )
+    def manifest_document(self, repository: str, reference: str, *, timeout_seconds: float | None = None):
+        return self._json_request(_manifest_path(repository, reference), headers={"Accept": MANIFEST_ACCEPT},
+                                  timeout_seconds=timeout_seconds)
 
     def open_blob(self, repository: str, digest: str):
         """Open an immutable blob stream; the caller owns close and byte bounds."""
-        normalized = _validate_lease_digest(digest)
-        return self._request(
-            f"/v2/{_quote_repository(repository)}/blobs/{quote(normalized, safe=':')}"
-        )
+        return self._request(_blob_path(repository, digest))
 
-    def _pooled_blob_get(
-        self,
-        path: str,
-        *,
-        headers: dict[str, str] | None = None,
-        max_bytes: int,
-        timeout_seconds: float | None = None,
-    ) -> tuple[int, Any, bytes]:
-        """Fetch a bounded immutable blob over a pooled HTTP/1.1 keep-alive connection."""
+    def _budget(self, seconds):
+        timeout = self.timeout_seconds
+        if seconds is not None:
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError("registry request timeout must be positive and finite")
+            timeout = min(timeout, seconds)
+        return remaining_build_execution_seconds(timeout), time.monotonic() + seconds if seconds is not None else None
+
+    def blob_bytes(self, repository: str, digest: str, *, max_bytes: int = 16 * 1024 * 1024,
+                   timeout_seconds: float | None = None) -> bytes:
+        """Only fully read immutable blob responses can return to the keep-alive pool."""
         import urllib3
 
-        timeout = self.timeout_seconds
-        if timeout_seconds is not None:
-            if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-                raise ValueError("registry request timeout must be positive and finite")
-            timeout = min(timeout, timeout_seconds)
-        timeout = remaining_build_execution_seconds(timeout)
-        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        path = _blob_path(repository, digest)
+        if max_bytes <= 0:
+            raise ValueError("registry blob byte limit must be positive")
+        timeout, deadline = self._budget(timeout_seconds)
         connect_timeout = min(timeout, _BLOB_CONNECT_TIMEOUT_SECONDS)
         read_timeout = min(timeout, _BLOB_READ_TIMEOUT_SECONDS)
         try:
             response = _blob_pool().request(
                 "GET",
                 self.base_url + path,
-                headers=headers or {},
                 preload_content=False,
                 timeout=urllib3.Timeout(connect=connect_timeout, read=read_timeout),
             )
             complete = False
             try:
                 status = int(response.status)
-                response_headers = urllib3.HTTPHeaderDict(response.headers.items())
                 limit = MAX_REGISTRY_ERROR_PREVIEW_BYTES + 1 if status >= 400 else max_bytes + 1
                 payload, complete = _read_response_bytes_eof(response, limit, deadline=deadline)
             finally:
@@ -351,139 +298,62 @@ class RegistryClient:
                 raise cert_error from exc
             raise OSError(f"registry transport error: {exc}") from exc
         if status >= 400:
-            if len(payload) > MAX_REGISTRY_ERROR_PREVIEW_BYTES:
-                payload = payload[:MAX_REGISTRY_ERROR_PREVIEW_BYTES] + b"...<truncated>"
-            raise RegistryRequestError(status, "GET", path, payload.decode("utf-8", errors="replace"))
-        return status, response_headers, payload
-
-    def blob_bytes(
-        self,
-        repository: str,
-        digest: str,
-        *,
-        max_bytes: int = 16 * 1024 * 1024,
-        timeout_seconds: float | None = None,
-    ) -> bytes:
-        normalized = _validate_lease_digest(digest)
-        if max_bytes <= 0:
-            raise ValueError("registry blob byte limit must be positive")
-        path = f"/v2/{_quote_repository(repository)}/blobs/{quote(normalized, safe=':')}"
-        _status, _headers, payload = self._pooled_blob_get(
-            path,
-            max_bytes=max_bytes,
-            timeout_seconds=timeout_seconds,
-        )
+            raise RegistryRequestError(status, "GET", path, _error_preview(payload))
         if len(payload) > max_bytes:
             raise ValueError("registry blob exceeds the configured byte limit")
         return payload
 
-    def _manifest_layers(
-        self,
-        repository: str,
-        reference: str,
-        *,
-        depth: int,
-    ) -> RegistryManifestLayers:
-        if depth > 1:
-            raise ValueError("registry manifest index nesting is too deep")
-        path = (
-            f"/v2/{_quote_repository(repository)}/manifests/"
-            f"{quote(reference, safe=':')}"
-        )
-        manifest, headers = self._json_request(
-            path,
-            headers={"Accept": MANIFEST_ACCEPT},
-        )
-        raw_layers = manifest.get("layers")
-        if isinstance(raw_layers, list):
-            layers: list[RegistryLayerDescriptor] = []
-            for raw in raw_layers:
-                if not isinstance(raw, dict):
-                    raise ValueError("registry manifest contains an invalid layer")
-                digest = normalize_manifest_digest(str(raw.get("digest") or ""))
-                size = raw.get("size")
-                if not isinstance(size, int) or isinstance(size, bool):
-                    raise ValueError(
-                        "registry manifest layer size must be an integer"
-                    )
-                if not digest or size < 0:
-                    raise ValueError("registry manifest contains an invalid layer")
-                layers.append(RegistryLayerDescriptor(digest=digest, size=size))
-            manifest_digest = normalize_manifest_digest(
-                str(headers.get("Docker-Content-Digest") or "")
-            ) or normalize_manifest_digest(reference)
-            if not manifest_digest:
-                raise ValueError("registry manifest response is missing its digest")
-            return RegistryManifestLayers(
-                repository=repository,
-                manifest_digest=manifest_digest,
-                layers=tuple(layers),
-            )
-
-        raw_manifests = manifest.get("manifests")
-        if not isinstance(raw_manifests, list) or not raw_manifests:
-            raise ValueError("registry response is neither an image manifest nor index")
-        selected = _select_linux_amd64_manifest(raw_manifests)
-        digest = normalize_manifest_digest(str(selected.get("digest") or ""))
-        if not digest:
-            raise ValueError("registry manifest index entry is missing its digest")
-        return self._manifest_layers(repository, digest, depth=depth + 1)
+    def manifest_layers(self, repository: str, reference: str) -> RegistryManifestLayers:
+        """Accept a single manifest or one index selecting Linux/amd64."""
+        manifest, headers = self.manifest_document(repository, reference)
+        if not isinstance(manifest.get("layers"), list):
+            index = manifest.get("manifests")
+            if not isinstance(index, list) or not index:
+                raise ValueError("registry response is neither an image manifest nor index")
+            selected = _select_linux_amd64_manifest(index)
+            reference = normalize_manifest_digest(str(selected.get("digest") or ""))
+            if not reference:
+                raise ValueError("registry manifest index entry is missing its digest")
+            manifest, headers = self.manifest_document(repository, reference)
+            if not isinstance(manifest.get("layers"), list):
+                raise ValueError("registry manifest index nesting is too deep")
+        layers = []
+        for raw in manifest["layers"]:
+            if not isinstance(raw, dict):
+                raise ValueError("registry manifest contains an invalid layer")
+            digest, size = normalize_manifest_digest(str(raw.get("digest") or "")), raw.get("size")
+            if type(size) is not int:
+                raise ValueError("registry manifest layer size must be an integer")
+            if not digest or size < 0:
+                raise ValueError("registry manifest contains an invalid layer")
+            layers.append(RegistryLayerDescriptor(digest, size))
+        identity = _response_digest(headers) or normalize_manifest_digest(reference)
+        if not identity:
+            raise ValueError("registry manifest response is missing its digest")
+        return RegistryManifestLayers(repository, identity, tuple(layers))
 
     def ensure_digest_protection_tag(self, repository: str, digest: str) -> str:
-        """Ensure an immutable tag keeps ``digest`` reachable by registry GC."""
-
-        normalized_digest = _validate_lease_digest(digest)
-        protection_tag = digest_protection_tag(normalized_digest)
+        """Copy the exact manifest bytes to the immutable tag and verify the resulting identity."""
+        digest = _validate_lease_digest(digest)
+        tag = digest_protection_tag(digest)
         try:
-            protected_digest = normalize_manifest_digest(
-                self.manifest_digest(repository, protection_tag)
-            )
+            existing = normalize_manifest_digest(self.manifest_digest(repository, tag))
         except RegistryRequestError as exc:
             if exc.status_code != 404:
                 raise
-            protected_digest = ""
-        if protected_digest:
-            if protected_digest != normalized_digest:
-                raise ValueError(
-                    "registry digest protection tag points to a different manifest"
-                )
-            return protection_tag
-
-        source_path = (
-            f"/v2/{_quote_repository(repository)}/manifests/"
-            f"{quote(normalized_digest, safe=':')}"
-        )
-        response = self._request(
-            source_path,
-            headers={"Accept": MANIFEST_ACCEPT},
-        )
-        try:
-            manifest = _read_response_bytes(response, MAX_REGISTRY_JSON_RESPONSE_BYTES + 1, deadline=None)
-            content_type = str(response.headers.get("Content-Type") or "").strip()
-        finally:
-            response.close()
-        if len(manifest) > MAX_REGISTRY_JSON_RESPONSE_BYTES:
-            raise ValueError("registry manifest is too large to protect")
-        if not manifest or not content_type:
+            existing = ""
+        if existing:
+            if existing != digest:
+                raise ValueError("registry digest protection tag points to a different manifest")
+            return tag
+        manifest, headers = self._document(_manifest_path(repository, digest), headers={"Accept": MANIFEST_ACCEPT})
+        media_type = str(headers.get("Content-Type") or "").strip()
+        if not manifest or not media_type:
             raise ValueError("registry returned an empty or untyped manifest")
-
-        target_path = (
-            f"/v2/{_quote_repository(repository)}/manifests/"
-            f"{quote(protection_tag, safe='')}"
-        )
-        response = self._request(
-            target_path,
-            method="PUT",
-            headers={"Content-Type": content_type},
-            data=manifest,
-        )
-        response.close()
-        stored_digest = normalize_manifest_digest(
-            self.manifest_digest(repository, protection_tag)
-        )
-        if stored_digest != normalized_digest:
+        self.put_manifest(repository, tag, manifest, media_type=media_type)
+        if normalize_manifest_digest(self.manifest_digest(repository, tag)) != digest:
             raise ValueError("registry did not persist the digest protection tag")
-        return protection_tag
+        return tag
 
     def created_at(self, repository: str, tag: str) -> str:
         try:
@@ -504,107 +374,49 @@ class RegistryClient:
             return ""
 
     def delete_manifest(self, repository: str, digest: str) -> None:
-        response = self._request(
-            f"/v2/{_quote_repository(repository)}/manifests/{quote(digest, safe=':')}",
-            method="DELETE",
-        )
-        response.close()
+        self._headers(_manifest_path(repository, digest), method="DELETE")
 
     def blob_exists(self, repository: str, digest: str) -> bool:
-        normalized = _validate_lease_digest(digest)
-        path = (
-            f"/v2/{_quote_repository(repository)}/blobs/"
-            f"{quote(normalized, safe=':')}"
-        )
         try:
-            response = self._request(path, method="HEAD")
+            self._headers(_blob_path(repository, digest), method="HEAD")
+            return True
         except RegistryRequestError as exc:
             if exc.status_code == 404:
                 return False
             raise
-        response.close()
-        return True
 
     def start_blob_upload(self, repository: str) -> str:
-        response = self._request(
-            f"/v2/{_quote_repository(repository)}/blobs/uploads/",
-            method="POST",
-            data=b"",
-        )
-        try:
-            return self._upload_location_path(response)
-        finally:
-            response.close()
+        return self._upload_location(f"/v2/{_quote_repository(repository)}/blobs/uploads/", method="POST", data=b"")
 
     def upload_blob_chunk(self, location: str, chunk: bytes) -> str:
         if not chunk:
             raise ValueError("registry upload chunk cannot be empty")
-        response = self._request(
-            self._validate_upload_location(location),
-            method="PATCH",
-            headers={"Content-Type": "application/octet-stream"},
-            data=chunk,
-        )
-        try:
-            return self._upload_location_path(response)
-        finally:
-            response.close()
+        return self._upload_location(self._validate_upload_location(location), method="PATCH",
+                                     headers={"Content-Type": "application/octet-stream"}, data=chunk)
 
     def abort_blob_upload(self, location: str) -> None:
-        response = self._request(
-            self._validate_upload_location(location), method="DELETE",
-        )
-        response.close()
+        self._headers(self._validate_upload_location(location), method="DELETE")
 
     def finish_blob_upload(self, location: str, digest: str) -> str:
-        normalized = _validate_lease_digest(digest)
+        digest = _validate_lease_digest(digest)
         path = self._validate_upload_location(location)
-        separator = "&" if "?" in path else "?"
-        response = self._request(
-            f"{path}{separator}{urlencode({'digest': normalized})}",
-            method="PUT",
-            headers={"Content-Type": "application/octet-stream"},
-            data=b"",
-        )
-        try:
-            stored = normalize_manifest_digest(
-                str(response.headers.get("Docker-Content-Digest") or "")
-            )
-        finally:
-            response.close()
-        if stored and stored != normalized:
+        path += ("&" if "?" in path else "?") + urlencode({"digest": digest})
+        headers = self._headers(path, method="PUT", headers={"Content-Type": "application/octet-stream"}, data=b"")
+        stored = _response_digest(headers)
+        if stored and stored != digest:
             raise ValueError("registry stored blob under an unexpected digest")
-        return normalized
+        return digest
 
-    def put_manifest(
-        self,
-        repository: str,
-        reference: str,
-        payload: bytes,
-        *,
-        media_type: str = "application/vnd.oci.image.manifest.v1+json",
-    ) -> str:
+    def put_manifest(self, repository: str, reference: str, payload: bytes, *,
+                     media_type: str = "application/vnd.oci.image.manifest.v1+json") -> str:
         if not payload:
             raise ValueError("registry manifest cannot be empty")
-        response = self._request(
-            (
-                f"/v2/{_quote_repository(repository)}/manifests/"
-                f"{quote(reference, safe=':')}"
-            ),
-            method="PUT",
-            headers={"Content-Type": media_type},
-            data=payload,
-        )
-        try:
-            digest = normalize_manifest_digest(
-                str(response.headers.get("Docker-Content-Digest") or "")
-            )
-        finally:
-            response.close()
-        return digest or f"sha256:{hashlib.sha256(payload).hexdigest()}"
+        headers = self._headers(_manifest_path(repository, reference), method="PUT",
+                                headers={"Content-Type": media_type}, data=payload)
+        return _response_digest(headers) or f"sha256:{hashlib.sha256(payload).hexdigest()}"
 
-    def _upload_location_path(self, response: Any) -> str:
-        location = str(response.headers.get("Location") or "")
+    def _upload_location(self, path, **options) -> str:
+        location = self._headers(path, **options).get("Location")
         if not location:
             raise ValueError("registry upload response is missing Location")
         return self._validate_upload_location(location)
@@ -625,23 +437,21 @@ class RegistryClient:
             raise ValueError("registry upload Location is outside /v2/")
         return path
 
-    def _json_request(
-        self,
-        path: str,
-        *,
-        headers: dict[str, str] | None = None,
-        timeout_seconds: float | None = None,
-    ) -> tuple[dict[str, Any], Any]:
+    def _headers(self, path, **options):
+        with closing(self._request(path, **options)) as response:
+            return response.headers
+
+    def _document(self, path, **options):
         import urllib3
 
-        response = self._request(path, headers=headers, timeout_seconds=timeout_seconds)
-        try:
+        with closing(self._request(path, **options)) as response:
             body = _read_response_bytes(response, MAX_REGISTRY_JSON_RESPONSE_BYTES + 1, deadline=None)
-            response_headers = urllib3.HTTPHeaderDict(response.headers.items())
-        finally:
-            response.close()
-        if len(body) > MAX_REGISTRY_JSON_RESPONSE_BYTES:
-            raise ValueError(f"registry response is too large for {path}")
+            if len(body) > MAX_REGISTRY_JSON_RESPONSE_BYTES:
+                raise ValueError(f"registry response is too large for {path}")
+            return body, urllib3.HTTPHeaderDict(response.headers.items())
+
+    def _json_request(self, path: str, **options) -> tuple[dict[str, Any], Any]:
+        body, response_headers = self._document(path, **options)
         payload = json.loads(body.decode("utf-8")) if body else {}
         if not isinstance(payload, dict):
             raise ValueError(f"registry returned non-object JSON for {path}")
@@ -656,30 +466,32 @@ class RegistryClient:
         data: Any = None,
         timeout_seconds: float | None = None,
     ) -> Any:
-        req = request.Request(
-            self.base_url + path,
-            data=data,
-            method=method,
-            headers=headers or {},
-        )
-        timeout = self.timeout_seconds
-        if timeout_seconds is not None:
-            if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-                raise ValueError("registry request timeout must be positive and finite")
-            timeout = min(timeout, timeout_seconds)
-        timeout = remaining_build_execution_seconds(timeout)
-        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        req = request.Request(self.base_url + path, data=data, method=method, headers=headers or {})
+        timeout, deadline = self._budget(timeout_seconds)
         try:
             return request.urlopen(req, timeout=timeout)
         except error.HTTPError as exc:
-            try:
+            with closing(exc):
                 raw = _read_response_bytes(exc, MAX_REGISTRY_ERROR_PREVIEW_BYTES + 1, deadline=deadline)
-            finally:
-                exc.close()
-            if len(raw) > MAX_REGISTRY_ERROR_PREVIEW_BYTES:
-                raw = raw[:MAX_REGISTRY_ERROR_PREVIEW_BYTES] + b"...<truncated>"
-            body = raw.decode("utf-8", errors="replace")
-            raise RegistryRequestError(exc.code, method, path, body) from exc
+            raise RegistryRequestError(exc.code, method, path, _error_preview(raw)) from exc
+
+
+def _error_preview(raw: bytes) -> str:
+    if len(raw) > MAX_REGISTRY_ERROR_PREVIEW_BYTES:
+        raw = raw[:MAX_REGISTRY_ERROR_PREVIEW_BYTES] + b"...<truncated>"
+    return raw.decode("utf-8", errors="replace")
+
+
+def _response_digest(headers) -> str:
+    return normalize_manifest_digest(str(headers.get("Docker-Content-Digest") or ""))
+
+
+def _blob_path(repository: str, digest: str) -> str:
+    return f"/v2/{_quote_repository(repository)}/blobs/{_validate_lease_digest(digest)}"
+
+
+def _manifest_path(repository: str, reference: str) -> str:
+    return f"/v2/{_quote_repository(repository)}/manifests/{quote(reference, safe=':')}"
 
 
 def _read_response_bytes_eof(response, limit: int, *, deadline: float | None) -> tuple[bytes, bool]:
@@ -1256,67 +1068,39 @@ def registry_summary(
     max_tags_per_repository: int = 50,
 ) -> dict[str, Any]:
     repositories = sorted(client.catalog())
-    scanned = repositories[: max(0, max_repositories)]
-    records: list[dict[str, Any]] = []
-    scanned_tag_count = 0
-    visible_tag_count_total = 0
-    internal_tag_count_total = 0
-    unavailable_records: list[dict[str, Any]] = []
-    for repository in scanned:
+    records, unavailable = [], []
+    scanned = visible = internal = 0
+    limit = max(0, max_tags_per_repository)
+    for repo in repositories[:max(0, max_repositories)]:
         try:
-            all_tags = sorted(client.tags(repository))
+            all_tags = sorted(client.tags(repo))
+            available = True
         except RegistryRequestError as exc:
             if not _registry_repository_name_unknown(exc):
                 raise
-            record = {
-                "repository": repository,
-                "namespace": repository.split("/", 1)[0] if "/" in repository else "",
-                "available": False,
-                "error": "repository listed in catalog but tags are unavailable",
-                "tag_count": 0,
-                "visible_tag_count": 0,
-                "tags_truncated": False,
-                "latest_tag": "",
-                "tags": [],
-            }
-            records.append(record)
-            unavailable_records.append(record)
-            continue
+            all_tags, available = [], False
+            unavailable.append(repo)
         tags = [tag for tag in all_tags if not is_digest_protection_tag(tag)]
-        internal_tag_count = len(all_tags) - len(tags)
-        visible_tag_limit = max(0, max_tags_per_repository)
-        visible_tags = tags[-visible_tag_limit:] if visible_tag_limit else []
-        scanned_tag_count += len(tags)
-        visible_tag_count_total += len(visible_tags)
-        internal_tag_count_total += internal_tag_count
-        records.append(
-            {
-                "repository": repository,
-                "namespace": repository.split("/", 1)[0] if "/" in repository else "",
-                "available": True,
-                "tag_count": len(tags),
-                "internal_tag_count": internal_tag_count,
-                "visible_tag_count": len(visible_tags),
-                "tags_truncated": len(visible_tags) < len(tags),
-                "latest_tag": visible_tags[-1] if visible_tags else "",
-                "tags": visible_tags,
-            }
-        )
+        shown = tags[-limit:] if limit else []
+        record = {
+            "repository": repo, "namespace": repo.partition("/")[0] if "/" in repo else "",
+            "available": available, "tag_count": len(tags), "visible_tag_count": len(shown),
+            "tags_truncated": len(shown) < len(tags), "latest_tag": shown[-1] if shown else "", "tags": shown,
+        }
+        if available:
+            record["internal_tag_count"] = len(all_tags) - len(tags)
+        else:
+            record["error"] = "repository listed in catalog but tags are unavailable"
+        records.append(record)
+        scanned += len(tags)
+        visible += len(shown)
+        internal += len(all_tags) - len(tags)
     return {
-        "configured": True,
-        "ok": True,
-        "url": client.base_url,
-        "repository_count": len(repositories),
-        "scanned_repository_count": len(scanned),
-        "scanned_tag_count": scanned_tag_count,
-        "visible_tag_count": visible_tag_count_total,
-        "internal_tag_count": internal_tag_count_total,
-        "unavailable_repository_count": len(unavailable_records),
-        "unavailable_repositories": [
-            record["repository"] for record in unavailable_records
-        ],
-        "catalog_truncated": len(scanned) < len(repositories),
-        "repositories": records,
+        "configured": True, "ok": True, "url": client.base_url,
+        "repository_count": len(repositories), "scanned_repository_count": len(records),
+        "scanned_tag_count": scanned, "visible_tag_count": visible, "internal_tag_count": internal,
+        "unavailable_repository_count": len(unavailable), "unavailable_repositories": unavailable,
+        "catalog_truncated": len(records) < len(repositories), "repositories": records,
     }
 
 
@@ -1329,36 +1113,29 @@ def select_prune_candidates(
     active_leases: Mapping[tuple[str, str, str], RegistryImageLease] | None = None,
     now: datetime | None = None,
 ) -> list[RegistryTag]:
-    keep = max(0, keep_per_repository)
-    cutoff = _age_cutoff(max_age_days, now=now)
-    candidates: list[RegistryTag] = []
+    cutoff = _as_utc(now or utc_now()) - timedelta(days=max_age_days) if max_age_days is not None else None
+    leased = {(lease.repository, lease.digest) for lease in _active_leases(active_leases, now=now)}
     by_repository: dict[str, list[RegistryTag]] = {}
     for record in records:
         by_repository.setdefault(record.repository, []).append(record)
-    leased_digests = {
-        (lease.repository, lease.digest)
-        for lease in _active_leases(active_leases, now=now)
-    }
-    for repository_records in by_repository.values():
-        ordered = sorted(
-            repository_records,
-            key=lambda item: _tag_sort_key(item, use_last_used_at=use_last_used_at),
-            reverse=True,
-        )
-        # Groups retain the order of their newest alias. Count each digest once.
-        for rank, (key, aliases) in enumerate(group_tags(ordered).items()):
-            if rank < keep or key in leased_digests:
+
+    def usage_time(record):
+        return parse_iso_datetime(record.last_used_at if use_last_used_at else record.created_at)
+
+    def newest(record):
+        stamp = usage_time(record) or parse_iso_datetime(record.created_at)
+        return (stamp.isoformat() if stamp else "", record.tag)
+
+    candidates = []
+    for group in by_repository.values():
+        # Count each digest once, in order of its newest alias. Unknown usage
+        # can rank by creation time but never qualifies for age-based deletion.
+        aliases = group_tags(sorted(group, key=newest, reverse=True))
+        for rank, (key, tags) in enumerate(aliases.items()):
+            if rank < keep_per_repository or key in leased:
                 continue
-            if cutoff is not None and not all(
-                _tag_age_before(
-                    alias,
-                    cutoff,
-                    use_last_used_at=use_last_used_at,
-                )
-                for alias in aliases
-            ):
-                continue
-            candidates.extend(aliases)
+            if cutoff is None or all((stamp := usage_time(tag)) and stamp < cutoff for tag in tags):
+                candidates.extend(tags)
     return sorted(candidates, key=lambda item: (item.repository, item.tag))
 
 
@@ -1368,19 +1145,11 @@ def apply_registry_usage(
 ) -> list[RegistryTag]:
     if usage_records is None:
         return records
-    annotated: list[RegistryTag] = []
+    result = []
     for record in records:
         usage = usage_records.get((record.repository, record.tag))
-        annotated.append(
-            RegistryTag(
-                repository=record.repository,
-                tag=record.tag,
-                digest=record.digest,
-                created_at=record.created_at,
-                last_used_at=usage.last_used_at if usage is not None else "",
-            )
-        )
-    return annotated
+        result.append(replace(record, last_used_at=usage.last_used_at if usage else ""))
+    return result
 
 
 def _active_leases(
@@ -1444,48 +1213,6 @@ def _validate_lease_digest(value: str) -> str:
     if not digest:
         raise ValueError("registry lease digest must be a valid sha256 digest")
     return digest
-
-
-def _age_cutoff(
-    max_age_days: float | None,
-    *,
-    now: datetime | None,
-) -> datetime | None:
-    if max_age_days is None:
-        return None
-    reference = now or datetime.now(timezone.utc)
-    if reference.tzinfo is None:
-        reference = reference.replace(tzinfo=timezone.utc)
-    return reference.astimezone(timezone.utc) - timedelta(days=max_age_days)
-
-
-def _tag_age_before(
-    record: RegistryTag,
-    cutoff: datetime,
-    *,
-    use_last_used_at: bool,
-) -> bool:
-    raw_timestamp = record.last_used_at if use_last_used_at else record.created_at
-    timestamp = parse_iso_datetime(raw_timestamp)
-    if timestamp is None:
-        return False
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=timezone.utc)
-    return timestamp.astimezone(timezone.utc) < cutoff
-
-
-def _tag_sort_key(
-    record: RegistryTag,
-    *,
-    use_last_used_at: bool = False,
-) -> tuple[int, str, str]:
-    raw_timestamp = record.last_used_at if use_last_used_at else record.created_at
-    timestamp = parse_iso_datetime(raw_timestamp)
-    if timestamp is None and use_last_used_at:
-        timestamp = parse_iso_datetime(record.created_at)
-    if timestamp is None:
-        return (0, "", record.tag)
-    return (1, timestamp.isoformat(), record.tag)
 
 
 def registry_repository_tag_from_image_ref(image_ref: str) -> tuple[str, str] | None:
@@ -1615,53 +1342,25 @@ def _quote_repository(repository: str) -> str:
     return quote(repository.strip("/"), safe="/")
 
 
-def _next_link_path(
-    link: str | None,
-    *,
-    current_path: str = "",
-    base_url: str = "",
-) -> str:
-    if not link:
-        return ""
-    for part in link.split(","):
+def _next_link_path(link: str | None, *, current_path: str, base_url: str) -> str:
+    for part in (link or "").split(","):
         if 'rel="next"' not in part and "rel=next" not in part:
             continue
-        start = part.find("<")
-        end = part.find(">", start + 1)
-        if start < 0 or end <= start:
+        _, opened, rest = part.partition("<")
+        target, closed, _ = rest.partition(">")
+        if not (opened and closed):
             continue
-        target = part[start + 1 : end]
-        if current_path and base_url:
-            base = urlparse(base_url)
-            resolved = urlparse(urljoin(f"{base_url}{current_path}", target))
-            if resolved.fragment:
-                raise ValueError(
-                    "registry pagination Link must not contain a fragment"
-                )
-            if not _same_url_origin(resolved, base):
-                raise ValueError("registry pagination Link points to another origin")
-            base_path = base.path.rstrip("/")
-            if base_path:
-                if not (
-                    resolved.path == base_path
-                    or resolved.path.startswith(f"{base_path}/")
-                ):
-                    raise ValueError(
-                        "registry pagination Link is outside the registry base path"
-                    )
-                request_path = resolved.path[len(base_path) :] or "/"
-            else:
-                request_path = resolved.path
-            path_component = request_path
-            if resolved.params:
-                path_component += f";{resolved.params}"
-            if not _is_safe_registry_v2_path(path_component):
-                raise ValueError("registry pagination Link is outside /v2/")
-            return urlunparse(
-                ("", "", request_path, resolved.params, resolved.query, "")
-            )
-        parsed = urlparse(target)
-        return urlunparse(("", "", parsed.path, parsed.params, parsed.query, ""))
+        base = urlparse(base_url)
+        resolved = urlparse(urljoin(base_url + current_path, target))
+        if resolved.fragment or not _same_url_origin(resolved, base):
+            raise ValueError("registry pagination Link must stay on the registry origin without fragments")
+        prefix = base.path.rstrip("/")
+        if not resolved.path.startswith(prefix + "/"):
+            raise ValueError("registry pagination Link is outside the registry base path")
+        path = resolved.path[len(prefix):]
+        if not _is_safe_registry_v2_path(path + (";" + resolved.params if resolved.params else "")):
+            raise ValueError("registry pagination Link is outside /v2/")
+        return urlunparse(("", "", path, resolved.params, resolved.query, ""))
     return ""
 
 
