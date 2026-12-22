@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tests.test_images import _uploaded_context
+from tests.support import uploaded_build_context
 from sandboxes.build_deadline import (
     ImageBuildTimeoutError,
     build_execution_deadline,
@@ -65,7 +65,7 @@ class BuildProcessDeadlineTests(unittest.TestCase):
         )
 
     def _submit(self, manager, name, *, push=False, cleanup=None):
-        identity, materialize = _uploaded_context(("Dockerfile", b"FROM scratch\n"))
+        identity, materialize = uploaded_build_context(("Dockerfile", b"FROM scratch\n"))
         return manager.start_build(
             ImageBuildSpec(id=name, tag=f"fixture/{name}:latest", context_path="."),
             context_identity=identity, materialize_context=materialize,

@@ -1,4 +1,5 @@
 """Bounded pipeline admission, including durable ownership during cleanup."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import multiprocessing
 import os
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tests.test_images import _uploaded_context
+from tests.support import uploaded_build_context
 from sandboxes.images import (
     DockerImageRuntime, ImageBuildCapacityError, ImageBuildConflictError,
     ImageBuildRecord, ImageBuildSpec, ImageBuildStore, ImageManager, ImageStore,
@@ -71,9 +72,7 @@ class ControlledRuntime(DockerImageRuntime):
 
 class PhaseAdmissionTests(unittest.TestCase):
     def setUp(self):
-        # Replay the exact uploaded archive, including its gzip header bytes.
-        # Repacking identical files on another clock second is a new identity.
-        self.context_fixture = _uploaded_context(("Dockerfile", b"FROM scratch\n"))
+        self.context_fixture = uploaded_build_context(("Dockerfile", b"FROM scratch\n"))
 
     def manager(self, root, runtime, *, publisher=None, builds=4, finishing=2, **options):
         options.setdefault("max_queued_builds", 0)
@@ -91,11 +90,7 @@ class PhaseAdmissionTests(unittest.TestCase):
     def wait(self, manager, row):
         done = manager.wait_for_build(row.build_id, timeout_seconds=5)
         self.assertTrue(done.terminal)
-        # The build's thread still releases its admission row after the record
-        # turns terminal; let it finish before the test removes the store.
-        deadline = time.monotonic() + 5
-        while row.build_id in manager._active_threads and time.monotonic() < deadline:
-            time.sleep(0.01)
+        self.assertEqual(done.admission_phase, "released")
         return done
 
     def test_four_solves_overlap_two_finishers_without_accepting_a_seventh(self):
@@ -131,7 +126,7 @@ class PhaseAdmissionTests(unittest.TestCase):
                 joined, accepted = self.submit(manager, "s0")
                 self.assertFalse(accepted)
                 self.assertEqual(joined.build_id, rows[2].build_id)
-                identity, materialize = _uploaded_context(("Dockerfile", b"FROM different\n"))
+                identity, materialize = uploaded_build_context(("Dockerfile", b"FROM different\n"))
                 with self.assertRaises(ImageBuildConflictError):
                     manager.start_build(ImageBuildSpec(id="s0", tag="local/s0", context_path="."),
                                         context_identity=identity, materialize_context=materialize, push=True)
@@ -142,6 +137,29 @@ class PhaseAdmissionTests(unittest.TestCase):
                     gate.set()
                 for row in rows:
                     self.assertEqual(self.wait(manager, row).status, "succeeded")
+            self.assertEqual(manager.active_build_count(), 0)
+
+    def test_queued_build_runs_after_cancelled_worker_releases_its_context(self):
+        with TemporaryDirectory() as temporary:
+            runtime = ControlledRuntime()
+            runtime.arm("first")
+            runtime.arm("next", release=True)
+            manager = self.manager(Path(temporary), runtime, builds=1, finishing=0,
+                                   queue_builds=True, max_queued_builds=1)
+            first, _ = self.submit(manager, "first")
+            try:
+                self.assertTrue(runtime.entered["first"].wait(5))
+                queued, _ = self.submit(manager, "next")
+                self.assertFalse(queued.execution_started_at)
+                self.assertEqual(manager.cancel_build(first.build_id, wait_seconds=0)[0], "stopping")
+            finally:
+                runtime.release["first"].set()
+            done = manager.wait_for_build(queued.build_id, timeout_seconds=5)
+            self.assertEqual(done.status, "succeeded")
+            self.assertTrue(done.execution_started_at)
+            self.assertEqual(manager.get_build(first.build_id).status, "failed")
+            self.assertFalse(Path(first.context_path).exists())
+            self.assertFalse(Path(queued.context_path).exists())
             self.assertEqual(manager.active_build_count(), 0)
 
     def test_preparing_is_owned_before_worker_start_and_failed_preparation_releases(self):
@@ -180,8 +198,7 @@ class PhaseAdmissionTests(unittest.TestCase):
                 rows.append(self.submit(manager, "second")[0])
                 self.assertTrue(runtime.entered["second"].wait(2))
                 self.assertEqual(manager.build_admission_snapshot()["available_build_slots"], 0)
-                with patch("gzip.time.time", return_value=1):
-                    joined, accepted = self.submit(manager, "first")
+                joined, accepted = self.submit(manager, "first")
                 self.assertFalse(accepted)
                 self.assertEqual(joined.build_id, rows[0].build_id)
                 with self.assertRaises(ImageBuildCapacityError):
@@ -334,33 +351,62 @@ class PhaseAdmissionTests(unittest.TestCase):
             self.assertEqual(store.get("terminal").status, "succeeded")
             self.assertEqual(store.admission_snapshot()["active_builds"], 1)
 
-    def test_failed_release_write_is_retried_by_next_snapshot(self):
-        with TemporaryDirectory() as temporary:
-            manager = self.manager(Path(temporary), ControlledRuntime())
-            manager.build_store.upsert(record("finished", phase="finishing", status="succeeded"))
-            original = manager.build_store.upsert
-            with patch.object(manager.build_store, "upsert", side_effect=OSError("disk unavailable")):
-                with self.assertRaises(OSError):
-                    with manager._build_lock:
-                        manager._release_build_admission_locked("finished")
-            self.assertEqual(manager.build_store.admission_snapshot()["active_builds"], 1)
-            self.assertEqual(manager._pending_terminal_builds["finished"].admission_phase, "released")
-            with patch.object(manager.build_store, "upsert", wraps=original):
-                self.assertEqual(manager.build_admission_snapshot()["active_builds"], 0)
-            self.assertEqual(manager._pending_terminal_builds, {})
+    def test_heartbeat_recovers_release_after_storage_outage(self):
+        failed_write = Event()
 
-    def test_failed_release_read_is_retried_by_next_snapshot(self):
+        class UnavailableStore(ImageBuildStore):
+            offline = False
+
+            def get_exact(self, record_id):
+                if self.offline:
+                    raise OSError("read unavailable")
+                return super().get_exact(record_id)
+
+            def upsert(self, row):
+                if self.offline:
+                    failed_write.set()
+                    raise OSError("disk unavailable")
+                super().upsert(row)
+
         with TemporaryDirectory() as temporary:
-            manager = self.manager(Path(temporary), ControlledRuntime())
-            manager.build_store.upsert(record("finished", phase="finishing", status="succeeded"))
-            with patch.object(manager.build_store, "get_exact", side_effect=OSError("read unavailable")):
-                with self.assertRaises(OSError):
-                    with manager._build_lock:
-                        manager._release_build_admission_locked("finished")
-            self.assertEqual(manager._pending_terminal_builds, {})
-            self.assertEqual(manager._pending_admission_releases, {"finished"})
+            runtime = ControlledRuntime()
+            runtime.arm("first", release=True)
+            root = Path(temporary)
+            store = UnavailableStore(root / "images.sqlite")
+            manager = self.manager(root, runtime, build_store=store)
+            row, _ = self.submit(manager, "first", cleanup=lambda: setattr(store, "offline", True))
+            self.assertTrue(failed_write.wait(5))
+            self.assertEqual(store.admission_snapshot()["active_builds"], 1)
+            store.offline = False
             self.assertEqual(manager.build_admission_snapshot()["active_builds"], 0)
-            self.assertEqual(manager._pending_admission_releases, set())
+            done = store.get_exact(row.build_id)
+            self.assertEqual((done.status, done.admission_phase), ("succeeded", "released"))
+            self.assertIn("cleanup_ms", done.timings["phases"])
+
+    def test_cancel_during_materialization_releases_context_and_slot(self):
+        with TemporaryDirectory() as temporary, ThreadPoolExecutor(1) as pool:
+            manager = self.manager(Path(temporary), ControlledRuntime(), builds=1, finishing=1)
+            entered, resume = Event(), Event()
+
+            def prepare():
+                entered.set()
+                if not resume.wait(5):
+                    raise TimeoutError("context preparation not released")
+                return self.context_fixture[1]()
+
+            future = pool.submit(self.submit, manager, "first", materialize=prepare)
+            try:
+                self.assertTrue(entered.wait(5))
+                row = manager.get_build("first")
+                self.assertEqual(manager.cancel_build(row.build_id, wait_seconds=0)[0], "stopping")
+                self.assertEqual(manager.active_build_count(), 1)
+            finally:
+                resume.set()
+            result, _ = future.result()
+            self.assertEqual((result.status, result.admission_phase), ("failed", "released"))
+            self.assertEqual(manager.active_build_count(), 0)
+            self.assertFalse(Path(result.context_path).exists())
+            self.assertEqual(manager.get_build(row.build_id), result)
 
     def test_snapshot_and_transfer_use_only_owned_index_and_exact_target(self):
         with TemporaryDirectory() as temporary:

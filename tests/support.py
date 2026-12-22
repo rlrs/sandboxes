@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import errno
+import hashlib
+from io import BytesIO
 from functools import lru_cache
 from itertools import count
 import os
@@ -14,6 +16,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 from threading import Lock, current_thread
@@ -37,6 +40,35 @@ requires_postgres = unittest.skipUnless(POSTGRES_DSN, POSTGRES_SKIP_REASON)
 # A node's state roots are created under systemd's default UMask=0022.
 NODE_DIRECTORY_MODE = 0o755
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def build_archive(*entries: tuple[str, bytes], pax_value: str = "") -> bytes:
+    payload = BytesIO()
+    with tarfile.open(fileobj=payload, mode="w:gz") as archive:
+        for name, content in entries:
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            if pax_value:
+                member.pax_headers = {"comment": pax_value}
+            archive.addfile(member, BytesIO(content))
+    return payload.getvalue()
+
+
+def uploaded_build_context(*entries: tuple[str, bytes]):
+    """Replay the same archive bytes and identity across build submissions."""
+    from sandboxes.build_context_store import BuildContextBlobStore
+    from sandboxes.images import materialize_uploaded_build_context
+
+    archive = build_archive(*entries)
+    digest = "sha256:" + hashlib.sha256(archive).hexdigest()
+
+    def materialize():
+        with tempfile.TemporaryDirectory() as root:
+            store = BuildContextBlobStore(Path(root), max_blob_bytes=len(archive))
+            store.put_with_status(digest, BytesIO(archive), content_length=len(archive))
+            return materialize_uploaded_build_context(digest, store)
+
+    return f"archive:{digest}", materialize
 
 
 def make_dirs(path: Path | str, *, mode: int = NODE_DIRECTORY_MODE) -> Path:

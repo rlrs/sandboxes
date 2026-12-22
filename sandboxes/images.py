@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import gzip
 import json
+import logging
 import os
 import selectors
 import signal
@@ -11,12 +12,12 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from collections import deque
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from collections import OrderedDict
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from io import IncrementalNewlineDecoder
 from pathlib import Path
-from threading import BoundedSemaphore, Condition, RLock, Thread
+from threading import BoundedSemaphore, Event, RLock, Thread
 from typing import Any, Callable, Generic, Iterator, TypeVar
 from uuid import uuid4
 
@@ -29,7 +30,7 @@ from .build_deadline import (
     build_cancellation_wakeup,
     build_execution_deadline,
     remaining_build_execution_seconds,
-    without_build_execution_deadline,
+    publication_metrics,
 )
 from .image_models import (
     BUILD_TERMINAL_STATES,
@@ -51,6 +52,8 @@ from .managed_registry import (
 from .models import utc_now
 from .sandbox import CommandExecutor, CommandResult, SubprocessExecutor
 from .telemetry import Telemetry
+
+_LOG = logging.getLogger(__name__)
 
 BUILD_LOG_TAIL_CHARS = 64 * 1024
 COMMAND_OUTPUT_TAIL_CHARS = 64 * 1024
@@ -455,26 +458,22 @@ class _ImageStateStore(Generic[_ImageStateRecordT]):
         finally:
             conn.close()
 
-    def _load(self, conn: sqlite3.Connection) -> dict[str, _ImageStateRecordT]:
-        records = {}
-        for record_id, payload in conn.execute(
-            f"SELECT record_id, record_json FROM {self._table} ORDER BY record_id"
-        ):
-            raw = json.loads(payload)
-            record = self._decode(raw) if isinstance(raw, dict) else None
-            if record is None or getattr(record, self._id_field) != record_id:
-                raise ValueError("image state contains an invalid record")
-            records[record_id] = record
-        return records
+    def _decode_row(self, record_id: str, payload: str) -> _ImageStateRecordT:
+        raw = json.loads(payload)
+        record = self._decode(raw) if isinstance(raw, dict) else None
+        if record is None or getattr(record, self._id_field) != record_id:
+            raise ValueError("image state contains an invalid record")
+        return record
+
+    def _load(self, conn: sqlite3.Connection, where: str = "1", params: tuple = ()) -> dict[str, _ImageStateRecordT]:
+        rows = conn.execute(
+            f"SELECT record_id, record_json FROM {self._table} WHERE {where} ORDER BY record_id", params,
+        )
+        return {key: self._decode_row(key, payload) for key, payload in rows}
 
     def load(self) -> dict[str, _ImageStateRecordT]:
         with self._transaction(write=False) as conn:
             return self._load(conn)
-
-    def upsert(self, record: _ImageStateRecordT) -> None:
-        with self._transaction(write=True) as conn:
-            self._put(conn, record)
-            self._compact(conn)
 
     def _put(self, conn: sqlite3.Connection, record: _ImageStateRecordT) -> None:
         conn.execute(
@@ -490,26 +489,21 @@ class _ImageStateStore(Generic[_ImageStateRecordT]):
             f"SELECT record_json FROM {self._table} WHERE record_id = ?",
             (record_id,),
         ).fetchone()
-        if row is None:
-            return None
-        raw = json.loads(row[0])
-        record = self._decode(raw) if isinstance(raw, dict) else None
-        if record is None or getattr(record, self._id_field) != record_id:
-            raise ValueError("image state contains an invalid record")
-        return record
+        return None if row is None else self._decode_row(record_id, row[0])
 
     def get_exact(self, record_id: str) -> _ImageStateRecordT | None:
         with self._transaction(write=False) as conn:
             return self._get_exact(conn, record_id)
-
-    def _compact(self, conn: sqlite3.Connection) -> None:
-        del conn
 
 
 class ImageStore(_ImageStateStore[ImageRecord]):
     _table = "image_state_v1_images"
     _id_field = "id"
     _decode = staticmethod(ImageRecord.from_dict)
+
+    def upsert(self, record: ImageRecord) -> None:
+        with self._transaction(write=True) as conn:
+            self._put(conn, record)
 
     def get(self, image_id: str) -> ImageRecord | None:
         return self.get_exact(image_id)
@@ -555,36 +549,17 @@ class ImageBuildStore(_ImageStateStore[ImageBuildRecord]):
         max_preparing_builds: int | None = None,
     ) -> tuple[ImageBuildRecord, bool]:
         with self._transaction(write=True) as conn:
-            records = self._load(conn)
-            matching = sorted(
-                (
-                    existing
-                    for existing in records.values()
-                    if _build_owns_admission(existing)
-                    and (
-                        existing.image_id == record.image_id
-                        or existing.tag == record.tag
-                    )
-                ),
-                key=lambda item: (item.created_at, item.build_id),
-            )
-            if matching:
-                for existing in reversed(matching):
-                    if (
-                        existing.request_fingerprint
-                        and existing.request_fingerprint == record.request_fingerprint
-                    ):
+            owned = self._load(conn, self._OWNED_SQL).values()
+            matches = [r for r in owned if r.image_id == record.image_id or r.tag == record.tag]
+            if matches:
+                for existing in sorted(matches, key=lambda r: (r.created_at, r.build_id), reverse=True):
+                    if existing.request_fingerprint and existing.request_fingerprint == record.request_fingerprint:
                         return existing, False
                 raise ImageBuildConflictError(
-                    "an active build already owns this image id or tag with "
-                    "a different build specification"
+                    "an active build already owns this image id or tag with a different build specification"
                 )
-            owned = [existing for existing in records.values() if _build_owns_admission(existing)]
-            active_count = len(owned)
-            if max_active_builds is not None and active_count >= max_active_builds:
-                raise ImageBuildCapacityError(
-                    f"image build capacity reached ({max_active_builds})"
-                )
+            if max_active_builds is not None and len(owned) >= max_active_builds:
+                raise ImageBuildCapacityError(f"image build capacity reached ({max_active_builds})")
             if max_preparing_builds is not None and sum(
                 existing.admission_phase != "finishing" for existing in owned
             ) >= max_preparing_builds:
@@ -592,7 +567,6 @@ class ImageBuildStore(_ImageStateStore[ImageBuildRecord]):
                     f"image build preparation/execution capacity reached ({max_preparing_builds})"
                 )
             self._put(conn, record)
-            self._compact(conn)
             return record, True
 
     def admission_snapshot(self) -> dict[str, int]:
@@ -658,17 +632,19 @@ class ImageBuildStore(_ImageStateStore[ImageBuildRecord]):
             return tuple(interrupted)
 
     def get(self, build_id_or_image_id: str) -> ImageBuildRecord | None:
-        records = self.load()
-        if exact := records.get(build_id_or_image_id):
-            return exact
-        matches = [
-            record
-            for record in records.values()
-            if record.image_id == build_id_or_image_id
-        ]
-        return max(
-            matches, key=lambda item: (item.created_at, item.build_id), default=None
-        )
+        with self._transaction(write=False) as conn:
+            if exact := self._get_exact(conn, build_id_or_image_id):
+                return exact
+            matches = self._load(conn, "json_extract(record_json, '$.image_id') = ?", (build_id_or_image_id,))
+            return max(matches.values(), key=lambda r: (r.created_at, r.build_id), default=None)
+
+    def upsert(self, record: ImageBuildRecord) -> None:
+        with self._transaction(write=True) as conn:
+            self._put(conn, record)
+            # Only a released result can grow history. Log flushes and phase
+            # changes must not read or decode every retained log tail.
+            if not _build_owns_admission(record):
+                self._compact(conn)
 
     def _compact(self, conn: sqlite3.Connection) -> None:
         terminal = sorted(
@@ -684,6 +660,52 @@ class ImageBuildStore(_ImageStateStore[ImageBuildRecord]):
             f"DELETE FROM {self._table} WHERE record_id = ?",
             ((record.build_id,) for record in terminal[self.max_terminal_builds :]),
         )
+
+
+@dataclass
+class _Build:
+    """One local reservation, from context preparation through cleanup.
+
+    Only the owning process writes its record. SQLite arbitrates admission
+    across processes and retains the record after the local work is gone.
+    """
+
+    record: ImageBuildRecord
+    spec: ImageBuildSpec
+    direct_push: bool
+    direct_rafs: bool
+    trace_context: dict[str, str]
+    admitted_at: float
+    resources: ExitStack
+    cancellation: BuildCancellation = field(default_factory=BuildCancellation)
+    done: Event = field(default_factory=Event)
+    pending_log: str = ""
+    last_flush: float = field(default_factory=time.monotonic)
+    queued_at: float = 0
+    started: float = 0
+    phases: dict[str, int] = field(default_factory=dict)
+    environment: dict[str, float] = field(default_factory=dict)
+
+    @contextmanager
+    def phase(self, name: str):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.phases[name] = _elapsed_ms(start)
+
+    def timings(self) -> dict[str, Any]:
+        if not self.started:
+            return self.record.timings
+        total = _elapsed_ms(self.started)
+        preparation = int((self.queued_at - self.admitted_at) * 1000)
+        wait = int((self.started - self.queued_at) * 1000)
+        return {
+            "total_ms": total, "phases": dict(self.phases),
+            "preparation_ms": preparation, "queue_wait_ms": wait,
+            "end_to_end_ms": preparation + wait + total,
+            **({"environment": dict(self.environment)} if self.environment else {}),
+        }
 
 
 class ImageManager:
@@ -725,24 +747,18 @@ class ImageManager:
             0 if max_finishing_builds else
             self.max_active_builds if max_queued_builds is None else max(0, max_queued_builds)
         )
-        self._queued_builds: deque[tuple[ImageBuildRecord, Thread, Callable[[], None] | None]] = deque()
+        self._queued_builds: OrderedDict[str, _Build] = OrderedDict()
+        self._workers = 0
         self.max_concurrent_pulls = max(1, max_concurrent_pulls)
         self.telemetry = telemetry or Telemetry.disabled("image-manager")
         self._build_lock = RLock()
-        self._build_conditions: dict[str, Condition] = {}
-        self._active_threads: dict[str, Thread] = {}
-        # Every reserved, unfinished build of this process; see cancel_build.
-        self._build_cancellations: dict[str, BuildCancellation] = {}
+        self._builds: dict[str, _Build] = {}
         self._pending_terminal_builds: dict[str, ImageBuildRecord] = {}
-        self._pending_admission_releases: set[str] = set()
         self._active_image_operations = 0
         self._active_pulls = 0
         self._waiting_pulls = 0
         self._pull_slots = BoundedSemaphore(self.max_concurrent_pulls)
-        self._pending_build_logs: dict[str, str] = {}
-        self._build_log_last_flush: dict[str, float] = {}
-        with self._build_lock:
-            self.build_store.reconcile_interrupted()
+        self.build_store.reconcile_interrupted()
 
     def list(self) -> list[ImageRecord]:
         return list(self.store.load().values())
@@ -756,11 +772,7 @@ class ImageManager:
             return list(self.build_store.load().values())
 
     def active_build_count(self) -> int:
-        if self.max_finishing_builds:
-            return self.build_admission_snapshot()["active_builds"]
-        builds = sum(1 for record in self.list_builds() if not record.terminal)
-        with self._build_lock:
-            return builds + self._active_image_operations
+        return self.build_admission_snapshot()["active_builds"]
 
     def build_admission_snapshot(self) -> dict[str, int]:
         """Absolute dispatch ceiling; owned cleanup remains active until done."""
@@ -819,9 +831,9 @@ class ImageManager:
         with self._build_lock:
             self._retry_terminal_builds_locked()
             record = self.build_store.get(build_id_or_image_id)
-            if record is not None and record.build_id in self._pending_build_logs:
-                self._flush_build_log_locked(record.build_id)
-                record = self.build_store.get(build_id_or_image_id)
+            job = self._builds.get(record.build_id) if record else None
+            if job and job.pending_log:
+                return self._update(job)
             return record
 
     def start_build(
@@ -835,270 +847,121 @@ class ImageManager:
         cleanup: Callable[[], None] | None = None,
     ) -> tuple[ImageBuildRecord, bool]:
         admitted_at = time.monotonic()
-        spec.validate()
-        spec = replace(
-            spec,
-            dockerfile=_normalize_dockerfile_path(spec.dockerfile),
-        )
-        if direct_rafs and (
-            not push
-            or not self.runtime.buildx_direct_push
-            or getattr(self.environment_publisher, "publish_oci_tar", None) is None
-        ):
-            raise ValueError("direct_rafs build requires push, buildx, and a chunk-store RAFS publisher")
-        try:
-            request_fingerprint = image_build_fingerprint(
-                spec,
-                context_identity=context_identity,
-                push=push,
-            )
+        with ExitStack() as resources:
+            if cleanup is not None:
+                resources.callback(cleanup)
+            spec = replace(spec, dockerfile=_normalize_dockerfile_path(spec.dockerfile))
+            fingerprint = image_build_fingerprint(spec, context_identity=context_identity, push=push)
+            if direct_rafs and (
+                not push or not self.runtime.buildx_direct_push
+                or getattr(self.environment_publisher, "publish_oci_tar", None) is None
+            ):
+                raise ValueError("direct_rafs build requires push, buildx, and a chunk-store RAFS publisher")
             direct_push = push and self.runtime.buildx_direct_push and not direct_rafs
-            logical_command = (
-                self.runtime.build_command(spec, push=True)
-                if direct_push
-                else self.runtime.build_command(spec)
-            )
+            separate_push = push and not direct_push and not direct_rafs
             now = utc_now().isoformat()
             record = ImageBuildRecord(
-                build_id=str(uuid4()),
-                image_id=spec.id,
-                tag=spec.tag,
-                status="running",
-                created_at=now,
-                updated_at=now,
-                started_at=now,
-                context_path=spec.context_path,
-                dockerfile=spec.dockerfile,
-                push=push,
-                command=logical_command,
-                push_command=(
-                    self.runtime.push_command(spec.tag)
-                    if push and not direct_push and not direct_rafs
-                    else ()
-                ),
-                timings={"total_ms": None, "phases": {}},
-                owner_pid=os.getpid(),
-                request_fingerprint=request_fingerprint,
+                build_id=str(uuid4()), image_id=spec.id, tag=spec.tag, status="running",
+                created_at=now, updated_at=now, started_at=now, context_path=spec.context_path,
+                dockerfile=spec.dockerfile, push=push, owner_pid=os.getpid(),
+                command=self.runtime.build_command(spec, push=direct_push),
+                push_command=self.runtime.push_command(spec.tag) if separate_push else (),
+                timings={"total_ms": None, "phases": {}}, request_fingerprint=fingerprint,
                 admission_phase="preparing_solving" if self.max_finishing_builds else "",
             )
+            trace_context = self.telemetry.current_trace_headers()
             with self._build_lock:
                 self._retry_terminal_builds_locked()
-                record, build_started = self.build_store.reserve_build(
-                    record,
-                    max_active_builds=(
-                        self.max_active_builds + self.max_finishing_builds
-                        if self.max_finishing_builds else
-                        self.max_active_builds + self.max_queued_builds
-                        if self.queue_builds else self.max_active_builds
-                    ),
+                extra = self.max_finishing_builds or (self.max_queued_builds if self.queue_builds else 0)
+                existing, started = self.build_store.reserve_build(
+                    record, max_active_builds=self.max_active_builds + extra,
                     max_preparing_builds=self.max_active_builds if self.max_finishing_builds else None,
                 )
-                if not build_started:
-                    if cleanup is not None:
-                        cleanup()
-                    return record, False
-                self._build_conditions[record.build_id] = Condition(self._build_lock)
-                self._build_log_last_flush[record.build_id] = time.monotonic()
-                self._build_cancellations[record.build_id] = BuildCancellation()
-        except Exception:
-            if cleanup is not None:
-                cleanup()
-            raise
+                if not started:
+                    return existing, False
+                job = _Build(record, spec, direct_push, direct_rafs, trace_context, admitted_at, resources.pop_all())
+                self._builds[record.build_id] = job
 
-        materialized: MaterializedBuildContext | None = None
-        effective_cleanup = cleanup
         try:
-            materialized = materialize_context()
-            effective_cleanup = _combine_cleanup(materialized.cleanup, cleanup)
-            if materialized.context_identity != context_identity:
-                raise ImageBuildConflictError(
-                    "image build context changed before its immutable snapshot"
-                )
-            _validate_materialized_dockerfile(
-                materialized.path,
-                spec.dockerfile,
-            )
-            effective_spec = replace(
-                spec,
-                context_path=str(materialized.path),
-            )
-            effective_command = (
-                self.runtime.build_command(effective_spec, push=True)
-                if direct_push
-                else self.runtime.build_command(effective_spec)
-            )
-            record = replace(
-                record,
-                context_path=effective_spec.context_path,
-                command=effective_command,
-                updated_at=utc_now().isoformat(),
-                queued_at=utc_now().isoformat(),
-            )
-            queued_at = time.monotonic()
-            self.build_store.upsert(record)
-        except Exception as exc:
-            failure: Exception = exc
-            if effective_cleanup is not None:
-                try:
-                    effective_cleanup()
-                except Exception as cleanup_error:
-                    failure = RuntimeError(
-                        f"{exc}; build context cleanup failed: {cleanup_error}"
-                    )
+            context = materialize_context()
+            job.resources.callback(context.cleanup)
+            if context.context_identity != context_identity:
+                raise ImageBuildConflictError("image build context changed before its immutable snapshot")
+            _validate_materialized_dockerfile(context.path, spec.dockerfile)
+            job.spec = replace(spec, context_path=str(context.path))
+            command = self.runtime.build_command(job.spec, push=direct_push)
+            job.queued_at = time.monotonic()
             with self._build_lock:
-                try:
-                    self._fail_reserved_build_locked(record, failure)
-                finally:
-                    self._release_build_admission_locked(record.build_id)
-            if failure is not exc:
-                raise failure from exc
-            raise
-
-        build_id = record.build_id
-        trace_context = self.telemetry.current_trace_headers()
-        thread = Thread(
-            target=self._run_tracked_build,
-            args=(
-                build_id,
-                effective_spec,
-                push,
-                direct_push,
-                direct_rafs,
-                effective_cleanup,
-                trace_context,
-                admitted_at,
-                queued_at,
-            ),
-            daemon=True,
-        )
-        try:
-            with self._build_lock:
-                cancellation = self._build_cancellations.get(build_id)
-                if cancellation is not None and cancellation.cancelled:
-                    # Cancelled while its context was materialized.
-                    failed = self._fail_reserved_build_locked(record, message=BUILD_CANCELLED_ERROR)
-                    try:
-                        if effective_cleanup is not None:
-                            effective_cleanup()
-                    finally:
-                        self._release_build_admission_locked(build_id)
-                    return failed, True
-                if (not self.max_finishing_builds and self.queue_builds
-                        and len(self._active_threads) >= self.max_active_builds):
-                    self._queued_builds.append((record, thread, effective_cleanup))
+                record = self._update(job, context_path=job.spec.context_path,
+                                      command=command, queued_at=utc_now().isoformat())
+                if not job.cancellation.cancelled:
+                    if self.queue_builds and not self.max_finishing_builds and self._workers >= self.max_active_builds:
+                        self._queued_builds[record.build_id] = job
+                    else:
+                        Thread(target=self._worker, args=(job,), daemon=True).start()
+                        self._workers += 1
                     return record, True
-                self._active_threads[build_id] = thread
-                try:
-                    thread.start()
-                except Exception as exc:
-                    self._fail_reserved_build_locked(record, exc)
-                    raise
-        except Exception:
-            try:
-                if effective_cleanup is not None:
-                    effective_cleanup()
-            finally:
-                with self._build_lock:
-                    self._release_build_admission_locked(build_id)
+        except Exception as exc:
+            self._finish(job, error=f"image build failed before worker start: {exc}")
             raise
-        return record, True
+        # A concurrent cancellation waited for materialization to surrender the context.
+        return self._finish(job, error=BUILD_CANCELLED_ERROR), True
 
-    def _start_queued_builds_locked(self) -> None:
-        # Queued requests own immutable contexts and durable running records.
-        # Only executing work gets a thread; saturation never rejects a build.
-        while self._queued_builds and len(self._active_threads) < self.max_active_builds:
-            record, thread, cleanup = self._queued_builds.popleft()
-            self._active_threads[record.build_id] = thread
+    def _worker(self, job: _Build) -> None:
+        """Reuse the slot for the oldest waiting context until the local queue empties."""
+        while True:
             try:
-                thread.start()
+                self._run_build(job)
             except Exception as exc:
-                if cleanup is not None:
-                    try:
-                        cleanup()
-                    except Exception as cleanup_error:
-                        exc = RuntimeError(f"{exc}; build context cleanup failed: {cleanup_error}")
-                self._fail_reserved_build_locked(record, exc)
+                # Even an error opening the trace must not strand a reservation.
+                if not job.done.is_set():
+                    self._finish(job, error=str(exc))
+                _LOG.exception("image build %s worker failed", job.record.build_id)
+            with self._build_lock:
+                if not self._queued_builds:
+                    self._workers -= 1
+                    return
+                _, job = self._queued_builds.popitem(last=False)
 
-    def _enter_finishing(self, build_id: str) -> None:
-        if not self.max_finishing_builds:
-            return
-        # Keep the preparing/solve permit while waiting. This bounds accepted
-        # backlog and leaves additional demand at the gateway for another node.
+    def _finish(self, job: _Build, *, error: str = "") -> ImageBuildRecord:
+        """Release ownership only after cleanup, including jobs that never ran."""
+        try:
+            with job.phase("cleanup_ms"):
+                job.resources.close()
+        except Exception as exc:
+            if error:
+                error = f"{error}; build context cleanup failed: {exc}"
+            else:
+                _LOG.exception("image build %s cleanup failed", job.record.build_id)
+        with self._build_lock:
+            try:
+                changes = {}
+                if not job.record.terminal:
+                    changes = {"status": "failed", "finished_at": utc_now().isoformat(),
+                               "error": error or "image build ended without a terminal result"}
+                phase = "released" if self.max_finishing_builds else ""
+                return self._update(job, admission_phase=phase, **changes)
+            finally:
+                del self._builds[job.record.build_id]
+                job.done.set()
+
+    def _enter_finishing(self, job: _Build) -> None:
+        # Keep the solve permit while waiting. The remaining demand stays at
+        # the gateway where another builder can take it.
         while True:
             remaining_build_execution_seconds()
             with self._build_lock:
                 if self.build_store.try_enter_finishing(
-                    build_id, max_finishing_builds=self.max_finishing_builds,
+                    job.record.build_id, max_finishing_builds=self.max_finishing_builds,
                 ):
+                    job.record = replace(job.record, admission_phase="finishing")
                     return
             time.sleep(remaining_build_execution_seconds(0.05))
 
-    def _release_build_admission_locked(self, build_id: str) -> None:
-        if not self.max_finishing_builds:
-            return
-        # Queue the intent before even reading SQLite: a transient read failure
-        # after cleanup must not leave live-PID ownership stranded indefinitely.
-        self._pending_admission_releases.add(build_id)
-        record = self._pending_terminal_builds.get(build_id) or self.build_store.get_exact(build_id)
-        if record is None:
-            self._pending_admission_releases.discard(build_id)
-            return
-        if not record.terminal:
-            now = utc_now().isoformat()
-            record = replace(record, status="failed", updated_at=now, finished_at=now,
-                             error="image build ended without a terminal result")
-        record = replace(record, admission_phase="released")
-        # If SQLite is temporarily unavailable, later polls/heartbeats retry
-        # this terminal release. Until committed, other processes fail closed.
-        self._pending_terminal_builds[build_id] = record
-        self.build_store.upsert(record)
-        self._pending_terminal_builds.pop(build_id, None)
-        self._pending_admission_releases.discard(build_id)
-
-    def _fail_reserved_build_locked(
-        self,
-        record: ImageBuildRecord,
-        error: Exception | None = None,
-        *,
-        message: str | None = None,
-    ) -> ImageBuildRecord:
-        build_id = record.build_id
-        self._active_threads.pop(build_id, None)
-        self._pending_build_logs.pop(build_id, None)
-        self._build_log_last_flush.pop(build_id, None)
-        self._build_cancellations.pop(build_id, None)
-        condition = self._build_conditions.pop(build_id, None)
-        failed_at = utc_now().isoformat()
-        failed = replace(
-            record,
-            status="failed",
-            error=message or f"image build failed before worker start: {error}",
-            updated_at=failed_at,
-            finished_at=failed_at,
-        )
-        self._pending_terminal_builds[build_id] = failed
-        self.build_store.upsert(failed)
-        self._pending_terminal_builds.pop(build_id, None)
-        if condition is not None:
-            condition.notify_all()
-        return failed
-
     def cancel_build(
-        self,
-        build_id: str,
-        *,
-        wait_seconds: float = BUILD_CANCEL_WAIT_SECONDS,
+        self, build_id: str, *, wait_seconds: float = BUILD_CANCEL_WAIT_SECONDS,
     ) -> tuple[str, ImageBuildRecord | None]:
-        """Cancel one build of this process: (outcome, record).
-
-        ``not_found``; ``finished`` (already terminal, including an earlier
-        cancellation, or it finished before the cancellation took effect);
-        ``cancelled`` (now failed with BUILD_CANCELLED_ERROR); ``stopping``
-        (still stopping after ``wait_seconds``); ``unowned`` (running, but
-        not in this process). A queued build is dequeued and failed here; a
-        running one stops at its next budget check, which wakes its CLI's
-        output wait, and fails and releases its slot as a timeout would.
-        """
+        """Dequeue immediately or wake a running build at its next budget check."""
         with self._build_lock:
             self._retry_terminal_builds_locked()
             record = self.build_store.get_exact(build_id)
@@ -1106,22 +969,13 @@ class ImageManager:
                 return "not_found", None
             if record.terminal:
                 return "finished", record
-            cancellation = self._build_cancellations.get(build_id)
-            if cancellation is None:
+            job = self._builds.get(build_id)
+            if job is None:
                 return "unowned", record
-            cancellation.cancel()
-            queued = next((item for item in self._queued_builds if item[0].build_id == build_id), None)
-            if queued is not None:
-                self._queued_builds.remove(queued)
-                message = BUILD_CANCELLED_ERROR
-                if queued[2] is not None:
-                    try:
-                        queued[2]()
-                    except Exception as exc:  # noqa: BLE001 - still cancelled; say what was left.
-                        message = f"{message}; build context cleanup failed: {exc}"
-                failed = self._fail_reserved_build_locked(record, message=message)
-                self._release_build_admission_locked(build_id)
-                return "cancelled", failed
+            job.cancellation.cancel()
+            queued = self._queued_builds.pop(build_id, None)
+        if queued:
+            return "cancelled", self._finish(job, error=BUILD_CANCELLED_ERROR)
         record = self.wait_for_build(build_id, timeout_seconds=wait_seconds) or record
         if not record.terminal:
             return "stopping", record
@@ -1130,32 +984,16 @@ class ImageManager:
         return "finished", record
 
     def wait_for_build(
-        self,
-        build_id_or_image_id: str,
-        *,
-        timeout_seconds: float | None = None,
+        self, build_id_or_image_id: str, *, timeout_seconds: float | None = None,
     ) -> ImageBuildRecord | None:
-        deadline = (
-            None if timeout_seconds is None else utc_now().timestamp() + timeout_seconds
-        )
         with self._build_lock:
-            while True:
-                self._retry_terminal_builds_locked()
-                record = self.build_store.get(build_id_or_image_id)
-                if record is None:
-                    return record
-                condition = self._build_conditions.get(record.build_id)
-                if record.terminal and condition is None:
-                    return record
-                if condition is None:
-                    return record
-                wait_seconds = 0.5
-                if deadline is not None:
-                    remaining = deadline - utc_now().timestamp()
-                    if remaining <= 0:
-                        return record
-                    wait_seconds = min(wait_seconds, remaining)
-                condition.wait(wait_seconds)
+            self._retry_terminal_builds_locked()
+            record = self.build_store.get(build_id_or_image_id)
+            job = self._builds.get(record.build_id) if record else None
+        if job is None:
+            return record
+        job.done.wait(timeout_seconds)
+        return self.get_build(job.record.build_id)
 
     def pull(
         self, image: str, image_id: str | None = None, environment_root: str | None = None
@@ -1175,315 +1013,113 @@ class ImageManager:
         self.store.upsert(record)
         return record, result
 
-    def _run_tracked_build(
-        self,
-        build_id: str,
-        spec: ImageBuildSpec,
-        push: bool,
-        direct_push: bool,
-        direct_rafs: bool,
-        cleanup: Callable[[], None] | None,
-        trace_context: dict[str, str],
-        admitted_at: float,
-        queued_at: float,
-    ) -> None:
+    def _run_build(self, job: _Build) -> None:
+        job.started = time.monotonic()
         with self.telemetry.span(
             "image.build.worker",
             attributes={
-                "image.build.id": build_id,
-                "image.id": spec.id,
-                "image.build.push": push,
-                "image.build.direct_push": direct_push,
-                "image.build.direct_rafs": direct_rafs,
+                "image.build.id": job.record.build_id, "image.id": job.spec.id,
+                "image.build.push": job.record.push, "image.build.direct_push": job.direct_push,
+                "image.build.direct_rafs": job.direct_rafs,
             },
-            parent_context=self.telemetry.extracted_context(trace_context),
+            parent_context=self.telemetry.extracted_context(job.trace_context),
         ) as span:
-            with self._build_lock:
-                cancellation = self._build_cancellations.get(build_id) or BuildCancellation()
-            with build_execution_deadline(self.build_execution_timeout_seconds), \
-                    build_cancellation(cancellation):
-                record = self._run_tracked_build_unobserved(
-                    build_id,
-                    spec,
-                    push,
-                    direct_push,
-                    direct_rafs,
-                    cleanup,
-                    admitted_at,
-                    queued_at,
-                )
-            # The worker's own last write, not a fresh read: waiters return once
-            # the build's condition is released, and the store may be gone by now.
-            if record is not None:
-                span.set_attribute("image.build.status", record.status)
-                span.add_event("image.build.timings", record.timings)
-                if record.status == "failed":
-                    span.status = "error"
-
-    def _run_tracked_build_unobserved(
-        self,
-        build_id: str,
-        spec: ImageBuildSpec,
-        push: bool,
-        direct_push: bool,
-        direct_rafs: bool,
-        cleanup: Callable[[], None] | None,
-        admitted_at: float,
-        queued_at: float,
-    ) -> ImageBuildRecord | None:
-        build_result: CommandResult | None = None
-        push_result: CommandResult | None = None
-        started = time.monotonic()
-        queue_wait_ms = max(0, int((started - queued_at) * 1000))
-        preparation_ms = max(0, int((queued_at - admitted_at) * 1000))
-        phases: dict[str, int] = {}
-        environment_metrics: dict = {}
-
-        def timings():
-            return _build_timings(phases, started, environment_metrics,
-                queue_wait_ms=queue_wait_ms, preparation_ms=preparation_ms)
-
-        final: ImageBuildRecord | None = None
-
-        def update_timings():
-            nonlocal final
-            final = self._update_build(build_id, timings=timings()) or final
-
-        def append_output(stream: str, chunk: str) -> None:
-            self._append_build_log(build_id, stream, chunk)
-
-        oci_tmpdir: tempfile.TemporaryDirectory[str] | None = None
-        try:
-            # Preserve started_at's existing admission semantics. This separate
-            # timestamp proves when a queued build actually received a worker.
-            self._update_build(build_id, execution_started_at=utc_now().isoformat(),
-                               timings=timings())
-            oci_tar: Path | None = None
-            if direct_rafs:
-                oci_tmpdir = tempfile.TemporaryDirectory(prefix="ucloud-oci-")
-                oci_tar = Path(oci_tmpdir.name) / "image.oci.tar"
-            phase = time.monotonic()
             try:
-                build_result = self.runtime.build(
-                    spec,
-                    push=direct_push,
-                    on_output=append_output,
-                    **({"oci_output": oci_tar} if oci_tar is not None else {}),
-                )
-                remaining_build_execution_seconds()
+                with build_execution_deadline(self.build_execution_timeout_seconds), build_cancellation(job.cancellation):
+                    self._execute(job)
+            except Exception as exc:
+                message = BUILD_CANCELLED_ERROR if job.cancellation.cancelled else str(exc)
+                self._update(job, status="failed", error=message, finished_at=utc_now().isoformat())
+                span.status = "error"
             finally:
-                phase_name = (
-                    "docker_build_oci_ms"
-                    if direct_rafs
-                    else "docker_build_and_push_ms"
-                    if direct_push
-                    else "docker_build_ms"
-                )
-                phases[phase_name] = _elapsed_ms(phase)
-                update_timings()
-            if push and not direct_push and not direct_rafs:
-                phase = time.monotonic()
-                try:
-                    push_result = self.runtime.push(
-                        spec.tag,
-                        on_output=lambda stream, chunk: self._append_build_log(
-                            build_id,
-                            stream,
-                            chunk,
-                        ),
-                    )
-                    remaining_build_execution_seconds()
-                finally:
-                    phases["docker_push_ms"] = _elapsed_ms(phase)
-                    update_timings()
-            if self.max_finishing_builds:
-                phase = time.monotonic()
-                try:
-                    self._enter_finishing(build_id)
-                finally:
-                    phases["finishing_wait_ms"] = _elapsed_ms(phase)
-                    update_timings()
-            manifest_digest = ""
-            environment_root = ""
-            source_image = ""
-            if push and not self.runtime.dry_run and self.environment_publisher is not None:
-                phase = time.monotonic()
-                from .build_deadline import publication_metrics
-                try:
-                    with publication_metrics() as environment_metrics:
-                        if direct_rafs:
-                            assert oci_tar is not None
-                            pub = self.environment_publisher.publish_oci_tar(spec, oci_tar)
-                            manifest_digest = str(pub.get("image_manifest") or "")
-                            environment_root = str(pub.get("environment_root") or "")
-                            source_image = str(pub.get("source_image") or "")
-                        else:
-                            manifest_digest = self.environment_publisher(spec)
-                    remaining_build_execution_seconds()
-                    if not normalize_manifest_digest(manifest_digest):
-                        raise ValueError("immutable environment publisher returned an invalid image digest")
-                finally:
-                    phases["immutable_environment_ms"] = _elapsed_ms(phase)
+                # Finalizers run outside both the execution budget and cancellation.
+                record = self._finish(job)
+            span.set_attribute("image.build.status", record.status)
+            span.add_event("image.build.timings", record.timings)
+
+    def _execute(self, job: _Build) -> None:
+        spec = job.spec
+        self._update(job, execution_started_at=utc_now().isoformat())
+
+        def output(stream: str, chunk: str) -> None:
+            if not chunk:
+                return
+            prefix = "" if stream == "combined" else f"[{stream}] "
+            with self._build_lock:
+                job.pending_log = _tail_text(job.pending_log + prefix + chunk)
+                if (len(job.pending_log) >= BUILD_LOG_FLUSH_CHARS
+                        or time.monotonic() - job.last_flush >= BUILD_LOG_FLUSH_INTERVAL_SECONDS):
+                    self._update(job)
+
+        options = {}
+        phase = "docker_build_and_push_ms" if job.direct_push else "docker_build_ms"
+        if job.direct_rafs:
+            directory = job.resources.enter_context(tempfile.TemporaryDirectory(prefix="ucloud-oci-"))
+            options["oci_output"] = Path(directory) / "image.oci.tar"
+            phase = "docker_build_oci_ms"
+        with job.phase(phase):
+            result = self.runtime.build(spec, push=job.direct_push, on_output=output, **options)
+        self._update(job, command=result.argv, exit_code=result.exit_code)
+        remaining_build_execution_seconds()
+        if job.record.push_command:
+            with job.phase("docker_push_ms"):
+                result = self.runtime.push(spec.tag, on_output=output)
+            self._update(job, push_exit_code=result.exit_code)
             remaining_build_execution_seconds()
-            now = utc_now()
-            image_record = ImageRecord(
-                id=spec.id,
-                tag=spec.tag,
-                source=f"build:{spec.context_path}",
-                state="planned" if self.runtime.dry_run else "available",
-                created_at=now,
-                updated_at=now,
-                labels=spec.labels,
-                pushed=push,
-                manifest_digest=manifest_digest,
-            )
-            self.store.upsert(image_record)
-            final = self._update_build(
-                build_id,
-                status="succeeded",
-                command=build_result.argv,
-                exit_code=build_result.exit_code,
-                push_exit_code=push_result.exit_code
-                if push_result is not None
-                else None,
-                image=image_record.to_dict(),
-                finished_at=now.isoformat(),
-                timings=timings(),
-                environment_root=environment_root,
-                source_image=source_image,
-            )
-        except Exception as exc:
-            with self._build_lock:
-                cancellation = self._build_cancellations.get(build_id)
-            final = self._update_build(
-                build_id,
-                status="failed",
-                **({"command": build_result.argv} if build_result is not None else {}),
-                # Whatever a cancelled build's stages failed with, it failed
-                # because it was cancelled.
-                error=(BUILD_CANCELLED_ERROR if cancellation is not None and cancellation.cancelled
-                       else str(exc)),
-                exit_code=build_result.exit_code if build_result is not None else None,
-                push_exit_code=push_result.exit_code
-                if push_result is not None
-                else None,
-                finished_at=utc_now().isoformat(),
-                timings=timings(),
-            )
-        finally:
-            if oci_tmpdir is not None:
-                try:
-                    oci_tmpdir.cleanup()
-                except OSError:
-                    pass
-            try:
-                if cleanup is not None:
-                    phase = time.monotonic()
-                    try:
-                        with without_build_execution_deadline():
-                            cleanup()
-                    finally:
-                        phases["cleanup_ms"] = _elapsed_ms(phase)
-                        update_timings()
-            finally:
-                with self._build_lock:
-                    try:
-                        self._release_build_admission_locked(build_id)
-                    finally:
-                        self._active_threads.pop(build_id, None)
-                        self._build_cancellations.pop(build_id, None)
-                        self._pending_build_logs.pop(build_id, None)
-                        self._build_log_last_flush.pop(build_id, None)
-                        condition = self._build_conditions.pop(build_id, None)
-                        if condition is not None:
-                            condition.notify_all()
-                        self._start_queued_builds_locked()
-        return final
+        if self.max_finishing_builds:
+            with job.phase("finishing_wait_ms"):
+                self._enter_finishing(job)
+            self._update(job)
 
-    def _append_build_log(self, build_id: str, stream: str, chunk: str) -> None:
-        if not chunk:
-            return
-        prefix = "" if stream == "combined" else f"[{stream}] "
+        digest = environment_root = source_image = ""
+        if job.record.push and not self.runtime.dry_run and self.environment_publisher is not None:
+            with job.phase("immutable_environment_ms"), publication_metrics() as job.environment:
+                if job.direct_rafs:
+                    published = self.environment_publisher.publish_oci_tar(spec, options["oci_output"])
+                    digest = str(published.get("image_manifest") or "")
+                    environment_root = str(published.get("environment_root") or "")
+                    source_image = str(published.get("source_image") or "")
+                else:
+                    digest = self.environment_publisher(spec)
+                remaining_build_execution_seconds()
+                if not normalize_manifest_digest(digest):
+                    raise ValueError("immutable environment publisher returned an invalid image digest")
+        remaining_build_execution_seconds()
+        now = utc_now()
+        image = ImageRecord(
+            id=spec.id, tag=spec.tag, source=f"build:{spec.context_path}",
+            state="planned" if self.runtime.dry_run else "available",
+            created_at=now, updated_at=now, labels=spec.labels,
+            pushed=job.record.push, manifest_digest=digest,
+        )
+        self.store.upsert(image)
+        self._update(job, status="succeeded", image=image.to_dict(), finished_at=now.isoformat(),
+                     environment_root=environment_root, source_image=source_image)
+
+    def _update(self, job: _Build, **changes: Any) -> ImageBuildRecord:
         with self._build_lock:
-            pending = _tail_text(
-                self._pending_build_logs.get(build_id, "") + prefix + chunk
-            )
-            self._pending_build_logs[build_id] = pending
-            last_flush = self._build_log_last_flush.get(build_id, 0.0)
-            if (
-                len(pending) >= BUILD_LOG_FLUSH_CHARS
-                or time.monotonic() - last_flush >= BUILD_LOG_FLUSH_INTERVAL_SECONDS
-            ):
-                self._flush_build_log_locked(build_id)
+            if job.pending_log:
+                changes["log_tail"] = _tail_text(job.record.log_tail + job.pending_log)
+                job.pending_log = ""
+                job.last_flush = time.monotonic()
+            job.record = replace(job.record, updated_at=utc_now().isoformat(),
+                                 timings=job.timings(), **changes)
+            try:
+                self.build_store.upsert(job.record)
+            except (OSError, ValueError):
+                if not job.record.terminal:
+                    raise
+                # Retain the complete outcome including its admission phase.
+                # A later heartbeat can retry it even if SQLite reads also fail.
+                self._pending_terminal_builds[job.record.build_id] = job.record
+            else:
+                self._pending_terminal_builds.pop(job.record.build_id, None)
+            return job.record
 
     def _retry_terminal_builds_locked(self) -> None:
-        # Worker threads can finish while SQLite is temporarily unwritable.
-        # Keep their terminal result until a later request/heartbeat commits it;
-        # process liveness alone cannot recover these abandoned capacity slots.
         for build_id, record in tuple(self._pending_terminal_builds.items()):
-            if build_id in self._pending_admission_releases:
-                record = replace(record, admission_phase="released")
             self.build_store.upsert(record)
-            self._pending_terminal_builds.pop(build_id, None)
-        for build_id in tuple(self._pending_admission_releases):
-            self._release_build_admission_locked(build_id)
-
-    def _update_build(self, build_id: str, **changes: Any) -> ImageBuildRecord | None:
-        with self._build_lock:
-            record = self._pending_terminal_builds.get(
-                build_id
-            ) or self.build_store.get(build_id)
-            if record is None:
-                return None
-            pending = self._pending_build_logs.pop(build_id, "")
-            if pending:
-                record = replace(
-                    record,
-                    log_tail=_tail_text(record.log_tail + pending),
-                )
-                self._build_log_last_flush[build_id] = time.monotonic()
-            updated = replace(record, updated_at=utc_now().isoformat(), **changes)
-            if updated.terminal:
-                self._pending_terminal_builds[build_id] = updated
-            self.build_store.upsert(updated)
-            self._pending_terminal_builds.pop(build_id, None)
-            condition = self._build_conditions.get(build_id)
-            if condition is not None:
-                condition.notify_all()
-            return updated
-
-    def _flush_build_log_locked(self, build_id: str) -> ImageBuildRecord | None:
-        pending = self._pending_build_logs.pop(build_id, "")
-        if not pending:
-            return self.build_store.get(build_id)
-        record = self.build_store.get(build_id)
-        if record is None:
-            return None
-        updated = replace(
-            record,
-            log_tail=_tail_text(record.log_tail + pending),
-            updated_at=utc_now().isoformat(),
-        )
-        self.build_store.upsert(updated)
-        self._build_log_last_flush[build_id] = time.monotonic()
-        condition = self._build_conditions.get(build_id)
-        if condition is not None:
-            condition.notify_all()
-        return updated
-
-
-def _build_timings(phases: dict[str, int], started: float, environment: dict | None = None,
-                   *, queue_wait_ms: int | None = None,
-                   preparation_ms: int | None = None) -> dict[str, Any]:
-    result = {
-        "total_ms": _elapsed_ms(started),
-        "phases": dict(phases),
-        **({"environment": dict(environment)} if environment else {}),
-    }
-    if queue_wait_ms is not None and preparation_ms is not None:
-        result.update(queue_wait_ms=queue_wait_ms, preparation_ms=preparation_ms,
-                      end_to_end_ms=result["total_ms"] + queue_wait_ms + preparation_ms)
-    return result
+            del self._pending_terminal_builds[build_id]
 
 
 def _elapsed_ms(started: float) -> int:
@@ -1564,22 +1200,6 @@ def materialize_uploaded_build_context(
         temporary_directory,
         f"archive:{digest}",
     )
-
-
-def _combine_cleanup(
-    first: Callable[[], None],
-    second: Callable[[], None] | None,
-) -> Callable[[], None]:
-    if second is None:
-        return first
-
-    def cleanup() -> None:
-        try:
-            first()
-        finally:
-            second()
-
-    return cleanup
 
 
 def _extract_safe_tar_gz_file(

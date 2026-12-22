@@ -1,6 +1,5 @@
 """Operator cancellation of a builder's image builds (ImageManager.cancel_build)."""
 
-import hashlib
 import os
 from pathlib import Path
 import sys
@@ -14,22 +13,10 @@ from sandboxes.images import (
     ImageBuildStore,
     ImageManager,
     ImageStore,
-    MaterializedBuildContext,
 )
-from tests.support import wait_until
+from tests.support import uploaded_build_context, wait_until
 
 TEST_TIER = "contract"
-
-
-def _context(dockerfile: bytes = b"FROM scratch\n"):
-    identity = f"archive:sha256:{hashlib.sha256(dockerfile).hexdigest()}"
-
-    def materialize() -> MaterializedBuildContext:
-        temporary = TemporaryDirectory(prefix="test-cancel-context-")
-        Path(temporary.name, "Dockerfile").write_bytes(dockerfile)
-        return MaterializedBuildContext(Path(temporary.name), temporary, identity)
-
-    return identity, materialize
 
 
 def _gone(pid: int) -> bool:
@@ -68,7 +55,7 @@ class CancelBuildTests(unittest.TestCase):
         )
 
     def submit(self, name):
-        identity, materialize = _context()
+        identity, materialize = uploaded_build_context(("Dockerfile", b"FROM scratch\n"))
         return self.manager.start_build(
             ImageBuildSpec(id=name, tag=f"fixture/{name}:latest", context_path="."),
             context_identity=identity, materialize_context=materialize,

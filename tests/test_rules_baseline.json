@@ -77,17 +77,14 @@
   "test_import": 1
  },
  "test_image_build_admission.py": {
-  "clock": 4,
-  "private": 22,
-  "private_patch": 2,
-  "sleep": 1,
-  "test_import": 1
+  "clock": 2,
+  "private": 12,
+  "private_patch": 2
  },
  "test_image_build_deadline.py": {
   "clock": 4,
   "private": 4,
-  "sleep": 1,
-  "test_import": 1
+  "sleep": 1
  },
  "test_image_import.py": {
   "clock": 2,

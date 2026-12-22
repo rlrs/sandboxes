@@ -1,10 +1,8 @@
-import hashlib
 import json
 import sqlite3
 import sys
 import tarfile
 import unittest
-from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +24,7 @@ from sandboxes.images import (
     image_build_fingerprint,
 )
 from sandboxes.sandbox import CommandResult
+from tests.support import build_archive, uploaded_build_context
 
 TEST_TIER = "contract"
 
@@ -160,7 +159,7 @@ class ImageTests(unittest.TestCase):
                 context_path=str(context_path),
                 build_args={"MODE": "one"},
             )
-            context_identity, materialize = _uploaded_context(
+            context_identity, materialize = uploaded_build_context(
                 ("Dockerfile", b"FROM scratch\n")
             )
 
@@ -222,7 +221,7 @@ class ImageTests(unittest.TestCase):
                 (snapshot_path / "Dockerfile").read_text(encoding="utf-8"),
                 "FROM scratch\n",
             )
-            changed_identity, changed_materialize = _uploaded_context(
+            changed_identity, changed_materialize = uploaded_build_context(
                 ("Dockerfile", b"FROM scratch\n# changed\n")
             )
             self.assertNotEqual(
@@ -251,7 +250,7 @@ class ImageTests(unittest.TestCase):
                 ImageStore(Path(raw_dir) / "images.json"),
                 DockerImageRuntime(dry_run=True),
             )
-            _identity, materialize = _uploaded_context()
+            _identity, materialize = uploaded_build_context()
 
             with self.assertRaisesRegex(ValueError, "uploaded content-addressed"):
                 manager.start_build(
@@ -270,25 +269,25 @@ class ImageTests(unittest.TestCase):
         cases = (
             (
                 "member",
-                _tar_gz(("large", b"12345")),
+                build_archive(("large", b"12345")),
                 {"max_member_bytes": 4},
                 "member exceeds",
             ),
             (
                 "total",
-                _tar_gz(("one", b"123"), ("two", b"456")),
+                build_archive(("one", b"123"), ("two", b"456")),
                 {"max_total_bytes": 5},
                 "extracted-byte limit",
             ),
             (
                 "count",
-                _tar_gz(("one", b""), ("two", b"")),
+                build_archive(("one", b""), ("two", b"")),
                 {"max_members": 1},
                 "member limit",
             ),
             (
                 "decompressed-pax",
-                _tar_gz(("empty", b""), pax_value="x" * 4096),
+                build_archive(("empty", b""), pax_value="x" * 4096),
                 {"max_archive_bytes": 1024},
                 "decompressed-byte limit",
             ),
@@ -403,25 +402,6 @@ class ImageTests(unittest.TestCase):
                 )
 
 
-def _uploaded_context(
-    *entries: tuple[str, bytes],
-) -> tuple[str, Callable[[], MaterializedBuildContext]]:
-    archive = _tar_gz(*entries)
-    identity = f"archive:sha256:{hashlib.sha256(archive).hexdigest()}"
-
-    def materialize() -> MaterializedBuildContext:
-        temporary = TemporaryDirectory(prefix="test-image-context-")
-        context_path = Path(temporary.name)
-        try:
-            _extract_safe_tar_gz_file(BytesIO(archive), context_path)
-        except Exception:
-            temporary.cleanup()
-            raise
-        return MaterializedBuildContext(context_path, temporary, identity)
-
-    return identity, materialize
-
-
 class BlockingBuildExecutor:
     def __init__(self) -> None:
         self.started = Event()
@@ -434,18 +414,6 @@ class BlockingBuildExecutor:
         self.started.set()
         self.release.wait(2)
         return CommandResult(argv=argv, exit_code=0)
-
-
-def _tar_gz(*entries: tuple[str, bytes], pax_value: str = "") -> bytes:
-    payload = BytesIO()
-    with tarfile.open(fileobj=payload, mode="w:gz") as archive:
-        for name, content in entries:
-            member = tarfile.TarInfo(name)
-            member.size = len(content)
-            if pax_value:
-                member.pax_headers = {"comment": pax_value}
-            archive.addfile(member, BytesIO(content))
-    return payload.getvalue()
 
 
 def _tar_gz_member(
