@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal, Protocol, Sequence
 
 from ..models import ProviderInstance
@@ -48,6 +48,16 @@ class ProviderConfiguration:
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "scope_id": self.scope_id, **self.settings}
+
+    def settings_for(self, kind: str, schema: type, *, scope: str) -> dict[str, Any]:
+        """Only provider-specific fields may appear alongside kind and scope_id."""
+        if self.kind != kind:
+            raise ValueError(f"expected {kind} provider, got {self.kind!r}")
+        allowed = {f.name for f in fields(schema)} - {scope}
+        unknown = sorted(self.settings.keys() - allowed)
+        if unknown:
+            raise ValueError(f"provider {kind} contains unknown fields: {', '.join(unknown)}")
+        return self.settings.copy()
 
     def with_setting(self, name: str, value: object | None) -> "ProviderConfiguration":
         if value in (None, ""):

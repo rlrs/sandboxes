@@ -16,7 +16,6 @@ provider-neutral pool/GPU scheduling and from other GPU clouds):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -27,18 +26,10 @@ from ...deployment import (
     POOL_LABEL,
 )
 from ...models import ProviderInstance
-from ..base import (
-    InstanceBootstrapAccess,
-    InstanceCreateIntent,
-    ProviderConfiguration,
-    ProviderError,
-    ProviderMutationResult,
-)
-from .adapter import _http_error_result, _response_instance_ids, _response_is_rejection
-from .api import SessionStore, UCloudClient, UCloudError, UCloudHttpError
-from .bootstrap import bootstrap_access
+from ..base import InstanceCreateIntent, ProviderConfiguration
+from .adapter import UCloudJobProvider
+from .api import SessionStore, UCloudClient
 from .config import default_session_path
-from .models import instance_from_payload
 from .payloads import VmTimeAllocation
 
 UCLOUD_GPU_CONTAINER_PROVIDER_KIND = "ucloud_gpu_container"
@@ -63,60 +54,25 @@ class UCloudGpuSkuSpec:
     disk_mb: int
 
 
+def _b200_sku(count: int, *, mig: bool) -> UCloudGpuSkuSpec:
+    # CPU and RAM scale with device count. Disk and per-device VRAM stay fixed.
+    return UCloudGpuSkuSpec(
+        product_id=f"gpu-nvidia-b200-{count}-{'mig.1g' if mig else 'gpu'}",
+        product_category=DEFAULT_GPU_PRODUCT_CATEGORY,
+        gpu_model="nvidia-b200-mig-1g" if mig else "nvidia-b200",
+        gpu_count=count,
+        gpu_vram_mb=20992 if mig else 192000,
+        vcpu=(6.0 if mig else 16.0) * count,
+        memory_mb=(36864 if mig else 131072) * count,
+        disk_mb=262144 if mig else 524288,
+    )
+
+
 UCLOUD_GPU_SKUS: Mapping[str, UCloudGpuSkuSpec] = {
-    "gpu-nvidia-b200-1-mig.1g": UCloudGpuSkuSpec(
-        product_id="gpu-nvidia-b200-1-mig.1g",
-        product_category="gpu-nvidia-b200",
-        gpu_model="nvidia-b200-mig-1g",
-        gpu_count=1,
-        gpu_vram_mb=20992,
-        vcpu=6.0,
-        memory_mb=36864,
-        disk_mb=262144,
-    ),
-    "gpu-nvidia-b200-2-mig.1g": UCloudGpuSkuSpec(
-        product_id="gpu-nvidia-b200-2-mig.1g",
-        product_category="gpu-nvidia-b200",
-        gpu_model="nvidia-b200-mig-1g",
-        gpu_count=2,
-        gpu_vram_mb=20992,
-        vcpu=12.0,
-        memory_mb=73728,
-        disk_mb=262144,
-    ),
-    "gpu-nvidia-b200-3-mig.1g": UCloudGpuSkuSpec(
-        product_id="gpu-nvidia-b200-3-mig.1g",
-        product_category="gpu-nvidia-b200",
-        gpu_model="nvidia-b200-mig-1g",
-        gpu_count=3,
-        gpu_vram_mb=20992,
-        vcpu=18.0,
-        memory_mb=110592,
-        disk_mb=262144,
-    ),
-    "gpu-nvidia-b200-4-mig.1g": UCloudGpuSkuSpec(
-        product_id="gpu-nvidia-b200-4-mig.1g",
-        product_category="gpu-nvidia-b200",
-        gpu_model="nvidia-b200-mig-1g",
-        gpu_count=4,
-        gpu_vram_mb=20992,
-        vcpu=24.0,
-        memory_mb=147456,
-        disk_mb=262144,
-    ),
-    **{
-        f"gpu-nvidia-b200-{count}-gpu": UCloudGpuSkuSpec(
-            product_id=f"gpu-nvidia-b200-{count}-gpu",
-            product_category="gpu-nvidia-b200",
-            gpu_model="nvidia-b200",
-            gpu_count=count,
-            gpu_vram_mb=192000,
-            vcpu=float(16 * count),
-            memory_mb=128 * 1024 * count,
-            disk_mb=524288,
-        )
-        for count in (1, 2, 4, 8)
-    },
+    sku.product_id: sku for sku in (
+        *(_b200_sku(count, mig=True) for count in (1, 2, 3, 4)),
+        *(_b200_sku(count, mig=False) for count in (1, 2, 4, 8)),
+    )
 }
 
 
@@ -162,115 +118,43 @@ class UCloudGpuContainerSettings:
         cls,
         provider: ProviderConfiguration,
     ) -> "UCloudGpuContainerSettings":
-        if provider.kind != UCLOUD_GPU_CONTAINER_PROVIDER_KIND:
-            raise ValueError(
-                f"expected {UCLOUD_GPU_CONTAINER_PROVIDER_KIND} provider, got {provider.kind!r}"
-            )
-        allowed = {
-            "session_file",
-            "product_id",
-            "product_category",
-            "product_provider",
-            "application_name",
-            "application_version",
-            "time_allocation_hours",
-            "time_allocation_minutes",
-            "worker_mode",
-            "gateway_url",
-            "tunnel_proxy_base_url",
-            "batch_script_drive_id",
-            "batch_script_path",
-            "token_file_path",
-            "podworker_binary_url",
-            "ssh_enabled",
-            "terminate_after_sandbox",
-        }
-        unknown = sorted(set(provider.settings) - allowed)
-        if unknown:
-            raise ValueError(
-                f"provider {UCLOUD_GPU_CONTAINER_PROVIDER_KIND} contains unknown fields: "
-                + ", ".join(unknown)
-            )
-        raw = provider.settings
-        hours = _non_negative_int(
-            raw.get("time_allocation_hours", 1), "time_allocation_hours"
-        )
-        minutes = _non_negative_int(
-            raw.get("time_allocation_minutes", 0), "time_allocation_minutes"
-        )
-        if minutes >= 60:
+        values = provider.settings_for(UCLOUD_GPU_CONTAINER_PROVIDER_KIND, cls, scope="project_id")
+        defaults = cls(project_id=provider.scope_id.strip())
+        values["session_file"] = str(values.get("session_file") or default_session_path())
+        for name, default in vars(defaults).items():
+            if name not in {"project_id", "session_file"} and isinstance(default, str):
+                values[name] = str(values.get(name) or default).strip()
+        sku = gpu_sku_for_product(values["product_id"])
+        if sku and not provider.settings.get("product_category"):
+            values["product_category"] = sku.product_category
+        for name in ("time_allocation_hours", "time_allocation_minutes"):
+            values[name] = _non_negative_int(values.get(name, getattr(defaults, name)), name)
+
+        settings = cls(project_id=defaults.project_id, **values)
+        if settings.time_allocation_minutes >= 60:
             raise ValueError("time_allocation_minutes must be in [0, 59]")
-        if hours == 0 and minutes == 0:
+        if settings.time_allocation_hours == settings.time_allocation_minutes == 0:
             raise ValueError("time_allocation must be positive")
-        worker_mode = str(raw.get("worker_mode") or "sandbox").strip()
-        if worker_mode not in {"sandbox", "gpu-jobs"}:
+        if settings.worker_mode not in {"sandbox", "gpu-jobs"}:
             raise ValueError("worker_mode must be 'sandbox' or 'gpu-jobs'")
-        batch_drive = str(raw.get("batch_script_drive_id") or "").strip()
-        batch_path = str(raw.get("batch_script_path") or "").strip()
-        if bool(batch_drive) != bool(batch_path):
-            raise ValueError(
-                "batch_script_drive_id and batch_script_path must be set together"
-            )
-        raw_ssh = raw.get("ssh_enabled")
-        if raw_ssh is not None and not isinstance(raw_ssh, bool):
+        if bool(settings.batch_script_drive_id) != bool(settings.batch_script_path):
+            raise ValueError("batch_script_drive_id and batch_script_path must be set together")
+        if settings.ssh_enabled is not None and not isinstance(settings.ssh_enabled, bool):
             raise ValueError("ssh_enabled must be a boolean")
-        raw_term = raw.get("terminate_after_sandbox", True)
-        if not isinstance(raw_term, bool):
+        if not isinstance(settings.terminate_after_sandbox, bool):
             raise ValueError("terminate_after_sandbox must be a boolean")
-        product_id = str(raw.get("product_id") or DEFAULT_GPU_PRODUCT_ID).strip()
-        sku = gpu_sku_for_product(product_id)
-        default_category = sku.product_category if sku else DEFAULT_GPU_PRODUCT_CATEGORY
-        return cls(
-            project_id=provider.scope_id.strip(),
-            session_file=str(raw.get("session_file") or default_session_path()),
-            product_id=product_id,
-            product_category=str(raw.get("product_category") or default_category).strip(),
-            product_provider=str(raw.get("product_provider") or DEFAULT_GPU_PRODUCT_PROVIDER).strip(),
-            application_name=str(raw.get("application_name") or DEFAULT_GPU_APPLICATION_NAME).strip(),
-            application_version=str(raw.get("application_version") or DEFAULT_GPU_APPLICATION_VERSION).strip(),
-            time_allocation_hours=hours,
-            time_allocation_minutes=minutes,
-            worker_mode=worker_mode,
-            gateway_url=str(raw.get("gateway_url") or "").strip(),
-            tunnel_proxy_base_url=str(
-                raw.get("tunnel_proxy_base_url") or "http://127.0.0.1:18091"
-            ).strip(),
-            batch_script_drive_id=batch_drive,
-            batch_script_path=batch_path,
-            token_file_path=str(
-                raw.get("token_file_path") or "/etc/ucloud-podworker/tokens.env"
-            ).strip(),
-            podworker_binary_url=str(raw.get("podworker_binary_url") or "").strip(),
-            ssh_enabled=raw_ssh,
-            terminate_after_sandbox=raw_term,
-        )
+        return settings
 
     def to_provider(self) -> ProviderConfiguration:
-        settings: dict[str, Any] = {
-            "product_id": self.product_id,
-            "product_category": self.product_category,
-            "product_provider": self.product_provider,
-            "application_name": self.application_name,
-            "application_version": self.application_version,
-            "time_allocation_hours": self.time_allocation_hours,
-            "time_allocation_minutes": self.time_allocation_minutes,
-            "worker_mode": self.worker_mode,
-            "gateway_url": self.gateway_url,
-            "tunnel_proxy_base_url": self.tunnel_proxy_base_url,
-            "token_file_path": self.token_file_path,
-            "terminate_after_sandbox": self.terminate_after_sandbox,
-        }
-        if self.uses_batch_script:
-            settings["batch_script_drive_id"] = self.batch_script_drive_id
-            settings["batch_script_path"] = self.batch_script_path
-        if self.podworker_binary_url:
-            settings["podworker_binary_url"] = self.podworker_binary_url
-        if self.ssh_enabled is not None:
-            settings["ssh_enabled"] = self.ssh_enabled
+        omitted = {"project_id", "session_file"}
+        if not self.uses_batch_script:
+            omitted.update(("batch_script_drive_id", "batch_script_path"))
+        if not self.podworker_binary_url:
+            omitted.add("podworker_binary_url")
         return ProviderConfiguration(
             kind=UCLOUD_GPU_CONTAINER_PROVIDER_KIND,
             scope_id=self.project_id,
-            settings=settings,
+            settings={k: v for k, v in vars(self).items() if k not in omitted and v is not None},
         )
 
 
@@ -423,12 +307,16 @@ exec "$BIN" $PASS_ARGS
 """
 
 
-class UCloudGpuContainerProvider:
+class UCloudGpuContainerProvider(UCloudJobProvider):
     """ComputeProvider implementation for SDU UCloud GPU container pods."""
 
     kind = UCLOUD_GPU_CONTAINER_PROVIDER_KIND
     requires_continuity_history = False
     requires_guest_continuity = False
+    _create_errors = ("UCloud rejected the GPU container job submission",
+                      "UCloud response did not return created job ids")
+    _terminate_errors = ("UCloud rejected GPU container termination",
+                         "UCloud response did not prove GPU container termination")
 
     def __init__(
         self,
@@ -440,40 +328,13 @@ class UCloudGpuContainerProvider:
         client_factory: Callable[[SessionStore], UCloudClient] = UCloudClient,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        if not settings.project_id.strip():
-            raise ValueError("UCloud project id is required")
+        session = settings.session_file if settings.session_file.strip() else default_session_path()
+        super().__init__(settings.project_id, client, session, client_factory, deployment_id)
         self.settings = settings
-        self.scope_id = settings.project_id.strip()
-        self._client = client
-        self._client_factory = client_factory
-        self._deployment_id = deployment_id.strip()
         self._pool_name = pool_name.strip()
-        self._monotonic = monotonic
-
-    @property
-    def client(self) -> UCloudClient:
-        if self._client is None:
-            session_path = (
-                Path(self.settings.session_file)
-                if self.settings.session_file.strip()
-                else default_session_path()
-            )
-            self._client = self._client_factory(SessionStore(session_path))
-        return self._client
 
     def list_instances(self) -> list[ProviderInstance]:
-        try:
-            payloads = self.client.browse_all_jobs(
-                self.scope_id,
-                include_application=False,
-            )
-        except UCloudError as exc:
-            raise ProviderError(str(exc)) from exc
-        return [
-            self.decode_instance(item)
-            for item in payloads
-            if self._payload_is_managed(item)
-        ]
+        return self._browse()
 
     def _payload_is_managed(self, payload: dict[str, Any]) -> bool:
         spec = payload.get("specification")
@@ -491,31 +352,6 @@ class UCloudGpuContainerProvider:
             return False
         return True
 
-    def decode_instance(self, payload: dict[str, Any]) -> ProviderInstance:
-        return instance_from_payload(payload)
-
-    def retrieve_instance(
-        self,
-        instance_id: str,
-        *,
-        include_updates: bool = True,
-    ) -> ProviderInstance:
-        try:
-            payload = self.client.retrieve_job(
-                self.scope_id,
-                instance_id,
-                include_updates=include_updates,
-            )
-        except UCloudError as exc:
-            raise ProviderError(str(exc)) from exc
-        return self.decode_instance(payload)
-
-    def bootstrap_access(
-        self,
-        instance: ProviderInstance,
-    ) -> InstanceBootstrapAccess:
-        return bootstrap_access(instance, private_network_ids=frozenset())
-
     def instance_is_eligible(self, instance: ProviderInstance) -> bool:
         return instance.labels.get("ucloud-sandboxes/gpu-container") == "true"
 
@@ -531,69 +367,14 @@ class UCloudGpuContainerProvider:
             ],
         }
 
-    def create(self, request: dict[str, Any]) -> ProviderMutationResult:
-        try:
-            response = self.client.submit_jobs(self.scope_id, request)
-        except UCloudHttpError as exc:
-            return _http_error_result(exc)
-        except Exception as exc:
-            return ProviderMutationResult(status="uncertain", error=str(exc))
-        instance_ids = _response_instance_ids(response)
-        if _response_is_rejection(response):
-            return ProviderMutationResult(
-                status="rejected",
-                response=response,
-                error="UCloud rejected the GPU container job submission",
-            )
-        if instance_ids:
-            return ProviderMutationResult(
-                status="accepted",
-                instance_ids=instance_ids,
-                response=response,
-            )
-        return ProviderMutationResult(
-            status="uncertain",
-            response=response,
-            error="UCloud response did not return created job ids",
-        )
-
-    def terminate(
-        self,
-        instance_ids: tuple[str, ...],
-    ) -> ProviderMutationResult:
-        try:
-            response = self.client.terminate_jobs(self.scope_id, instance_ids)
-        except UCloudHttpError as exc:
-            return _http_error_result(exc)
-        except Exception as exc:
-            return ProviderMutationResult(status="uncertain", error=str(exc))
-        response_ids = _response_instance_ids(response)
-        if _response_is_rejection(response):
-            return ProviderMutationResult(
-                status="rejected",
-                response=response,
-                error="UCloud rejected GPU container termination",
-            )
-        raw_responses = response.get("responses")
-        all_empty_ok = (
-            isinstance(raw_responses, list)
-            and len(raw_responses) == len(instance_ids)
-            and all(
-                isinstance(item, dict)
-                and not any(item.get(k) not in (None, "") for k in ("error", "why", "message"))
-                for item in raw_responses
-            )
-        )
-        if instance_ids and (set(instance_ids).issubset(response_ids) or all_empty_ok):
-            return ProviderMutationResult(
-                status="accepted",
-                instance_ids=instance_ids,
-                response=response,
-            )
-        return ProviderMutationResult(
-            status="uncertain",
-            response=response,
-            error="UCloud response did not prove GPU container termination",
+    def _termination_confirmed(self, ids: tuple[str, ...], response: dict[str, Any]) -> bool:
+        # Pod termination can return one empty success object per job.
+        items = response.get("responses")
+        return super()._termination_confirmed(ids, response) or (
+            isinstance(items, list) and len(items) == len(ids)
+            and all(isinstance(item, dict)
+                    and all(item.get(k) in (None, "") for k in ("error", "why", "message"))
+                    for item in items)
         )
 
 

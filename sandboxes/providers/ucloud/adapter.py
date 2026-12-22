@@ -37,10 +37,97 @@ class UCloudCreateProfile:
     allow_duplicate_job: bool = False
 
 
-class UCloudProvider:
+class UCloudJobProvider:
+    """Shared UCloud session and job operations. Each job type defines proof of success."""
+
+    _private_network_ids: frozenset[str] = frozenset()
+    _allocation_preflight = False
+    _create_errors = ("UCloud explicitly rejected the create operation",
+                      "UCloud response did not prove whether the create operation applied")
+    _terminate_errors = ("UCloud explicitly rejected the terminate operation",
+                         "UCloud response did not prove whether the terminate operation applied")
+
+    def __init__(
+        self, project_id: str, client: UCloudClient | None,
+        session_file: str | Path | None, client_factory: Callable[[SessionStore], UCloudClient],
+        deployment_id: str,
+    ) -> None:
+        if not project_id.strip():
+            raise ValueError("UCloud project id is required")
+        self.scope_id = project_id.strip()
+        self._client = client
+        self._session_file = Path(session_file) if session_file is not None else None
+        self._client_factory = client_factory
+        self._deployment_id = deployment_id.strip()
+
+    @property
+    def client(self) -> UCloudClient:
+        if self._client is None:
+            if self._session_file is None:
+                raise ValueError(
+                    "UCloud session file is required for provider API calls"
+                )
+            self._client = self._client_factory(SessionStore(self._session_file))
+        return self._client
+
+    def _browse(self, **filters: str) -> list[ProviderInstance]:
+        try:
+            jobs = self.client.browse_all_jobs(self.scope_id, include_application=False, **filters)
+        except UCloudError as exc:
+            raise ProviderError(str(exc)) from exc
+        return [self.decode_instance(item) for item in jobs if self._payload_is_managed(item)]
+
+    def _payload_is_managed(self, payload: dict[str, Any]) -> bool:
+        raise NotImplementedError
+
+    def decode_instance(self, payload: dict[str, Any]) -> ProviderInstance:
+        return instance_from_payload(payload)
+
+    def retrieve_instance(self, instance_id: str, *, include_updates: bool = True) -> ProviderInstance:
+        try:
+            job = self.client.retrieve_job(self.scope_id, instance_id, include_updates=include_updates)
+        except UCloudError as exc:
+            raise ProviderError(str(exc)) from exc
+        return self.decode_instance(job)
+
+    def bootstrap_access(self, instance: ProviderInstance) -> InstanceBootstrapAccess:
+        return bootstrap_access(instance, private_network_ids=self._private_network_ids)
+
+    def create(self, request: dict[str, Any]) -> ProviderMutationResult:
+        try:
+            response = self.client.submit_jobs(self.scope_id, request)
+        except UCloudHttpError as exc:
+            preflight = self._allocation_preflight and single_create_allocation_rejection(request, exc)
+            return _http_error_result(exc, preflight=preflight)
+        except Exception as exc:
+            return ProviderMutationResult(status="uncertain", error=str(exc))
+        ids = _response_instance_ids(response)
+        if not self._create_confirmed(ids):
+            ids = ()
+        return _mutation_result(response, ids, self._create_errors)
+
+    def _create_confirmed(self, ids: tuple[str, ...]) -> bool:
+        return bool(ids)
+
+    def terminate(self, instance_ids: tuple[str, ...]) -> ProviderMutationResult:
+        try:
+            response = self.client.terminate_jobs(self.scope_id, instance_ids)
+        except UCloudHttpError as exc:
+            return _http_error_result(exc)
+        except Exception as exc:
+            return ProviderMutationResult(status="uncertain", error=str(exc))
+        confirmed = self._termination_confirmed(instance_ids, response)
+        return _mutation_result(response, instance_ids if confirmed else (), self._terminate_errors)
+
+    def _termination_confirmed(self, ids: tuple[str, ...], response: dict[str, Any]) -> bool:
+        return set(ids).issubset(_response_instance_ids(response))
+
+
+class UCloudProvider(UCloudJobProvider):
     """Translate the provider-neutral autoscaler contract to SDU UCloud."""
 
     kind = "ucloud"
+    _allocation_preflight = True
     # Readiness-derived SUSPENDED is ambiguous, including after RUNNING.
     # Recover capacity through authenticated guest continuity, never deletion.
     requires_continuity_history = True
@@ -60,17 +147,11 @@ class UCloudProvider:
         full_inventory_refresh_seconds: float = 300.0,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        if not project_id.strip():
-            raise ValueError("UCloud project id is required")
-        self.scope_id = project_id.strip()
-        self._client = client
-        self._session_file = Path(session_file) if session_file is not None else None
-        self._client_factory = client_factory
-        self._profiles = {
-            "sandbox": sandbox_profile,
-            "builder": builder_profile,
-        }
-        self._deployment_id = deployment_id.strip()
+        super().__init__(project_id, client, session_file, client_factory, deployment_id)
+        self._profiles = {"sandbox": sandbox_profile, "builder": builder_profile}
+        self._private_network_ids = frozenset(
+            p.private_network_id for p in self._profiles.values() if p.private_network_id
+        )
         self._full_inventory_refresh_seconds = max(
             1.0, float(full_inventory_refresh_seconds)
         )
@@ -82,44 +163,16 @@ class UCloudProvider:
         self._awaiting_instance_ids: set[str] = set()
         self._discovery_retry_until = 0.0
 
-    @property
-    def client(self) -> UCloudClient:
-        if self._client is None:
-            if self._session_file is None:
-                raise ValueError(
-                    "UCloud session file is required for provider API calls"
-                )
-            self._client = self._client_factory(SessionStore(self._session_file))
-        return self._client
-
     def list_instances(self) -> list[ProviderInstance]:
-        try:
-            now = self._monotonic()
-            if self._full_inventory_due(now):
-                payloads = self.client.browse_all_jobs(
-                    self.scope_id,
-                    include_application=False,
-                )
-                self._replace_from_full_inventory(payloads)
-                self._last_full_inventory_at = now
-                self._force_full_inventory = False
-            elif self._inventory_by_id:
-                payloads = []
-                for state in self._active_job_states:
-                    payloads.extend(
-                        self.client.browse_all_jobs(
-                            self.scope_id,
-                            include_application=False,
-                            filter_state=state,
-                        )
-                    )
-                self._replace_active_inventory(payloads)
-        except UCloudError as exc:
-            raise ProviderError(str(exc)) from exc
-        return [
-            *self._inventory_by_id.values(),
-            *self._recent_terminal_by_id.values(),
-        ]
+        now = self._monotonic()
+        if self._full_inventory_due(now):
+            self._replace_from_full_inventory(self._browse())
+            self._last_full_inventory_at = now
+            self._force_full_inventory = False
+        elif self._inventory_by_id:
+            active = [job for state in self._active_job_states for job in self._browse(filter_state=state)]
+            self._replace_active_inventory(active)
+        return [*self._inventory_by_id.values(), *self._recent_terminal_by_id.values()]
 
     def _full_inventory_due(self, now: float) -> bool:
         if self._awaiting_instance_ids and now <= self._discovery_retry_until:
@@ -133,9 +186,8 @@ class UCloudProvider:
             >= self._full_inventory_refresh_seconds
         )
 
-    def _replace_from_full_inventory(self, payloads: list[dict[str, Any]]) -> None:
+    def _replace_from_full_inventory(self, observed: list[ProviderInstance]) -> None:
         previous_active_ids = set(self._inventory_by_id)
-        observed = self._decode_managed_inventory(payloads)
         self._awaiting_instance_ids.difference_update(item.id for item in observed)
         self._inventory_by_id = {
             item.id: item for item in observed if not item.is_final
@@ -146,9 +198,8 @@ class UCloudProvider:
             if item.is_final and item.id in previous_active_ids
         }
 
-    def _replace_active_inventory(self, payloads: list[dict[str, Any]]) -> None:
+    def _replace_active_inventory(self, observed: list[ProviderInstance]) -> None:
         previous = self._inventory_by_id
-        observed = self._decode_managed_inventory(payloads)
         active = {item.id: item for item in observed if not item.is_final}
         vanished_ids = set(previous) - set(active)
         terminals = dict(self._recent_terminal_by_id)
@@ -168,15 +219,6 @@ class UCloudProvider:
         self._inventory_by_id = active
         self._recent_terminal_by_id = terminals
 
-    def _decode_managed_inventory(
-        self, payloads: list[dict[str, Any]]
-    ) -> list[ProviderInstance]:
-        return [
-            self.decode_instance(item)
-            for item in payloads
-            if self._payload_is_managed(item)
-        ]
-
     def _payload_is_managed(self, payload: dict[str, Any]) -> bool:
         if not self._deployment_id:
             return True
@@ -191,41 +233,8 @@ class UCloudProvider:
             )
         )
 
-    def decode_instance(self, payload: dict[str, Any]) -> ProviderInstance:
-        return instance_from_payload(payload)
-
-    def retrieve_instance(
-        self,
-        instance_id: str,
-        *,
-        include_updates: bool = True,
-    ) -> ProviderInstance:
-        try:
-            payload = self.client.retrieve_job(
-                self.scope_id,
-                instance_id,
-                include_updates=include_updates,
-            )
-        except UCloudError as exc:
-            raise ProviderError(str(exc)) from exc
-        return self.decode_instance(payload)
-
-    def bootstrap_access(
-        self,
-        instance: ProviderInstance,
-    ) -> InstanceBootstrapAccess:
-        return bootstrap_access(instance, private_network_ids=frozenset(
-            profile.private_network_id for profile in self._profiles.values() if profile.private_network_id))
-
     def instance_is_eligible(self, instance: ProviderInstance) -> bool:
-        private_network_ids = {
-            profile.private_network_id
-            for profile in self._profiles.values()
-            if profile.private_network_id
-        }
-        return not private_network_ids or bool(
-            private_network_ids.intersection(instance.private_network_ids)
-        )
+        return not self._private_network_ids or not self._private_network_ids.isdisjoint(instance.private_network_ids)
 
     def render_create_request(
         self,
@@ -259,68 +268,27 @@ class UCloudProvider:
             )
         return bulk_submission_payload(options)
 
-    def create(self, request: dict[str, Any]) -> ProviderMutationResult:
-        try:
-            response = self.client.submit_jobs(self.scope_id, request)
-        except UCloudHttpError as exc:
-            if single_create_allocation_rejection(request, exc):
-                return ProviderMutationResult(
-                    status="rejected", response={"status": exc.status, "payload": exc.payload},
-                    error=str(exc),
-                )
-            return _http_error_result(exc)
-        except Exception as exc:
-            return ProviderMutationResult(status="uncertain", error=str(exc))
-        instance_ids = _response_instance_ids(response)
-        if _response_is_rejection(response):
-            return ProviderMutationResult(
-                status="rejected",
-                response=response,
-                error="UCloud explicitly rejected the create operation",
-            )
-        if len(instance_ids) == 1:
-            self._force_full_inventory = True
-            self._awaiting_instance_ids.update(instance_ids)
-            self._discovery_retry_until = self._monotonic() + 60.0
-            return ProviderMutationResult(
-                status="accepted",
-                instance_ids=instance_ids,
-                response=response,
-            )
-        return ProviderMutationResult(
-            status="uncertain",
-            response=response,
-            error="UCloud response did not prove whether the create operation applied",
-        )
+    def _create_confirmed(self, ids: tuple[str, ...]) -> bool:
+        return len(ids) == 1
 
-    def terminate(
-        self,
-        instance_ids: tuple[str, ...],
-    ) -> ProviderMutationResult:
-        try:
-            response = self.client.terminate_jobs(self.scope_id, instance_ids)
-        except UCloudHttpError as exc:
-            return _http_error_result(exc)
-        except Exception as exc:
-            return ProviderMutationResult(status="uncertain", error=str(exc))
-        response_ids = _response_instance_ids(response)
-        if _response_is_rejection(response):
-            return ProviderMutationResult(
-                status="rejected",
-                response=response,
-                error="UCloud explicitly rejected the terminate operation",
-            )
-        if instance_ids and set(instance_ids).issubset(response_ids):
-            return ProviderMutationResult(
-                status="accepted",
-                instance_ids=instance_ids,
-                response=response,
-            )
-        return ProviderMutationResult(
-            status="uncertain",
-            response=response,
-            error="UCloud response did not prove whether the terminate operation applied",
-        )
+    def create(self, request: dict[str, Any]) -> ProviderMutationResult:
+        result = super().create(request)
+        if result.status == "accepted":
+            self._force_full_inventory = True
+            self._awaiting_instance_ids.update(result.instance_ids)
+            self._discovery_retry_until = self._monotonic() + 60.0
+        return result
+
+
+def _mutation_result(
+    response: dict[str, Any], ids: tuple[str, ...], errors: tuple[str, str],
+) -> ProviderMutationResult:
+    rejected, uncertain = errors
+    if _response_is_rejection(response):
+        return ProviderMutationResult(status="rejected", response=response, error=rejected)
+    if ids:
+        return ProviderMutationResult(status="accepted", instance_ids=ids, response=response)
+    return ProviderMutationResult(status="uncertain", response=response, error=uncertain)
 
 
 def single_create_allocation_rejection(request: dict[str, Any], exc: UCloudHttpError) -> bool:
@@ -346,17 +314,11 @@ def single_create_allocation_rejection(request: dict[str, Any], exc: UCloudHttpE
                 f"could not validate that you have access to '{category}' - try again later".casefold())
 
 
-def _http_error_result(exc: UCloudHttpError) -> ProviderMutationResult:
-    response = {"status": exc.status, "payload": exc.payload}
-    if 400 <= exc.status < 500 and exc.status not in {408, 425, 429}:
-        return ProviderMutationResult(
-            status="rejected",
-            response=response,
-            error=str(exc),
-        )
+def _http_error_result(exc: UCloudHttpError, *, preflight: bool = False) -> ProviderMutationResult:
+    rejected = preflight or (400 <= exc.status < 500 and exc.status not in {408, 425, 429})
     return ProviderMutationResult(
-        status="uncertain",
-        response=response,
+        status="rejected" if rejected else "uncertain",
+        response={"status": exc.status, "payload": exc.payload},
         error=str(exc),
     )
 

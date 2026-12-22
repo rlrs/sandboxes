@@ -24,39 +24,14 @@ class UCloudSettings:
 
     @classmethod
     def from_provider(cls, provider: ProviderConfiguration) -> "UCloudSettings":
-        if provider.kind != "ucloud":
-            raise ValueError(f"expected ucloud provider, got {provider.kind!r}")
-        defaults = cls.default()
-        allowed = {
-            "session_file",
-            "template_job_id",
-            "private_network_id",
-            "gateway_public_link_id",
-            "gateway_public_link_port",
-        }
-        unknown = sorted(set(provider.settings) - allowed)
-        if unknown:
-            raise ValueError(
-                "provider ucloud contains unknown fields: " + ", ".join(unknown)
-            )
-        port = _port(
-            provider.settings.get(
-                "gateway_public_link_port", defaults.gateway_public_link_port
-            )
-        )
+        values = provider.settings_for("ucloud", cls, scope="project_id")
+        session_file = values.pop("session_file", None) or default_session_path()
+        port = _port(values.pop("gateway_public_link_port", cls.gateway_public_link_port))
         return cls(
             project_id=provider.scope_id,
-            session_file=str(
-                provider.settings.get("session_file") or defaults.session_file
-            ),
-            template_job_id=_optional_string(provider.settings.get("template_job_id")),
-            private_network_id=_optional_string(
-                provider.settings.get("private_network_id")
-            ),
-            gateway_public_link_id=_optional_string(
-                provider.settings.get("gateway_public_link_id")
-            ),
+            session_file=str(session_file),
             gateway_public_link_port=port,
+            **{name: _optional_string(value) for name, value in values.items()},
         )
 
     def to_provider(self) -> ProviderConfiguration:
