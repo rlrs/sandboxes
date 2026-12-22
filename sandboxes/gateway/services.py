@@ -110,11 +110,9 @@ def build_services(
             telemetry=telemetry,
         ),
         sandbox_proxy=SandboxProxy(
-            routing_store=routing_store,
             fleet=fleet,
             placement=placement,
             registry_refs=registry_refs,
-            metrics_store=metrics_store,
             heartbeats=heartbeats,
             migrations=migrations,
         ),

@@ -1,8 +1,4 @@
-"""Process-wide in-memory caches and singleflight coalescers for the gateway.
-
-Replaces raw mutable class attributes (locks, futures, OrderedDicts) on
-``ControlPlaneHandler`` with explicit per-server state owned by ``build_server``.
-"""
+"""Shared gateway state, request outcomes and per-process caches."""
 
 from __future__ import annotations
 
@@ -31,6 +27,7 @@ from .node_rpc import (
 K = TypeVar("K")
 V = TypeVar("V")
 
+HOP_BY_HOP_RESPONSE_HEADERS = frozenset({"connection", "transfer-encoding", "content-length", "keep-alive"})
 DEFAULT_BUILD_OWNER_CACHE_LIMIT = 4096
 NODE_RECOVERY_PROXY_TIMEOUT_SECONDS = 5
 SANDBOX_CREATE_IN_PROGRESS_RETRY_AFTER_SECONDS = 5
@@ -69,12 +66,11 @@ class GatewayResponse:
         extra_headers: dict[str, str] | None = None,
     ) -> GatewayResponse:
         status, headers, body = finalize_proxied_response(response)
-        hop_by_hop = {"connection", "transfer-encoding", "content-length", "keep-alive"}
         overridden = {k.lower() for k in (extra_headers or {})}
         out_headers = [
             (k, v)
             for k, v in headers.items()
-            if k.lower() not in hop_by_hop and k.lower() not in overridden
+            if k.lower() not in HOP_BY_HOP_RESPONSE_HEADERS and k.lower() not in overridden
         ]
         if extra_headers:
             out_headers.extend((str(k), str(v)) for k, v in extra_headers.items())
@@ -321,28 +317,11 @@ class GatewayState:
         forwarded_headers: Any = None,
         extra_headers: dict[str, str] | None = None,
         allow_body_keep_alive: bool = False,
-        on_upload_consumed: Callable[[], None] | None = None,
     ) -> ProxiedResponse:
-        prepared = node_rpc.build_request(
-            node_url,
-            path,
-            method=method,
-            body=body,
-            forwarded_headers=forwarded_headers or {},
-            extra_headers=extra_headers,
-            node_token=self.node_control_bearer_token,
-            telemetry=self.telemetry,
-        )
         return node_rpc.proxy(
-            prepared,
-            node_url,
-            path,
-            method=method,
-            body=body,
-            timeout_seconds=timeout_seconds,
-            telemetry=self.telemetry,
-            on_upload_consumed=on_upload_consumed or (lambda: None),
-            allow_body_keep_alive=allow_body_keep_alive,
+            node_url, path, method=method, body=body, timeout_seconds=timeout_seconds, telemetry=self.telemetry,
+            node_token=self.node_control_bearer_token, forwarded_headers=forwarded_headers,
+            extra_headers=extra_headers, allow_body_keep_alive=allow_body_keep_alive,
         )
 
     def heartbeat_for_route(self, *, job_id: str, include_inventory: bool = True) -> Any:
@@ -351,16 +330,17 @@ class GatewayState:
         )
 
     def route_worker_is_fresh(self, route: Any, *, pull: bool = False) -> bool:
+        return self.fresh_route_worker(route, pull=pull) is not None
+
+    def fresh_route_worker(self, route: Any, *, pull: bool = False) -> Any:
         from ..models import utc_now
         fleet = self.services.fleet
         heartbeat = fleet.heartbeat_for_route(job_id=route.job_id, include_inventory=False)
         if pull and heartbeat is not None and not heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds):
             heartbeat = self.services.sandbox_proxy.refresh_worker(self, heartbeat)
-        return bool(
-            heartbeat is not None
-            and heartbeat.node_url
-            and heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds)
-        )
+        if heartbeat and heartbeat.node_url and heartbeat.is_fresh(utc_now(), fleet.heartbeat_ttl_seconds):
+            return heartbeat
+        return None
 
     def ensure_image_for_create(
         self,

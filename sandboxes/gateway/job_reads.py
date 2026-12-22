@@ -140,13 +140,17 @@ def project_job_response(
     *,
     wait_ms: int | None,
 ) -> ProxiedResponse | None:
-    """The gateway's own answer to a proxied job read, or None to relay it.
+    """The gateway's own answer to a proxied job operation, or None to relay it.
 
     A worker in a lifecycle transition is answered from the cache. A successful
     read's record is cached, fenced on generation and sequence; an invalid
     record is a 502.
     """
-    if http_route is None or http_route.action not in JOB_READ_ACTIONS:
+    if http_route is None:
+        return None
+    if http_route.action in {"job_create", "job_signal"}:
+        return record_job_response(routing_store, route, http_route, response)
+    if http_route.action not in JOB_READ_ACTIONS:
         return None
     if (
         response.status in {HTTPStatus.BAD_REQUEST, HTTPStatus.CONFLICT}

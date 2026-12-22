@@ -7,12 +7,29 @@ import unittest
 
 import httpx
 
-from sandboxes.gateway.node_rpc import async_proxy
+from sandboxes.gateway.node_rpc import DEFAULT_MAX_PROXY_ERROR_BYTES, async_proxy
 
 TEST_TIER = "unit"
 
 
 class NodeRpcConnectRetryTests(unittest.TestCase):
+    def test_downloads_stream_success_but_bound_worker_errors(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/file":
+                return httpx.Response(200, stream=httpx.ByteStream(b"file bytes"))
+            return httpx.Response(503, stream=httpx.ByteStream(b"x" * (DEFAULT_MAX_PROXY_ERROR_BYTES + 1)))
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                options = dict(method="GET", headers={}, stream=True, response_limit=1)
+                download = await async_proxy(client, url="http://worker/file", **options)
+                self.assertEqual(await download.aread(), b"file bytes")
+                error = await async_proxy(client, url="http://worker/error", **options)
+                self.assertEqual(error.status, 502)
+                self.assertEqual(error.json()["max_bytes"], DEFAULT_MAX_PROXY_ERROR_BYTES)
+
+        asyncio.run(run())
+
     def test_async_proxy_retries_connect_timeout_and_succeeds(self):
         attempts = 0
 

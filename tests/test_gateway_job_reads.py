@@ -17,6 +17,7 @@ from unittest.mock import patch
 from sandboxes.control_plane import build_server
 from sandboxes.gateway import job_reads
 from sandboxes.gateway.node_rpc import DEFAULT_PROXY_TIMEOUT_SECONDS, ProxiedResponse
+from sandboxes.gateway.state import GatewayError
 from sandboxes.http_contract import match_sandbox_http_route
 from sandboxes.managed_process import ManagedProcessRecord
 from sandboxes.models import (
@@ -164,8 +165,7 @@ class GatewayJobReadTests(unittest.TestCase):
 
         def prepare_wake(handler, route):
             wakes.append(handler.path)
-            handler._write_json({"error": "wake attempted"}, status=503)
-            return None
+            raise GatewayError(503, "wake attempted")
 
         with patch.object(self.handler.services.sandbox_proxy, "prepare_wake_placement", prepare_wake):
             yield wakes
@@ -173,14 +173,6 @@ class GatewayJobReadTests(unittest.TestCase):
 
 class HeldJobReadTests(GatewayJobReadTests):
     def test_held_reads_release_handler_threads_and_keep_health_responsive(self):
-        deadlines = []
-        orig_defer = self.gateway.defer_proxy_response
-
-        def recording_defer(exchange, **kwargs):
-            deadlines.append((kwargs.get("timeout"), kwargs.get("held_read")))
-            return orig_defer(exchange, **kwargs)
-
-        self.gateway.defer_proxy_response = recording_defer
         paths = []
         for index in range(64):
             if index % 2:
@@ -195,9 +187,6 @@ class HeldJobReadTests(GatewayJobReadTests):
         status, _headers, _body = self.read(self.get("/healthz"))
         self.assertEqual(status, 200)
         self.assertEqual(self.gateway.active_deferred_count, 64)
-        self.assertEqual(len(deadlines), 64)
-        self.assertIn((DEFAULT_PROXY_TIMEOUT_SECONDS + 20, True), deadlines)
-        self.assertIn((DEFAULT_PROXY_TIMEOUT_SECONDS + 0.001, True), deadlines)
         # Query strings reach the worker verbatim, with its private credential.
         self.assertEqual(sorted(path for path, _ in self.calls), sorted(paths))
         self.assertEqual({token for _, token in self.calls}, {"Bearer node-private"})
@@ -221,6 +210,8 @@ class HeldJobReadTests(GatewayJobReadTests):
         self.assertIsNone(job_reads.job_read_wait_ms(route, "/v1/sandboxes/s/jobs/j?wait_ms=soon"))
         exec_route = match_sandbox_http_route("POST", "/v1/sandboxes/s/exec")
         self.assertIsNone(job_reads.job_read_wait_ms(exec_route, "/x?wait_ms=5"))
+        self.assertEqual(job_reads.job_read_timeout_seconds(20000), DEFAULT_PROXY_TIMEOUT_SECONDS + 20)
+        self.assertEqual(job_reads.job_read_timeout_seconds(1), DEFAULT_PROXY_TIMEOUT_SECONDS + 0.001)
         self.assertEqual(job_reads.job_read_timeout_seconds(None), DEFAULT_PROXY_TIMEOUT_SECONDS)
         self.assertEqual(job_reads.job_read_timeout_seconds(25000), DEFAULT_PROXY_TIMEOUT_SECONDS + 25)
         # The worker, not the gateway, rejects a malformed wait.

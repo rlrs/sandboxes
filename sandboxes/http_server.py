@@ -27,6 +27,33 @@ class RequestBodyTooLargeError(ValueError):
     pass
 
 
+def request_content_length(headers: Any, *, max_bytes: int) -> int:
+    if headers.get("Transfer-Encoding"):
+        raise ValueError("Transfer-Encoding is not supported; use Content-Length")
+    length_header = headers.get("Content-Length")
+    if length_header is None:
+        raise ValueError("Content-Length header is required")
+    try:
+        length = int(length_header)
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
+    if length < 0:
+        raise ValueError("Content-Length cannot be negative")
+    if length > max_bytes:
+        raise RequestBodyTooLargeError(f"request body exceeds the {max_bytes} byte limit")
+    return length
+
+
+def decode_json_body(body: bytes) -> Any:
+    raw = body.decode("utf-8")
+    if not raw:
+        raise ValueError("empty request body")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
 class RequestBodyStream:
     """Read exactly one framed body in bounded chunks, without owning the socket."""
 
@@ -71,13 +98,7 @@ class JsonHttpHandler(BaseHTTPRequestHandler):
         return True
 
     def _read_json_body(self) -> object:
-        raw = self._read_raw_body(max_bytes=self.max_json_body_bytes).decode("utf-8")
-        if not raw:
-            raise ValueError("empty request body")
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid JSON: {exc}") from exc
+        return decode_json_body(self._read_raw_body(max_bytes=self.max_json_body_bytes))
 
     def _read_raw_body(self, *, max_bytes: int) -> bytes:
         length = self._request_content_length(max_bytes=max_bytes)
@@ -89,20 +110,7 @@ class JsonHttpHandler(BaseHTTPRequestHandler):
         return body
 
     def _request_content_length(self, *, max_bytes: int) -> int:
-        if self.headers.get("Transfer-Encoding"):
-            raise ValueError("Transfer-Encoding is not supported; use Content-Length")
-        length_header = self.headers.get("Content-Length")
-        if length_header is None:
-            raise ValueError("Content-Length header is required")
-        try:
-            length = int(length_header)
-        except ValueError as exc:
-            raise ValueError("invalid Content-Length") from exc
-        if length < 0:
-            raise ValueError("Content-Length cannot be negative")
-        if length > max_bytes:
-            raise RequestBodyTooLargeError(f"request body exceeds the {max_bytes} byte limit")
-        return length
+        return request_content_length(self.headers, max_bytes=max_bytes)
 
     def _write_json(
         self,

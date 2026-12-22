@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 import json
 import socket
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -59,28 +59,6 @@ def json_object(body: bytes) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
-class PreparedNodeRequest:
-    """Normalized gateway-to-worker HTTP request passed to sync or async httpx."""
-
-    __slots__ = ("full_url", "method", "headers", "data")
-
-    def __init__(
-        self,
-        full_url: str,
-        *,
-        method: str,
-        headers: dict[str, str],
-        data: Any = None,
-    ) -> None:
-        self.full_url = full_url
-        self.method = method
-        self.headers = headers
-        self.data = data
-
-    def header_items(self) -> list[tuple[str, str]]:
-        return list(self.headers.items())
-
-
 _SYNC_LIMITS = httpx.Limits(
     max_connections=512,
     max_keepalive_connections=256,
@@ -109,34 +87,14 @@ def _stream_chunks(body: RequestBodyStream):
 
 
 def node_request_headers(
-    req: PreparedNodeRequest | Any, *, allow_body_keep_alive: bool = False,
+    *, node_token: str, telemetry: Telemetry | None, forwarded_headers: Any = None,
+    extra_headers: dict[str, str] | None = None, body: Any = None, allow_body_keep_alive: bool = False,
 ) -> dict[str, str]:
-    headers = dict(req.header_items()) if hasattr(req, "header_items") else dict(req.headers)
-    if getattr(req, "data", None) is not None and (
-        not allow_body_keep_alive or isinstance(req.data, RequestBodyStream)
-    ):
-        headers["Connection"] = "close"
-    if isinstance(getattr(req, "data", None), RequestBodyStream):
-        headers["Content-Length"] = str(req.data.length)
-    return headers
-
-
-def build_request(
-    node_url: str,
-    path: str,
-    *,
-    method: str,
-    body: Any,
-    forwarded_headers: Any,
-    extra_headers: dict[str, str] | None,
-    node_token: str,
-    telemetry: Telemetry | None,
-) -> PreparedNodeRequest:
     """Forward client headers but never a public credential to a worker."""
     overridden = {k.lower() for k in (extra_headers or {})}
     headers = {
         key: value
-        for key, value in forwarded_headers.items()
+        for key, value in (forwarded_headers or {}).items()
         if key.lower() not in _HOP_BY_HOP_REQUEST_HEADERS and key.lower() not in overridden
     }
     headers.update(extra_headers or {})
@@ -146,12 +104,11 @@ def build_request(
     headers["Authorization"] = f"Bearer {node_token}"
     if telemetry is not None:
         telemetry.inject(headers)
-    return PreparedNodeRequest(
-        node_url.rstrip("/") + path,
-        method=method,
-        headers=headers,
-        data=body,
-    )
+    if body is not None and (not allow_body_keep_alive or isinstance(body, RequestBodyStream)):
+        headers["Connection"] = "close"
+    if isinstance(body, RequestBodyStream):
+        headers["Content-Length"] = str(body.length)
+    return headers
 
 
 def _httpx_timeout(timeout_seconds: float) -> httpx.Timeout:
@@ -193,7 +150,6 @@ async def _aread_httpx_bounded(response: httpx.Response, *, max_bytes: int) -> b
 
 
 def proxy(
-    proxied: PreparedNodeRequest,
     node_url: str,
     path: str,
     *,
@@ -201,30 +157,33 @@ def proxy(
     body: Any,
     timeout_seconds: float,
     telemetry: Telemetry,
-    allow_body_keep_alive: bool,
-    on_upload_consumed: Callable[[], None],
+    node_token: str,
+    forwarded_headers: Any = None,
+    extra_headers: dict[str, str] | None = None,
+    allow_body_keep_alive: bool = False,
 ) -> ProxiedResponse:
     """One bounded synchronous worker RPC via httpx."""
     proxy_attributes = _node_proxy_span_attributes(method, path, node_url)
     is_stream = isinstance(body, RequestBodyStream)
     if is_stream:
         proxy_attributes.update({"upload.streaming": True, "upload.bytes": body.length})
-    headers = node_request_headers(proxied, allow_body_keep_alive=allow_body_keep_alive)
+    headers = node_request_headers(
+        node_token=node_token, telemetry=telemetry, forwarded_headers=forwarded_headers,
+        extra_headers=extra_headers, body=body, allow_body_keep_alive=allow_body_keep_alive,
+    )
     for attempt in range(NODE_CONNECT_RETRY_ATTEMPTS):
         content = _stream_chunks(body) if is_stream else body
         try:
             with telemetry.span("gateway.node_response_headers", attributes=proxy_attributes) as headers_span:
                 with _SYNC_CLIENT.stream(
                     method,
-                    proxied.full_url,
+                    node_url.rstrip("/") + path,
                     headers=headers,
                     content=content,
                     timeout=_httpx_timeout(timeout_seconds),
                 ) as response:
                     if is_stream:
                         headers_span.set_attribute("upload.received_bytes", body.length - body.remaining)
-                        if body.remaining == 0:
-                            on_upload_consumed()
                     headers_span.set_attribute("http.response.status_code", response.status_code)
                     limit = (
                         DEFAULT_MAX_PROXY_ERROR_BYTES
@@ -268,23 +227,23 @@ async def async_proxy(
     body: bytes | None = None,
     timeout_seconds: float = DEFAULT_PROXY_TIMEOUT_SECONDS,
     response_limit: int = DEFAULT_MAX_PROXY_RESPONSE_BYTES,
-) -> ProxiedResponse:
-    """One bounded asynchronous worker RPC via httpx.AsyncClient."""
+    stream: bool = False,
+) -> ProxiedResponse | httpx.Response:
+    """The caller owns a successful download. All other responses are bounded and closed here."""
     for attempt in range(NODE_CONNECT_RETRY_ATTEMPTS):
         try:
-            async with client.stream(
-                method,
-                url,
-                headers=headers,
-                content=body,
-                timeout=_httpx_timeout(timeout_seconds),
-            ) as response:
-                limit = DEFAULT_MAX_PROXY_ERROR_BYTES if response.status_code >= 400 else response_limit
-                try:
-                    response_body = await _aread_httpx_bounded(response, max_bytes=limit)
-                except ProxyResponseTooLargeError:
-                    return proxy_response_too_large(limit)
+            request = client.build_request(method, url, headers=headers, content=body, timeout=_httpx_timeout(timeout_seconds))
+            response = await client.send(request, stream=True)
+            if stream and response.status_code < 400:
+                return response
+            limit = DEFAULT_MAX_PROXY_ERROR_BYTES if response.status_code >= 400 else response_limit
+            try:
+                response_body = await _aread_httpx_bounded(response, max_bytes=limit)
                 return ProxiedResponse(response.status_code, dict(response.headers), response_body)
+            except ProxyResponseTooLargeError:
+                return proxy_response_too_large(limit)
+            finally:
+                await response.aclose()
         except httpx.ConnectTimeout as exc:
             if attempt + 1 < NODE_CONNECT_RETRY_ATTEMPTS:
                 continue

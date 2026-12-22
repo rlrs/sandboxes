@@ -28,6 +28,7 @@ from .gateway.fleet import (
 from .gateway.heartbeats import REBOOT_REAP_TIMEOUT_SECONDS
 from .gateway.image_resolution import GatewayImageStore
 from .gateway.node_rpc import ProxiedResponse
+from .gateway.sandbox_proxy import DEFAULT_MAX_PROXY_BODY_BYTES
 from .gateway.services import build_services
 from .gateway.state import GatewayRuntimeState, GatewayState
 from .http_contract import SANDBOX_GENERATION_HEADER, SANDBOX_OPERATION_ID_HEADER
@@ -48,7 +49,6 @@ DEFAULT_MAX_GATEWAY_HTTP_REQUEST_THREADS = 2048
 # create waits for it, up to the admission wait, instead of polling the
 # durable queue every 2 s (a warm 512 burst deferred ~100 creates/10 s so).
 ENVIRONMENT_ATTACH_WAIT_SECONDS = 30.0
-DEFAULT_MAX_PROXY_BODY_BYTES = 256 * 1024 * 1024
 DEFAULT_MAX_BUILD_CONTEXT_STORE_BYTES = 2 * 1024 * 1024 * 1024
 # Contexts are usually tiny (a Dockerfile); a harness with hundreds of task
 # images must not evict the one it was just told exists. Bytes still bound it.
@@ -248,7 +248,6 @@ def build_server(
         if isolate_fleet_reads
         else None
     )
-    server_holder: list[Any] = [None]
     state_holder: list[Any] = [None]
     dependency_resolver = None
     if environment_registry is not None:
@@ -299,7 +298,6 @@ def build_server(
         deployment_id,
         signer=gpu_jobs_signer,
         get_state=lambda: state_holder[0],
-        get_server=lambda: server_holder[0],
     )
     gpu_jobs_reaper_stop, gpu_jobs_reaper_thread = _start_gpu_jobs_reaper_thread(
         gpu_jobs_service,
@@ -383,7 +381,6 @@ def build_server(
             max_request_threads=max_http_request_threads,
             on_close=_cleanup_resources,
         )
-        server_holder[0] = server
         if placement_queue is not None:
             from .shared_control.placement_queue import InProcessPlacementWorker, create_concurrency
             claims = InProcessPlacementWorker(
@@ -393,7 +390,7 @@ def build_server(
                     schema=routing_store.schema,
                     max_connections=process_pool_share(16),
                 ),
-                dispatch=lambda command: dispatch_placement_command(state, server, command),
+                dispatch=lambda command: dispatch_placement_command(state, command),
                 create_concurrency=(
                     create_concurrency(state.wake_consolidation_policy, max(1, process_count))
                     if create_claim_budget is None
@@ -440,7 +437,6 @@ def _gpu_job_lifecycle_notifier(
     action: str,
     *,
     get_state: Callable[[], Any],
-    get_server: Callable[[], Any],
 ) -> Callable[[Any], None]:
     def _notify(record: Any) -> None:
         sandbox_id = str(getattr(record, "caller_sandbox_id", "") or "").strip()
@@ -456,13 +452,12 @@ def _gpu_job_lifecycle_notifier(
         path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}/{action}"
 
         def _send() -> None:
-            state, server = get_state(), get_server()
-            if state is None or server is None:
+            state = get_state()
+            if state is None:
                 return
             try:
                 run_sandbox_proxy_sync(
                     state,
-                    server,
                     method="POST",
                     path=path,
                     sandbox_id=sandbox_id,
@@ -481,17 +476,9 @@ def _build_gpu_jobs_service(
     deployment_id: str,
     *,
     signer: Any | None = None,
-    get_state: Callable[[], Any] | None = None,
-    get_server: Callable[[], Any] | None = None,
+    get_state: Callable[[], Any],
 ) -> tuple[Any, Any]:
     from .gpu_jobs import GpuJobService, PostgresGpuJobStore
-
-    def notifier(action: str):
-        if get_state is None or get_server is None:
-            return None
-        return _gpu_job_lifecycle_notifier(
-            action, get_state=get_state, get_server=get_server,
-        )
 
     pg_store = PostgresGpuJobStore(
         routing_store.pool.conninfo,
@@ -502,8 +489,8 @@ def _build_gpu_jobs_service(
         GpuJobService(
             pg_store,
             signer=signer,
-            accepted_notifier=notifier("park"),
-            result_notifier=notifier("wake"),
+            accepted_notifier=_gpu_job_lifecycle_notifier("park", get_state=get_state),
+            result_notifier=_gpu_job_lifecycle_notifier("wake", get_state=get_state),
         ),
         pg_store,
     )
@@ -550,15 +537,9 @@ def _worker_delete(node_token: str, telemetry: Telemetry):
     def delete(node_url: str, sandbox_id: str, generation: int, operation_id: str):
         path = f"/v1/sandboxes/{quote(sandbox_id, safe='')}"
         response = node_rpc.proxy(
-            node_rpc.build_request(
-                node_url, path, method="DELETE", body=None, forwarded_headers={},
-                extra_headers={SANDBOX_GENERATION_HEADER: str(generation),
-                               SANDBOX_OPERATION_ID_HEADER: operation_id},
-                node_token=node_token, telemetry=telemetry,
-            ),
-            node_url, path, method="DELETE", body=None,
-            timeout_seconds=REBOOT_REAP_TIMEOUT_SECONDS, telemetry=telemetry,
-            allow_body_keep_alive=False, on_upload_consumed=lambda: None,
+            node_url, path, method="DELETE", body=None, node_token=node_token, telemetry=telemetry,
+            timeout_seconds=REBOOT_REAP_TIMEOUT_SECONDS,
+            extra_headers={SANDBOX_GENERATION_HEADER: str(generation), SANDBOX_OPERATION_ID_HEADER: operation_id},
         )
         return response.status, response.json()
 

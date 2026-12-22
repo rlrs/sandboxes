@@ -391,17 +391,24 @@ class PlacementQueueHTTPTests(TestCase):
                 [("parked-one", "done")],
             )
 
-    def test_route_parked_after_warm_check_returns_to_durable_queue(self):
-        from sandboxes.gateway.sandbox_proxy import SandboxProxy
+    def test_wake_parked_during_bulk_admission_returns_to_durable_queue(self):
+        from sandboxes.gateway.state import GatewayState
 
         with self.pipeline() as public:
             route = self.running_route(public, "racing-one")
-            parked = self.routing.upsert_sandbox(replace(route, state="parked"))
-            # The warm read observed "running"; admission then sees "parked".
-            with patch.object(SandboxProxy, "warm_wake_route", return_value=True):
+            admit = GatewayState.startup_request_admission
+
+            @contextmanager
+            def park_before_admission(state, **kwargs):
+                if not state.placement_worker:
+                    self.routing.upsert_sandbox(replace(route, state="parked"))
+                with admit(state, **kwargs):
+                    yield
+
+            with patch.object(GatewayState, "startup_request_admission", park_before_admission):
                 status, _body = self.request(
                     public + "/v1/sandboxes/racing-one/wake",
-                    {"generation": parked.generation, "operation_id": "wake-race-1"},
+                    {"generation": route.generation, "operation_id": "wake-race-1", "padding": "x" * 65536},
                 )
             self.assertEqual(status, 200)
             self.assertEqual(
