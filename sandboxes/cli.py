@@ -184,73 +184,57 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="sandboxes",
-        description=(
-            "Autoscale direct gVisor sandbox nodes through a compute provider."
-        ),
-    )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"%(prog)s {package_version()}",
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    sample = subparsers.add_parser("sample-config", help="Print a sample JSON config.")
-    sample.set_defaults(func=cmd_sample_config)
-
+    from . import chunk_convert, chunk_migrate, image_index_cli
     from .environment_config import add_environment_registry_args
 
-    environment_key = subparsers.add_parser("provision-environment-key", help="Provision or recover an owned immutable image producer key.")
-    environment_key.add_argument("--directory", type=Path, required=True)
-    environment_key.set_defaults(func=cmd_provision_environment_key)
+    parser = argparse.ArgumentParser(prog="sandboxes", description="Autoscale direct gVisor sandbox nodes through a compute provider.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {package_version()}")
+    subparsers = parser.add_subparsers(dest="command", required=True)
 
-    from .chunk_convert import add_commands as add_chunk_store_commands
-    add_chunk_store_commands(subparsers)
-    from .chunk_migrate import add_commands as add_chunk_migrate_commands
-    add_chunk_migrate_commands(subparsers)
-    from .image_index_cli import add_commands as add_image_index_commands
-    add_image_index_commands(subparsers)
+    def command(name, handler, help_text, *, config=True, session=False):
+        sub = subparsers.add_parser(name, help=help_text)
+        sub.set_defaults(func=handler)
+        if config:
+            sub.add_argument("--config", type=Path, required=True, help="Exact deployment JSON configuration.")
+        if session:
+            sub.add_argument("--session-file", type=Path, help="Operational local UCloud credential override.")
+        return sub
 
-    toolkit_register = subparsers.add_parser(
-        "toolkit-register",
-        help="Point a toolkit name:tag at a published toolkit image's signed root (docs/images.md).",
-    )
-    add_config_args(toolkit_register)
-    toolkit_register.add_argument("--name", required=True)
-    toolkit_register.add_argument("--tag", required=True)
-    toolkit_register.add_argument("--image-ref", required=True,
-                                  help="The toolkit image, converted with convert-environment --attach-tag.")
-    toolkit_register.set_defaults(func=cmd_toolkit_register)
-    toolkit_list = subparsers.add_parser("toolkit-list", help="List registered toolkits.")
-    add_config_args(toolkit_list)
-    toolkit_list.set_defaults(func=cmd_toolkit_list)
+    command("sample-config", cmd_sample_config, "Print a sample JSON config.", config=False)
+    key = command("provision-environment-key", cmd_provision_environment_key,
+                  "Provision or recover an owned immutable image producer key.", config=False)
+    key.add_argument("--directory", type=Path, required=True)
+    for module in (chunk_convert, chunk_migrate, image_index_cli):
+        module.add_commands(subparsers)
 
-    serve = subparsers.add_parser(
-        "serve-control-plane",
-        help="Run the gateway/control-plane service.",
-    )
-    add_config_args(serve)
+    toolkit = command("toolkit-register", cmd_toolkit_register,
+                      "Point a toolkit name:tag at a published toolkit image's signed root (docs/images.md).")
+    toolkit.add_argument("--name", required=True)
+    toolkit.add_argument("--tag", required=True)
+    toolkit.add_argument("--image-ref", required=True,
+                         help="The toolkit image, converted with convert-environment --attach-tag.")
+    command("toolkit-list", cmd_toolkit_list, "List registered toolkits.")
+
+    serve = command("serve-control-plane", cmd_serve_control_plane, "Run the gateway/control-plane service.")
     serve.add_argument("--host", default="0.0.0.0", help="Bind host.")
-    serve.add_argument("--port", type=int, default=None, help="Override bind port (defaults to config gateway_port).")
+    serve.add_argument("--port", type=int, help="Override bind port (defaults to config gateway_port).")
     serve.add_argument("--placement-worker", action="store_true", help="Run the private durable placement executor.")
     serve.add_argument("--check-placement-enabled", action="store_true", help=argparse.SUPPRESS)
     add_environment_registry_args(serve)
-    serve.set_defaults(func=cmd_serve_control_plane)
 
-    builder_agent = subparsers.add_parser(
-        "serve-builder-agent",
-        help="Run an image-only builder node.",
-    )
+    builder_agent = command("serve-builder-agent", cmd_serve_builder_agent, "Run an image-only builder node.", config=False)
     builder_agent.add_argument("--deployment-id", required=True)
     builder_agent.add_argument("--host", default="127.0.0.1")
     builder_agent.add_argument("--port", type=int, default=8090)
     builder_agent.add_argument("--job-id")
     builder_agent.add_argument("--node-id")
     builder_agent.add_argument("--node-url")
-    add_node_version_args(builder_agent)
-    add_resource_args(builder_agent)
+    builder_agent.add_argument("--agent-version", default=package_version(), help="Node agent version advertised in heartbeats.")
+    builder_agent.add_argument("--init-version", default=DEFAULT_INIT_VERSION,
+                               help="VM init script contract version advertised in heartbeats.")
+    builder_agent.add_argument("--total-vcpu", type=float, default=0.0, help="Node physical vCPU.")
+    builder_agent.add_argument("--total-memory-mb", type=int, default=0, help="Node physical RAM in MB.")
+    builder_agent.add_argument("--total-disk-mb", type=int, default=0, help="Node usable sandbox disk in MB.")
     builder_agent.add_argument("--state-file", type=Path, required=True)
     builder_agent.add_argument("--image-file", type=Path, required=True)
     builder_agent.add_argument("--docker-binary", default="docker")
@@ -268,32 +252,15 @@ def build_parser() -> argparse.ArgumentParser:
                                help="Additional bounded publication/cleanup slots; 0 disables pipelining.")
     builder_agent.add_argument("--build-execution-timeout-seconds", type=float, default=1800.0,
                                help="Total execution budget per accepted build, including image publication.")
-    builder_agent.add_argument(
-        "--max-concurrent-image-pulls",
-        type=int,
-        default=DEFAULT_MAX_CONCURRENT_IMAGE_PULLS,
-    )
-    builder_agent.add_argument(
-        "--node-control-bearer-token-file", type=Path, required=True
-    )
+    builder_agent.add_argument("--max-concurrent-image-pulls", type=int, default=DEFAULT_MAX_CONCURRENT_IMAGE_PULLS)
+    builder_agent.add_argument("--node-control-bearer-token-file", type=Path, required=True)
     add_heartbeat_sender_args(builder_agent)
     add_telemetry_args(builder_agent)
-    builder_agent.set_defaults(func=cmd_serve_builder_agent)
 
-    model_relay = subparsers.add_parser(
-        "serve-model-relay",
-        help="Run the deployment model relay.",
-    )
-    add_config_args(model_relay)
-    model_relay.add_argument("--host", default="0.0.0.0", help="Bind host.")
-    model_relay.set_defaults(func=cmd_serve_model_relay)
+    relay = command("serve-model-relay", cmd_serve_model_relay, "Run the deployment model relay.")
+    relay.add_argument("--host", default="0.0.0.0", help="Bind host.")
 
-    init_vm = subparsers.add_parser(
-        "init-vm",
-        help="Plan or execute strict deployment init for one running VM.",
-    )
-    add_config_args(init_vm)
-    add_session_arg(init_vm)
+    init_vm = command("init-vm", cmd_init_vm, "Plan or execute strict deployment init for one running VM.", session=True)
     init_vm.add_argument("job_id", help="UCloud VM job id.")
     init_vm.add_argument("--role", choices=("sandbox", "builder", "store"), required=True)
     init_vm.add_argument("--package-spec", type=Path, required=True)
@@ -301,244 +268,58 @@ def build_parser() -> argparse.ArgumentParser:
     init_vm.add_argument("--timeout-seconds", type=int, default=1800)
     init_vm.add_argument("--ssh-private-key-file")
     init_vm.add_argument("--output", choices=("text", "json"), default="text")
-    init_vm.set_defaults(func=cmd_init_vm)
+    prune = command("registry-prune", cmd_registry_prune, "Plan or execute deployment registry retention.")
+    prune.add_argument("--repository-prefix", default="")
+    prune.add_argument("--execute", action="store_true")
+    prune.add_argument("--evict-lru", action="store_true",
+                       help="Above registry_disk_cleanup_percent, also evict least-recently-used "
+                            "managed images down to registry_disk_target_percent.")
+    prune.add_argument("--summary", action="store_true",
+                       help="Omit per-tag inventories from JSON output and report counts instead.")
 
-    registry_prune = subparsers.add_parser(
-        "registry-prune",
-        help="Plan or execute deployment registry retention.",
-    )
-    add_config_args(registry_prune)
-    registry_prune.add_argument("--repository-prefix", default="")
-    registry_prune.add_argument("--execute", action="store_true")
-    registry_prune.add_argument(
-        "--evict-lru",
-        action="store_true",
-        help=(
-            "Above registry_disk_cleanup_percent, also evict least-recently-used "
-            "managed images down to registry_disk_target_percent."
-        ),
-    )
-    registry_prune.add_argument(
-        "--summary",
-        action="store_true",
-        help="Omit per-tag inventories from JSON output and report counts instead.",
-    )
-    registry_prune.set_defaults(func=cmd_registry_prune)
+    submit = command("submit-vm", cmd_submit_vm, "Render or submit one UCloud VM job, including gateway VMs.", session=True)
+    submit.add_argument("--name", help="UCloud job name.")
+    submit.add_argument("--role", choices=("node", "gateway", "builder"), default="node",
+                        help="VM role. Gateway and builder VMs are not labelled as autoscaled sandbox nodes.")
+    submit.add_argument("--hostname", help="Hostname used by this VM inside the private network.")
+    submit.add_argument("--hostname-seed", help="Seed for job name and hostname generation. Defaults to a random suffix.")
+    submit.add_argument("--hostname-prefix", help="Hostname prefix. Defaults to the selected role.")
+    submit.add_argument("--private-network-id", help="UCloud private network id. Defaults to provider.private_network_id.")
+    submit.add_argument("--no-private-network", action="store_true", help="Submit without private-network attachment.")
+    submit.add_argument("--public-link-id", help="UCloud public link resource id to bind to this VM.")
+    submit.add_argument("--public-link-port", type=int, help="VM-local port exposed through --public-link-id. Defaults to "
+                        f"provider.gateway_public_link_port or {DEFAULT_PUBLIC_LINK_PORT}.")
+    submit.add_argument("--no-public-link", action="store_true", help="Submit without public-link attachment even if config has one.")
+    for option, access in (("--mount", "read-write"), ("--mount-ro", "read-only")):
+        submit.add_argument(option, action="append", default=[],
+                            help=f"Attach a {access} UCloud project file/folder path. The VM app "
+                                 "mounts it under /work/<name>. Repeat for multiple mounts.")
+    submit.add_argument("--app-name", default=DEFAULT_VM_APPLICATION_NAME, help="UCloud VM application name.")
+    submit.add_argument("--app-version", default=DEFAULT_VM_APPLICATION_VERSION, help="UCloud VM application version.")
+    submit.add_argument("--product-id", help=f"UCloud VM product id. Defaults to {DEFAULT_GATEWAY_VM_PRODUCT_ID} "
+                        f"for --role gateway and {DEFAULT_VM_PRODUCT_ID} otherwise.")
+    submit.add_argument("--product-category", default=DEFAULT_VM_PRODUCT_CATEGORY, help="UCloud VM product category.")
+    submit.add_argument("--product-provider", default=DEFAULT_VM_PRODUCT_PROVIDER, help="UCloud VM product provider.")
+    submit.add_argument("--disk-gb", type=int, default=DEFAULT_VM_DISK_GB, help="VM disk size parameter in GB.")
+    for unit, default in vars(VmTimeAllocation()).items():
+        submit.add_argument(f"--time-{unit}", type=int, default=default, help=f"VM time allocation {unit}.")
+    submit.add_argument("--ssh", action="store_true",
+                        help="Request sshEnabled=true. The current vm-ubuntu:26.04 app rejects this on the live API.")
+    submit.add_argument("--no-ssh", action="store_true", help="Submit without sshEnabled=true. This is the default.")
+    submit.add_argument("--allow-duplicate-job", action="store_true",
+                        help="Allow UCloud to submit even when it detects a duplicate job.")
+    submit.add_argument("--label", action="append", default=[], help="UCloud job label as key=value. Repeat for multiple labels.")
+    submit.add_argument("--execute", action="store_true", help="Actually submit the VM job. Default is dry-run.")
+    submit.add_argument("--output", choices=("text", "json"), default="text", help="Output format.")
 
-    submit_vm = subparsers.add_parser(
-        "submit-vm",
-        help="Render or submit one UCloud VM job, including gateway VMs.",
-    )
-    add_config_args(submit_vm)
-    add_session_arg(submit_vm)
-    submit_vm.add_argument("--name", help="UCloud job name.")
-    submit_vm.add_argument(
-        "--role",
-        choices=("node", "gateway", "builder"),
-        default="node",
-        help=(
-            "VM role. Gateway and builder VMs are not labelled as autoscaled "
-            "sandbox nodes."
-        ),
-    )
-    submit_vm.add_argument(
-        "--hostname",
-        help="Hostname used by this VM inside the private network.",
-    )
-    submit_vm.add_argument(
-        "--hostname-seed",
-        help="Seed for job name and hostname generation. Defaults to a random suffix.",
-    )
-    submit_vm.add_argument(
-        "--hostname-prefix",
-        help="Hostname prefix. Defaults to the selected role.",
-    )
-    submit_vm.add_argument(
-        "--private-network-id",
-        help="UCloud private network id. Defaults to provider.private_network_id.",
-    )
-    submit_vm.add_argument(
-        "--no-private-network",
-        action="store_true",
-        help="Submit without private-network attachment.",
-    )
-    submit_vm.add_argument(
-        "--public-link-id",
-        help="UCloud public link resource id to bind to this VM.",
-    )
-    submit_vm.add_argument(
-        "--public-link-port",
-        type=int,
-        help=(
-            "VM-local port exposed through --public-link-id. Defaults to "
-            f"provider.gateway_public_link_port or {DEFAULT_PUBLIC_LINK_PORT}."
-        ),
-    )
-    submit_vm.add_argument(
-        "--no-public-link",
-        action="store_true",
-        help="Submit without public-link attachment even if config has one.",
-    )
-    submit_vm.add_argument(
-        "--mount",
-        action="append",
-        default=[],
-        help=(
-            "Attach a read-write UCloud project file/folder path. The VM app "
-            "mounts it under /work/<name>. Repeat for multiple mounts."
-        ),
-    )
-    submit_vm.add_argument(
-        "--mount-ro",
-        action="append",
-        default=[],
-        help=(
-            "Attach a read-only UCloud project file/folder path. The VM app "
-            "mounts it under /work/<name>. Repeat for multiple mounts."
-        ),
-    )
-    submit_vm.add_argument(
-        "--app-name",
-        default=DEFAULT_VM_APPLICATION_NAME,
-        help="UCloud VM application name.",
-    )
-    submit_vm.add_argument(
-        "--app-version",
-        default=DEFAULT_VM_APPLICATION_VERSION,
-        help="UCloud VM application version.",
-    )
-    submit_vm.add_argument(
-        "--product-id",
-        default=None,
-        help=(
-            "UCloud VM product id. Defaults to "
-            f"{DEFAULT_GATEWAY_VM_PRODUCT_ID} for --role gateway and "
-            f"{DEFAULT_VM_PRODUCT_ID} otherwise."
-        ),
-    )
-    submit_vm.add_argument(
-        "--product-category",
-        default=DEFAULT_VM_PRODUCT_CATEGORY,
-        help="UCloud VM product category.",
-    )
-    submit_vm.add_argument(
-        "--product-provider",
-        default=DEFAULT_VM_PRODUCT_PROVIDER,
-        help="UCloud VM product provider.",
-    )
-    submit_vm.add_argument(
-        "--disk-gb",
-        type=int,
-        default=DEFAULT_VM_DISK_GB,
-        help="VM disk size parameter in GB.",
-    )
-    submit_vm.add_argument(
-        "--time-hours",
-        type=int,
-        default=1,
-        help="VM time allocation hours.",
-    )
-    submit_vm.add_argument(
-        "--time-minutes",
-        type=int,
-        default=0,
-        help="VM time allocation minutes.",
-    )
-    submit_vm.add_argument(
-        "--time-seconds",
-        type=int,
-        default=0,
-        help="VM time allocation seconds.",
-    )
-    submit_vm.add_argument(
-        "--ssh",
-        action="store_true",
-        help=(
-            "Request sshEnabled=true. The current vm-ubuntu:26.04 app rejects this "
-            "on the live API."
-        ),
-    )
-    submit_vm.add_argument(
-        "--no-ssh",
-        action="store_true",
-        help="Submit without sshEnabled=true. This is the default.",
-    )
-    submit_vm.add_argument(
-        "--allow-duplicate-job",
-        action="store_true",
-        help="Allow UCloud to submit even when it detects a duplicate job.",
-    )
-    submit_vm.add_argument(
-        "--label",
-        action="append",
-        default=[],
-        help="UCloud job label as key=value. Repeat for multiple labels.",
-    )
-    submit_vm.add_argument(
-        "--execute",
-        action="store_true",
-        help="Actually submit the VM job. Default is dry-run.",
-    )
-    submit_vm.add_argument(
-        "--output", choices=("text", "json"), default="text", help="Output format."
-    )
-    submit_vm.set_defaults(func=cmd_submit_vm)
-
-    loop = subparsers.add_parser(
-        "autoscaler",
-        help="Plan or execute the deployment autoscaler.",
-    )
-    add_config_args(loop)
+    loop = command("autoscaler", cmd_autoscaler, "Plan or execute the deployment autoscaler.")
     loop.add_argument("--once", action="store_true")
     loop.add_argument("--jobs-file", type=Path)
     loop.add_argument("--include-job", action="append", default=[])
     loop.add_argument("--seed-prefix")
     loop.add_argument("--execute", action="store_true")
     loop.add_argument("--output", choices=("text", "json"), default="text")
-    loop.set_defaults(func=cmd_autoscaler)
     return parser
-
-
-def add_config_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--config",
-        type=Path,
-        required=True,
-        help="Exact deployment JSON configuration.",
-    )
-
-
-def add_session_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--session-file",
-        type=Path,
-        help="Operational local UCloud credential override.",
-    )
-
-
-def add_node_version_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--agent-version",
-        default=package_version(),
-        help="Node agent version advertised in heartbeats.",
-    )
-    parser.add_argument(
-        "--init-version",
-        default=DEFAULT_INIT_VERSION,
-        help="VM init script contract version advertised in heartbeats.",
-    )
-
-
-def add_resource_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--total-vcpu", type=float, default=0.0, help="Node physical vCPU."
-    )
-    parser.add_argument(
-        "--total-memory-mb", type=int, default=0, help="Node physical RAM in MB."
-    )
-    parser.add_argument(
-        "--total-disk-mb", type=int, default=0, help="Node usable sandbox disk in MB."
-    )
 
 
 def add_heartbeat_sender_args(parser: argparse.ArgumentParser) -> None:
@@ -567,15 +348,19 @@ def heartbeat_sender_config_from_args(args: argparse.Namespace) -> HeartbeatSend
     )
 
 
+_TELEMETRY_OPTIONS = (
+    "trace_sample_ratio", "export_interval_ms", "export_timeout_ms", "max_queue_size", "max_export_batch_size",
+)
+
+
 def add_telemetry_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--telemetry-otlp-endpoint", default="")
     parser.add_argument("--telemetry-cloud-provider", default="")
     parser.add_argument("--telemetry-cloud-machine-type", default="")
-    parser.add_argument("--telemetry-trace-sample-ratio", type=float, default=0.1)
-    parser.add_argument("--telemetry-export-interval-ms", type=int, default=5_000)
-    parser.add_argument("--telemetry-export-timeout-ms", type=int, default=3_000)
-    parser.add_argument("--telemetry-max-queue-size", type=int, default=4_096)
-    parser.add_argument("--telemetry-max-export-batch-size", type=int, default=512)
+    defaults = TelemetrySettings()
+    for name in _TELEMETRY_OPTIONS:
+        default = getattr(defaults, name)
+        parser.add_argument("--telemetry-" + name.replace("_", "-"), type=type(default), default=default)
 
 
 def load_config(args: argparse.Namespace) -> DeploymentConfig:
@@ -615,26 +400,15 @@ def telemetry_from_args(
     deployment_id: str,
     attributes: dict[str, str | int | float | bool] | None = None,
 ) -> Telemetry:
-    resource_attributes: dict[str, str | int | float | bool] = {
-        **dict(attributes or {}),
-    }
+    resource = dict(attributes or {})
     if args.telemetry_cloud_provider:
-        resource_attributes["cloud.provider"] = args.telemetry_cloud_provider
+        resource["cloud.provider"] = args.telemetry_cloud_provider
     if args.telemetry_cloud_machine_type:
-        resource_attributes["cloud.machine.type"] = args.telemetry_cloud_machine_type
+        resource["cloud.machine.type"] = args.telemetry_cloud_machine_type
+    settings = {name: getattr(args, "telemetry_" + name) for name in _TELEMETRY_OPTIONS}
     return Telemetry.create(
-        TelemetrySettings(
-            endpoint=args.telemetry_otlp_endpoint,
-            trace_sample_ratio=args.telemetry_trace_sample_ratio,
-            export_interval_ms=args.telemetry_export_interval_ms,
-            export_timeout_ms=args.telemetry_export_timeout_ms,
-            max_queue_size=args.telemetry_max_queue_size,
-            max_export_batch_size=args.telemetry_max_export_batch_size,
-        ),
-        service_name=service_name,
-        service_version=package_version(),
-        deployment_id=deployment_id,
-        attributes=resource_attributes,
+        TelemetrySettings(endpoint=args.telemetry_otlp_endpoint, **settings), service_name=service_name,
+        service_version=package_version(), deployment_id=deployment_id, attributes=resource,
     )
 
 
@@ -1026,16 +800,15 @@ def _request_bounded_json(
     payload: dict[str, Any] | None = None,
     *,
     bearer_token: str | None,
-    invalid_url_error: str,
-    empty_token_error: str,
+    node: bool = False,
     timeout_seconds: float,
     response_name: str,
     extra_headers: dict[str, str] | None = None,
-) -> tuple[dict[str, Any], Any]:
+) -> dict[str, Any]:
     base_url = str(base_url).strip().rstrip("/")
     parsed = urlparse(base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(invalid_url_error)
+        raise ValueError("node heartbeat has an invalid node URL" if node else "gateway control URL is invalid")
     headers = {"Accept": "application/json", **(extra_headers or {})}
     data = None
     if payload is not None:
@@ -1044,7 +817,7 @@ def _request_bounded_json(
     if bearer_token is not None:
         bearer_token = bearer_token.strip()
         if not bearer_token:
-            raise ValueError(empty_token_error)
+            raise ValueError(f"{'node' if node else 'gateway'} control bearer token cannot be empty")
         headers["Authorization"] = f"Bearer {bearer_token}"
     inject(headers)
     req = Request(f"{base_url}{path}", data=data, headers=headers, method=method)
@@ -1055,15 +828,11 @@ def _request_bounded_json(
         decoded = json.loads(body.decode("utf-8")) if body else {}
         if not isinstance(decoded, dict):
             raise ValueError(f"{response_name} response must be a JSON object")
-        return decoded, response.headers
+        return decoded
 
 
-def _post_bounded_json(base_url: str, path: str, payload: dict[str, Any], **kwargs: Any) -> tuple[dict[str, Any], Any]:
-    return _request_bounded_json("POST", base_url, path, payload, **kwargs)
-
-
-def _delete_bounded_json(base_url: str, path: str, **kwargs: Any) -> tuple[dict[str, Any], Any]:
-    return _request_bounded_json("DELETE", base_url, path, None, **kwargs)
+def _delete_node_sandbox(node_url: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    return _request_bounded_json("DELETE", node_url, path, node=True, **kwargs)
 
 
 def cmd_init_vm(args: argparse.Namespace) -> int:
@@ -1164,13 +933,14 @@ def run_registry_prune(
 
 def cmd_submit_vm(args: argparse.Namespace) -> int:
     config = load_config(args)
-    if not ucloud_settings(config).project_id:
+    settings = ucloud_settings(config)
+    if not settings.project_id:
         raise ValueError("provider.scope_id is required")
 
     options, seed = vm_submission_options_from_args(args, config)
     payload = options.bulk_payload()
     result: dict[str, Any] = {
-        "projectId": ucloud_settings(config).project_id,
+        "projectId": settings.project_id,
         "execute": args.execute,
         "role": args.role,
         "seed": seed,
@@ -1190,8 +960,8 @@ def cmd_submit_vm(args: argparse.Namespace) -> int:
     }
 
     if args.execute:
-        client = UCloudClient(SessionStore(Path(ucloud_settings(config).session_file)))
-        response = client.submit_jobs(ucloud_settings(config).project_id, payload)
+        client = UCloudClient(SessionStore(Path(settings.session_file)))
+        response = client.submit_jobs(settings.project_id, payload)
         result["response"] = response
         job_ids = submitted_job_ids(response)
         result["jobIds"] = job_ids
@@ -1199,7 +969,7 @@ def cmd_submit_vm(args: argparse.Namespace) -> int:
     if args.output == "json":
         print_json(result)
     else:
-        print(f"Project: {ucloud_settings(config).project_id}")
+        print(f"Project: {settings.project_id}")
         print(f"Role: {args.role}")
         print(f"Name: {options.name}")
         print(f"Hostname: {options.hostname}")
@@ -1438,14 +1208,9 @@ def _fetch_queued_gpu_jobs(gateway_url: str, token: str | None) -> list[dict[str
     if not token:
         return []
     try:
-        payload, _ = _request_bounded_json(
-            "GET", gateway_url,
-            "/v1/gpu-jobs/queue",
-            bearer_token=token,
-            invalid_url_error="gateway control URL is invalid",
-            empty_token_error="gateway control bearer token cannot be empty",
-            timeout_seconds=5.0,
-            response_name="gateway GPU job queue",
+        payload = _request_bounded_json(
+            "GET", gateway_url, "/v1/gpu-jobs/queue", bearer_token=token,
+            timeout_seconds=5.0, response_name="gateway GPU job queue",
         )
     except Exception:
         return []
@@ -1483,29 +1248,6 @@ def _delete_lost_routes(
     return removed
 
 
-def _gateway_json(
-    gateway_url: str,
-    path: str,
-    *,
-    method: str = "POST",
-    payload: dict[str, Any] | None = None,
-    bearer_token: str | None = None,
-    timeout_seconds: float,
-    response_name: str,
-) -> dict[str, Any]:
-    return _request_bounded_json(
-        method,
-        gateway_url,
-        path,
-        payload,
-        bearer_token=bearer_token,
-        invalid_url_error="gateway control URL is invalid",
-        empty_token_error="gateway control bearer token cannot be empty",
-        timeout_seconds=timeout_seconds,
-        response_name=response_name,
-    )[0]
-
-
 def _post_node_drain(
     node_url: str,
     token: str,
@@ -1514,16 +1256,10 @@ def _post_node_drain(
     bearer_token: str | None = None,
     timeout_seconds: float = 10.0,
 ) -> dict[str, Any]:
-    return _post_bounded_json(
-        node_url,
-        "/v1/drain",
-        {"token": token, "draining": draining},
-        bearer_token=bearer_token,
-        invalid_url_error="node heartbeat has an invalid node URL",
-        empty_token_error="node control bearer token cannot be empty",
-        timeout_seconds=timeout_seconds,
-        response_name="node drain",
-    )[0]
+    return _request_bounded_json(
+        "POST", node_url, "/v1/drain", {"token": token, "draining": draining},
+        node=True, bearer_token=bearer_token, timeout_seconds=timeout_seconds, response_name="node drain",
+    )
 
 
 def _post_gateway_sandbox_migration(
@@ -1540,9 +1276,8 @@ def _post_gateway_sandbox_migration(
         payload["migration_id"] = migration_id
     if soft_drain:
         payload["soft_drain"] = True
-    return _gateway_json(
-        gateway_url,
-        f"/v1/sandboxes/{quote(sandbox_id, safe='')}/migration",
+    return _request_bounded_json(
+        "POST", gateway_url, f"/v1/sandboxes/{quote(sandbox_id, safe='')}/migration",
         payload=payload,
         bearer_token=bearer_token,
         timeout_seconds=timeout_seconds,
@@ -1558,9 +1293,8 @@ def _post_gateway_sandbox_detach(
     timeout_seconds: float = 3600.0,
     if_cold: SandboxRoute | None = None,
 ) -> dict[str, Any]:
-    return _gateway_json(
-        gateway_url,
-        f"/v1/sandboxes/{quote(sandbox_id, safe='')}/detach",
+    return _request_bounded_json(
+        "POST", gateway_url, f"/v1/sandboxes/{quote(sandbox_id, safe='')}/detach",
         payload={"if_cold": cold_offload_fence(if_cold)} if if_cold is not None else {},
         bearer_token=bearer_token,
         timeout_seconds=timeout_seconds,
@@ -1575,10 +1309,8 @@ def _delete_gateway_sandbox(
     bearer_token: str | None = None,
     timeout_seconds: float,
 ) -> dict[str, Any]:
-    return _gateway_json(
-        gateway_url,
-        f"/v1/sandboxes/{quote(sandbox_id, safe='')}",
-        method="DELETE",
+    return _request_bounded_json(
+        "DELETE", gateway_url, f"/v1/sandboxes/{quote(sandbox_id, safe='')}",
         bearer_token=bearer_token,
         timeout_seconds=timeout_seconds,
         response_name="gateway sandbox delete replay",
@@ -1613,7 +1345,7 @@ def _autoscaler_ports() -> AutoscalerPorts:
         post_gateway_migration=_post_gateway_sandbox_migration,
         post_gateway_detach=_post_gateway_sandbox_detach,
         delete_gateway_sandbox=_delete_gateway_sandbox,
-        delete_node_sandbox=_delete_bounded_json,
+        delete_node_sandbox=_delete_node_sandbox,
         probe_nodes=_probe_nodes,
         vm_init_options_for_node=vm_init_options_for_autoscaled_node,
         apply_bootstrap_requirements=apply_bootstrap_requirements,
@@ -2033,31 +1765,16 @@ def vm_init_options_for_autoscaled_node(
 def apply_bootstrap_requirements(intent: VmBootstrapIntent) -> VmBootstrapIntent:
     if not intent.runnable:
         return intent
-    if not intent.options.heartbeat_url:
-        return replace(
-            intent,
-            runnable=False,
-            reason="deployment gateway_private_host is required",
-        )
-    if (
-        intent.options.heartbeat_bearer_token_file
-        and not intent.options.heartbeat_bearer_token
-    ):
-        return replace(
-            intent,
-            runnable=False,
-            reason="deployment heartbeat token is required",
-        )
-    if (
-        intent.options.node_control_bearer_token_file
-        and not intent.options.node_control_bearer_token
-    ):
-        return replace(
-            intent,
-            runnable=False,
-            reason="deployment node-control token is required",
-        )
-    return intent
+    options = intent.options
+    if not options.heartbeat_url:
+        reason = "deployment gateway_private_host is required"
+    elif options.heartbeat_bearer_token_file and not options.heartbeat_bearer_token:
+        reason = "deployment heartbeat token is required"
+    elif options.node_control_bearer_token_file and not options.node_control_bearer_token:
+        reason = "deployment node-control token is required"
+    else:
+        return intent
+    return replace(intent, runnable=False, reason=reason)
 
 
 def vm_bootstrap_intent_to_dict(intent: VmBootstrapIntent) -> dict[str, Any]:
@@ -2166,10 +1883,7 @@ def scale_decision_to_dict(decision: Any) -> dict[str, Any]:
 
 def dashboard_scale_policy_to_dict(policy: ScalePolicy) -> dict[str, Any]:
     """Expose non-secret effective knobs needed to explain scale decisions."""
-    raw = asdict(policy)
-    raw["warm_resources"] = policy.warm_resources.to_dict()
-    raw["default_node_resources"] = policy.default_node_resources.to_dict()
-    return raw
+    return asdict(policy)
 
 
 def print_json(value: object) -> None:
@@ -2223,101 +1937,39 @@ def vm_submission_options_from_args(
     args: argparse.Namespace,
     config: DeploymentConfig,
 ) -> tuple[VmSubmissionOptions, str]:
-    role = getattr(args, "role", "node")
-    private_network_id: str | None
-    if args.no_private_network:
-        private_network_id = None
-    else:
-        private_network_id = (
-            args.private_network_id or ucloud_settings(config).private_network_id
-        )
-        if not private_network_id:
-            raise ValueError(
-                "private network id is required via --private-network-id or config; "
-                "use --no-private-network to submit without one."
-            )
-
-    if getattr(args, "no_public_link", False):
-        public_link_id = None
-    else:
-        explicit_public_link_id = getattr(args, "public_link_id", None)
-        public_link_id = explicit_public_link_id or (
-            ucloud_settings(config).gateway_public_link_id
-            if role == "gateway"
-            else None
-        )
-    public_link_port = (
-        getattr(args, "public_link_port", None)
-        if getattr(args, "public_link_port", None) is not None
-        else ucloud_settings(config).gateway_public_link_port
-        or DEFAULT_PUBLIC_LINK_PORT
-    )
+    role = args.role
+    settings = ucloud_settings(config)
+    network = None if args.no_private_network else args.private_network_id or settings.private_network_id
+    if not args.no_private_network and not network:
+        raise ValueError("private network id is required via --private-network-id or config; "
+                         "use --no-private-network to submit without one.")
+    link = None
+    if not args.no_public_link:
+        link = args.public_link_id or (settings.gateway_public_link_id if role == "gateway" else None)
+    port = args.public_link_port
+    if port is None:
+        port = settings.gateway_public_link_port or DEFAULT_PUBLIC_LINK_PORT
+    if args.ssh and args.no_ssh:
+        raise ValueError("--ssh and --no-ssh cannot be used together.")
 
     seed = args.hostname_seed or uuid4().hex[:8]
-    hostname_prefix = args.hostname_prefix or (
-        "sandbox-gateway"
-        if role == "gateway"
-        else "sandbox-builder"
-        if role == "builder"
-        else "sandbox-node"
-    )
-    hostname = args.hostname or stable_hostname(seed, prefix=hostname_prefix)
-    if role == "gateway":
-        default_name_prefix = "ucloud-sandbox-gateway"
-    elif role == "builder":
-        default_name_prefix = "ucloud-sandbox-builder"
-    else:
-        default_name_prefix = "ucloud-sandbox-node"
-    name = args.name or stable_hostname(seed, prefix=default_name_prefix)
     labels = parse_labels(args.label)
-    if role == "gateway":
-        labels.setdefault(GATEWAY_LABEL, "true")
-    elif role == "builder":
-        labels.setdefault(BUILDER_LABEL, "true")
-    else:
-        labels.setdefault(NODE_LABEL, "true")
+    labels.setdefault({"node": NODE_LABEL, "builder": BUILDER_LABEL, "gateway": GATEWAY_LABEL}[role], "true")
     if config.deployment_id:
         labels.setdefault(DEPLOYMENT_LABEL, config.deployment_id)
     labels.setdefault(AGENT_VERSION_LABEL, package_version())
     labels.setdefault(INIT_VERSION_LABEL, DEFAULT_INIT_VERSION)
-    ssh_requested = bool(getattr(args, "ssh", False))
-    ssh_disabled = bool(getattr(args, "no_ssh", False))
-    if ssh_requested and ssh_disabled:
-        raise ValueError("--ssh and --no-ssh cannot be used together.")
-    file_mounts = tuple(file_mounts_from_args(args))
-    product_id = args.product_id or (
-        DEFAULT_GATEWAY_VM_PRODUCT_ID if role == "gateway" else DEFAULT_VM_PRODUCT_ID
-    )
-
-    return (
-        VmSubmissionOptions(
-            name=name,
-            hostname=hostname,
-            private_network_id=private_network_id,
-            public_link_id=public_link_id,
-            public_link_port=public_link_port,
-            product=VmProductRef(
-                id=product_id,
-                category=args.product_category,
-                provider=args.product_provider,
-            ),
-            application=VmApplicationRef(
-                name=args.app_name,
-                version=args.app_version,
-            ),
-            disk_gb=args.disk_gb,
-            time_allocation=VmTimeAllocation(
-                hours=args.time_hours,
-                minutes=args.time_minutes,
-                seconds=args.time_seconds,
-            ),
-            ssh_enabled=ssh_requested,
-            allow_duplicate_job=args.allow_duplicate_job,
-            labels=labels,
-            file_mounts=file_mounts,
-        ),
-        seed,
-    )
+    product = args.product_id or (DEFAULT_GATEWAY_VM_PRODUCT_ID if role == "gateway" else DEFAULT_VM_PRODUCT_ID)
+    return VmSubmissionOptions(
+        name=args.name or stable_hostname(seed, prefix=f"ucloud-sandbox-{role}"),
+        hostname=args.hostname or stable_hostname(seed, prefix=args.hostname_prefix or f"sandbox-{role}"),
+        private_network_id=network, public_link_id=link, public_link_port=port,
+        product=VmProductRef(product, args.product_category, args.product_provider),
+        application=VmApplicationRef(args.app_name, args.app_version),
+        disk_gb=args.disk_gb, time_allocation=VmTimeAllocation(args.time_hours, args.time_minutes, args.time_seconds),
+        ssh_enabled=args.ssh, allow_duplicate_job=args.allow_duplicate_job,
+        labels=labels, file_mounts=tuple(file_mounts_from_args(args)),
+    ), seed
 
 
 def file_mounts_from_args(args: argparse.Namespace) -> list[VmFileMount]:

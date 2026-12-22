@@ -182,8 +182,6 @@ def delete_stuck_starts(
                 item.node_url,
                 f"/v1/sandboxes/{quote(item.sandbox_id, safe='')}",
                 bearer_token=bearer_token,
-                invalid_url_error="node heartbeat has an invalid node URL",
-                empty_token_error="node control bearer token cannot be empty",
                 timeout_seconds=timeout_seconds,
                 response_name="node stuck start delete",
                 extra_headers={
