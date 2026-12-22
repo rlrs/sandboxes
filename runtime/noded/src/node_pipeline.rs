@@ -379,6 +379,10 @@ impl NodePipeline {
         &self.registry
     }
 
+    pub(crate) fn resident_sampler(&self) -> Option<Arc<crate::pause_policy::resident::ResidentSampler>> {
+        self.pause_runtime.sampler()
+    }
+
     pub fn warden(&self) -> &Arc<Warden> {
         &self.warden
     }

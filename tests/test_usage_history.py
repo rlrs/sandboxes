@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from sandboxes.models import (
     ResourceQuantity,
     ScalePolicy,
     SandboxDemand,
+    SandboxInventoryEntry,
     SandboxMemoryObservation,
     SandboxPlacementRequest,
 )
@@ -85,6 +87,8 @@ class UsageHistoryTests(unittest.TestCase):
     def test_cold_demand_uses_history_and_the_initial_disk_claim(self):
         history = UsageHistory()
         history.observe(IMAGE, SHAPE, 1600, NOW)
+        history.observe(OTHER_IMAGE, SHAPE, 2400, NOW)
+        history.observe("expired", SHAPE, 5000, NOW - RETENTION_SECONDS)
         demand = SandboxDemand(
             placement_requests=(SandboxPlacementRequest(SHAPE, image=OTHER_IMAGE + "x"),),
             prepared_placement_requests=(
@@ -99,7 +103,7 @@ class UsageHistoryTests(unittest.TestCase):
         # Nothing observed for this shape: full memory, disk still at the claim.
         self.assertEqual(prepared[1].resources, ResourceQuantity(1, 2048, 576))
         # A pending create of an unseen image of a known shape uses the shape's peak.
-        self.assertEqual(forecast.placement_requests[0].resources.memory_mb, 2000)
+        self.assertEqual(forecast.placement_requests[0].resources.memory_mb, 3000)
         unchanged = demand_with_usage_forecast(demand, UsageHistory(), initial_disk_claim_mb=0, now=NOW)
         self.assertEqual(unchanged.prepared_placement_requests, demand.prepared_placement_requests)
 
@@ -116,7 +120,13 @@ class UsageHistoryTests(unittest.TestCase):
         ))
         self.assertEqual(evaluate_scale([], demand, policy).creates, 3)
         history = UsageHistory()
-        history.observe(IMAGE, shape, 1500, NOW)
+        golden = Path(__file__).resolve().parents[1] / "runtime/noded/tests/fixtures/memory_observation.json"
+        entry = SandboxInventoryEntry.from_dict({
+            "sandbox_id": "s", "generation": 1, "state": "running",
+            "operation_id": "create-s", "spec_hash": "a" * 64, "resources": shape.to_dict(),
+            "memory_observation": json.loads(golden.read_text(encoding="utf-8")),
+        })
+        record_inventory_usage(history, [SimpleNamespace(inventory=(entry,))], {("s", 1): IMAGE}, NOW)
         forecast = demand_with_usage_forecast(demand, history, initial_disk_claim_mb=576, now=NOW)
         # 100 x 1,875 MB / 0.8 target utilization needs two workers' memory.
         self.assertEqual(evaluate_scale([], forecast, policy).creates, 2)

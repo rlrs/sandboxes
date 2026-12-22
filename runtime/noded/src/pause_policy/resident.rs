@@ -29,6 +29,13 @@ use super::budget::ReclaimBudget;
 /// `max_age_seconds`: a live sample is at most this old.
 pub const SAMPLE_MAX_AGE_SECONDS: f64 = 2.5;
 
+/// Advisory footprint for the autoscaler's per-image usage history.
+#[derive(serde::Serialize)]
+pub(crate) struct MemoryObservation {
+    memory_bytes: i64,
+    sampled_at: String,
+}
+
 /// `ResidentMemorySample`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidentSample {
@@ -105,6 +112,24 @@ impl ResidentSampler {
     pub fn get(&self, key: &Key) -> Option<ResidentSample> {
         let sample = self.state().samples.get(key).cloned()?;
         (self.clock.monotonic() - sample.sampled_at <= SAMPLE_MAX_AGE_SECONDS).then_some(sample)
+    }
+
+    /// Reuse the sampler pass. A paused guest still owns its swapped pages.
+    pub(crate) fn observation(&self, key: &Key) -> Option<MemoryObservation> {
+        let (bytes, sampled_at) = {
+            let state = self.state();
+            let sample = state.samples.get(key)?;
+            (sample.current_bytes.checked_add(sample.swap_bytes)?, sample.sampled_at)
+        };
+        let age = self.clock.monotonic() - sampled_at;
+        if !(0.0..=SAMPLE_MAX_AGE_SECONDS).contains(&age) {
+            return None;
+        }
+        let ns = ((self.clock.wall() - age) * 1e9).round() as i64;
+        Some(MemoryObservation {
+            memory_bytes: i64::try_from(bytes).ok()?,
+            sampled_at: crate::sandbox_record::format_utc_timestamp(ns),
+        })
     }
 
     /// The last sample whatever its age (`historical`): growth credit applies

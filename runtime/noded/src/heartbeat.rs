@@ -28,7 +28,7 @@ use crate::images_front::{ImageCatalog, PullMetrics};
 use crate::node_pipeline::NodePipeline;
 use crate::registry::{DrainState, Phase, is_operation_id};
 use crate::runtime_metrics::{CpuDeltaSampler, physical_disk_usage_mb, sample_node_runtime_metrics};
-use crate::sandbox_record::{format_utc_timestamp, now_utc_ns};
+use crate::sandbox_record::{format_utc_timestamp, inventory_entry, now_utc_ns};
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const HEARTBEAT_POST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -378,43 +378,12 @@ impl HeartbeatFront {
                 }
                 if let Ok(snap) = node.registry().snapshot() {
                     let claims = node.registry().disk_claims_mb().unwrap_or_default();
+                    let sampler = node.resident_sampler();
                     for reg in snap.records.iter().filter(|r| r.phase != Phase::Deleting) {
                         let state = node.registration_state(reg);
-                        let key = (reg.sandbox_id().to_string(), reg.sandbox_generation);
-                        let disk_mb = claims
-                            .get(&key)
-                            .copied()
-                            .or(reg.quota_total_mb)
-                            .or_else(|| reg.spec.disk_mb())
-                            .unwrap_or(0);
-                        if state == "running" || state == "parked" {
-                            used_disk_mb += disk_mb;
-                        }
-                        let req_vcpu = reg.spec.to_dict().get("cpus").and_then(Value::as_f64).unwrap_or(0.0);
-                        let req_mem = reg.spec.memory_mb().unwrap_or(0);
-                        let req_disk = reg.spec.requested_disk_mb().unwrap_or(disk_mb);
-                        let managed_process = if state == "parked" {
-                            crate::node_lifecycle::load_parked_managed_process(std::path::Path::new(&reg.bundle))
-                                .unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        };
-                        inventory.push(json!({
-                            "sandbox_id": reg.sandbox_id(),
-                            "generation": reg.sandbox_generation,
-                            "operation_id": reg.operation_id,
-                            "spec_hash": reg.spec_sha256(),
-                            "state": state,
-                            "resources": {"vcpu": req_vcpu, "memory_mb": req_mem, "disk_mb": req_disk},
-                            "storage_schema": "",
-                            "snapshot_manifest_digest": "",
-                            "snapshot_repository": "",
-                            "snapshot_tag": "",
-                            "storage_snapshot": {},
-                            "storage_dependency": null,
-                            "memory_observation": null,
-                            "managed_process": managed_process,
-                        }));
+                        let (entry, disk_mb) = inventory_entry(reg, &state, &claims, sampler.as_deref());
+                        inventory.push(entry);
+                        used_disk_mb += disk_mb;
                     }
                 }
             }

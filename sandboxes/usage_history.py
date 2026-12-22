@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Iterable
+from typing import Callable, Iterable
 
 from .managed_registry import canonical_image_digest_ref
 from .models import ResourceQuantity, SandboxDemand, SandboxPlacementRequest
@@ -90,26 +90,28 @@ class UsageHistory:
         self.entries[key] = UsageObservation(memory_mb, now)
         self._dirty = True
 
-    def forecast_memory_mb(self, image: str, resources: ResourceQuantity, now: float) -> int | None:
-        """Observed peak (plus margin) for this image and shape, or None if unknown."""
+    def memory_forecast(self, now: float) -> Callable[[str, ResourceQuantity], int | None]:
+        """Index peaks once for all pending and prepared sandboxes in a cycle."""
+        exact: dict[tuple[str, str], int] = {}
+        by_image: dict[str, int] = {}
+        by_shape: dict[str, int] = {}
+        for (image, shape), item in self.entries.items():
+            if now - item.updated_at < RETENTION_SECONDS:
+                exact[image, shape] = item.memory_mb
+                if image:
+                    by_image[image] = max(by_image.get(image, 0), item.memory_mb)
+                by_shape[shape] = max(by_shape.get(shape, 0), item.memory_mb)
 
-        identity = image_identity(image)
-        shape = shape_key(resources)
-        live = {
-            key: item for key, item in self.entries.items()
-            if now - item.updated_at < RETENTION_SECONDS
-        }
-        # Same image and shape, then the same image at any shape (usage follows
-        # the workload more than its limit), then the same shape across images.
-        for matches in (
-            [item for key, item in live.items() if key == (identity, shape)],
-            [item for key, item in live.items() if identity and key[0] == identity],
-            [item for key, item in live.items() if key[1] == shape],
-        ):
-            if matches:
-                peak = max(item.memory_mb for item in matches)
-                return min(resources.memory_mb, math.ceil(peak * FORECAST_MARGIN))
-        return None
+        def forecast(image: str, resources: ResourceQuantity) -> int | None:
+            identity, shape = image_identity(image), shape_key(resources)
+            # Usage follows the image more closely than the requested limits.
+            peak = exact.get((identity, shape), by_image.get(identity, by_shape.get(shape)))
+            return None if peak is None else min(resources.memory_mb, math.ceil(peak * FORECAST_MARGIN))
+
+        return forecast
+
+    def forecast_memory_mb(self, image: str, resources: ResourceQuantity, now: float) -> int | None:
+        return self.memory_forecast(now)(image, resources)
 
     def prune(self, now: float) -> None:
         stale = [key for key, item in self.entries.items() if now - item.updated_at >= RETENTION_SECONDS]
@@ -184,10 +186,13 @@ def demand_with_usage_forecast(
     """
 
     now = time.time() if now is None else now
+    if not demand.placement_requests and not demand.prepared_placement_requests:
+        return demand
+    forecast_memory = history.memory_forecast(now)
 
     def forecast(request: SandboxPlacementRequest) -> SandboxPlacementRequest:
         resources = request.resources
-        memory = history.forecast_memory_mb(request.image, resources, now)
+        memory = forecast_memory(request.image, resources)
         disk = (
             min(resources.disk_mb, initial_disk_claim_mb)
             if initial_disk_claim_mb > 0 else resources.disk_mb
