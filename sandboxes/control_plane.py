@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
-import hashlib
 from http import HTTPStatus
 import json
 from pathlib import Path
@@ -32,7 +31,7 @@ from .gateway.node_rpc import ProxiedResponse
 from .gateway.services import build_services
 from .gateway.state import GatewayRuntimeState, GatewayState
 from .http_contract import SANDBOX_GENERATION_HEADER, SANDBOX_OPERATION_ID_HEADER
-from .image_import import ImageImportSubmitter, import_build_context
+from .image_import import ImageImportSubmitter
 from .managed_registry import RegistryUsageStore
 from .metrics import GatewayBusySampler, MetricsStore
 from .models import ResourceQuantity, ScalePolicy, utc_now  # noqa: F401
@@ -251,11 +250,6 @@ def build_server(
     )
     server_holder: list[Any] = [None]
     state_holder: list[Any] = [None]
-    image_import_submitter = (
-        ImageImportSubmitter(_in_process_image_import(build_context_store, lambda: state_holder[0]))
-        if import_external_images
-        else None
-    )
     dependency_resolver = None
     if environment_registry is not None:
         from .environment_dependencies import EnvironmentDependencyResolver
@@ -347,7 +341,6 @@ def build_server(
         sandbox_create_busy_sampler=GatewayBusySampler(metrics_store),
         create_image_pull_tasks=CreateImagePullTasks(ENVIRONMENT_ATTACH_WAIT_SECONDS),
         fleet_snapshot_reader=fleet_reader,
-        image_import_submitter=image_import_submitter,
         dispatch_environment_roots=bool(dispatch_environment_roots and dependency_resolver is not None),
         image_recipes=image_recipes,
         image_recipe_contexts=image_recipe_contexts,
@@ -358,6 +351,8 @@ def build_server(
         placement_claims=None,
         allow_http_keep_alive=False,
     )
+    if import_external_images:
+        state.image_import_submitter = ImageImportSubmitter(state.submit_image_import)
     state_holder[0] = state
 
     def _cleanup_resources() -> None:
@@ -547,39 +542,6 @@ def _start_pull_heartbeat_thread(
         lambda: (poller.sync_from_manifest(resolved), poller.poll_once()),
         immediate=True,
     )
-
-
-def _in_process_image_import(build_context_store, get_state):
-    """Submit an image import as an ordinary managed build in-process."""
-
-    def submit(import_id: str, image: str) -> None:
-        from io import BytesIO
-
-        archive = import_build_context(image)
-        digest = "sha256:" + hashlib.sha256(archive).hexdigest()
-        build_context_store.put_with_status(digest, BytesIO(archive), content_length=len(archive))
-        state = get_state()
-        result = state.services.builds.dispatch_build(
-            state,
-            {
-                "id": import_id,
-                "context_path": ".",
-                "dockerfile": "Dockerfile",
-                "context_archive_digest": digest,
-                "context_archive_format": "tar.gz",
-                "context_archive_size": len(archive),
-                "labels": {"org.ucloud.import-source": image[:512]},
-            },
-            if_absent=True,
-            direct_rafs=True,
-        )
-        body = result.response.body if result.response is not None else json.dumps(result.payload or {}).encode("utf-8")
-        # No builder yet: the build is queued and the autoscaler boots one;
-        # the next create retry resubmits.
-        if int(result.status) >= 400 and int(result.status) != HTTPStatus.SERVICE_UNAVAILABLE:
-            raise RuntimeError(f"import build rejected ({int(result.status)}): {body[:500]!r}")
-
-    return submit
 
 
 def _worker_delete(node_token: str, telemetry: Telemetry):

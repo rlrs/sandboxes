@@ -14,6 +14,8 @@ retries creates until their deadline.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass, field
 import gzip
 import hashlib
 import io
@@ -52,46 +54,46 @@ def import_build_context(image: str) -> bytes:
     return buffer.getvalue()
 
 
+@dataclass
 class ImageImportSubmitter:
-    """Submit each import at most once per interval, off the request thread."""
+    """One local submission per image, with a cooldown between starts."""
 
-    def __init__(
-        self,
-        submit: Callable[[str, str], None],
-        *,
-        interval_seconds: float = RESUBMIT_INTERVAL_SECONDS,
-        clock: Callable[[], float] = time.monotonic,
-        background: bool = True,
-    ) -> None:
-        self._submit = submit
-        self.interval_seconds = interval_seconds
-        self._clock = clock
-        self._background = background
-        self._submitted: dict[str, float] = {}
-        self._guard = threading.Lock()
+    submit: Callable[[str, str], None]
+    interval_seconds: float = RESUBMIT_INTERVAL_SECONDS
+    clock: Callable[[], float] = time.monotonic
+    background: bool = True
+    _running: set[str] = field(default_factory=set, init=False)
+    _submitted: OrderedDict[str, float] = field(default_factory=OrderedDict, init=False)
+    _guard: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def ensure_submitted(self, import_id: str, image: str) -> bool:
-        now = self._clock()
         with self._guard:
+            now = self.clock()
             last = self._submitted.get(import_id)
-            if last is not None and now - last < self.interval_seconds:
+            if import_id in self._running or (last is not None and now - last < self.interval_seconds):
                 return False
+            self._running.add(import_id)
             self._submitted[import_id] = now
+            self._submitted.move_to_end(import_id)
             if len(self._submitted) > 4096:
-                oldest = sorted(self._submitted, key=self._submitted.get)[:1024]
-                for key in oldest:
-                    del self._submitted[key]
-        if self._background:
-            threading.Thread(
-                target=self._run, args=(import_id, image),
-                name=f"image-import-{import_id[:16]}", daemon=True,
-            ).start()
-        else:
-            self._run(import_id, image)
-        return True
+                self._submitted.popitem(last=False)
 
-    def _run(self, import_id: str, image: str) -> None:
-        try:
-            self._submit(import_id, image)
-        except Exception as exc:  # The next create retry resubmits.
-            _LOG.warning("could not submit the import of %s: %s", image, exc)
+        def run():
+            try:
+                self.submit(import_id, image)
+            except Exception as exc:  # The next create retry resubmits.
+                _LOG.warning("could not submit the import of %s: %s", image, exc)
+            finally:
+                with self._guard:
+                    self._running.remove(import_id)
+
+        if self.background:
+            try:
+                threading.Thread(target=run, name=f"image-import-{import_id[:16]}", daemon=True).start()
+            except RuntimeError:
+                with self._guard:
+                    self._running.discard(import_id)
+                raise
+        else:
+            run()
+        return True

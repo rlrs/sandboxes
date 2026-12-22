@@ -1,3 +1,4 @@
+import io
 import json
 import unittest
 from dataclasses import replace
@@ -59,6 +60,32 @@ class BuilderSelectionTests(unittest.TestCase):
                 self.assertIsNone(
                     self.handler.services.builds.select_builder_node(self.handler, image_id="existing")
                 )
+
+    def test_registry_failure_releases_the_only_builder_slot(self):
+        self.idle = replace(self.idle, labels={BUILD_ADMISSION_CAPACITY_LABEL: "1"})
+        usage = Mock()
+        usage.touch_image.side_effect = [OSError(), "recorded"]
+        builds = gateway_services(
+            store=SimpleNamespace(load_heartbeats=lambda: {"2": self.idle}),
+            routing_store=Mock(), registry_url="http://registry.example",
+            registry_worker_url="http://registry.example", usage_store=usage,
+        ).builds
+        self.handler.build_context_store = SimpleNamespace(
+            size=lambda digest: 1, touch=lambda digest: None, open=lambda digest: io.BytesIO(b"x"),
+        )
+
+        def respond(url, path, **kwargs):
+            if kwargs["method"] in {"PUT", "POST"}:
+                return self.response(200)
+            return self.probe(url, path, **kwargs)
+
+        self.handler.proxy_request = respond
+        payload = {
+            "id": "test", "context_path": ".", "context_archive_format": "tar.gz",
+            "context_archive_digest": "sha256:" + "a" * 64, "context_archive_size": 1,
+        }
+        self.assertEqual(builds.dispatch_build(self.handler, payload).status, 503)
+        self.assertEqual(builds.dispatch_build(self.handler, payload).status, 200)
 
     def test_terminal_build_keeps_its_owner_until_cleanup_releases_admission(self):
         for status in ("succeeded", "failed"):

@@ -123,11 +123,13 @@ class GatewayBuildsCoreTests(unittest.TestCase):
                 "dockerfile": "Dockerfile",
                 "context_archive_digest": "sha256:" + "a" * 64,
                 "base_contexts": {"spoofed": "value"},
+                "direct_rafs": True,
             },
             registry_url="http://127.0.0.1:5000",
             registry_worker_url="http://registry.internal:5000",
         )
         self.assertNotIn("base_contexts", raw)
+        self.assertNotIn("direct_rafs", raw)
         self.assertTrue(push)
         self.assertEqual(spec.id, "img-1")
         self.assertIn("registry.internal:5000", spec.tag)

@@ -86,12 +86,6 @@
   "private": 4,
   "sleep": 1
  },
- "test_image_import.py": {
-  "clock": 2,
-  "private": 4,
-  "sleep": 1,
-  "test_import": 1
- },
  "test_image_recipes.py": {
   "private": 1
  },

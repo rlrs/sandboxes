@@ -8,24 +8,15 @@ from ..control_state import ControlStateStore
 from ..image_models import image_id_from_tag
 from ..managed_registry import canonical_image_digest_ref, registry_host_from_image_ref
 from ..models import NodeHeartbeat, utc_now
-from .registry_refs import RegistryReferences
+from .job_reads import cache_parked_job
 
 
 class FleetView:
-    """Which workers may take new work, and which already cache an image.
+    """Freshness and routing decisions shared by the gateway request threads."""
 
-    Reads only the shared heartbeat store, so every request thread shares one
-    instance. Per-request transport state derived from a lookup (the pooled
-    body origin) stays on the handler.
-    """
-
-    def __init__(
-        self, store: ControlStateStore, heartbeat_ttl_seconds: int, *,
-        registry_refs: RegistryReferences,
-    ) -> None:
+    def __init__(self, store: ControlStateStore, heartbeat_ttl_seconds: int) -> None:
         self.store = store
         self.heartbeat_ttl_seconds = heartbeat_ttl_seconds
-        self.registry_refs = registry_refs
 
     def ready_heartbeats(self) -> list[NodeHeartbeat]:
         now = utc_now()
@@ -63,22 +54,6 @@ class FleetView:
             and heartbeat.is_fresh(utc_now(), self.heartbeat_ttl_seconds)
             else None
         )
-
-    def nodes_with_cached_image(
-        self, image: str, heartbeats: list[NodeHeartbeat], *, image_id: str = "",
-    ) -> set[str]:
-        """Nodes whose heartbeat cache proves the image; unknown caches are absent."""
-        if not image.strip() and not image_id.strip():
-            return set()
-        image_keys = requested_image_cache_keys(
-            image, image_id, require_digest=self.registry_refs.requires_digest_identity(image),
-        )
-        return {
-            heartbeat.node_id
-            for heartbeat in heartbeats
-            if heartbeat.cached_images_known
-            and image_keys.intersection(heartbeat.cached_images)
-        }
 
 
 def node_metadata(heartbeat: NodeHeartbeat) -> dict[str, Any]:
@@ -348,7 +323,7 @@ def list_sandboxes_across_nodes(state: Any) -> dict[str, Any]:
                         confirmed, keep_route=stored_route,
                     )
                     if stored_route is not None:
-                        state.services.sandbox_proxy.cache_parked_job(state, stored_route, record)
+                        cache_parked_job(state.routing_store, stored_route, record)
             if stored_route is None:
                 continue
             sandboxes.append(enrich_sandbox_record(record, heartbeat))

@@ -63,7 +63,7 @@ def build_services(
         usage_store=registry_usage_store, deployment_id=deployment_id,
         dependency_resolver=dependency_resolver,
     )
-    fleet = FleetView(store, heartbeat_ttl_seconds, registry_refs=registry_refs)
+    fleet = FleetView(store, heartbeat_ttl_seconds)
     creates = CreatePlacement(
         routing_store, store, heartbeat_ttl_seconds=heartbeat_ttl_seconds,
         registry_refs=registry_refs, metrics_store=metrics_store, telemetry=telemetry,
@@ -106,7 +106,6 @@ def build_services(
             fleet=fleet,
             registry_refs=registry_refs,
             images=images,
-            image_manager=image_manager,
             metrics_store=metrics_store,
             telemetry=telemetry,
         ),

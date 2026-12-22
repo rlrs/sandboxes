@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from http import HTTPStatus
 import json
 import socket
@@ -39,26 +40,23 @@ class ProxyResponseTooLargeError(RuntimeError):
     pass
 
 
+@dataclass(slots=True)
 class ProxiedResponse:
-    def __init__(
-        self,
-        status: int,
-        headers: Any,
-        body: bytes,
-        *,
-        transport_error_kind: str = "",
-    ) -> None:
-        self.status = status
-        self.headers = headers
-        self.body = body
-        self.transport_error_kind = transport_error_kind
+    status: int
+    headers: Any
+    body: bytes
+    transport_error_kind: str = field(default="", kw_only=True)
 
     def json(self) -> dict[str, Any]:
-        try:
-            decoded = json.loads(self.body.decode("utf-8")) if self.body else {}
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return {}
-        return decoded if isinstance(decoded, dict) else {}
+        return json_object(self.body)
+
+
+def json_object(body: bytes) -> dict[str, Any]:
+    try:
+        decoded = json.loads(body.decode("utf-8")) if body else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
 
 
 class PreparedNodeRequest:

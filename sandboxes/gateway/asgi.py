@@ -1287,16 +1287,9 @@ def _register_image_routes(app: FastAPI, native: Any) -> None:
             except (json.JSONDecodeError, ValueError) as exc:
                 raise GatewayError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
             result = await anyio.to_thread.run_sync(state.services.builds.dispatch_build, state, raw)
-            if result.response is not None:
-                status, headers_dict, resp_body = finalize_proxied_response(result.response)
-                return _build_gateway_response(
-                    status,
-                    list(headers_dict.items()),
-                    resp_body,
-                    close_connection=not state.allow_http_keep_alive,
-                    trace_id=trace_id,
-                )
-            return _json_response(result.payload, status=result.status, headers=result.headers, trace_id=trace_id)
+            return _response_from_gateway(
+                result, close_connection=not state.allow_http_keep_alive, trace_id=trace_id,
+            )
         return await native(request, _handle)
 
     @app.post("/v1/images/pull")

@@ -98,6 +98,7 @@ def normalize_build_spec(
     """Validate and rewrite a gateway image-build request onto the managed registry."""
     cleaned = dict(raw)
     cleaned.pop("base_contexts", None)
+    cleaned.pop("direct_rafs", None)  # Negotiated with the selected builder for imports.
     spec = ImageBuildSpec.from_dict(cleaned)
     push = bool(cleaned.get("push", False))
     if not spec.tag.strip():
@@ -197,20 +198,8 @@ def select_latest_build_record(
     build_key: str,
 ) -> dict[str, Any] | None:
     """Return the latest build record matching ``build_key`` by build_id or image_id."""
-    matches = [
-        build
-        for build in builds
-        if build.get("build_id") == build_key or build.get("image_id") == build_key
-    ]
-    if not matches:
-        return None
-    return sorted(
-        matches,
-        key=lambda item: (
-            str(item.get("created_at") or ""),
-            str(item.get("build_id") or ""),
-        ),
-    )[-1]
+    matches = (b for b in builds if build_key in (b.get("build_id"), b.get("image_id")))
+    return max(matches, default=None, key=lambda b: (str(b.get("created_at") or ""), str(b.get("build_id") or "")))
 
 
 def build_terminal_metrics_summary(

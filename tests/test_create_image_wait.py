@@ -86,16 +86,11 @@ class CreateImageWaitTests(unittest.TestCase):
                          cached_images=())
         unknown = replace(known, node_id="unknown", job_id="unknown", node_url="http://unknown",
                           cached_images_known=False)
-        nodes = [unknown, known, absent]
-        self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes), {"known", "unknown"})
-        handler.proxy_request.assert_called_once_with("http://unknown", "/v1/images", method="GET")
-        self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes, probe_uncached=False), {"known"})
-        handler.proxy_request.reset_mock()
-        # Without the heartbeat cache every worker is probed, in order.
-        self.assertEqual(handler.services.builds.nodes_with_image(handler, "image:v1", nodes, use_heartbeat_cache=False),
-                         {"known", "unknown", "absent"})
-        self.assertEqual([call.args[0] for call in handler.proxy_request.call_args_list],
-                         ["http://unknown", "http://known", "http://absent"])
+        builds = handler.services.builds
+        self.assertTrue(builds.node_has_image(handler, known, "image:v1"))
+        self.assertFalse(builds.node_has_image(handler, absent, "image:v1"))
+        self.assertTrue(builds.node_has_image(handler, unknown, "image:v1"))
+        self.assertTrue(builds.node_has_image(handler, absent, "image:v1", use_heartbeat_cache=False))
 
     def test_task_failure_is_propagated_and_does_not_leak_capacity(self):
         tasks = cp.CreateImagePullTasks(cp.ENVIRONMENT_ATTACH_WAIT_SECONDS)

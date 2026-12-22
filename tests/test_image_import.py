@@ -1,8 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http import HTTPStatus
 import gzip
 import io
 import tarfile
-import time
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock
 
@@ -12,9 +14,15 @@ from sandboxes.image_import import (
     import_image_id,
 )
 
-from tests import test_control_plane as gateway_fixtures
+from sandboxes.builder_agent import build_builder_node_agent_server
+from sandboxes.capabilities import DIRECT_RAFS_IMPORT_CAPABILITY
+from sandboxes.images import DockerImageRuntime
+from sandboxes.managed_registry import registry_repository_tag_from_image_ref
+from sandboxes.registry import heartbeat_to_dict
+from sandboxes.sandbox import CommandResult
+from tests.harness import LocalFleet
 from tests.gateway_support import gateway_services
-from tests.support import routing_store_for
+from tests.support import wait_until
 
 TEST_TIER = "contract"
 
@@ -44,12 +52,33 @@ class ImageImportHelperTests(unittest.TestCase):
         self.assertTrue(submitter.ensure_submitted("import-a", EXTERNAL))
         self.assertEqual(calls, ["import-a", "import-a"])
 
-    def test_a_failing_submission_is_logged_not_raised(self):
+    def test_long_running_import_suppresses_retries_until_submission_ends(self):
+        entered, resume = Event(), Event()
+        now = [0.0]
+
+        def submit(import_id, image):
+            entered.set()
+            resume.wait(5)
+
+        submitter = ImageImportSubmitter(submit, clock=lambda: now[0], background=False)
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(submitter.ensure_submitted, "import-a", EXTERNAL)
+            try:
+                self.assertTrue(entered.wait(5))
+                now[0] = 60.0
+                self.assertFalse(submitter.ensure_submitted("import-a", EXTERNAL))
+            finally:
+                resume.set()
+            self.assertTrue(first.result())
+        self.assertTrue(submitter.ensure_submitted("import-a", EXTERNAL))
+
+    def test_failed_submission_allows_a_later_retry(self):
         def fail(*_):
             raise RuntimeError("registry down")
-        submitter = ImageImportSubmitter(fail, background=False)
-        with self.assertLogs("sandboxes.image_import", level="WARNING"):
-            self.assertTrue(submitter.ensure_submitted("import-a", EXTERNAL))
+
+        submitter = ImageImportSubmitter(fail, background=False, interval_seconds=0)
+        self.assertTrue(submitter.ensure_submitted("import-a", EXTERNAL))
+        self.assertTrue(submitter.ensure_submitted("import-a", EXTERNAL))
 
 
 def handler(*, resolved=None, failure=""):
@@ -113,33 +142,70 @@ class ExternalImageImportTests(unittest.TestCase):
 
 class GatewayImportTests(unittest.TestCase):
     def test_external_image_create_queues_an_import_build_and_retries(self):
-        with gateway_fixtures._temporary_root() as root:
-            gateway = gateway_fixtures._gateway_server(self,
-                root,
-                routing_file=root / "routes.sqlite",
-                registry_url="http://registry.internal:5000",
-                registry_worker_url="http://registry.internal:5000",
-                import_external_images=True,
-            )
-            with gateway_fixtures._running_server(gateway) as base:
-                response = gateway_fixtures.ControlPlaneTests()._json_request(
-                    f"{base}/v1/sandboxes", method="POST",
-                    payload={"id": "imported", "image": EXTERNAL, "cpus": 1, "memory_mb": 512},
-                    allow_error=True,
-                )
-                self.assertEqual(response["status"], HTTPStatus.SERVICE_UNAVAILABLE)
-                self.assertEqual(response["body"]["error_code"], "image_import_pending")
-                self.assertEqual(response["headers"]["Retry-After"], "5")
-                # The loopback submission reaches the ordinary build path; with
-                # no builder the build is queued for the autoscaler.
-                store = routing_store_for(self, root / "routes.sqlite")
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and not store.pending_image_build_count():
-                    time.sleep(0.05)
-                self.assertEqual(store.pending_image_build_count(), 1)
-                self.assertIn(import_image_id(EXTERNAL), [
-                    item.image_id for item in store.load().image_builds.values()
-                ])
+        with LocalFleet(gateway_options={"import_external_images": True,
+                                         "registry_worker_url": "http://registry.example:5000"}) as fleet:
+            response = fleet.request("POST", "/v1/sandboxes", payload={
+                "id": "imported", "image": EXTERNAL, "cpus": 1, "memory_mb": 512,
+            })
+            self.assertEqual(response.status, HTTPStatus.SERVICE_UNAVAILABLE)
+            self.assertEqual(response.json()["error_code"], "image_import_pending")
+            self.assertEqual({k.lower(): v for k, v in response.headers.items()}["retry-after"], "5")
+            store = fleet.gateway.RequestHandlerClass.routing_store
+            self.assertEqual(wait_until(store.pending_image_build_count), 1)
+            self.assertIn(import_image_id(EXTERNAL), store.load().image_builds)
+
+    def test_import_retries_share_one_build_and_negotiate_direct_publication(self):
+        manifest, root, source = ("sha256:" + digit * 64 for digit in "123")
+
+        class Runtime(DockerImageRuntime):
+            def build(self, spec, *, push=False, on_output=None, oci_output=None):
+                if oci_output:
+                    oci_output.write_bytes(b"oci")
+                return CommandResult(argv=self.build_command(spec, push=push, oci_output=oci_output), exit_code=0)
+
+        class Publisher:
+            def __call__(self, spec):
+                return manifest
+
+            def publish_oci_tar(self, spec, archive):
+                return {"image_manifest": manifest, "environment_root": root, "source_image": source}
+
+        with LocalFleet(gateway_options={"registry_worker_url": "http://registry.example:5000",
+                                         "environment_registry": object()}) as fleet:
+            gateway = fleet.gateway.RequestHandlerClass
+            with build_builder_node_agent_server(
+                "127.0.0.1", 0, state_file=fleet.root / "builder.json", image_file=fleet.root / "builds.sqlite",
+                job_id="builder", node_id="builder", deployment_id=fleet.deployment_id,
+                node_control_bearer_token=fleet.tokens.node_control, image_runtime=Runtime(buildx_direct_push=True),
+                environment_publisher=Publisher(),
+            ) as builder:
+                Thread(target=builder.serve_forever, daemon=True).start()
+                try:
+                    node = replace(builder.state.node_heartbeat(), node_url=f"http://127.0.0.1:{builder.server_port}")
+                    self.assertIn(DIRECT_RAFS_IMPORT_CAPABILITY, node.capabilities)
+                    for direct in (False, True):
+                        advertised = node if direct else replace(node, capabilities=("image-build",))
+                        self.assertTrue(gateway.services.heartbeats.receive(heartbeat_to_dict(advertised)).accepted)
+                        external = f"example/image:{int(direct)}"
+                        key = import_image_id(external)
+                        with ThreadPoolExecutor(2) as pool:
+                            list(pool.map(gateway.submit_image_import, [key, key], [external, external]))
+                        image = gateway.image_manager.get_image(key)
+                        self.assertEqual(image.manifest_digest, manifest)
+                        repository, _ = registry_repository_tag_from_image_ref(image.tag)
+                        roots = gateway.services.images.image_roots
+                        self.assertEqual(roots.dispatch_root(repository, manifest), root if direct else None)
+                        records = [r for r in builder.state.image_manager.list_builds() if r.image_id == key]
+                        self.assertEqual(len(records), 1)
+                        self.assertEqual("--push" in records[0].command, not direct)
+                        self.assertEqual(gateway.routing_store.pending_image_build_count(), 0)
+                        path = f"/v1/images/builds/{records[0].build_id}"
+                        self.assertEqual(fleet.request("GET", path).json()["build"]["image"], image.to_dict())
+                        cancelled = fleet.request("POST", path + ":cancel")
+                        self.assertEqual(cancelled.status, HTTPStatus.CONFLICT)
+                        self.assertEqual(cancelled.json()["build"]["status"], "succeeded")
+                finally:
+                    builder.shutdown()
 
 
 if __name__ == "__main__":

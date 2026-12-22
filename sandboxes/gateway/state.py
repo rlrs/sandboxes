@@ -513,20 +513,30 @@ class GatewayState:
             }
         return self.services.images.resolve(self, image, reference_kind=reference_kind)
 
+    def submit_image_import(self, import_id: str, image: str) -> None:
+        from io import BytesIO
+        from ..image_import import import_build_context
+
+        archive = import_build_context(image)
+        digest = "sha256:" + hashlib.sha256(archive).hexdigest()
+        self.build_context_store.put_with_status(digest, BytesIO(archive), content_length=len(archive))
+        result = self.services.builds.dispatch_build(self, {
+            "id": import_id, "context_path": ".", "dockerfile": "Dockerfile",
+            "context_archive_digest": digest, "context_archive_format": "tar.gz",
+            "context_archive_size": len(archive), "labels": {"org.ucloud.import-source": image[:512]},
+        }, importing=True)
+        # When no builder is ready, demand is queued and a later create retries.
+        if result.status >= 400 and result.status != HTTPStatus.SERVICE_UNAVAILABLE:
+            raise RuntimeError(f"import build rejected ({result.status}): {result.body[:500]!r}")
+
     def image_import_failure(self, import_id: str) -> str:
         try:
-            records = self.services.builds.records_for_key(self, import_id)
+            latest = self.services.builds.find_build(self, import_id)
         except Exception:
             return ""
-        if not records:
-            return ""
-        latest = sorted(
-            records,
-            key=lambda item: (str(item.get("created_at") or ""), str(item.get("build_id") or "")),
-        )[-1]
-        if str(latest.get("status") or "") != "failed":
-            return ""
-        return str(latest.get("error") or latest.get("log_tail") or "build failed")[-500:]
+        if latest and latest.get("status") == "failed":
+            return str(latest.get("error") or latest.get("log_tail") or "build failed")[-500:]
+        return ""
 
     def external_image_import(
         self, image: str, *, wait: bool,
@@ -553,7 +563,7 @@ class GatewayState:
                 | {"image": image, "import_id": import_id}
                 if wait else None
             )
-        failure = self.image_import_failure(import_id)
+        failure = self.image_import_failure(import_id) if wait else ""
         submitter.ensure_submitted(import_id, image)
         if not wait:
             return image, None
@@ -616,8 +626,7 @@ class GatewayState:
                         detail="built into the chunk store from an image recipe",
                     )
                     row = roots.get(*key)
-                for next_state in {"converted": ("switched", "released"), "switched": ("released",)}.get(row["state"], ()):
-                    roots.transition(*key, next_state, detail="image recipe")
+                roots.release_built_root(*key, row["state"], detail="image recipe")
                 keys[key] = image_id
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("image recipe %s: not released yet: %s", image_id, exc)
@@ -636,9 +645,7 @@ class GatewayState:
         return outcome
 
     def recipe_ensurer(self) -> Any:
-        from ..image_models import ImageRecord
         from .image_recipes import RecipeEnsurer, Submission, restore_context
-        from .image_resolution import image_record_available_to_sandboxes
 
         def resolve(image_id: str) -> str | None:
             reference, error = self.services.images.resolve(self, image_id, reference_kind="name")
@@ -646,24 +653,12 @@ class GatewayState:
 
         def build_status(build_id: str) -> tuple[str | None, dict[str, Any] | None]:
             try:
-                records = self.services.builds.records_for_key(self, build_id)
-            except Exception:  # noqa: BLE001
+                build = self.services.builds.find_build(self, build_id)
+            except Exception:
                 return "unknown", None
-            if not records:
+            if build is None:
                 return None, None
-            build = records[0]
-            status = str(build.get("status") or "")
-            return (status if status in {"succeeded", "failed"} else "running"), build
-
-        def adopt(build: dict[str, Any]) -> None:
-            image = build.get("image")
-            if isinstance(image, dict) and image_record_available_to_sandboxes(image):
-                image = self.services.images.record_with_digest(image)
-                try:
-                    self.image_manager.store.upsert(ImageRecord.from_dict(image))
-                except ValueError:
-                    return
-                self.services.images.invalidate_inventory()
+            return str(build.get("status") or "running"), build
 
         def submit(payload: dict[str, Any]) -> Any:
             restore_context(
@@ -671,7 +666,7 @@ class GatewayState:
                 payload["context_archive_digest"], payload["context_archive_size"],
             )
             result = self.services.builds.dispatch_build(self, payload)
-            body = result.response.json() if result.response is not None else (result.payload or {})
+            body = node_rpc.json_object(result.body)
             if 200 <= int(result.status) < 300 and isinstance(body.get("build"), dict):
                 build = body["build"]
                 if build.get("status") == "failed":
@@ -688,7 +683,8 @@ class GatewayState:
                 self.services.registry_refs.ensure_image_reference(reference, f"image-recipe-pinned:{image_id}")
 
         return RecipeEnsurer(
-            self.image_recipes, resolve=resolve, build_status=build_status, adopt=adopt,
+            self.image_recipes, resolve=resolve, build_status=build_status,
+            adopt=lambda build: self.services.builds.observe_build(self, build),
             submit=submit, protect=protect, release=self.release_recipe_images,
             resolve_prepared=self.prepared_image_reference,
         )
