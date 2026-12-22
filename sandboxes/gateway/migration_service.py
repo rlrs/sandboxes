@@ -161,12 +161,7 @@ class SandboxMigrations:
             candidate = route_with_snapshot_payload(route, payload)
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             return None, f"worker returned invalid parked publication: {exc}"
-        self.registry_refs.ensure_snapshot_reference(
-            candidate,
-            repository=candidate.snapshot_repository,
-            tag=candidate.snapshot_tag,
-            digest=candidate.snapshot_manifest_digest,
-        )
+        self.registry_refs.ensure_snapshot_reference(candidate)
         try:
             stored = routing.set_sandbox_state_if_current(
                 route,

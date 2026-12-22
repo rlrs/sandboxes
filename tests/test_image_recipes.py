@@ -358,7 +358,7 @@ class PinnedReferenceTests(unittest.TestCase):
         # the reference moves (it refused, "digest is immutable", and ensure
         # answered 503 for every name in the call).
         from tempfile import TemporaryDirectory
-        from sandboxes.gateway.registry_refs import RegistryReferences
+        from sandboxes.gateway.registry_refs import RegistryImageReferenceUnavailable, RegistryReferences
         from sandboxes.managed_registry import RegistryUsageStore
         with TemporaryDirectory() as directory:
             store = RegistryUsageStore(postgres_routing_file(self, Path(directory) / "routes.sqlite"))
@@ -367,6 +367,11 @@ class PinnedReferenceTests(unittest.TestCase):
             tag = "10.0.0.1:5000/ucloud-managed/recipe-x-abc:latest"
             old, new = "sha256:" + "a" * 64, "sha256:" + "b" * 64
             refs.ensure_image_reference(f"{tag}@{old}", "image-recipe-pinned:recipe-x")
+            # A rejected rebuild must leave the working reference intact.
+            with self.assertRaises(RegistryImageReferenceUnavailable):
+                refs.ensure_image_reference(tag, "image-recipe-pinned:recipe-x")
+            self.assertEqual(store.get_lease("ucloud-managed/recipe-x-abc", "latest",
+                                             "image-recipe-pinned:recipe-x").digest, old)
             refs.ensure_image_reference(f"{tag}@{new}", "image-recipe-pinned:recipe-x")
             lease = store.get_lease("ucloud-managed/recipe-x-abc", "latest", "image-recipe-pinned:recipe-x")
             self.assertEqual((lease.digest, lease.expires_at), (new, ""))

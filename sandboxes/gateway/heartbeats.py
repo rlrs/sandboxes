@@ -321,13 +321,10 @@ class HeartbeatIngest:
                 if route is None:
                     raise ValueError("inventory snapshot has no assigned route")
                 candidate = route_with_inventory_snapshot(route, item)
-                snapshot = portable_snapshot_for_route(candidate)
+                portable_snapshot_for_route(candidate)
                 # The permanent Registry reference must be durable
                 # before the portable route becomes durable.
-                self.registry_refs.ensure_snapshot_reference(
-                    candidate, repository=snapshot.reference.repository,
-                    tag=snapshot.reference.tag, digest=snapshot.reference.manifest_digest,
-                )
+                self.registry_refs.ensure_snapshot_reference(candidate)
                 prepared_snapshot_routes.append(candidate)
                 reconciled_inventory.append(item)
             except (RegistryImageReferenceUnavailable, ValueError) as exc:

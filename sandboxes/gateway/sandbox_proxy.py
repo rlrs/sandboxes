@@ -846,12 +846,7 @@ class SandboxProxy:
                 job_id=job_id, include_inventory=False
             ),
             snapshots=SnapshotReferences(
-                protect=lambda candidate: self.registry_refs.ensure_snapshot_reference(
-                    candidate,
-                    repository=candidate.snapshot_repository,
-                    tag=candidate.snapshot_tag,
-                    digest=candidate.snapshot_manifest_digest,
-                ),
+                protect=self.registry_refs.ensure_snapshot_reference,
                 release=self.registry_refs.release_snapshot_reference,
             ),
         )

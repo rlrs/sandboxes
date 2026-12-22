@@ -147,6 +147,18 @@ class ManagedRegistryTests(unittest.TestCase):
                 store.save({}, expected_generation=original.generation)
             self.assertEqual(store.path.stat().st_mode & 0o777, 0o600)
 
+    def test_failed_pin_replacement_rolls_back_dependencies_and_usage(self) -> None:
+        with TemporaryDirectory() as raw_dir:
+            store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))
+            image = ("repo/a", "latest", "pinned")
+            dependency = ("repo/b", "v1", "pinned:environment")
+            store.protect([(*image, LEASE_DIGEST), (*dependency, LEASE_DIGEST)])
+            before = store.snapshot()
+            with self.assertRaises(ValueError):
+                store.protect([(*image, "sha256:" + "e" * 64), (*dependency, "invalid")],
+                              touch=["repo/a:latest"], move_primary=True)
+            self.assertEqual(store.snapshot(), before)
+
     def test_registry_leases_acquire_renew_release_and_expire(self) -> None:
         with TemporaryDirectory() as raw_dir:
             store = RegistryUsageStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))

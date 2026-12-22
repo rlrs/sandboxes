@@ -14,7 +14,6 @@ from ..managed_registry import (
     image_ref_with_manifest_digest, manifest_digest_from_image_ref,
     registry_host_from_image_ref, registry_repository_tag_from_image_ref,
 )
-from ..models import parse_iso_datetime, utc_now
 from ..routing import RoutingUnavailable, SandboxRoute, is_portable_parked_route
 from ..sandbox import sandbox_spec_fingerprint
 from ..storage_native_migration import StorageNativeMigration
@@ -61,8 +60,7 @@ class RegistryReferences:
 
     def requires_digest_identity(self, image: str) -> bool:
         """A managed tag can move under a heartbeat, so only a digest is a hit."""
-        return bool(self.registry_url and managed_registry_image_coordinates(
-            image, self.registry_url, self.registry_worker_url or "") is not None)
+        return bool(self.registry_url and self.managed_coordinates(image))
 
     def record_image_used(self, image_ref: str) -> None:
         if self.usage_store is None:
@@ -75,74 +73,49 @@ class RegistryReferences:
             return
 
     def ensure_image_lease(self, image_ref: str, owner: str, *, touch: bool) -> None:
-        store = self.usage_store
-        if store is None:
-            return
-        if self.managed_coordinates(image_ref) is None:
-            return
-        try:
-            persist_registry_image_protection(
-                store, image_ref, owner, touch=touch, persistent=False,
-                dependency_resolver=self.dependency_resolver,
-            )
-        except (OSError, TypeError, ValueError) as exc:
-            raise RegistryImageReferenceUnavailable(
-                "registry image-use state could not be persisted"
-            ) from exc
+        self._protect(image_ref, owner, touch=touch, ttl=REGISTRY_IMAGE_LEASE_TTL_SECONDS)
 
     def ensure_image_reference(self, image_ref: str, owner: str) -> None:
-        """A durable reference, released only by its owner: a pinned image recipe.
-        A rebuild names another digest under the same tag: the owner's
-        reference (and its environment's) moves to it."""
-        store = self.usage_store
-        coordinates = self.managed_coordinates(image_ref)
-        if store is None or coordinates is None:
-            return
-        try:
-            existing = store.get_lease(*coordinates, owner)
-            if existing is not None and existing.digest != manifest_digest_from_image_ref(image_ref):
-                store.release_owner(owner)
-                store.release_owner(owner + ":environment")
-            persist_registry_image_protection(
-                store, image_ref, owner, touch=True, persistent=True,
-                dependency_resolver=self.dependency_resolver,
-            )
-        except (OSError, TypeError, ValueError) as exc:
-            raise RegistryImageReferenceUnavailable(
-                "registry image-use state could not be persisted"
-            ) from exc
+        """A pinned recipe may move to a rebuilt digest under its original tag."""
+        self._protect(image_ref, owner, touch=True, movable=True)
 
     def ensure_route_reference(self, route: SandboxRoute, *, touch: bool) -> None:
-        image_ref = str(route.spec.get("image") or "")
-        store = self.usage_store
-        if store is None:
-            return
-        if image_ref and self.managed_coordinates(image_ref) is not None:
-            try:
-                persist_registry_image_protection(
-                    store, image_ref,
-                    _registry_route_reference_owner(
-                        route, deployment_id=self.deployment_id, route_generation=route.generation),
-                    touch=touch, persistent=True, dependency_resolver=self.dependency_resolver,
-                )
-            except (OSError, TypeError, ValueError) as exc:
-                raise RegistryImageReferenceUnavailable(
-                    "registry route image reference could not be persisted"
-                ) from exc
+        image = str(route.spec.get("image") or "")
+        if image:
+            self._protect(image, _route_owner(route, self.deployment_id), touch=touch)
         if route.snapshot_repository and route.snapshot_tag and route.snapshot_manifest_digest:
-            self.ensure_snapshot_reference(
-                route, repository=route.snapshot_repository, tag=route.snapshot_tag,
-                digest=route.snapshot_manifest_digest,
-            )
+            self.ensure_snapshot_reference(route)
+
+    def _protect(self, image: str, owner: str, *, touch: bool, ttl=None, movable=False) -> None:
+        store = self.usage_store
+        coords = self.managed_coordinates(image)
+        if store is None or coords is None:
+            return
+        repo, tag = coords
+        digest = manifest_digest_from_image_ref(image)
+        # One owner lock covers the physical tag checks and the entire lease set.
+        try:
+            with HOST_LOCKS.hold("registry-leases", owner):
+                refs = [(repo, tag, owner, digest)]
+                usage = [image, f"{repo}:{digest_protection_tag(digest)}"] if touch else []
+                if self.dependency_resolver is not None:
+                    dep_owner = owner + ":environment"
+                    for repository, alias, identity in self.dependency_resolver(image):
+                        if store.get_lease(repository, alias, dep_owner) is None:
+                            self.dependency_resolver.ensure_reference(repository, alias, identity)
+                        refs.append((repository, alias, dep_owner, identity))
+                        if touch:
+                            protection = digest_protection_tag(identity)
+                            if alias != protection:
+                                host = registry_host_from_image_ref(image)
+                                usage.append(f"{host}/{repository}:{alias}@{identity}")
+                            usage.append(f"{repository}:{protection}")
+                store.protect(refs, touch=usage, ttl_seconds=ttl, move_primary=movable)
+        except (OSError, TypeError, ValueError) as exc:
+            raise RegistryImageReferenceUnavailable("registry image-use state could not be persisted") from exc
 
     def protect_build_target(self, spec: ImageBuildSpec, *, push: bool) -> None:
-        if (
-            not push
-            or self.usage_store is None
-            or not self.registry_url
-            or managed_registry_image_coordinates(
-                spec.tag, self.registry_url, self.registry_worker_url or "") is None
-        ):
+        if not push or self.usage_store is None or not self.requires_digest_identity(spec.tag):
             return
         try:
             touched = self.usage_store.touch_image(spec.tag)
@@ -161,43 +134,21 @@ class RegistryReferences:
             release_registry_route_references(
                 store, route, deployment_id=self.deployment_id, keep_route=keep_route)
 
-    def ensure_snapshot_reference(
-        self, route: SandboxRoute, *, repository: str, tag: str, digest: str,
-    ) -> None:
-        store = self.usage_store
-        if store is None:
+    def ensure_snapshot_reference(self, route: SandboxRoute) -> None:
+        if self.usage_store is None:
             return
-        if not repository or not tag or not digest:
-            raise RegistryImageReferenceUnavailable(
-                "snapshot registry identity is incomplete"
-            )
+        owner = _snapshot_owner(route, self.deployment_id)
         try:
-            owner = _registry_snapshot_reference_owner(route, deployment_id=self.deployment_id)
-            references = [(repository, tag, digest)]
-            if route.storage_snapshot:
-                snapshot = StorageNativeMigration.from_dict(route.storage_snapshot)
-                if (snapshot.reference.repository, snapshot.reference.tag,
-                    snapshot.reference.manifest_digest) != (repository, tag, digest):
-                    raise ValueError("checkpoint lease identity does not match its descriptor")
-                references = [(ref.repository, ref.tag, ref.manifest_digest)
-                              for ref in snapshot.references]
-            # Partial acquisition leaks protection conservatively; never release
-            # uncertain dependencies before a complete route transition commits.
-            with _registry_lease_coordination(owner):
-                for ref_repository, ref_tag, ref_digest in references:
-                    store.acquire_reference(ref_repository, ref_tag, owner, digest=ref_digest)
+            references = _snapshot_references(route)
+            with HOST_LOCKS.hold("registry-leases", owner):
+                self.usage_store.protect((repo, tag, owner, digest) for repo, tag, digest in references)
         except (OSError, TypeError, ValueError) as exc:
-            raise RegistryImageReferenceUnavailable(
-                "snapshot registry reference could not be persisted"
-            ) from exc
+            raise RegistryImageReferenceUnavailable("snapshot registry reference could not be persisted") from exc
 
-    def release_snapshot_reference(
-        self, route: SandboxRoute, *, keep_route: SandboxRoute | None = None,
-    ) -> None:
-        store = self.usage_store
-        if store is not None:
-            release_registry_snapshot_reference(
-                store, route, deployment_id=self.deployment_id, keep_route=keep_route)
+    def release_snapshot_reference(self, route: SandboxRoute, *, keep_route: SandboxRoute | None = None) -> None:
+        if self.usage_store is not None:
+            release_registry_route_references(self.usage_store, route, deployment_id=self.deployment_id,
+                                              keep_route=keep_route, snapshot_only=True)
 
 
 def portable_snapshot_for_route(route: SandboxRoute) -> StorageNativeMigration:
@@ -217,27 +168,6 @@ def portable_snapshot_for_route(route: SandboxRoute) -> StorageNativeMigration:
     ):
         raise ValueError("published snapshot does not match its sandbox route")
     return snapshot
-
-
-def _registry_lease_coordination(owner: str):
-    """One owner's check-then-push-then-lease sequences, across gateway processes.
-
-    Owners are disjoint, so creates never wait for each other's registry I/O.
-    Prune and OCI release fence through the usage store's ``lease_fence``.
-    """
-    return HOST_LOCKS.hold("registry-leases", owner)
-
-
-def _private_registry_image_coordinates(
-    image_ref: str,
-) -> tuple[str, str] | None:
-    # A host-qualified reference is the strongest signal currently available
-    # that this request depends on a registry rather than a public shorthand
-    # such as ``ubuntu:latest``. Repositories not present in the managed
-    # registry are harmless: their leases never match a prune candidate.
-    if not registry_host_from_image_ref(image_ref):
-        return None
-    return registry_repository_tag_from_image_ref(image_ref)
 
 
 def managed_registry_image_coordinates(
@@ -298,258 +228,69 @@ def managed_registry_worker_reference(
     return image_ref_with_manifest_digest(rewritten, digest) if digest else rewritten
 
 
-def persist_registry_image_protection(
-    store: RegistryUsageStore,
-    image_ref: str,
-    owner: str,
-    *,
-    touch: bool,
-    persistent: bool,
-    now: Any | None = None,
-    ttl_seconds: float = REGISTRY_IMAGE_LEASE_TTL_SECONDS,
-    dependency_resolver: Any = None,
-    lease_key: str = "",
-) -> bool:
-    """Persist either a durable reference or a finite transient lease."""
-
-    coordinates = _private_registry_image_coordinates(image_ref)
-    if coordinates is None:
-        return False
-    repository, tag = coordinates
-    digest = manifest_digest_from_image_ref(image_ref)
-    lease_key = lease_key or owner  # The primary's lock covers its dependency owner.
-    with _registry_lease_coordination(lease_key):
-        # Acquire artifact closure before publishing its primary image owner.
-        # Exact persisted dependency-owner rows survive tag/annotation changes;
-        # release never has to ask a mutable source what used to be retained.
-        if dependency_resolver is not None:
-            dependencies = dependency_resolver(image_ref)
-            for dependency_repository, dependency_tag, dependency_digest in dependencies:
-                dependency_owner = owner + ":environment"
-                if store.get_lease(dependency_repository, dependency_tag, dependency_owner, now=now) is None:
-                    dependency_resolver.ensure_reference(dependency_repository, dependency_tag, dependency_digest)
-                persist_registry_image_protection(
-                    store, f"{registry_host_from_image_ref(image_ref)}/{dependency_repository}:{dependency_tag}@{dependency_digest}",
-                    dependency_owner, touch=touch, persistent=persistent, now=now,
-                    ttl_seconds=ttl_seconds, lease_key=lease_key,
-                )
-        if touch:
-            usage_refs = [image_ref]
-            if digest:
-                usage_refs.append(f"{repository}:{digest_protection_tag(digest)}")
-            touched = store.touch_images(usage_refs, when=now)
-            if len(touched) != len(usage_refs):
-                raise ValueError("private-registry image could not be recorded")
-        timestamp = now or utc_now()
-        existing = store.get_lease(repository, tag, owner, now=timestamp)
-        digest_matches = not digest or (
-            existing is not None and existing.digest == digest
-        )
-        if existing is not None and not existing.expires_at and digest_matches:
-            return True
-        if persistent:
-            store.acquire_reference(
-                repository,
-                tag,
-                owner,
-                digest=digest,
-                now=timestamp,
-            )
-            return True
-        ttl_seconds = float(ttl_seconds)
-        if existing is not None:
-            existing_expiry = parse_iso_datetime(existing.expires_at)
-            if existing_expiry is not None:
-                remaining = max(
-                    0.0,
-                    (existing_expiry - timestamp).total_seconds(),
-                )
-                # Heartbeats arrive far more frequently than the lease TTL.
-                # Renew only after half the lifetime has elapsed to avoid an
-                # fsync/generation bump on every node report.
-                if remaining >= ttl_seconds / 2 and digest_matches:
-                    return True
-                # Never replace an existing lease with an earlier deadline,
-                # including leases created with a longer TTL.
-                ttl_seconds = max(ttl_seconds, remaining)
-        store.acquire_lease(
-            repository,
-            tag,
-            owner,
-            ttl_seconds=ttl_seconds,
-            digest=digest,
-            now=timestamp,
-        )
-    return True
+def _route_owner(route: SandboxRoute, deployment_id: str) -> str:
+    """These identities are persistent and must match leases from older gateways."""
+    return registry_operation_lease_owner("sandbox-route", {
+        "kind": "sandbox-route", "version": 1, "deployment_id": deployment_id,
+        "sandbox_id": route.sandbox_id, "node_id": route.node_id, "job_id": route.job_id,
+        "route_generation": str(route.generation) if route.generation is not None else "",
+        "route_created_at": route.created_at, "image": str(route.spec.get("image") or ""),
+    })
 
 
-def _registry_route_reference_owner(
-    route: SandboxRoute,
-    *,
-    deployment_id: str,
-    route_generation: int | str | None = None,
-) -> str:
-    """Return a restart-stable, generation-specific route incarnation owner."""
-
-    effective_generation = (
-        route.generation if route_generation is None else route_generation
-    )
-
-    identity = {
-        "kind": "sandbox-route",
-        "version": 1,
-        "deployment_id": deployment_id,
-        "sandbox_id": route.sandbox_id,
-        "node_id": route.node_id,
-        "job_id": route.job_id,
-        "route_generation": (
-            str(effective_generation) if effective_generation is not None else ""
-        ),
-        "route_created_at": route.created_at,
-        "image": str(route.spec.get("image") or ""),
-    }
-    return registry_operation_lease_owner("sandbox-route", identity)
+def _snapshot_owner(route: SandboxRoute, deployment_id: str) -> str:
+    return registry_operation_lease_owner("sandbox-snapshot", {
+        "version": 1, "deployment_id": deployment_id, "sandbox_id": route.sandbox_id,
+        "generation": route.generation, "create_operation_id": route.create_operation_id,
+        "node_id": route.node_id, "job_id": route.job_id,
+    })
 
 
-def _registry_snapshot_reference_owner(
-    route: SandboxRoute,
-    *,
-    deployment_id: str,
-) -> str:
-    return registry_operation_lease_owner(
-        "sandbox-snapshot",
-        {
-            "version": 1,
-            "deployment_id": deployment_id,
-            "sandbox_id": route.sandbox_id,
-            "generation": route.generation,
-            "create_operation_id": route.create_operation_id,
-            "node_id": route.node_id,
-            "job_id": route.job_id,
-        },
-    )
-
-
-def _registry_route_image_reference_key(
-    route: SandboxRoute,
-    *,
-    deployment_id: str,
-) -> tuple[str, str, str] | None:
-    coordinates = _private_registry_image_coordinates(
-        str(route.spec.get("image") or "")
-    )
-    if coordinates is None:
-        return None
-    repository, tag = coordinates
-    return (
-        repository,
-        tag,
-        _registry_route_reference_owner(
-            route,
-            deployment_id=deployment_id,
-            route_generation=route.generation,
-        ),
-    )
-
-
-def _registry_snapshot_reference_key(
-    route: SandboxRoute,
-    *,
-    deployment_id: str,
-) -> tuple[str, str, str] | None:
-    if not route.snapshot_repository or not route.snapshot_tag:
-        return None
-    return (
-        route.snapshot_repository,
-        route.snapshot_tag,
-        _registry_snapshot_reference_owner(route, deployment_id=deployment_id),
-    )
-
-
-def _registry_snapshot_reference_keys(
-    route: SandboxRoute, *, deployment_id: str,
-) -> tuple[tuple[str, str, str], ...]:
-    reference = _registry_snapshot_reference_key(route, deployment_id=deployment_id)
-    if reference is None:
-        return ()
+def _snapshot_references(route: SandboxRoute):
+    primary = route.snapshot_repository, route.snapshot_tag, route.snapshot_manifest_digest
+    if not all(primary):
+        raise ValueError("snapshot registry identity is incomplete")
     if not route.storage_snapshot:
-        return (reference,)
-    try:
-        snapshot = StorageNativeMigration.from_dict(route.storage_snapshot)
-        if (snapshot.reference.repository, snapshot.reference.tag) != reference[:2]:
-            return (reference,)
-    except (ValueError, TypeError):
-        return (reference,)
-    return tuple((ref.repository, ref.tag, reference[2]) for ref in snapshot.references)
-
-
-def _registry_route_reference_keys(
-    route: SandboxRoute, *, deployment_id: str,
-) -> tuple[tuple[str, str, str], ...]:
-    image = _registry_route_image_reference_key(route, deployment_id=deployment_id)
-    return ((image,) if image is not None else ()) + _registry_snapshot_reference_keys(
-        route, deployment_id=deployment_id)
-
-
-def _release_registry_reference_keys(
-    store: RegistryUsageStore,
-    references: set[tuple[str, str, str]],
-    *,
-    image_owners: frozenset[str] = frozenset(),
-) -> None:
-    for repository, tag, owner in sorted(references):
-        try:
-            with _registry_lease_coordination(owner):
-                store.release_lease(repository, tag, owner)
-                if owner in image_owners:
-                    store.release_owner(owner + ":environment")
-        except (AttributeError, OSError, TypeError, ValueError):
-            # A leaked durable reference is conservative. Explicit
-            # reconciliation may remove it after proving the owner terminal.
-            continue
-
-
-def release_registry_snapshot_reference(
-    store: RegistryUsageStore,
-    route: SandboxRoute,
-    *,
-    deployment_id: str,
-    keep_route: SandboxRoute | None = None,
-) -> None:
-    """Release one route's durable snapshot owner, if present."""
-
-    references = set(_registry_snapshot_reference_keys(route, deployment_id=deployment_id))
-    if keep_route is not None:
-        references.difference_update(_registry_snapshot_reference_keys(
-            keep_route, deployment_id=deployment_id))
-    _release_registry_reference_keys(store, references)
+        return (primary,)
+    snapshot = StorageNativeMigration.from_dict(route.storage_snapshot)
+    ref = snapshot.reference
+    if (ref.repository, ref.tag, ref.manifest_digest) != primary:
+        raise ValueError("checkpoint lease identity does not match its descriptor")
+    return tuple((ref.repository, ref.tag, ref.manifest_digest) for ref in snapshot.references)
 
 
 def release_registry_route_references(
-    store: RegistryUsageStore,
-    route: SandboxRoute,
-    *,
-    deployment_id: str,
-    keep_route: SandboxRoute | None = None,
+    store: RegistryUsageStore, route: SandboxRoute, *, deployment_id: str,
+    keep_route: SandboxRoute | None = None, snapshot_only: bool = False,
 ) -> None:
-    """Release route owners that are not shared by a successor route.
+    """Keep exact keys shared with a successor, including same-node rollback."""
+    def keys(source):
+        result = set()
+        image = str(source.spec.get("image") or "")
+        if not snapshot_only and registry_host_from_image_ref(image):
+            if coords := registry_repository_tag_from_image_ref(image):
+                result.add((*coords, _route_owner(source, deployment_id)))
+        if source.snapshot_repository and source.snapshot_tag:
+            owner = _snapshot_owner(source, deployment_id)
+            try:
+                result.update((repo, tag, owner) for repo, tag, _ in _snapshot_references(source))
+            except (TypeError, ValueError):
+                # Old or incomplete descriptors prove only the primary key.
+                result.add((source.snapshot_repository, source.snapshot_tag, owner))
+        return result
 
-    ``keep_route`` makes migration transition and rollback safe even when a
-    detached sandbox is re-adopted by the same node and therefore retains one
-    or both deterministic Registry owner keys.
-    """
-
-    references = set(_registry_route_reference_keys(route, deployment_id=deployment_id))
+    removed = keys(route)
     if keep_route is not None:
-        references.difference_update(
-            _registry_route_reference_keys(
-                keep_route,
-                deployment_id=deployment_id,
-            )
-        )
-    image = _registry_route_image_reference_key(route, deployment_id=deployment_id)
-    image_owners = frozenset({image[2]}) if image in references else frozenset()
-    _release_registry_reference_keys(store, references, image_owners=image_owners)
+        removed -= keys(keep_route)
+    for repo, tag, owner in sorted(removed):
+        try:
+            with HOST_LOCKS.hold("registry-leases", owner):
+                store.release_lease(repo, tag, owner)
+                if owner.startswith("sandbox-route:"):
+                    store.release_owner(owner + ":environment")
+        except (AttributeError, OSError, TypeError, ValueError):
+            # Leave uncertain protection for reconciliation.
+            continue
 
 
 def registry_operation_lease_owner(kind: str, identity: object) -> str:

@@ -146,6 +146,15 @@ class RegistryImageLease:
         expires_at = parse_iso_datetime(self.expires_at)
         return expires_at is not None and expires_at > _as_utc(now)
 
+    def covers(self, digest: str, now: datetime, ttl: float | None) -> bool:
+        """A permanent pin covers any request. Renew transient leases at half-life."""
+        if self.digest != digest:
+            return False
+        if not self.expires_at:
+            return True
+        expiry = parse_iso_datetime(self.expires_at)
+        return ttl is not None and expiry is not None and expiry >= now + timedelta(seconds=ttl / 2)
+
 
 @dataclass(frozen=True)
 class RegistryUsageSnapshot:
@@ -572,209 +581,139 @@ class RegistryUsageStore:
     def load(self) -> dict[tuple[str, str], RegistryImageUsage]:
         return self.snapshot().records
 
-    def get_lease(
-        self,
-        repository: str,
-        tag: str,
-        owner: str,
-        *,
-        now: datetime | None = None,
-    ) -> RegistryImageLease | None:
-        """Read one active identity without scanning or pruning other leases."""
+    _LEASE_FIELDS = "repository, tag, owner, acquired_at, renewed_at, expires_at, digest"
+    _LEASE_KEY = "repository = %s AND tag = %s AND owner = %s"
+
+    def _lease(self, conn, key, *, remove=False):
+        sql = (f"DELETE FROM registry_leases WHERE {self._LEASE_KEY} RETURNING {self._LEASE_FIELDS}"
+               if remove else f"SELECT {self._LEASE_FIELDS} FROM registry_leases WHERE {self._LEASE_KEY}")
+        row = conn.execute(sql, key).fetchone()
+        return self._lease_from_row(row) if row is not None else None
+
+    def get_lease(self, repository: str, tag: str, owner: str, *, now=None) -> RegistryImageLease | None:
         key = _validate_lease_identity(repository, tag, owner)
-        timestamp = _as_utc(now or datetime.now(timezone.utc))
         with self._read() as conn:
-            row = conn.execute(
-                "SELECT repository, tag, owner, acquired_at, renewed_at, "
-                "expires_at, digest FROM registry_leases "
-                "WHERE repository = %s AND tag = %s AND owner = %s",
-                key,
-            ).fetchone()
-        lease = self._lease_from_row(row) if row is not None else None
-        return lease if lease is not None and lease.is_active(timestamp) else None
+            lease = self._lease(conn, key)
+        return lease if lease and lease.is_active(now or utc_now()) else None
 
-    def snapshot(self, *, now: datetime | None = None) -> RegistryUsageSnapshot:
-        with self._transaction() as conn:
-            return self._prune_expired_unlocked(
-                conn,
-                now=_as_utc(now or datetime.now(timezone.utc)),
-            )
+    def snapshot(self, *, now=None) -> RegistryUsageSnapshot:
+        with self.lease_fence(now=now) as snapshot:
+            return snapshot
 
-    def save(
-        self,
-        records: dict[tuple[str, str], RegistryImageUsage],
-        *,
-        expected_generation: int | None = None,
-    ) -> int:
+    def save(self, records: dict[tuple[str, str], RegistryImageUsage], *, expected_generation=None) -> int:
         with self._transaction() as conn:
-            snapshot = self._prune_expired_unlocked(
-                conn,
-                now=datetime.now(timezone.utc),
-            )
-            if (
-                expected_generation is not None
-                and snapshot.generation != expected_generation
-            ):
-                raise RegistryUsageGenerationChanged(
-                    "registry usage changed while maintenance was planned"
-                )
+            self._checked_snapshot(conn, utc_now(), expected_generation)
             conn.execute("DELETE FROM registry_images")
-            if records:
-                with conn.cursor() as cur:
-                    cur.executemany(self._USAGE_UPSERT, list(map(astuple, records.values())))
+            self._write_usage(conn, records.values())
             return self._advance_generation_unlocked(conn)
 
-    def touch_image(
-        self,
-        image_ref: str,
-        *,
-        when: datetime | None = None,
-    ) -> RegistryImageUsage | None:
-        return next(iter(self.touch_images((image_ref,), when=when)), None)
-
-    def touch_images(
-        self,
-        image_refs: Iterable[str],
-        *,
-        when: datetime | None = None,
-    ) -> tuple[RegistryImageUsage, ...]:
-        timestamp = _as_utc(when or datetime.now(timezone.utc))
-        records = [
-            RegistryImageUsage(image_ref, parsed[0], parsed[1], timestamp.isoformat())
-            for image_ref in image_refs
-            if (parsed := registry_repository_tag_from_image_ref(image_ref)) is not None
-        ]
-        if not records:
-            return ()
-        with self._transaction() as conn:
+    def _write_usage(self, conn, records):
+        if records:
             with conn.cursor() as cur:
                 cur.executemany(self._USAGE_UPSERT, list(map(astuple, records)))
-            self._advance_generation_unlocked(conn)
-        return tuple(records)
 
-    def acquire_lease(
-        self,
-        repository: str,
-        tag: str,
-        owner: str,
-        *,
-        ttl_seconds: float,
-        digest: str,
-        now: datetime | None = None,
-    ) -> RegistryImageLease:
-        return self._put_lease(repository, tag, owner, ttl_seconds, digest, now)
+    def touch_image(self, image_ref: str, *, when=None) -> RegistryImageUsage | None:
+        return next(iter(self.touch_images((image_ref,), when=when)), None)
 
-    def acquire_reference(
-        self,
-        repository: str,
-        tag: str,
-        owner: str,
-        *,
-        digest: str,
-        now: datetime | None = None,
-    ) -> RegistryImageLease:
-        return self._put_lease(repository, tag, owner, None, digest, now, preserve_permanent=True)
+    @staticmethod
+    def _usage_records(image_refs: Iterable[str], when: datetime) -> tuple[RegistryImageUsage, ...]:
+        timestamp = _as_utc(when).isoformat()
+        return tuple(RegistryImageUsage(ref, *coords, timestamp) for ref in image_refs
+                     if (coords := registry_repository_tag_from_image_ref(ref)) is not None)
 
-    def renew_lease(
-        self,
-        repository: str,
-        tag: str,
-        owner: str,
-        *,
-        ttl_seconds: float,
-        digest: str,
-        now: datetime | None = None,
-    ) -> RegistryImageLease:
-        return self._put_lease(repository, tag, owner, ttl_seconds, digest, now, require_existing=True)
+    def touch_images(self, image_refs: Iterable[str], *, when=None) -> tuple[RegistryImageUsage, ...]:
+        records = self._usage_records(image_refs, when or utc_now())
+        if records:
+            with self._transaction() as conn:
+                self._write_usage(conn, records)
+                self._advance_generation_unlocked(conn)
+        return records
 
-    def _put_lease(
-        self,
-        repository: str,
-        tag: str,
-        owner: str,
-        ttl_seconds: float | None,
-        digest: str,
-        now: datetime | None,
-        require_existing: bool = False,
-        preserve_permanent: bool = False,
-    ) -> RegistryImageLease:
-        repository, tag, owner = _validate_lease_identity(repository, tag, owner)
-        digest = _validate_lease_digest(digest)
-        timestamp = _as_utc(now or datetime.now(timezone.utc))
-        expires_at = (
-            ""
-            if ttl_seconds is None
-            else (
-                timestamp + timedelta(seconds=_validate_lease_ttl(ttl_seconds))
-            ).isoformat()
-        )
-        key = (repository, tag, owner)
-        lease = None
+    def acquire_lease(self, repository, tag, owner, *, ttl_seconds, digest, now=None) -> RegistryImageLease:
+        return self._acquire(repository, tag, owner, digest, _validate_lease_ttl(ttl_seconds), now)
+
+    def acquire_reference(self, repository, tag, owner, *, digest, now=None) -> RegistryImageLease:
+        return self._acquire(repository, tag, owner, digest, None, now)
+
+    def renew_lease(self, repository, tag, owner, *, ttl_seconds, digest, now=None) -> RegistryImageLease:
+        return self._acquire(repository, tag, owner, digest, _validate_lease_ttl(ttl_seconds), now, renew=True)
+
+    def _acquire(self, repository, tag, owner, digest, ttl, now, *, renew=False):
         with self._transaction() as conn:
-            row = conn.execute(
-                "SELECT repository, tag, owner, acquired_at, renewed_at, "
-                "expires_at, digest FROM registry_leases "
-                "WHERE repository = %s AND tag = %s AND owner = %s",
-                key,
-            ).fetchone()
-            previous = self._lease_from_row(row) if row is not None else None
-            if previous is not None and not previous.is_active(timestamp):
-                conn.execute(
-                    "DELETE FROM registry_leases "
-                    "WHERE repository = %s AND tag = %s AND owner = %s",
-                    key,
-                )
-                if not preserve_permanent:
-                    self._advance_generation_unlocked(conn)
-                previous = None
-            if previous is not None and previous.digest != digest:
-                raise ValueError("registry lease/reference digest is immutable")
-            if preserve_permanent and previous is not None and not previous.expires_at:
-                # Permanent references are identity fences, not heartbeats: O(1), write-free.
-                return previous
-            if previous is not None or not require_existing:
-                lease = RegistryImageLease(
-                    repository,
-                    tag,
-                    owner,
-                    previous.acquired_at if previous else timestamp.isoformat(),
-                    timestamp.isoformat(),
-                    expires_at,
-                    digest,
-                )
-                conn.execute(self._LEASE_UPSERT, astuple(lease))
+            lease, changed = self._put_lease(conn, (repository, tag, owner, digest),
+                                             _as_utc(now or utc_now()), ttl, renew=renew)
+            if changed:
                 self._advance_generation_unlocked(conn)
         if lease is None:
-            raise RegistryImageLeaseNotFound(key)
+            raise RegistryImageLeaseNotFound((repository, tag, owner))
         return lease
 
-    def release_lease(
-        self,
-        repository: str,
-        tag: str,
-        owner: str,
-        *,
-        now: datetime | None = None,
-    ) -> bool:
+    def _put_lease(self, conn, reference, now, ttl, *, renew=False, ensure=False, movable=False):
+        repository, tag, owner, digest = reference
         key = _validate_lease_identity(repository, tag, owner)
-        timestamp = _as_utc(now or datetime.now(timezone.utc))
+        digest = _validate_lease_digest(digest)
+        previous = self._lease(conn, key)
+        if previous and not previous.is_active(now):
+            if renew:
+                conn.execute(f"DELETE FROM registry_leases WHERE {self._LEASE_KEY}", key)
+                return None, True
+            previous = None
+        if previous and previous.digest != digest:
+            if not movable:
+                raise ValueError("registry lease/reference digest is immutable")
+            conn.execute("DELETE FROM registry_leases WHERE owner = ANY(%s)",
+                         ([owner, owner + ":environment"],))
+            previous = None
+        if previous:
+            if (ensure or ttl is None) and previous.covers(digest, now, ttl):
+                return previous, False
+        elif renew:
+            return None, False
+        expiry = (now + timedelta(seconds=ttl)).isoformat() if ttl else ""
+        lease = RegistryImageLease(*key, previous.acquired_at if previous else now.isoformat(),
+                                   now.isoformat(), expiry, digest)
+        conn.execute(self._LEASE_UPSERT, astuple(lease))
+        return lease, True
+
+    def protect(self, references: Iterable[tuple[str, str, str, str]], *,
+                touch: Iterable[str] = (), ttl_seconds: float | None = None, move_primary: bool = False) -> None:
+        """Commit a primary and all its dependencies in a single maintenance generation.
+
+        Registry I/O finishes before taking the writer lock. Only a pinned recipe
+        may exchange its previous references for a rebuilt image.
+        """
+        ttl = _validate_lease_ttl(ttl_seconds) if ttl_seconds is not None else None
+        refs = tuple(references)
+        images = tuple(touch)
+        # Repeated heartbeats can verify existing leases without waiting for pruning.
+        if not images:
+            with self._read() as conn:
+                now = utc_now()
+                if all((lease := self._lease(conn, ref[:3])) and lease.covers(ref[3], now, ttl)
+                       for ref in refs):
+                    return
         with self._transaction() as conn:
-            row = conn.execute(
-                "SELECT repository, tag, owner, acquired_at, renewed_at, "
-                "expires_at, digest FROM registry_leases "
-                "WHERE repository = %s AND tag = %s AND owner = %s",
-                key,
-            ).fetchone()
-            if row is None:
+            now = utc_now()
+            records = self._usage_records(images, now)
+            if len(records) != len(images):
+                raise ValueError("private-registry image could not be recorded")
+            self._write_usage(conn, records)
+            changed = bool(records)
+            for index, reference in enumerate(refs):
+                _, wrote = self._put_lease(conn, reference, now, ttl, ensure=True,
+                                           movable=move_primary and index == 0)
+                changed |= wrote
+            if changed:
+                self._advance_generation_unlocked(conn)
+
+    def release_lease(self, repository, tag, owner, *, now=None) -> bool:
+        key = _validate_lease_identity(repository, tag, owner)
+        with self._transaction() as conn:
+            lease = self._lease(conn, key, remove=True)
+            if lease is None:
                 return False
-            lease = self._lease_from_row(row)
-            conn.execute(
-                "DELETE FROM registry_leases "
-                "WHERE repository = %s AND tag = %s AND owner = %s",
-                key,
-            )
             self._advance_generation_unlocked(conn)
-            return lease.is_active(timestamp)
+            return lease.is_active(now or utc_now())
 
     def release_owner(self, owner: str) -> int:
         """Release exact persisted owner rows without re-resolving mutable tags."""
@@ -787,25 +726,9 @@ class RegistryUsageStore:
             return result.rowcount
 
     @contextmanager
-    def lease_fence(
-        self,
-        *,
-        expected_generation: int | None = None,
-        now: datetime | None = None,
-    ) -> Iterator[RegistryUsageSnapshot]:
+    def lease_fence(self, *, expected_generation=None, now=None) -> Iterator[RegistryUsageSnapshot]:
         with self._transaction() as conn:
-            snapshot = self._prune_expired_unlocked(
-                conn,
-                now=_as_utc(now or datetime.now(timezone.utc)),
-            )
-            if (
-                expected_generation is not None
-                and snapshot.generation != expected_generation
-            ):
-                raise RegistryUsageGenerationChanged(
-                    "registry usage or active leases changed while pruning was planned"
-                )
-            yield snapshot
+            yield self._checked_snapshot(conn, _as_utc(now or utc_now()), expected_generation)
 
     @staticmethod
     def _generation_unlocked(conn: Any) -> int:
@@ -824,7 +747,7 @@ class RegistryUsageStore:
             raise ValueError("registry usage generation must be a nonnegative integer")
         return int(row[0])
 
-    def _snapshot_unlocked(self, conn: Any) -> RegistryUsageSnapshot:
+    def _checked_snapshot(self, conn, now, expected_generation) -> RegistryUsageSnapshot:
         records = {}
         for row in conn.execute(
             "SELECT image_ref, repository, tag, last_used_at FROM registry_images"
@@ -837,14 +760,22 @@ class RegistryUsageStore:
                 raise ValueError("registry usage database contains an invalid image")
             record = RegistryImageUsage(*values)
             records[(record.repository, record.tag)] = record
-        leases = {}
-        for row in conn.execute(
-            "SELECT repository, tag, owner, acquired_at, renewed_at, "
-            "expires_at, digest FROM registry_leases"
-        ).fetchall():
+        leases, expired = {}, []
+        for row in conn.execute(f"SELECT {self._LEASE_FIELDS} FROM registry_leases").fetchall():
             lease = self._lease_from_row(row)
-            leases[lease.key] = lease
-        return RegistryUsageSnapshot(self._generation_unlocked(conn), records, leases)
+            if lease.is_active(now):
+                leases[lease.key] = lease
+            else:
+                expired.append(lease.key)
+        if expired:
+            with conn.cursor() as cur:
+                cur.executemany(f"DELETE FROM registry_leases WHERE {self._LEASE_KEY}", expired)
+            generation = self._advance_generation_unlocked(conn)
+        else:
+            generation = self._generation_unlocked(conn)
+        if expected_generation is not None and generation != expected_generation:
+            raise RegistryUsageGenerationChanged("registry usage or active leases changed while pruning was planned")
+        return RegistryUsageSnapshot(generation, records, leases)
 
     @staticmethod
     def _lease_from_row(row: object) -> RegistryImageLease:
@@ -863,33 +794,6 @@ class RegistryUsageStore:
         ):
             raise ValueError("registry usage database contains an invalid lease")
         return RegistryImageLease(*values)
-
-    def _prune_expired_unlocked(
-        self,
-        conn: Any,
-        *,
-        now: datetime,
-    ) -> RegistryUsageSnapshot:
-        snapshot = self._snapshot_unlocked(conn)
-        expired = [
-            key for key, lease in snapshot.leases.items() if not lease.is_active(now)
-        ]
-        if not expired:
-            return snapshot
-        with conn.cursor() as cur:
-            cur.executemany(
-                "DELETE FROM registry_leases "
-                "WHERE repository = %s AND tag = %s AND owner = %s",
-                expired,
-            )
-        active = dict(snapshot.leases)
-        for key in expired:
-            active.pop(key)
-        return RegistryUsageSnapshot(
-            self._advance_generation_unlocked(conn),
-            snapshot.records,
-            active,
-        )
 
 
 # Each batch holds the usage writer lock through the remote deletes. At 64
