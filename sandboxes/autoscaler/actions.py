@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import Any, Callable, Iterable
@@ -371,24 +371,22 @@ def apply_prepared_provider_operations(
     provider: ComputeProvider,
     *,
     source: str,
-    allowed_kinds: set[str],
-    allowed_stop_operation_ids: set[str] | None = None,
+    assert_fence: Callable[[], None],
+    allowed_stop_operation_ids: set[str],
     telemetry: Telemetry | None = None,
 ) -> list[ProviderOperationOutcome]:
     telemetry = telemetry or _DISABLED_TELEMETRY
     results: list[ProviderOperationOutcome] = []
     prepared_operations = provider_state.list_operations(states={"prepared"})
     for prepared in prepared_operations:
-        if prepared.kind not in allowed_kinds:
+        if prepared.kind == "stop":
+            if prepared.operation_id not in allowed_stop_operation_ids:
+                continue
+            if not stop_operation_has_safety_proof(provider_state, provider, prepared):
+                continue
+        elif prepared.kind != "create":
             continue
-        if prepared.kind == "stop" and prepared.operation_id not in (
-            allowed_stop_operation_ids or set()
-        ):
-            continue
-        if prepared.kind == "stop" and not stop_operation_has_safety_proof(
-            provider_state, provider, prepared
-        ):
-            continue
+        assert_fence()
         submitting = provider_state.begin_provider_call(prepared.operation_id)
         try:
             with telemetry.span(
@@ -500,20 +498,19 @@ def reconcile_provider_operation_inventory(
     provider_state: AutoscalerStateStore | None,
     provider: ComputeProvider,
     jobs: list[ProviderInstance],
-    execution_authorized: bool,
-    execute: bool,
     telemetry: Telemetry,
+    assert_fence: Callable[[], None],
 ) -> tuple[list[ProviderOperationOutcome], list[dict[str, Any]], set[str]]:
     """Replay safe creates and fence creates not yet visible in inventory."""
 
-    if not execution_authorized or provider_state is None:
+    if provider_state is None:
         return [], [], set()
     results = list(provider_state.reconcile_provider_inventory(jobs))
     replay_results = apply_prepared_provider_operations(
         provider_state,
         provider,
         source="prepared-replay",
-        allowed_kinds={"create"} if execute else set(),
+        assert_fence=assert_fence,
         allowed_stop_operation_ids=set(),
         telemetry=telemetry,
     )
@@ -554,13 +551,24 @@ def reconcile_provider_operation_inventory(
 
 
 @dataclass(frozen=True)
+class StopPlan:
+    requested: tuple[str, ...]
+    allowed: tuple[str, ...]
+    sandbox: tuple[str, ...]
+    blocked: tuple[str, ...]
+    blocked_detach: tuple[str, ...]
+    unreachable: tuple[str, ...]
+    cancel: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class DrainReconcileOutcome:
-    pending_drain_intents: list[DrainIntent]
-    active_drain_intents: list[DrainIntent]
-    drain_results: list[dict[str, Any]]
-    drain_ready_stop_job_ids: list[str]
-    canceled_drain_job_ids: list[str]
-    detach_results: list[dict[str, Any]]
+    pending_drain_intents: list[DrainIntent] = field(default_factory=list)
+    active_drain_intents: list[DrainIntent] = field(default_factory=list)
+    drain_results: list[dict[str, Any]] = field(default_factory=list)
+    drain_ready_stop_job_ids: list[str] = field(default_factory=list)
+    canceled_drain_job_ids: list[str] = field(default_factory=list)
+    detach_results: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _detach_draining_worker_routes(
@@ -615,10 +623,7 @@ def reconcile_drain_intents(
     provider_state: AutoscalerStateStore,
     operation_deployment_id: str,
     nodes: list[SandboxNode],
-    stop_job_ids: tuple[str, ...],
-    sandbox_stop_job_ids: tuple[str, ...],
-    unreachable_stop_job_id_set: set[str],
-    irreversible_stop_job_ids: set[str],
+    stops: StopPlan,
     quarantined_job_ids: set[str],
     route_reservations: dict[str, tuple[SandboxRoute, ...]],
     remaining_detach_budget: int,
@@ -629,81 +634,42 @@ def reconcile_drain_intents(
     post_gateway_detach: Callable[..., dict[str, Any]],
 ) -> DrainReconcileOutcome:
     nodes_by_job_id = {node.job_id: node for node in nodes}
-    pending_drain_intents = provider_state.pending_drain_intents(
-        deployment_id=operation_deployment_id
-    )
-    desired_stop_job_ids = set(stop_job_ids)
-    for intent in pending_drain_intents:
-        node = nodes_by_job_id.get(intent.job_id)
-        if (
-            intent.state == "active"
-            and intent.job_id not in desired_stop_job_ids
-            and intent.job_id not in irreversible_stop_job_ids
-            and node is not None
-            and node.heartbeat is not None
-            and node.heartbeat_fresh
-        ):
-            provider_state.begin_drain_cancellation(
-                deployment_id=intent.deployment_id, job_id=intent.job_id
+    for job_id in stops.cancel:
+        provider_state.begin_drain_cancellation(deployment_id=operation_deployment_id, job_id=job_id)
+    unreachable = set(stops.unreachable)
+    sandbox = set(stops.sandbox)
+    for job_id in stops.allowed:
+        if job_id not in unreachable:
+            provider_state.prepare_drain_intent(
+                deployment_id=operation_deployment_id, job_id=job_id,
+                role="sandbox" if job_id in sandbox else "builder",
             )
 
-    sandbox_stop_set = set(sandbox_stop_job_ids)
-    for job_id in stop_job_ids:
-        if job_id in unreachable_stop_job_id_set:
-            continue
-        provider_state.prepare_drain_intent(
-            deployment_id=operation_deployment_id,
-            job_id=job_id,
-            role="sandbox" if job_id in sandbox_stop_set else "builder",
-        )
-
-    pending_drain_intents = provider_state.pending_drain_intents(
-        deployment_id=operation_deployment_id
-    )
-    drain_results: list[dict[str, Any]] = []
-    drain_ready_stop_job_ids: list[str] = []
-    canceled_drain_job_ids: list[str] = []
-    detach_results: list[dict[str, Any]] = []
-
-    for intent in pending_drain_intents:
+    outcome = DrainReconcileOutcome()
+    for intent in provider_state.pending_drain_intents(deployment_id=operation_deployment_id):
+        draining = intent.state == "active"
         node = nodes_by_job_id.get(intent.job_id)
         heartbeat = node.heartbeat if node is not None else None
         node_url = str(heartbeat.node_url or "").strip() if heartbeat else ""
         response: dict[str, Any] = {}
         error = ""
-        if intent.state == "active" and intent.job_id in unreachable_stop_job_id_set:
+        if draining and intent.job_id in unreachable:
             error = "unreachable stale-node stop proof selected"
-        elif intent.state == "active" and intent.job_id in quarantined_job_ids:
+        elif draining and intent.job_id in quarantined_job_ids:
             error = "guest continuity is unverified; drain cannot authorize termination"
         elif not node_url:
             error = "fresh node heartbeat has no node URL"
         else:
             try:
-                if intent.state == "canceling":
-                    response = post_node_drain(
-                        node_url,
-                        intent.token,
-                        draining=False,
-                        bearer_token=node_control_bearer_token,
-                    )
-                elif node_control_bearer_token is None:
-                    response = post_node_drain(node_url, intent.token)
-                else:
-                    response = post_node_drain(
-                        node_url,
-                        intent.token,
-                        bearer_token=node_control_bearer_token,
-                    )
+                response = post_node_drain(
+                    node_url, intent.token, draining=draining, bearer_token=node_control_bearer_token,
+                )
             except Exception as exc:
                 error = str(exc)
 
-        drain_acknowledged = bool(
-            intent.state == "active"
-            and not error
-            and drain_response_acknowledges(response, token=intent.token, draining=True)
-        )
+        acknowledged = not error and drain_response_acknowledges(response, token=intent.token, draining=draining)
         if (
-            drain_acknowledged
+            draining and acknowledged
             and intent.role == "sandbox"
             and heartbeat is not None
             and STORAGE_NATIVE_CAPABILITY in heartbeat.capabilities
@@ -718,131 +684,68 @@ def reconcile_drain_intents(
                 gateway_control_bearer_token=gateway_control_bearer_token,
                 post_gateway_detach=post_gateway_detach,
             )
-            detach_results.extend(worker_detaches)
+            outcome.detach_results.extend(worker_detaches)
 
-        cancellation_acknowledged = False
-        ready = False
-        if intent.state == "canceling":
-            cancellation_acknowledged = bool(
-                not error
-                and drain_response_acknowledges(
-                    response, token=intent.token, draining=False
-                )
-            )
-            if cancellation_acknowledged:
-                provider_state.retire_drain_intent(
-                    deployment_id=intent.deployment_id, job_id=intent.job_id
-                )
-                canceled_drain_job_ids.append(intent.job_id)
-        else:
-            ready = (
-                not error
-                and node is not None
-                and node_drain_ready(node, intent.token)
-            )
-            if ready:
-                drain_ready_stop_job_ids.append(intent.job_id)
+        # Only a heartbeat can authorize a drain stop. Reopening requires the
+        # node to acknowledge this exact cancellation token.
+        ready = draining and not error and node is not None and node_drain_ready(node, intent.token)
+        canceled = not draining and acknowledged
+        if canceled:
+            provider_state.retire_drain_intent(deployment_id=intent.deployment_id, job_id=intent.job_id)
+            outcome.canceled_drain_job_ids.append(intent.job_id)
+        if ready:
+            outcome.drain_ready_stop_job_ids.append(intent.job_id)
+        outcome.drain_results.append({
+            "jobId": intent.job_id, "role": intent.role, "action": "drain" if draining else "undrain",
+            "nodeUrl": node_url, "requestSucceeded": not error, "heartbeatReady": ready,
+            "cancellationAcknowledged": canceled, "error": error,
+        })
 
-        drain_results.append(
-            {
-                "jobId": intent.job_id,
-                "role": intent.role,
-                "action": ("undrain" if intent.state == "canceling" else "drain"),
-                "nodeUrl": node_url,
-                "requestSucceeded": not error,
-                "heartbeatReady": ready,
-                "cancellationAcknowledged": cancellation_acknowledged,
-                "error": error,
-            }
-        )
-
-    pending_drain_intents = provider_state.pending_drain_intents(
-        deployment_id=operation_deployment_id
-    )
-    active_drain_intents = [
-        intent for intent in pending_drain_intents if intent.state == "active"
-    ]
-    return DrainReconcileOutcome(
-        pending_drain_intents=pending_drain_intents,
-        active_drain_intents=active_drain_intents,
-        drain_results=drain_results,
-        drain_ready_stop_job_ids=drain_ready_stop_job_ids,
-        canceled_drain_job_ids=canceled_drain_job_ids,
-        detach_results=detach_results,
-    )
+    pending = provider_state.pending_drain_intents(deployment_id=operation_deployment_id)
+    outcome.pending_drain_intents.extend(pending)
+    outcome.active_drain_intents.extend(intent for intent in pending if intent.state == "active")
+    return outcome
 
 
 def journal_create_operations(
-    *,
     provider_state: AutoscalerStateStore,
     provider: ComputeProvider,
-    operation_deployment_id: str,
-    sandbox_create_intents: list[InstanceCreateIntent],
-    builder_create_intents: list[InstanceCreateIntent],
-) -> tuple[
-    list[ProviderOperation],
-    list[InstanceCreateIntent],
-    list[InstanceCreateIntent],
-]:
-    journaled: list[ProviderOperation] = []
-    labeled_sandbox: list[InstanceCreateIntent] = []
-    labeled_builder: list[InstanceCreateIntent] = []
-    for role, intents, destination in (
-        ("sandbox", sandbox_create_intents, labeled_sandbox),
-        ("builder", builder_create_intents, labeled_builder),
-    ):
-        for intent in intents:
-            intent_key = provider_state.allocate_operation_intent_key(
-                deployment_id=operation_deployment_id,
-                kind="create",
-                base_key=f"{role}:{intent.seed}",
-            )
-            operation_id = stable_provider_operation_id(
-                operation_deployment_id, "create", intent_key
-            )
-            labeled = with_provider_operation_label(
-                intent, operation_id, deployment_id=operation_deployment_id
-            )
-            operation = provider_state.prepare_operation(
-                intent_key=intent_key,
-                kind="create",
-                deployment_id=operation_deployment_id,
-                role=role,
-                request=provider.render_create_request([labeled]),
-            )
-            journaled.append(operation)
-            destination.append(labeled)
-    return journaled, labeled_sandbox, labeled_builder
+    deployment_id: str,
+    intents: list[InstanceCreateIntent],
+) -> list[InstanceCreateIntent]:
+    labeled = []
+    for intent in intents:
+        key = provider_state.allocate_operation_intent_key(
+            deployment_id=deployment_id, kind="create", base_key=f"{intent.role}:{intent.seed}",
+        )
+        operation_id = stable_provider_operation_id(deployment_id, "create", key)
+        intent = with_provider_operation_label(intent, operation_id, deployment_id=deployment_id)
+        provider_state.prepare_operation(
+            intent_key=key, kind="create", deployment_id=deployment_id,
+            role=intent.role, request=provider.render_create_request([intent]),
+        )
+        labeled.append(intent)
+    return labeled
 
 
 def journal_stop_operations(
     *,
     provider_state: AutoscalerStateStore,
     operation_deployment_id: str,
-    drain_ready_stop_job_ids: list[str],
-    unreachable_stop_job_ids: tuple[str, ...],
-    sandbox_stop_job_ids: tuple[str, ...],
-    active_drain_intents: list[DrainIntent],
+    stops: StopPlan,
+    outcome: DrainReconcileOutcome,
     stop_nodes_by_job_id: dict[str, SandboxNode],
     route_reservations: dict[str, tuple[SandboxRoute, ...]],
 ) -> list[ProviderOperation]:
     journaled: list[ProviderOperation] = []
-    stop_ids_to_journal = tuple(
-        dict.fromkeys([*drain_ready_stop_job_ids, *unreachable_stop_job_ids])
-    )
-    unreachable_set = set(unreachable_stop_job_ids)
-    sandbox_stop_set = set(sandbox_stop_job_ids)
-    drain_intents_by_job = {intent.job_id: intent for intent in active_drain_intents}
-    for job_id in stop_ids_to_journal:
-        unreachable_ready = job_id in unreachable_set
-        drain_intent = drain_intents_by_job.get(job_id)
-        role = (
-            drain_intent.role
-            if drain_intent is not None and not unreachable_ready
-            else ("sandbox" if job_id in sandbox_stop_set else "builder")
-        )
+    unreachable = set(stops.unreachable)
+    sandbox = set(stops.sandbox)
+    active = {intent.job_id: intent for intent in outcome.active_drain_intents}
+    for job_id in dict.fromkeys((*outcome.drain_ready_stop_job_ids, *stops.unreachable)):
+        drain_intent = active.get(job_id)
         request: dict[str, Any] = {"type": "bulk", "items": [{"id": job_id}]}
-        if unreachable_ready:
+        if job_id in unreachable:
+            role = "sandbox" if job_id in sandbox else "builder"
             node = stop_nodes_by_job_id[job_id]
             reference = unreachable_node_reference(node)
             request.update(
@@ -866,6 +769,7 @@ def journal_stop_operations(
                 f"drain-ready job has no durable intent: {job_id}"
             )
         else:
+            role = drain_intent.role
             request.update({"drainToken": drain_intent.token, "drainReady": True})
             intent_key = f"{role}:{job_id}:{drain_intent.token}"
         journaled.append(

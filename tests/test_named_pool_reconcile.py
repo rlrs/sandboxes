@@ -20,8 +20,7 @@ from sandboxes.deployment import (
     GPU_VRAM_MB_LABEL,
     POOL_LABEL,
 )
-from sandboxes.gateway.asgi import _json_response, _register_gpu_job_routes
-from sandboxes.gateway.state import GatewayError
+from sandboxes.gateway.asgi import create_gateway_app
 from sandboxes.gateway.auth import is_sdk_api_request
 from sandboxes.gpu_jobs import GpuJobService, PrefixArtifactUrlSigner
 from tests.support import postgres_gpu_job_store, requires_postgres
@@ -98,7 +97,6 @@ class GpuJobsGatewayRoutesAndAuthTests(unittest.TestCase):
     @requires_postgres
     def test_route_dispatcher_full_lifecycle(self) -> None:
         from types import SimpleNamespace
-        from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
         svc = GpuJobService(
@@ -106,20 +104,11 @@ class GpuJobsGatewayRoutesAndAuthTests(unittest.TestCase):
             signer=PrefixArtifactUrlSigner("https://artifacts.example.test"),
             clock=lambda: NOW,
         )
-        app = FastAPI()
-        state = SimpleNamespace(gpu_jobs_service=svc)
-
-        async def _native(request, handler, **_kwargs):
-            try:
-                return await handler(state, None)
-            except GatewayError as exc:
-                return _json_response(exc.payload, status=exc.status, headers=exc.headers)
-
-        _register_gpu_job_routes(app, _native)
-        client = TestClient(app)
-
-        # Non-matching route returns 404.
-        self.assertEqual(client.get("/v1/sandboxes").status_code, HTTPStatus.NOT_FOUND)
+        state = SimpleNamespace(
+            gpu_jobs_service=svc, routing_store=None, disable_auth=True, telemetry=None, allow_http_keep_alive=False,
+        )
+        client = TestClient(create_gateway_app(state, SimpleNamespace()))
+        self.assertEqual(client.get("/v1/unknown").status_code, HTTPStatus.NOT_FOUND)
 
         # Empty claim returns 204 No Content.
         resp = client.post("/v1/gpu-jobs:claim", json={"worker_id": "w-1"})
@@ -311,7 +300,7 @@ class NamedPoolReconcilerTests(unittest.TestCase):
                 "ucloud-serverless": serverless_provider,
             },
             heartbeats=heartbeats,
-            sandbox_demand=demand,
+            sandbox_demands={"ucloud-mig": demand},
             queued_gpu_jobs=queued_jobs,
             base_policy=ScalePolicy(),
             deployment_id="dep-1",
@@ -373,7 +362,7 @@ class NamedPoolReconcilerTests(unittest.TestCase):
             {"ucloud-mig": mig_pool},
             providers={"ucloud-mig": dry_provider},
             heartbeats={},
-            sandbox_demand=demand,
+            sandbox_demands={"ucloud-mig": demand},
             base_policy=ScalePolicy(),
             deployment_id="dep-1",
             execute=False,
@@ -389,7 +378,7 @@ class NamedPoolReconcilerTests(unittest.TestCase):
             {"ucloud-mig": mig_pool},
             providers={"ucloud-mig": live_provider},
             heartbeats={},
-            sandbox_demand=demand,
+            sandbox_demands={"ucloud-mig": demand},
             base_policy=ScalePolicy(),
             deployment_id="dep-1",
             execute=True,

@@ -25,7 +25,6 @@ from .networking import stable_hostname
 from .models import (
     ResourceQuantity,
     SandboxNode,
-    ScaleAction,
     ScaleDecision,
     ScalePolicy,
     utc_now,
@@ -33,7 +32,7 @@ from .models import (
 from .policy import (
     retiring_stop_candidates,
     past_idle_grace,
-    planned_stops,
+    ScaleActions,
     unreachable_node_stop_ready,
 )
 from .providers.base import InstanceCreateIntent
@@ -187,124 +186,39 @@ def evaluate_builder_scale(
         builder_nodes, pending_builds=pending_builds, prepared_builders=prepared_builders,
     )
     desired_nodes = min(requested_nodes, max_builder_nodes)
-    actions: list[ScaleAction] = []
-    reasons: list[str] = []
+    plan = ScaleActions()
     if requested_nodes > max_builder_nodes:
-        reasons.append(
-            f"builder demand requests {requested_nodes} node(s), capped by "
-            f"max_builder_nodes={max_builder_nodes}"
-        )
-
-    if unreachable_stop_candidates:
-        job_ids = tuple(node.job_id for node in unreachable_stop_candidates)
-        reason = "unreachable empty builder node(s) exceeded the eviction lease"
-        actions.append(
-            ScaleAction(
-                kind="stop",
-                count=len(job_ids),
-                job_ids=job_ids,
-                reason=reason,
-            )
-        )
-        reasons.append(reason)
-
-    if retiring_candidates:
-        job_ids = tuple(node.job_id for node in retiring_candidates)
-        reason = "idle builder node(s) are retiring (repeated reboots)"
-        actions.append(
-            ScaleAction(
-                kind="stop",
-                count=len(job_ids),
-                job_ids=job_ids,
-                reason=reason,
-            )
-        )
-        reasons.append(reason)
+        plan.reasons.append(f"builder demand requests {requested_nodes} node(s), capped by max_builder_nodes={max_builder_nodes}")
+    plan.stop(unreachable_stop_candidates, "unreachable empty builder node(s) exceeded the eviction lease")
+    plan.stop(retiring_candidates, "idle builder node(s) are retiring (repeated reboots)")
 
     if desired_nodes > 0:
+        details = f"({pending_builds} pending build(s), {prepared_builders} prepared builder(s))"
         if total_nodes < desired_nodes:
-            create_count = min(
-                desired_nodes - total_nodes,
-                max(0, max_builder_nodes - total_nodes),
-                max(0, policy.max_create_per_cycle),
+            plan.create(
+                min(desired_nodes - total_nodes, policy.max_create_per_cycle),
+                f"builder demand needs {desired_nodes} builder node(s) {details}",
             )
-            if create_count > 0:
-                reason = (
-                    f"builder demand needs {desired_nodes} builder node(s) "
-                    f"({pending_builds} pending build(s), "
-                    f"{prepared_builders} prepared builder(s))"
-                )
-                actions.append(
-                    ScaleAction(kind="create", count=create_count, reason=reason)
-                )
-                reasons.append(reason)
-        elif (
-            total_nodes >= max_builder_nodes
-            and len(ready_nodes) + len(provisioning_nodes) < desired_nodes
-        ):
-            reasons.append(f"max_builder_nodes={max_builder_nodes} reached")
+        elif total_nodes >= max_builder_nodes and len(ready_nodes) + len(provisioning_nodes) < desired_nodes:
+            plan.reasons.append(f"max_builder_nodes={max_builder_nodes} reached")
         elif total_nodes == desired_nodes:
-            reasons.append(
-                f"builder pool meets capped node target={desired_nodes} "
-                f"({pending_builds} pending build(s), "
-                f"{prepared_builders} prepared builder(s))"
-            )
+            plan.reasons.append(f"builder pool meets capped node target={desired_nodes} {details}")
 
-    planned = planned_stops(actions)
-    excess_nodes = max(0, total_nodes - planned - desired_nodes)
-    stop_budget = min(excess_nodes, max(0, policy.max_stop_per_cycle - planned))
-    if stop_budget > 0:
-        already_stopping = {
-            job_id
-            for action in actions
-            if action.kind == "stop"
-            for job_id in action.job_ids
-        }
-        stop_candidates = sorted(
-            (
-                node
-                for node in ready_nodes
-                if node.job_id not in already_stopping
-                and node.is_idle
-                and past_idle_grace(
-                    node,
-                    idle_seconds=policy.builder_scale_down_idle_seconds,
-                    now=now,
-                )
-            ),
-            key=lambda node: (
-                node.heartbeat.idle_since
-                if node.heartbeat is not None and node.heartbeat.idle_since is not None
-                else now,
-                node.job_id,
-            ),
-        )[:stop_budget]
-        if stop_candidates:
-            job_ids = tuple(node.job_id for node in stop_candidates)
-            reason = "idle builder node(s) exceed pending image build demand"
-            actions.append(
-                ScaleAction(
-                    kind="stop",
-                    count=len(job_ids),
-                    job_ids=job_ids,
-                    reason=reason,
-                )
-            )
-            reasons.append(reason)
-
-    if not actions and not reasons:
-        reasons.append("builder pool matches demand and policy")
+    stopping = plan.stops
+    remaining = min(total_nodes - desired_nodes, policy.max_stop_per_cycle) - len(stopping)
+    if remaining > 0:
+        already_stopping = set(stopping)
+        idle = [
+            node for node in ready_nodes if node.job_id not in already_stopping and node.is_idle
+            and past_idle_grace(node, idle_seconds=policy.builder_scale_down_idle_seconds, now=now)
+        ]
+        idle.sort(key=lambda node: ((node.heartbeat.idle_since if node.heartbeat else None) or now, node.job_id))
+        plan.stop(idle[:remaining], "idle builder node(s) exceed pending image build demand")
 
     return ScaleDecision(
-        actions=tuple(actions),
-        ready_nodes=len(ready_nodes),
-        provisioning_nodes=len(provisioning_nodes),
-        total_nodes=total_nodes,
-        pending_resources=ResourceQuantity(),
-        desired_resources=ResourceQuantity(),
-        projected_free_resources=ResourceQuantity(),
-        resource_deficit=ResourceQuantity(),
-        reasons=tuple(reasons),
+        actions=tuple(plan.actions), ready_nodes=len(ready_nodes),
+        provisioning_nodes=len(provisioning_nodes), total_nodes=total_nodes,
+        reasons=tuple(plan.reasons) or ("builder pool matches demand and policy",),
     )
 
 

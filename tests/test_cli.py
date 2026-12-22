@@ -19,10 +19,12 @@ from sandboxes.autoscaler_state import (
     AutoscalerStateStore,
 )
 from sandboxes.cli import read_public_ssh_key_file
-from sandboxes.config import DeploymentConfig
+from sandboxes.config import DedicatedSandboxConfig, DeploymentConfig
 from sandboxes.control_state import ControlStateStore
 from sandboxes.deployment import package_version
 from sandboxes.models import (
+    GpuCapacity,
+    GpuSpec,
     NodeHeartbeat,
     ResourceQuantity,
     SandboxDemand,
@@ -30,8 +32,11 @@ from sandboxes.models import (
     ScalePolicy,
     utc_now,
 )
+from sandboxes.pools import WorkerPoolConfig
+from sandboxes.providers.base import ProviderMutationResult
 from sandboxes.routing import (
     SandboxRoute,
+    sandbox_demand_from_routing_state,
 )
 from sandboxes.providers.ucloud.api import UCloudError
 from sandboxes.providers.ucloud.config import UCloudSettings
@@ -213,7 +218,7 @@ def reconcile(
         provider_state=state,
         provider_mutations_allowed=True,
         **values,
-    )
+    ).report
 
 
 def allow_fixture_mutations(test):
@@ -560,6 +565,35 @@ class CliTests(unittest.TestCase):
                              not stopped and probe is not None)
 
     @requires_postgres
+    def test_gpu_capacity_acknowledges_only_matching_unchanged_pending_rows(self) -> None:
+        with temporary_root() as root:
+            pool = WorkerPoolConfig(name="gpu", gpu=GpuCapacity(model="test", count=1))
+            config = ucloud_config(data_root=str(root), pools={pool.name: pool})
+            store = routing_store_for(self, config.routing_file())
+            journal = AutoscalerStateStore(config.routing_file())
+            shape = ResourceQuantity(vcpu=1, memory_mb=1024, disk_mb=1024)
+            for name in ("served", "retried", "unmatched"):
+                store.upsert_pending(name, shape, gpu=GpuSpec(model="other" if name == "unmatched" else "test"))
+            snapshot = store.load()
+            provider = SimpleNamespace(
+                list_instances=lambda: [],
+                render_create_request=lambda intents: {},
+                create=lambda request: ProviderMutationResult(status="accepted", instance_ids=("gpu-1",)),
+            )
+            with journal.process_lock():
+                result = cli.run_reconcile_cycle(
+                    config, autoscaler_args(write_jobs(root), config.routing_file()),
+                    provider=hetzner_provider(SimpleNamespace()), provider_state=journal, provider_mutations_allowed=True,
+                    named_providers={pool.name: provider}, demand=sandbox_demand_from_routing_state(snapshot),
+                    routing_store=store,
+                )
+                store.upsert_pending("retried", shape, gpu=GpuSpec(model="test"))
+                store.consume_pending_demand(result.fulfilled_demand(snapshot))
+            self.assertEqual(result.create_count, 1)
+            self.assertEqual(result.plan.shared.creates, 0)
+            self.assertEqual(set(store.load().pending), {"retried", "unmatched"})
+
+    @requires_postgres
     @allow_fixture_mutations
     def test_autoscaler_once_reports_each_vm_init_outcome(self) -> None:
         # One cycle runs its init attempts to the end: the printed result and
@@ -580,7 +614,9 @@ class CliTests(unittest.TestCase):
             ):
                 exit_code = cli.main([
                     "autoscaler", "--config", str(write_ucloud_config(
-                        root, deployment_id="prod-a")),
+                        root, deployment_id="prod-a",
+                        dedicated_sandbox=DedicatedSandboxConfig(enabled=True, product_id="dedicated"),
+                    )),
                     "--jobs-file", str(jobs_file), "--execute", "--once",
                     "--output", "json",
                 ])
@@ -590,6 +626,8 @@ class CliTests(unittest.TestCase):
             ).load_bootstrap_records()["42"]
 
         self.assertEqual(exit_code, 0)
+        self.assertEqual(payload["dedicatedDecision"]["totalNodes"], 0)
+        self.assertFalse(any(key.startswith("raw") for key in payload))
         self.assertEqual(
             [(item["jobId"], item["status"]) for item in payload["bootstrapResults"]],
             [("42", "failed")],

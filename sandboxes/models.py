@@ -855,6 +855,9 @@ class SandboxPlacementRequest:
     resource_class: str = "shared"
     gpu: GpuSpec | None = None
 
+    # Correlate a pool's successful create with the original pending row.
+    sandbox_id: str = field(default="", compare=False)
+
     def __post_init__(self) -> None:
         if isinstance(self.count, bool) or not isinstance(self.count, int):
             raise ValueError("placement request count must be an integer")

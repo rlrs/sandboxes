@@ -18,7 +18,8 @@ class AutoscalerPorts:
     """
 
     load_instances: Callable[..., list[ProviderInstance]]
-    read_required_token_file: Callable[[Any, str], str]
+    read_required_token_file: Callable[[Any, str], str | None]
+    fetch_queued_gpu_jobs: Callable[[str, str | None], list[dict[str, Any]]]
     post_node_drain: Callable[..., dict[str, Any]]
     post_gateway_migration: Callable[..., dict[str, Any]]
     post_gateway_detach: Callable[..., dict[str, Any]]
@@ -31,7 +32,6 @@ class AutoscalerPorts:
     vm_init_options_for_node: Callable[..., Any]
     apply_bootstrap_requirements: Callable[[Any], Any]
     execute_bootstrap_phase: Callable[..., tuple[dict[str, Any], list[dict[str, Any]]]]
-    compute_provider_from_args: Callable[..., Any]
     node_to_dict: Callable[[Any], dict[str, Any]]
     scale_decision_to_dict: Callable[[Any], dict[str, Any]]
     dashboard_scale_policy_to_dict: Callable[[Any], dict[str, Any]]

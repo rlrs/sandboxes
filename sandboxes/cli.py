@@ -4,7 +4,7 @@ import argparse
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -27,28 +27,25 @@ from .agent import default_node_id, detect_job_id, fetch_node_agent_heartbeat
 from .autoscaler import (
     AutoscalerPorts,
     CREATE_QUOTA_BACKOFF as CREATE_QUOTA_BACKOFF,
-    PoolReconcileOutcome,
     apply_route_reservations_to_heartbeats as apply_route_reservations_to_heartbeats,
     probe_nodes as _autoscaler_probe_nodes,
     probe_unreachable_node as _autoscaler_probe_unreachable_node,
     provider_for_pool as _autoscaler_provider_for_pool,
     quota_blocked_roles as quota_blocked_roles,
-    reconcile_named_pools as _autoscaler_reconcile_named_pools,
-    run_reconcile_cycle as _autoscaler_run_reconcile_cycle,
+    CycleResult,
+    ReconcileCycle,
     sandbox_route_reservations as sandbox_route_reservations,
     should_include_job as should_include_job,
 )
 from .autoscaler_state import (
     AutoscalerStateError,
-    AutoscalerProcessLock,
     AutoscalerStateStore,
 )
 from .bootstrap import (
     VmBootstrapIntent,
     VmBootstrapRecord,
     mark_bootstrap_attempt,
-    mark_bootstrap_failure,
-    mark_bootstrap_success,
+    finish_bootstrap_attempt,
 )
 from .config import DEFAULT_INSTALL_ROOT, DeploymentConfig
 from .control_state import (
@@ -84,12 +81,10 @@ from .registry_disk import (
 from .metrics import (
     MetricsStore,
     record_autoscaler_cycle,
-    record_vm_submitted,
 )
 from .models import (
     NodeHeartbeat,
     ResourceQuantity,
-    SandboxDemand,
     SandboxNode,
     ScalePolicy,
     ProviderInstance,
@@ -97,7 +92,6 @@ from .models import (
 )
 from .providers.base import (
     ComputeProvider,
-    InstanceCreateIntent,
     ProviderError,
 )
 from .providers.loader import load_external_provider
@@ -130,6 +124,7 @@ from .vm_init import (
     DEFAULT_MAX_CONCURRENT_IMAGE_PULLS,
     DEFAULT_STORAGE_NATIVE_MAX_UBLK_DEVICES,
     VmInitOptions,
+    VmInitRunResult,
     render_vm_init_script,
     run_init_over_ssh,
     stage_vm_init_package_over_ssh,
@@ -1099,45 +1094,20 @@ def cmd_init_vm(args: argparse.Namespace) -> int:
     if args.execute:
         if not plan.runnable or not plan.command:
             raise ValueError(plan.reason)
-        effective_options = options
-        stage_result = stage_vm_init_package_over_ssh(
-            plan.command,
-            options,
-            timeout_seconds=max(1, args.timeout_seconds),
+        stage, run, _ = _stage_and_run(
+            plan.command, options, timeout_seconds=max(1, args.timeout_seconds),
             private_key_file=args.ssh_private_key_file,
         )
-        result["packageStage"] = {
-            "localPath": str(stage_result.local_path),
-            "remotePath": stage_result.remote_path,
-            "command": list(stage_result.command),
-            "returncode": stage_result.returncode,
-            "reused": stage_result.reused,
-        }
-        if stage_result.returncode != 0:
-            raise ValueError(
-                f"remote package staging failed with exit code {stage_result.returncode}"
-            )
-        effective_options = replace(
-            options,
-            package_spec=stage_result.remote_path,
-            package_sha256=stage_result.package_sha256,
-        )
-        run_result = run_init_over_ssh(
-            plan.command,
-            render_vm_init_script(effective_options),
-            timeout_seconds=max(1, args.timeout_seconds),
-            private_key_file=args.ssh_private_key_file,
-        )
+        if run is None:
+            raise ValueError(f"remote package staging failed with exit code {stage['returncode']}")
+        if run.returncode:
+            raise ValueError(f"remote init failed with exit code {run.returncode}")
+        stage.pop("durationMs")
+        result["packageStage"] = stage
         result["run"] = {
-            "command": list(run_result.command),
-            "returncode": run_result.returncode,
-            "initPhasesMs": dict(run_result.phase_durations_ms),
-            "initTotalMs": run_result.total_duration_ms,
+            "command": list(run.command), "returncode": run.returncode,
+            "initPhasesMs": dict(run.phase_durations_ms), "initTotalMs": run.total_duration_ms,
         }
-        if run_result.returncode != 0:
-            raise ValueError(
-                f"remote init failed with exit code {run_result.returncode}"
-            )
 
     if args.output == "json":
         print_json(result)
@@ -1293,36 +1263,27 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
     if not provider.scope_id:
         raise ValueError("provider.scope_id is required")
     route_file = config.routing_file()
-    metrics_file = route_file
     interval = config.autoscaler_interval_seconds
     cycle = 0
     last_registry_disk_state = "ok"
     execution_requested = bool(args.execute)
     reject_mutating_jobs_fixture(args, execution_requested=execution_requested)
     metrics_store = MetricsStore(route_file)
-    provider_state = (
-        AutoscalerStateStore(route_file)
-        if execution_requested
-        else None
-    )
-    registry_usage_store = (
-        RegistryUsageStore(route_file)
-        if execution_requested
-        else None
-    )
-    process_lock: AutoscalerProcessLock | None = (
-        provider_state.process_lock() if provider_state is not None else None
-    )
+    provider_state = AutoscalerStateStore(route_file) if execution_requested else None
+    registry_usage_store = RegistryUsageStore(route_file) if execution_requested else None
+    process_lock = provider_state.process_lock() if provider_state else None
     bootstrap_coordinator = (
-        _VmBootstrapCoordinator(
+        VmBootstrapCoordinator(
             max(1, config.autoscaler_max_init_per_cycle),
-            metrics_store,
             telemetry=telemetry,
         )
         if (args.execute and not args.once and config.autoscaler_max_init_per_cycle > 0)
         else None
     )
-    named_pool_providers = _build_named_pool_providers(config)
+    named_pool_providers = {
+        name: _autoscaler_provider_for_pool(pool, deployment_id=config.deployment_id)
+        for name, pool in sorted(config.pools.items()) if pool.enabled and pool.provider is not None
+    }
 
     def assert_process_fence() -> None:
         if process_lock is None or not process_lock.held:
@@ -1333,35 +1294,15 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
             cycle += 1
             if process_lock is not None and not process_lock.held:
                 process_lock.acquire(blocking=False)
-            if (
-                args.once
-                and execution_requested
-                and process_lock is not None
-                and not process_lock.held
-            ):
-                raise AutoscalerStateError(
-                    "another local autoscaler process holds the controller lock"
-                )
-            controller_active = bool(process_lock is not None and process_lock.held)
+            controller_active = process_lock is not None and process_lock.held
+            if args.once and execution_requested and not controller_active:
+                raise AutoscalerStateError("another local autoscaler process holds the controller lock")
             routing_store = open_routing_store(route_file)
-            if controller_active and execution_requested:
+            if controller_active:
                 assert_process_fence()
-            routing_state = routing_store.load()
-            pending_snapshot = list(routing_state.pending.values())
-            capacity_pending_snapshot = [
-                item for item in pending_snapshot if item.is_capacity_demand
-            ]
-            pending_image_build_snapshot = list(routing_state.image_builds.values())
-            prepared_builder_snapshot = list(routing_state.prepared_builders.values())
-            program_request_snapshot = routing_store.program_requests_readonly()
-            demand = sandbox_demand_from_routing_state(routing_state)
-            route_reservations = sandbox_route_reservations(
-                routing_state.sandboxes.values()
-            )
-            pending_image_builds = len(pending_image_build_snapshot)
-            prepared_builder_count = sum(
-                item.count for item in prepared_builder_snapshot
-            )
+            snapshot = routing_store.load()
+            demand = sandbox_demand_from_routing_state(snapshot)
+            prepared = sum(item.count for item in snapshot.prepared_builders.values())
             try:
                 with telemetry.span(
                     "autoscaler.reconcile",
@@ -1369,54 +1310,29 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                         "autoscaler.cycle": cycle,
                         "autoscaler.controller_active": controller_active,
                         "autoscaler.execute": execution_requested,
-                        "autoscaler.pending_sandboxes": len(pending_snapshot),
-                        "autoscaler.pending_image_builds": pending_image_builds,
+                        "autoscaler.pending_sandboxes": len(snapshot.pending),
+                        "autoscaler.pending_image_builds": len(snapshot.image_builds),
                     },
                 ) as reconcile_span:
-                    result = run_reconcile_cycle(
-                        config,
-                        args,
-                        provider=provider,
-                        demand=demand,
-                        pending_image_builds=pending_image_builds,
-                        prepared_builder_count=prepared_builder_count,
-                        metrics_store=metrics_store,
-                        provider_state=provider_state,
-                        provider_mutations_allowed=controller_active,
-                        route_reservations=route_reservations,
-                        sandbox_routes=tuple(routing_state.sandboxes.values()),
-                        program_requests=tuple(program_request_snapshot),
+                    outcome = run_reconcile_cycle(
+                        config, args, provider=provider, named_providers=named_pool_providers, demand=demand,
+                        pending_image_builds=len(snapshot.image_builds), prepared_builder_count=prepared,
+                        metrics_store=metrics_store, provider_state=provider_state,
+                        provider_mutations_allowed=controller_active, provider_fence=assert_process_fence,
+                        route_reservations=sandbox_route_reservations(snapshot.sandboxes.values()),
+                        sandbox_routes=tuple(snapshot.sandboxes.values()),
+                        program_requests=tuple(routing_store.program_requests_readonly()),
                         pending_wake_sandbox_ids={
-                            item.sandbox_id.removeprefix("__wake__:")
-                            for item in pending_snapshot
+                            item.sandbox_id.removeprefix("__wake__:") for item in snapshot.pending.values()
                             if item.sandbox_id.startswith("__wake__:")
                         },
-                        bootstrap_coordinator=bootstrap_coordinator,
-                        provider_fence=assert_process_fence,
-                        telemetry=telemetry,
-                        routing_store=routing_store,
+                        bootstrap_coordinator=bootstrap_coordinator, telemetry=telemetry, routing_store=routing_store,
                     )
-                    named_pool_outcomes = _reconcile_deployment_named_pools(
-                        config,
-                        providers=named_pool_providers,
-                        demand=demand,
-                        execute=bool(controller_active and execution_requested),
-                        provider_fence=assert_process_fence,
-                    )
-                    result["namedPools"] = [
-                        outcome.to_dict() for outcome in named_pool_outcomes
-                    ]
-                    result["rawNamedPoolOutcomes"] = named_pool_outcomes
-                    reconcile_span.set_attributes(
-                        {
-                            "autoscaler.create_count": len(
-                                result.get("submittedJobIds", [])
-                            )
-                            + sum(len(o.created_ids) for o in named_pool_outcomes),
-                            "autoscaler.stop_count": len(result.get("stopJobIds", []))
-                            + sum(len(o.stopped_ids) for o in named_pool_outcomes),
-                        }
-                    )
+                    result = outcome.report
+                    reconcile_span.set_attributes({
+                        "autoscaler.create_count": outcome.create_count,
+                        "autoscaler.stop_count": outcome.stop_count,
+                    })
             except ProviderError as exc:
                 if args.once:
                     raise
@@ -1430,63 +1346,27 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                 else:
                     time.sleep(interval)
                 continue
-            removed_routes = []
-            consumed_pending_demand = []
-            consumed_pending_image_builds = []
-            consumed_prepared_builders = []
+            removed_routes, consumed, builds, builders = [], [], [], []
             if controller_active:
-                removed_routes = _delete_lost_routes(
-                    routing_store,
-                    result,
-                    config.policy,
-                    stale=bool(args.execute),
-                    control_state_file=route_file,
-                )
-                if registry_usage_store is not None:
-                    for removed_route in removed_routes:
-                        release_registry_route_references(
-                            registry_usage_store,
-                            removed_route,
-                            deployment_id=config.deployment_id,
-                        )
-                consumed_pending_demand = _consume_autoscaler_pending_demand(
-                    routing_store,
-                    capacity_pending_snapshot,
-                    cpu_succeeded=bool(result.get("sandboxCapacityOperationSucceeded")),
-                    named_pool_outcomes=named_pool_outcomes,
-                    pools=config.pools,
-                )
-                if controller_active and result.get(
-                    "builderCapacityOperationSucceeded"
-                ):
-                    consumed_pending_image_builds = (
-                        routing_store.consume_pending_image_builds(
-                            pending_image_build_snapshot
-                        )
-                    )
-                    consumed_prepared_builders = (
-                        routing_store.consume_prepared_builders(
-                            prepared_builder_snapshot
-                        )
-                    )
-            result["cycle"] = cycle
-            result["routeFile"] = str(route_file)
-            result["metricsFile"] = str(metrics_file)
-            result["autoscalerStateFile"] = (
-                str(provider_state.path) if provider_state is not None else ""
-            )
-            result["controllerLockHeld"] = controller_active
-            result["consumedPendingDemand"] = [
-                item.to_dict() for item in consumed_pending_demand
-            ]
-            result["consumedPendingImageBuilds"] = [
-                item.to_dict() for item in consumed_pending_image_builds
-            ]
-            result["consumedPreparedBuilders"] = [
-                item.to_dict() for item in consumed_prepared_builders
-            ]
-            result["orphanedMigrationReconciles"] = []
-            result["removedRoutes"] = [route.to_dict() for route in removed_routes]
+                assert_process_fence()
+                removed_routes = _delete_lost_routes(routing_store, outcome, config)
+                assert registry_usage_store is not None
+                for route in removed_routes:
+                    release_registry_route_references(registry_usage_store, route, deployment_id=config.deployment_id)
+                if fulfilled := outcome.fulfilled_demand(snapshot):
+                    consumed = routing_store.consume_pending_demand(fulfilled)
+                if outcome.builder_capacity_added:
+                    builds = routing_store.consume_pending_image_builds(snapshot.image_builds.values())
+                    builders = routing_store.consume_prepared_builders(snapshot.prepared_builders.values())
+            result.update({
+                "cycle": cycle, "routeFile": str(route_file), "metricsFile": str(route_file),
+                "autoscalerStateFile": str(provider_state.path) if provider_state else "",
+                "consumedPendingDemand": [item.to_dict() for item in consumed],
+                "consumedPendingImageBuilds": [item.to_dict() for item in builds],
+                "consumedPreparedBuilders": [item.to_dict() for item in builders],
+                "orphanedMigrationReconciles": [],
+                "removedRoutes": [route.to_dict() for route in removed_routes],
+            })
             # The gateway host's registry volume; the pressure unit acts on it.
             registry_disk = registry_disk_usage(config)
             result["registryDisk"] = (
@@ -1506,37 +1386,16 @@ def cmd_autoscaler(args: argparse.Namespace) -> int:
                 )
             last_registry_disk_state = registry_disk_state
             record_autoscaler_cycle(metrics_store, cycle=cycle, result=result)
-            record_submitted_vm_metrics(metrics_store, cycle, result)
             if args.output == "json":
-                printable = dict(result)
-                for key in (
-                    "rawNodes",
-                    "rawRetiredRoutes",
-                    "rawSandboxNodes",
-                    "rawBuilderNodes",
-                    "rawDecision",
-                    "rawBuilderDecision",
-                    "rawCreateIntents",
-                    "rawBootstrapIntents",
-                    "rawNamedPoolOutcomes",
-                ):
-                    printable.pop(key, None)
-                print_json(printable)
+                print_json(result)
             else:
                 print(
                     f"Autoscaler cycle {cycle}: "
                     f"pending_resources={resource_summary(demand.pending_resources.to_dict())} "
                     f"prepared_resources={resource_summary(demand.prepared_resources.to_dict())} "
-                    f"prepared_builders={prepared_builder_count}"
+                    f"prepared_builders={prepared}"
                 )
-                print_reconcile(
-                    result["rawSandboxNodes"],
-                    result["rawDecision"],
-                    Path(result["controlStateFile"]),
-                    result["rawCreateIntents"],
-                    tuple(result["stopJobIds"]),
-                    result,
-                )
+                print_reconcile(outcome)
             sys.stdout.flush()
             if args.once:
                 return 0
@@ -1575,26 +1434,12 @@ def _max_sandbox_resources(config: DeploymentConfig) -> ResourceQuantity:
     )
 
 
-def _build_named_pool_providers(config: DeploymentConfig) -> dict[str, ComputeProvider]:
-    providers: dict[str, ComputeProvider] = {}
-    for name, pool in sorted(config.pools.items()):
-        if not pool.enabled or pool.provider is None:
-            continue
-        providers[name] = _autoscaler_provider_for_pool(
-            pool, deployment_id=config.deployment_id
-        )
-    return providers
-
-
-def _fetch_queued_gpu_jobs(config: DeploymentConfig) -> list[dict[str, Any]]:
-    token_file = config.gateway_token_file()
-    if not token_file.exists():
+def _fetch_queued_gpu_jobs(gateway_url: str, token: str | None) -> list[dict[str, Any]]:
+    if not token:
         return []
-    token = read_required_token_file(token_file, "gateway bearer token")
     try:
         payload, _ = _request_bounded_json(
-            "GET",
-            f"http://127.0.0.1:{config.gateway_port}",
+            "GET", gateway_url,
             "/v1/gpu-jobs/queue",
             bearer_token=token,
             invalid_url_error="gateway control URL is invalid",
@@ -1608,138 +1453,33 @@ def _fetch_queued_gpu_jobs(config: DeploymentConfig) -> list[dict[str, Any]]:
     return list(jobs) if isinstance(jobs, list) else []
 
 
-def _reconcile_deployment_named_pools(
-    config: DeploymentConfig,
-    *,
-    providers: dict[str, ComputeProvider],
-    demand: SandboxDemand,
-    execute: bool,
-    provider_fence: Callable[[], None] | None = None,
-) -> list[PoolReconcileOutcome]:
-    enabled_pools = {name: pool for name, pool in config.pools.items() if pool.enabled}
-    if not enabled_pools or not providers:
-        return []
-    heartbeats = ControlStateStore(config.routing_file()).load_heartbeats()
-    has_job_pool = any(pool.mode == "gpu_job_worker" for pool in enabled_pools.values())
-    queued_jobs = _fetch_queued_gpu_jobs(config) if has_job_pool else []
-    node_token_file = config.node_control_token_file()
-    node_token = (
-        read_required_token_file(node_token_file, "node control bearer token")
-        if execute and node_token_file.exists()
-        else ""
-    )
-    hb_by_job = {hb.job_id: hb for hb in heartbeats.values() if hb.job_id}
-    hb_by_node = {hb.node_id: hb for hb in heartbeats.values() if hb.node_id}
-
-    def drain_node(job_id: str) -> None:
-        hb = hb_by_job.get(job_id) or hb_by_node.get(job_id)
-        if hb is None or not hb.node_url or not node_token:
-            return
-        _post_node_drain(
-            hb.node_url,
-            f"pool-drain:{job_id}",
-            draining=True,
-            bearer_token=node_token,
-        )
-
-    return _autoscaler_reconcile_named_pools(
-        enabled_pools,
-        providers=providers,
-        heartbeats=heartbeats,
-        sandbox_demand=demand,
-        queued_gpu_jobs=queued_jobs,
-        base_policy=config.policy,
-        deployment_id=config.deployment_id,
-        drain_node=drain_node if execute else None,
-        execute=execute,
-        provider_fence=provider_fence,
-    )
-
-
-def _consume_autoscaler_pending_demand(
-    routing_store: RoutingStore,
-    capacity_pending_snapshot: list[Any],
-    *,
-    cpu_succeeded: bool,
-    named_pool_outcomes: list[PoolReconcileOutcome],
-    pools: dict[str, Any],
-) -> list[Any]:
-    if not capacity_pending_snapshot:
-        return []
-    from .models import SandboxPlacementRequest
-    from .pools import select_pool_for_request
-
-    to_consume: list[Any] = []
-    if cpu_succeeded:
-        to_consume.extend(item for item in capacity_pending_snapshot if item.gpu is None)
-    succeeded_pools = {
-        outcome.pool_name for outcome in named_pool_outcomes if outcome.created_ids
-    }
-    if succeeded_pools:
-        enabled_pools = {name: pool for name, pool in pools.items() if pool.enabled}
-        for item in capacity_pending_snapshot:
-            if item.gpu is None:
-                continue
-            req = SandboxPlacementRequest(
-                resources=item.resources,
-                count=1,
-                resource_class=item.resource_class,
-                gpu=item.gpu,
-            )
-            if select_pool_for_request(req, enabled_pools) in succeeded_pools:
-                to_consume.append(item)
-    if not to_consume:
-        return []
-    return routing_store.consume_pending_demand(to_consume)
-
-
 def _delete_lost_routes(
-    routing_store: RoutingStore,
-    result: dict[str, Any],
-    policy: ScalePolicy,
-    *,
-    stale: bool,
-    control_state_file: Path | None = None,
+    store: RoutingStore, outcome: CycleResult, config: DeploymentConfig,
 ) -> list[SandboxRoute]:
-    """Delete the routes of workers known gone, as node_lost.
-
-    Provider-confirmed termination, a probe-proven absent route and a vanished
-    stale job end the guest's processes exactly as a proven reboot does: never
-    a bare 404.
-    """
-    keys = ("prunedFinalHeartbeats", "definitelyTerminatedJobIds")
-    removed = [*result.get("rawRetiredRoutes", ())]
-    removed.extend(routing_store.delete_sandboxes_for_jobs_with_error(
-        {str(job_id) for key in keys for job_id in result.get(key, [])}, terminal_error="node_lost",
+    """Retire proven losses and stale routes as node_lost, never a bare 404."""
+    fleet = outcome.fleet
+    removed = list(fleet.retired_routes)
+    removed.extend(store.delete_sandboxes_for_jobs_with_error(
+        {*fleet.final_heartbeat_job_ids, *outcome.terminated}, terminal_error="node_lost",
     ))
-    if stale:
-        ttl = policy.heartbeat_ttl_seconds
-        now = utc_now()
-        active_job_ids = {
-            node.job_id for node in result["rawNodes"] if not node.job.is_final
-        }
-        active_node_ids = {
-            node.heartbeat.node_id for node in result["rawNodes"]
-            if node.heartbeat is not None and node.heartbeat_fresh
-        }
-        for outcome in result.get("rawNamedPoolOutcomes", ()):
-            active_job_ids.update(outcome.active_job_ids)
-            active_node_ids.update(outcome.active_node_ids)
-        if control_state_file is not None and control_state_file.exists():
-            source = control_state_file
-        else:
-            source = routing_store
-        for hb in ControlStateStore(source).load_heartbeats().values():
-            if hb.is_fresh(now, ttl):
-                if hb.job_id:
-                    active_job_ids.add(hb.job_id)
-                if hb.node_id:
-                    active_node_ids.add(hb.node_id)
-        removed.extend(routing_store.delete_stale_sandboxes(
-            active_job_ids=active_job_ids,
-            active_node_ids=active_node_ids,
-            older_than=now - timedelta(seconds=max(ttl * 3, ttl + 60)),
-        ))
+    ttl, now = config.policy.heartbeat_ttl_seconds, utc_now()
+    jobs = {node.job_id for node in fleet.nodes if not node.job.is_final}
+    nodes = {n.heartbeat.node_id for n in fleet.nodes if n.heartbeat and n.heartbeat_fresh}
+    for pool in outcome.named:
+        jobs.update(pool.active_job_ids)
+        nodes.update(pool.active_node_ids)
+    # A worker may have registered since the initial observation.
+    path = config.routing_file()
+    for hb in ControlStateStore(path if path.exists() else store).load_heartbeats().values():
+        if hb.is_fresh(now, ttl):
+            if hb.job_id:
+                jobs.add(hb.job_id)
+            if hb.node_id:
+                nodes.add(hb.node_id)
+    removed.extend(store.delete_stale_sandboxes(
+        active_job_ids=jobs, active_node_ids=nodes,
+        older_than=now - timedelta(seconds=max(ttl * 3, ttl + 60)),
+    ))
     return removed
 
 
@@ -1869,6 +1609,7 @@ def _autoscaler_ports() -> AutoscalerPorts:
         load_instances=load_instances_for_plan,
         read_required_token_file=read_required_token_file,
         post_node_drain=_post_node_drain,
+        fetch_queued_gpu_jobs=_fetch_queued_gpu_jobs,
         post_gateway_migration=_post_gateway_sandbox_migration,
         post_gateway_detach=_post_gateway_sandbox_detach,
         delete_gateway_sandbox=_delete_gateway_sandbox,
@@ -1877,7 +1618,6 @@ def _autoscaler_ports() -> AutoscalerPorts:
         vm_init_options_for_node=vm_init_options_for_autoscaled_node,
         apply_bootstrap_requirements=apply_bootstrap_requirements,
         execute_bootstrap_phase=_execute_bootstrap_phase,
-        compute_provider_from_args=compute_provider_from_args,
         node_to_dict=node_to_dict,
         scale_decision_to_dict=scale_decision_to_dict,
         dashboard_scale_policy_to_dict=dashboard_scale_policy_to_dict,
@@ -1886,34 +1626,32 @@ def _autoscaler_ports() -> AutoscalerPorts:
     )
 
 
-def run_reconcile_cycle(config: DeploymentConfig, args: argparse.Namespace, **kwargs: Any) -> dict[str, Any]:
-    return _autoscaler_run_reconcile_cycle(config, args, ports=_autoscaler_ports(), **kwargs)
+def run_reconcile_cycle(
+    config: DeploymentConfig, args: argparse.Namespace, *, provider: ComputeProvider | None = None, **inputs: Any,
+) -> CycleResult:
+    return ReconcileCycle(
+        config=config, args=args, ports=_autoscaler_ports(),
+        provider=provider or compute_provider_from_args(args, config), **inputs,
+    ).run()
 
 
 def _execute_bootstrap_phase(
     *,
-    coordinator: _VmBootstrapCoordinator | None,
+    coordinator: VmBootstrapCoordinator | None,
     intents: list[VmBootstrapIntent],
     records: dict[str, VmBootstrapRecord],
     completed_results: list[dict[str, Any]],
     config: DeploymentConfig,
     control_state: ControlStateStore,
     assert_provider_fence: Callable[[], None],
-    metrics_store: MetricsStore | None,
     telemetry: Telemetry,
 ) -> tuple[dict[str, VmBootstrapRecord], list[dict[str, Any]]]:
-    """Execute the VM-init phase while keeping reconcile planning declarative.
-
-    Without a long-lived coordinator (``autoscaler --once``), this cycle's
-    attempts run on a coordinator of their own and are waited for, so the
-    results report each attempt's outcome rather than ``attempting``.
-    """
+    """One-shot runs wait for their own attempts before reporting results."""
 
     owned = coordinator is None
     if coordinator is None:
-        coordinator = _VmBootstrapCoordinator(
+        coordinator = VmBootstrapCoordinator(
             max(1, config.autoscaler_max_init_per_cycle),
-            metrics_store,
             telemetry=telemetry,
         )
     try:
@@ -1931,24 +1669,20 @@ def _execute_bootstrap_phase(
             )
             results.append(scheduled)
         control_state.save_bootstrap_records(records)
-        if owned:
-            coordinator.shutdown(wait=True)
-            records, finished = coordinator.collect_completed(
-                records,
-                control_state,
-                active_job_ids={intent.job_id for intent in intents},
-            )
-            by_job_id = {item["jobId"]: item for item in finished}
-            results = [
-                by_job_id.get(item["jobId"], item)
-                if item.get("status") == "attempting"
-                else item
-                for item in results
-            ]
-        return records, results
     finally:
         if owned:
             coordinator.shutdown(wait=True)
+
+    if owned:
+        records, finished = coordinator.collect_completed(
+            records, control_state, active_job_ids={intent.job_id for intent in intents},
+        )
+        by_job_id = {item["jobId"]: item for item in finished}
+        results = [
+            by_job_id.get(item["jobId"], item) if item.get("status") == "attempting" else item
+            for item in results
+        ]
+    return records, results
 
 
 def _skipped_bootstrap_result(intent: VmBootstrapIntent) -> dict[str, Any]:
@@ -1961,55 +1695,123 @@ def _skipped_bootstrap_result(intent: VmBootstrapIntent) -> dict[str, Any]:
     }
 
 
-def record_submitted_vm_metrics(
-    metrics_store: MetricsStore,
-    cycle: int,
-    result: dict[str, Any],
-) -> None:
-    job_ids = list(result.get("createdJobIds") or [])
-    intents = list(result.get("rawCreateIntents") or [])
-    for job_id, intent in zip(job_ids, intents):
-        record_vm_submitted(
-            metrics_store, cycle=cycle, job_id=str(job_id), intent=intent
-        )
-
-
 @dataclass(frozen=True)
-class _VmBootstrapAttemptResult:
-    result: dict[str, Any]
-    status: str
+class VmBootstrapResult:
     returncode: int | None
+    duration_ms: int
     error: str = ""
-    stage_duration_ms: int | None = None
-    run_duration_ms: int | None = None
     retry_delay_seconds: int | None = None
-    init_phases_ms: dict[str, int] | None = None
-    init_total_ms: int | None = None
+    stage: dict[str, Any] | None = None
+    run_duration_ms: int | None = None
+    run: VmInitRunResult | None = None
+
+    def to_dict(self, intent: VmBootstrapIntent) -> dict[str, Any]:
+        result = {
+            "jobId": intent.job_id, "nodeId": intent.node_id, "role": intent.role,
+            "returncode": self.returncode, "durationMs": self.duration_ms,
+            "status": "succeeded" if self.returncode == 0 else "failed",
+        }
+        if self.error:
+            result["error"] = self.error
+        if self.retry_delay_seconds is not None:
+            result["retryDelaySeconds"] = self.retry_delay_seconds
+        if self.stage is not None:
+            result["packageStage"] = self.stage
+        if self.run is not None:
+            result.update(
+                runDurationMs=self.run_duration_ms, initPhasesMs=dict(self.run.phase_durations_ms),
+                initTotalMs=self.run.total_duration_ms,
+            )
+        return result
+
+
+def _stage_and_run(
+    command: str, options: VmInitOptions, *, timeout_seconds: int, private_key_file: str | None,
+    known_hosts_file: str | None = None, startup_probe_seconds: int = 0,
+    assert_provider_fence: Callable[[], None] | None = None,
+) -> tuple[dict[str, Any], VmInitRunResult | None, int | None]:
+    ssh = dict(timeout_seconds=timeout_seconds, private_key_file=private_key_file, known_hosts_file=known_hosts_file)
+    started = time.perf_counter()
+    package = stage_vm_init_package_over_ssh(command, options, startup_probe_seconds=startup_probe_seconds, **ssh)
+    stage = {
+        "localPath": str(package.local_path), "remotePath": package.remote_path,
+        "command": list(package.command), "returncode": package.returncode, "reused": package.reused,
+        "durationMs": _elapsed_ms(started),
+    }
+    if package.returncode:
+        return stage, None, None
+    effective = replace(options, package_spec=package.remote_path, package_sha256=package.package_sha256)
+    if assert_provider_fence:
+        assert_provider_fence()
+    started = time.perf_counter()
+    run = run_init_over_ssh(command, render_vm_init_script(effective), **ssh)
+    return stage, run, _elapsed_ms(started)
+
+
+def _execute_vm_bootstrap_attempt(
+    intent: VmBootstrapIntent, config: DeploymentConfig, *, attempt_count: int,
+    assert_provider_fence: Callable[[], None], attempt_started_perf: float,
+    telemetry: Telemetry, trace_context: dict[str, str],
+) -> VmBootstrapResult:
+    with telemetry.span(
+        "vm.bootstrap",
+        attributes={
+            "cloud.instance.id": intent.job_id, "service.instance.id": intent.node_id,
+            "vm.role": intent.role, "vm.bootstrap.attempt": attempt_count,
+        },
+        parent_context=telemetry.extracted_context(trace_context),
+    ) as span:
+        try:
+            assert_provider_fence()
+            stage, run, duration = _stage_and_run(
+                intent.access.command, intent.options, timeout_seconds=config.autoscaler_init_timeout_seconds,
+                private_key_file=str(config.init_ssh_private_key_file()),
+                known_hosts_file=_bootstrap_known_hosts_file(intent, config),
+                startup_probe_seconds=intent.access.startup_probe_seconds, assert_provider_fence=assert_provider_fence,
+            )
+            span.set_attribute("vm.bootstrap.stage_duration_ms", stage["durationMs"])
+            if duration is not None:
+                span.set_attribute("vm.bootstrap.run_duration_ms", duration)
+            code = run.returncode if run else stage["returncode"]
+            phase = "init command" if run else "package staging"
+            result = VmBootstrapResult(
+                code, _elapsed_ms(attempt_started_perf), stage=stage, run=run, run_duration_ms=duration,
+                error=f"{phase} exited with status {code}" if code else "",
+                retry_delay_seconds=_bootstrap_retry_delay_seconds(
+                    code, attempt_count=attempt_count, configured_retry_seconds=config.autoscaler_init_retry_seconds,
+                ),
+            )
+        except Exception as exc:
+            result = VmBootstrapResult(None, _elapsed_ms(attempt_started_perf), error=str(exc))
+        span.set_attribute("vm.bootstrap.status", "succeeded" if result.returncode == 0 else "failed")
+        if result.returncode != 0:
+            span.status = "error"
+            if result.error:
+                span.set_attribute("error.message", result.error)
+        return result
 
 
 @dataclass(frozen=True)
 class _InFlightVmBootstrap:
     intent: VmBootstrapIntent
-    attempt_count: int
-    started_at: datetime
     started_perf: float
-    future: Future[_VmBootstrapAttemptResult]
+    future: Future[VmBootstrapResult]
 
 
-class _VmBootstrapCoordinator:
+class VmBootstrapCoordinator:
     """Run VM init attempts across reconcile cycles without worker state writes."""
 
     def __init__(
         self,
         max_workers: int,
-        metrics_store: MetricsStore | None,
         *,
         telemetry: Telemetry | None = None,
+        execute: Callable[..., VmBootstrapResult] = _execute_vm_bootstrap_attempt,
     ) -> None:
         if max_workers < 1:
             raise ValueError("VM bootstrap concurrency must be positive")
         self.max_workers = max_workers
-        self.metrics_store = metrics_store
+        self.execute = execute
         self.telemetry = telemetry or _DISABLED_AUTOSCALER_TELEMETRY
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
@@ -2043,18 +1845,14 @@ class _VmBootstrapCoordinator:
         if self.available_slots <= 0:
             raise AutoscalerStateError("VM init concurrency is exhausted")
         assert_provider_fence()
-        started_at = utc_now()
         started_perf = time.perf_counter()
-        records = mark_bootstrap_attempt(records, intent, now=started_at)
+        records = mark_bootstrap_attempt(records, intent)
         store.save_bootstrap_records(records)
-        record = records.get(intent.job_id)
-        attempt_count = (
-            record.attempts if record is not None else intent.previous_attempts + 1
-        )
+        attempt_count = records[intent.job_id].attempts
         try:
             trace_context = self.telemetry.current_trace_headers()
             future = self._executor.submit(
-                _execute_vm_bootstrap_attempt,
+                self.execute,
                 intent,
                 config,
                 attempt_count=attempt_count,
@@ -2066,16 +1864,8 @@ class _VmBootstrapCoordinator:
             future.add_done_callback(lambda _future: self._activity.set())
         except Exception as exc:
             future = Future()
-            future.set_result(
-                _failed_vm_bootstrap_attempt(intent, started_perf, str(exc))
-            )
-        self._in_flight[intent.job_id] = _InFlightVmBootstrap(
-            intent=intent,
-            attempt_count=attempt_count,
-            started_at=started_at,
-            started_perf=started_perf,
-            future=future,
-        )
+            future.set_result(VmBootstrapResult(None, _elapsed_ms(started_perf), error=str(exc)))
+        self._in_flight[intent.job_id] = _InFlightVmBootstrap(intent, started_perf, future)
         return records, {
             "jobId": intent.job_id,
             "nodeId": intent.node_id,
@@ -2099,33 +1889,19 @@ class _VmBootstrapCoordinator:
             try:
                 attempt_result = prepared.future.result()
             except Exception as exc:
-                attempt_result = _failed_vm_bootstrap_attempt(
-                    prepared.intent,
-                    prepared.started_perf,
-                    str(exc),
-                )
+                attempt_result = VmBootstrapResult(None, _elapsed_ms(prepared.started_perf), error=str(exc))
             if job_id in active_job_ids:
-                if attempt_result.status == "succeeded":
-                    records = mark_bootstrap_success(records, prepared.intent)
-                else:
-                    records = mark_bootstrap_failure(
-                        records,
-                        prepared.intent,
-                        attempt_result.error,
-                        retry_delay_seconds=attempt_result.retry_delay_seconds,
-                    )
-                    if attempt_result.retry_delay_seconds is not None:
-                        retry_deadline = time.monotonic() + max(
-                            0,
-                            attempt_result.retry_delay_seconds,
-                        )
-                        self._next_retry_deadline = (
-                            retry_deadline
-                            if self._next_retry_deadline is None
-                            else min(self._next_retry_deadline, retry_deadline)
-                        )
+                retry = attempt_result.retry_delay_seconds
+                records = finish_bootstrap_attempt(
+                    records, prepared.intent, succeeded=attempt_result.returncode == 0,
+                    error=attempt_result.error, retry_delay_seconds=retry,
+                )
+                if retry is not None:
+                    deadline = time.monotonic() + max(0, retry)
+                    if self._next_retry_deadline is None or deadline < self._next_retry_deadline:
+                        self._next_retry_deadline = deadline
                 store.save_bootstrap_records(records)
-            results.append(attempt_result.result)
+            results.append(attempt_result.to_dict(prepared.intent))
         return records, results
 
     def wait_for_activity(self, timeout_seconds: float) -> None:
@@ -2153,198 +1929,6 @@ class _VmBootstrapCoordinator:
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
 
-def _execute_vm_bootstrap_attempt(
-    intent: VmBootstrapIntent,
-    config: DeploymentConfig,
-    *,
-    attempt_count: int,
-    assert_provider_fence: Callable[[], None],
-    attempt_started_perf: float,
-    telemetry: Telemetry | None = None,
-    trace_context: dict[str, str] | None = None,
-) -> _VmBootstrapAttemptResult:
-    telemetry = telemetry or _DISABLED_AUTOSCALER_TELEMETRY
-    with telemetry.span(
-        "vm.bootstrap",
-        attributes={
-            "cloud.instance.id": intent.job_id,
-            "service.instance.id": intent.node_id,
-            "vm.role": intent.role,
-            "vm.bootstrap.attempt": attempt_count,
-        },
-        parent_context=telemetry.extracted_context(trace_context or {}),
-    ) as span:
-        result = _execute_vm_bootstrap_attempt_unobserved(
-            intent,
-            config,
-            attempt_count=attempt_count,
-            assert_provider_fence=assert_provider_fence,
-            attempt_started_perf=attempt_started_perf,
-        )
-        span.set_attribute("vm.bootstrap.status", result.status)
-        if result.status != "succeeded":
-            span.status = "error"
-            if result.error:
-                span.set_attribute("error.message", result.error)
-        if result.stage_duration_ms is not None:
-            span.set_attribute(
-                "vm.bootstrap.stage_duration_ms", result.stage_duration_ms
-            )
-        if result.run_duration_ms is not None:
-            span.set_attribute("vm.bootstrap.run_duration_ms", result.run_duration_ms)
-        return result
-
-
-def _bootstrap_attempt_result(
-    intent: VmBootstrapIntent,
-    attempt_started_perf: float,
-    *,
-    status: str,
-    returncode: int | None,
-    error: str = "",
-    stage_payload: dict[str, Any] | None = None,
-    stage_duration_ms: int | None = None,
-    run_duration_ms: int | None = None,
-    retry_delay_seconds: int | None = None,
-    init_phases_ms: dict[str, int] | None = None,
-    init_total_ms: int | None = None,
-) -> _VmBootstrapAttemptResult:
-    result: dict[str, Any] = {
-        "jobId": intent.job_id,
-        "nodeId": intent.node_id,
-        "role": intent.role,
-        "returncode": returncode,
-        "status": status,
-        "durationMs": _elapsed_ms(attempt_started_perf),
-    }
-    if error:
-        result["error"] = error
-    if stage_payload is not None:
-        result["packageStage"] = stage_payload
-    if run_duration_ms is not None and stage_payload is not None:
-        result["runDurationMs"] = run_duration_ms
-    if retry_delay_seconds is not None:
-        result["retryDelaySeconds"] = retry_delay_seconds
-    if init_phases_ms is not None:
-        result["initPhasesMs"] = init_phases_ms
-        result["initTotalMs"] = init_total_ms
-    return _VmBootstrapAttemptResult(
-        result=result,
-        status=status,
-        returncode=returncode,
-        error=error,
-        stage_duration_ms=stage_duration_ms,
-        run_duration_ms=run_duration_ms,
-        retry_delay_seconds=retry_delay_seconds,
-        init_phases_ms=init_phases_ms,
-        init_total_ms=init_total_ms,
-    )
-
-
-def _execute_vm_bootstrap_attempt_unobserved(
-    intent: VmBootstrapIntent,
-    config: DeploymentConfig,
-    *,
-    attempt_count: int,
-    assert_provider_fence: Callable[[], None],
-    attempt_started_perf: float,
-) -> _VmBootstrapAttemptResult:
-    stage_duration_ms: int | None = None
-    run_duration_ms: int | None = None
-    try:
-        assert_provider_fence()
-        known_hosts_file = _bootstrap_known_hosts_file(intent, config)
-        stage_started_perf = time.perf_counter()
-        stage_result = stage_vm_init_package_over_ssh(
-            intent.access.command,
-            intent.options,
-            timeout_seconds=config.autoscaler_init_timeout_seconds,
-            private_key_file=str(config.init_ssh_private_key_file()),
-            known_hosts_file=known_hosts_file,
-            startup_probe_seconds=intent.access.startup_probe_seconds,
-        )
-        stage_duration_ms = int((time.perf_counter() - stage_started_perf) * 1000)
-        stage_payload = {
-            "localPath": str(stage_result.local_path),
-            "remotePath": stage_result.remote_path,
-            "command": list(stage_result.command),
-            "returncode": stage_result.returncode,
-            "durationMs": stage_duration_ms,
-            "reused": stage_result.reused,
-        }
-        if stage_result.returncode != 0:
-            retry_delay = _bootstrap_retry_delay_seconds(
-                stage_result.returncode,
-                attempt_count=attempt_count,
-                configured_retry_seconds=config.autoscaler_init_retry_seconds,
-            )
-            return _bootstrap_attempt_result(
-                intent,
-                attempt_started_perf,
-                status="failed",
-                returncode=stage_result.returncode,
-                error=f"package staging exited with status {stage_result.returncode}",
-                stage_payload=stage_payload,
-                stage_duration_ms=stage_duration_ms,
-                retry_delay_seconds=retry_delay,
-            )
-        effective_options = replace(
-            intent.options,
-            package_spec=stage_result.remote_path,
-            package_sha256=stage_result.package_sha256,
-        )
-        assert_provider_fence()
-        run_started_perf = time.perf_counter()
-        run_result = run_init_over_ssh(
-            intent.access.command,
-            render_vm_init_script(effective_options),
-            timeout_seconds=config.autoscaler_init_timeout_seconds,
-            private_key_file=str(config.init_ssh_private_key_file()),
-            known_hosts_file=known_hosts_file,
-        )
-        run_duration_ms = int((time.perf_counter() - run_started_perf) * 1000)
-        init_phases_ms = dict(getattr(run_result, "phase_durations_ms", ()))
-        init_total_ms = getattr(run_result, "total_duration_ms", None)
-        if run_result.returncode == 0:
-            return _bootstrap_attempt_result(
-                intent,
-                attempt_started_perf,
-                status="succeeded",
-                returncode=0,
-                stage_payload=stage_payload,
-                stage_duration_ms=stage_duration_ms,
-                run_duration_ms=run_duration_ms,
-                init_phases_ms=init_phases_ms,
-                init_total_ms=init_total_ms,
-            )
-        retry_delay = _bootstrap_retry_delay_seconds(
-            run_result.returncode,
-            attempt_count=attempt_count,
-            configured_retry_seconds=config.autoscaler_init_retry_seconds,
-        )
-        return _bootstrap_attempt_result(
-            intent,
-            attempt_started_perf,
-            status="failed",
-            returncode=run_result.returncode,
-            error=f"init command exited with status {run_result.returncode}",
-            stage_payload=stage_payload,
-            stage_duration_ms=stage_duration_ms,
-            run_duration_ms=run_duration_ms,
-            retry_delay_seconds=retry_delay,
-            init_phases_ms=init_phases_ms,
-            init_total_ms=init_total_ms,
-        )
-    except Exception as exc:
-        return _failed_vm_bootstrap_attempt(
-            intent,
-            attempt_started_perf,
-            str(exc),
-            stage_duration_ms=stage_duration_ms,
-            run_duration_ms=run_duration_ms,
-        )
-
-
 def _bootstrap_known_hosts_file(
     intent: VmBootstrapIntent,
     config: DeploymentConfig,
@@ -2359,27 +1943,6 @@ def _bootstrap_known_hosts_file(
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(directory, 0o700)
     return str(directory / safe_job_id[:128])
-
-
-def _failed_vm_bootstrap_attempt(
-    intent: VmBootstrapIntent,
-    attempt_started_perf: float,
-    error: str,
-    *,
-    stage_duration_ms: int | None = None,
-    run_duration_ms: int | None = None,
-    retry_delay_seconds: int | None = None,
-) -> _VmBootstrapAttemptResult:
-    return _bootstrap_attempt_result(
-        intent,
-        attempt_started_perf,
-        status="failed",
-        returncode=None,
-        error=error,
-        stage_duration_ms=stage_duration_ms,
-        run_duration_ms=run_duration_ms,
-        retry_delay_seconds=retry_delay_seconds,
-    )
 
 
 def _bootstrap_retry_delay_seconds(
@@ -2522,14 +2085,10 @@ def resources_from_vm_job(
     )
 
 
-def print_reconcile(
-    nodes: list[Any],
-    decision: Any,
-    control_state_file: Path,
-    create_intents: list[InstanceCreateIntent],
-    stop_job_ids: tuple[str, ...],
-    result: dict[str, Any],
-) -> None:
+def print_reconcile(outcome: CycleResult) -> None:
+    result, plan = outcome.report, outcome.plan
+    decision = plan.shared
+    control_state_file = result["controlStateFile"]
     provider = result["provider"]
     unreachable = getattr(decision, "unreachable_nodes", 0)
     print(
@@ -2545,21 +2104,21 @@ def print_reconcile(
         f"free={resource_summary(decision.projected_free_resources.to_dict())} "
         f"deficit={resource_summary(decision.resource_deficit.to_dict())}"
     )
-    for node in (n for n in nodes if not n.job.is_final):
+    for node in (n for n in outcome.fleet.sandbox_nodes if not n.job.is_final):
         hb = "fresh" if node.heartbeat_fresh else "stale"
         print(f"- job={node.job_id} state={node.state} sandboxes={node.active_sandboxes} hb={hb}")
-    for label, dec in (("Decision", decision), ("Builder", result.get("rawBuilderDecision"))):
+    for label, dec in (("Decision", decision), ("Builder", plan.builder)):
         if dec is not None:
             actions = [f"{a.kind}({a.count or ','.join(a.job_ids)}): {a.reason}" for a in dec.actions]
             print(f"{label}: {'; '.join(actions) or 'none'}")
     if result.get("blockedCreateRoles"):
         print("Blocked create roles:", ", ".join(result["blockedCreateRoles"]))
-    if create_intents:
-        print("Creates:", ", ".join(f"{i.name}({i.role})" for i in create_intents))
-    if stop_job_ids:
-        print("Stops:", ", ".join(stop_job_ids))
-    if result.get("createdJobIds"):
-        print("Submitted create jobs:", ", ".join(result["createdJobIds"]))
+    if plan.creates:
+        print("Creates:", ", ".join(f"{i.name}({i.role})" for i in plan.creates))
+    if plan.stops.allowed:
+        print("Stops:", ", ".join(plan.stops.allowed))
+    if outcome.created:
+        print("Submitted create jobs:", ", ".join(outcome.created))
     for item in result.get("bootstrapResults", []):
         print(f"Init {item.get('status') or 'skipped'} {item.get('jobId')}: {item.get('reason') or item.get('returncode')}")
 
@@ -2787,18 +2346,7 @@ def submitted_job_ids(response: dict[str, Any]) -> list[str]:
     return ids
 
 
-def read_bearer_token_source(
-    *,
-    token_file: str,
-    source_file: Path | None,
-) -> str:
-    path = source_file
-    if path is None and token_file:
-        candidate = Path(token_file).expanduser()
-        if candidate.is_file():
-            path = candidate
-    if path is None:
-        return ""
+def read_bearer_token_source(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 

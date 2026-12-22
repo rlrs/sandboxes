@@ -109,6 +109,8 @@ def nodes_with_drain_admission_reopened(
 ) -> list[SandboxNode]:
     """Return a planning-only view where selected drain intents are canceled."""
 
+    if not job_ids:
+        return nodes
     reopened: list[SandboxNode] = []
     for node in nodes:
         heartbeat = node.heartbeat
@@ -630,7 +632,6 @@ def observe_provider_nodes(
     *,
     jobs: list[ProviderInstance],
     provider: ComputeProvider,
-    provider_state: Any,
     control_state: ControlStateStore,
     policy: ScalePolicy,
     deployment_id: str,
@@ -645,7 +646,6 @@ def observe_provider_nodes(
     ] = probe_nodes,
 ) -> ProviderObservation:
     """Normalize provider continuity and heartbeat evidence into node state."""
-    del provider_state
     heartbeats = control_state.load_heartbeats()
     jobs_by_id = {job.id: job for job in jobs}
     if retrieve_history:

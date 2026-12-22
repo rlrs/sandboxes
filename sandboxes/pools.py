@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import re
 from typing import Annotated, Any, Literal, Mapping, Sequence
@@ -200,29 +200,25 @@ def _sum_resources(requests: Sequence[SandboxPlacementRequest]) -> ResourceQuant
     return total
 
 
-def _build_demand_slice(
-    placement_requests: Sequence[SandboxPlacementRequest],
-    prepared_requests: Sequence[SandboxPlacementRequest],
-    *,
-    source: SandboxDemand,
-    include_suppressed: bool = False,
-) -> SandboxDemand:
-    reqs = tuple(placement_requests)
-    prep = tuple(prepared_requests)
-    return SandboxDemand(
-        pending_resources=_sum_resources(reqs),
-        suppressed_pending_resources=(
-            source.suppressed_pending_resources if include_suppressed else ResourceQuantity()
-        ),
-        pending_count=sum(req.count for req in reqs),
-        suppressed_pending_count=source.suppressed_pending_count if include_suppressed else 0,
-        oldest_pending_seconds=source.oldest_pending_seconds if (reqs or prep) else 0,
-        oldest_capacity_pending_seconds=(
-            source.oldest_capacity_pending_seconds if reqs else 0
-        ),
-        placement_requests=reqs,
-        prepared_placement_requests=prep,
-    )
+@dataclass
+class _PoolRequests:
+    pending: list[SandboxPlacementRequest] = field(default_factory=list)
+    prepared: list[SandboxPlacementRequest] = field(default_factory=list)
+
+    def demand(self, source: SandboxDemand, *, shared: bool = False) -> SandboxDemand:
+        if (shared and len(self.pending) == len(source.placement_requests)
+                and len(self.prepared) == len(source.prepared_placement_requests)):
+            # Also retain aggregate demand without an individual request breakdown.
+            return source
+        return SandboxDemand(
+            pending_resources=_sum_resources(self.pending),
+            pending_count=sum(req.count for req in self.pending),
+            suppressed_pending_resources=source.suppressed_pending_resources if shared else ResourceQuantity(),
+            suppressed_pending_count=source.suppressed_pending_count if shared else 0,
+            oldest_pending_seconds=source.oldest_pending_seconds if self.pending or self.prepared else 0,
+            oldest_capacity_pending_seconds=source.oldest_capacity_pending_seconds if self.pending else 0,
+            placement_requests=tuple(self.pending), prepared_placement_requests=tuple(self.prepared),
+        )
 
 
 def select_pool_for_request(
@@ -231,58 +227,45 @@ def select_pool_for_request(
 ) -> str | None:
     """Choose the tightest matching enabled pool for a GPU/pool request."""
 
-    candidates: list[tuple[tuple[int, int, str], str]] = []
-    for name, pool in pools.items():
-        if not pool.enabled or not pool.matches_placement_request(request):
-            continue
-        gpu_count = pool.gpu.count if pool.gpu is not None else 0
-        gpu_vram = pool.gpu.vram_mb if pool.gpu is not None else 0
-        candidates.append(((gpu_count, gpu_vram, name), name))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: item[0])
-    return candidates[0][1]
+    candidates = (
+        (pool.gpu.count if pool.gpu else 0, pool.gpu.vram_mb if pool.gpu else 0, name)
+        for name, pool in pools.items() if pool.enabled and pool.matches_placement_request(request)
+    )
+    best = min(candidates, default=None)
+    return best[2] if best else None
+
+
+@dataclass(frozen=True)
+class PoolDemands:
+    shared: SandboxDemand
+    dedicated: SandboxDemand
+    named: dict[str, SandboxDemand]
 
 
 def partition_pool_demands(
-    demand: SandboxDemand,
-    pools: Mapping[str, WorkerPoolConfig],
-) -> tuple[SandboxDemand, dict[str, SandboxDemand]]:
-    """Separate GPU/pool-targeted demand from CPU shared/dedicated demand.
+    demand: SandboxDemand, pools: Mapping[str, WorkerPoolConfig],
+) -> PoolDemands:
+    """Assign requests once. An unmatched GPU request never becomes CPU demand."""
+    shared, dedicated = _PoolRequests(), _PoolRequests()
+    named = {name: _PoolRequests() for name, pool in pools.items() if pool.enabled}
 
-    GPU requests never fall back onto CPU pools even when no matching GPU pool
-    is currently enabled.
-    """
+    def destination(request: SandboxPlacementRequest) -> _PoolRequests | None:
+        if request.gpu is None:
+            return dedicated if request.resource_class == "dedicated" else shared
+        name = select_pool_for_request(request, pools)
+        return named[name] if name is not None else None
 
-    remaining_reqs: list[SandboxPlacementRequest] = []
-    remaining_prep: list[SandboxPlacementRequest] = []
-    by_pool_reqs: dict[str, list[SandboxPlacementRequest]] = {name: [] for name in pools}
-    by_pool_prep: dict[str, list[SandboxPlacementRequest]] = {name: [] for name in pools}
+    for request in demand.placement_requests:
+        if (pool := destination(request)) is not None:
+            pool.pending.append(request)
+    for request in demand.prepared_placement_requests:
+        if (pool := destination(request)) is not None:
+            pool.prepared.append(request)
 
-    for req in demand.placement_requests:
-        if req.gpu is None:
-            remaining_reqs.append(req)
-            continue
-        pool_name = select_pool_for_request(req, pools)
-        if pool_name is not None:
-            by_pool_reqs[pool_name].append(req)
-
-    for req in demand.prepared_placement_requests:
-        if req.gpu is None:
-            remaining_prep.append(req)
-            continue
-        pool_name = select_pool_for_request(req, pools)
-        if pool_name is not None:
-            by_pool_prep[pool_name].append(req)
-
-    cpu_demand = _build_demand_slice(
-        remaining_reqs, remaining_prep, source=demand, include_suppressed=True
+    return PoolDemands(
+        shared=shared.demand(demand, shared=True), dedicated=dedicated.demand(demand),
+        named={name: pool.demand(demand) for name, pool in named.items()},
     )
-    pool_demands = {
-        name: _build_demand_slice(by_pool_reqs[name], by_pool_prep[name], source=demand)
-        for name in pools
-    }
-    return cpu_demand, pool_demands
 
 
 def node_pool_name(node: SandboxNode) -> str:

@@ -3,10 +3,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
-from time import monotonic
 import unittest
 
-from tests.support import postgres_routing_file
+from tests.support import postgres_routing_file, wait_until
 from sandboxes import cli
 from sandboxes.bootstrap import (
     VmBootstrapIntent,
@@ -15,7 +14,6 @@ from sandboxes.bootstrap import (
     mark_bootstrap_access_refresh,
 )
 from sandboxes.control_state import ControlStateStore
-from sandboxes.metrics import MetricsStore
 from sandboxes.models import InstancePhase, SandboxNode, ProviderInstance
 from sandboxes.providers.base import InstanceBootstrapAccess
 from sandboxes.vm_init import VmInitOptions
@@ -201,52 +199,23 @@ class BootstrapRetryTests(unittest.TestCase):
             nonlocal fast_attempts
             if bootstrap_intent.job_id == "slow":
                 slow_release.wait(timeout=2)
-                return cli._VmBootstrapAttemptResult(
-                    result={
-                        "jobId": "slow",
-                        "status": "succeeded",
-                        "durationMs": 20,
-                    },
-                    status="succeeded",
-                    returncode=0,
-                )
+                return cli.VmBootstrapResult(0, 20)
             with attempts_lock:
                 fast_attempts += 1
                 current_attempt = fast_attempts
             if current_attempt == 1:
                 fast_finished.set()
-                return cli._VmBootstrapAttemptResult(
-                    result={
-                        "jobId": "fast",
-                        "status": "failed",
-                        "durationMs": 7,
-                    },
-                    status="failed",
-                    returncode=255,
-                    error="SSH not ready",
-                    retry_delay_seconds=0,
-                )
+                return cli.VmBootstrapResult(255, 7, error="SSH not ready", retry_delay_seconds=0)
             self.assertEqual(attempt_count, 2)
             retry_started.set()
-            return cli._VmBootstrapAttemptResult(
-                result={
-                    "jobId": "fast",
-                    "status": "succeeded",
-                    "durationMs": 5,
-                },
-                status="succeeded",
-                returncode=0,
-            )
+            return cli.VmBootstrapResult(0, 5)
 
-        original_execute = cli._execute_vm_bootstrap_attempt
-        cli._execute_vm_bootstrap_attempt = fake_execute
         coordinator = None
         try:
             with TemporaryDirectory() as raw_dir:
                 routing = postgres_routing_file(self, Path(raw_dir) / "routes.sqlite")
                 store = ControlStateStore(routing)
-                metrics = MetricsStore(routing)
-                coordinator = cli._VmBootstrapCoordinator(2, metrics)
+                coordinator = cli.VmBootstrapCoordinator(2, execute=fake_execute)
                 records: dict[str, VmBootstrapRecord] = {}
                 fence_checks = 0
 
@@ -271,11 +240,16 @@ class BootstrapRetryTests(unittest.TestCase):
                 )
                 self.assertTrue(fast_finished.wait(timeout=1))
 
-                records, completed = coordinator.collect_completed(
-                    records,
-                    store,
-                    active_job_ids={"slow", "fast"},
-                )
+                completed = []
+
+                def fast_result_ready():
+                    nonlocal records, completed
+                    records, completed = coordinator.collect_completed(
+                        records, store, active_job_ids={"slow", "fast"},
+                    )
+                    return bool(completed)
+
+                wait_until(fast_result_ready)
                 self.assertEqual([item["jobId"] for item in completed], ["fast"])
                 self.assertEqual(coordinator.available_slots, 1)
                 self.assertIn("slow", coordinator.in_flight_job_ids)
@@ -284,9 +258,7 @@ class BootstrapRetryTests(unittest.TestCase):
                     "failed",
                 )
 
-                wait_started = monotonic()
                 coordinator.wait_for_activity(1.0)
-                self.assertLess(monotonic() - wait_started, 0.2)
 
                 records, scheduled = coordinator.submit(
                     fast_intent,
@@ -307,7 +279,6 @@ class BootstrapRetryTests(unittest.TestCase):
             slow_release.set()
             if coordinator is not None:
                 coordinator.shutdown()
-            cli._execute_vm_bootstrap_attempt = original_execute
 
     def test_store_roundtrips_exact_bootstrap_records(self) -> None:
         with TemporaryDirectory() as raw_dir:

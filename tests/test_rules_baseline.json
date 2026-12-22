@@ -1,8 +1,4 @@
 {
- "test_bootstrap.py": {
-  "clock": 2,
-  "private": 7
- },
  "test_chunk_convert.py": {
   "clock": 1,
   "private": 1,

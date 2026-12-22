@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from typing import Any
 
@@ -26,65 +26,29 @@ class VmBootstrapRecord:
     def from_dict(cls, raw: object) -> "VmBootstrapRecord":
         if not isinstance(raw, dict):
             raise ValueError("bootstrap record must be a JSON object.")
-        expected_fields = {
-            "job_id",
-            "node_id",
-            "role",
-            "status",
-            "attempts",
-            "last_attempt_at",
-            "last_success_at",
-            "last_access_refresh_at",
-            "last_error",
-            "retry_delay_seconds",
-        }
-        if set(raw) != expected_fields:
+        if set(raw) != {f.name for f in fields(cls)}:
             raise ValueError("bootstrap record does not match the current schema.")
-        job_id = _required_string(raw.get("job_id"), field="job_id")
-        attempts = _nonnegative_integer(raw.get("attempts"), field="attempts")
-        retry_delay_raw = raw.get("retry_delay_seconds")
-        return cls(
-            job_id=job_id,
-            node_id=_string(raw.get("node_id"), field="node_id"),
-            role=_string(raw.get("role"), field="role"),
-            status=_string(raw.get("status"), field="status"),
-            attempts=attempts,
-            last_attempt_at=_parse_iso(
-                raw.get("last_attempt_at"),
-                field="last_attempt_at",
-            ),
-            last_success_at=_parse_iso(
-                raw.get("last_success_at"),
-                field="last_success_at",
-            ),
-            last_access_refresh_at=_parse_iso(
-                raw.get("last_access_refresh_at"),
-                field="last_access_refresh_at",
-            ),
-            last_error=_string(raw.get("last_error"), field="last_error"),
-            retry_delay_seconds=(
-                _nonnegative_integer(
-                    retry_delay_raw,
-                    field="retry_delay_seconds",
-                )
-                if retry_delay_raw is not None
-                else None
-            ),
-        )
+        values = dict(raw)
+        for key in ("job_id", "node_id", "role", "status", "last_error"):
+            if not isinstance(values[key], str):
+                raise ValueError(f"bootstrap record {key} must be a string.")
+        if not values["job_id"].strip():
+            raise ValueError("bootstrap record job_id must not be empty.")
+        for key in ("attempts", "retry_delay_seconds"):
+            value = values[key]
+            if key == "retry_delay_seconds" and value is None:
+                continue
+            if type(value) is not int or value < 0:
+                raise ValueError(f"bootstrap record {key} must be a non-negative integer.")
+        for key in _TIMESTAMPS:
+            values[key] = _parse_iso(values[key], field=key)
+        return cls(**values)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "job_id": self.job_id,
-            "node_id": self.node_id,
-            "role": self.role,
-            "status": self.status,
-            "attempts": self.attempts,
-            "last_attempt_at": _format_iso(self.last_attempt_at),
-            "last_success_at": _format_iso(self.last_success_at),
-            "last_access_refresh_at": _format_iso(self.last_access_refresh_at),
-            "last_error": self.last_error,
-            "retry_delay_seconds": self.retry_delay_seconds,
-        }
+        values = vars(self).copy()
+        for key in _TIMESTAMPS:
+            values[key] = _format_iso(values[key])
+        return values
 
     def retry_due(self, *, now: datetime, retry_seconds: int) -> bool:
         if self.last_attempt_at is None:
@@ -243,122 +207,47 @@ def build_vm_bootstrap_intents(
     return intents
 
 
-def mark_bootstrap_access_refresh(
-    records: dict[str, VmBootstrapRecord],
-    intent: VmBootstrapIntent,
+def _update_record(
+    records: dict[str, VmBootstrapRecord], intent: VmBootstrapIntent, **changes: Any,
 ) -> dict[str, VmBootstrapRecord]:
-    refreshed_at = intent.access_refreshed_at
-    if refreshed_at is None:
-        return records
-    existing = records.get(intent.job_id)
-    updated = dict(records)
-    updated[intent.job_id] = VmBootstrapRecord(
-        job_id=intent.job_id,
-        node_id=intent.node_id,
-        role=intent.role,
-        status=existing.status if existing is not None else "",
-        attempts=existing.attempts
-        if existing is not None
-        else intent.previous_attempts,
-        last_attempt_at=existing.last_attempt_at if existing is not None else None,
-        last_success_at=existing.last_success_at if existing is not None else None,
-        last_access_refresh_at=refreshed_at,
-        last_error=existing.last_error if existing is not None else "",
-        retry_delay_seconds=(
-            existing.retry_delay_seconds if existing is not None else None
-        ),
+    previous = records.get(intent.job_id) or VmBootstrapRecord(
+        job_id=intent.job_id, attempts=intent.previous_attempts,
     )
-    return updated
+    record = replace(previous, node_id=intent.node_id, role=intent.role, **changes)
+    return {**records, intent.job_id: record}
+
+
+def mark_bootstrap_access_refresh(
+    records: dict[str, VmBootstrapRecord], intent: VmBootstrapIntent,
+) -> dict[str, VmBootstrapRecord]:
+    if intent.access_refreshed_at is None:
+        return records
+    return _update_record(records, intent, last_access_refresh_at=intent.access_refreshed_at)
 
 
 def mark_bootstrap_attempt(
-    records: dict[str, VmBootstrapRecord],
-    intent: VmBootstrapIntent,
-    *,
-    now: datetime | None = None,
+    records: dict[str, VmBootstrapRecord], intent: VmBootstrapIntent, *, now: datetime | None = None,
 ) -> dict[str, VmBootstrapRecord]:
-    if now is None:
-        now = utc_now()
-    existing = records.get(intent.job_id)
-    attempts = (existing.attempts if existing is not None else 0) + 1
-    updated = dict(records)
-    updated[intent.job_id] = VmBootstrapRecord(
-        job_id=intent.job_id,
-        node_id=intent.node_id,
-        role=intent.role,
-        status="attempting",
-        attempts=attempts,
-        last_attempt_at=now,
-        last_success_at=existing.last_success_at if existing is not None else None,
-        last_access_refresh_at=(
-            existing.last_access_refresh_at if existing is not None else None
-        ),
-        last_error="",
-        retry_delay_seconds=None,
+    previous = records.get(intent.job_id)
+    return _update_record(
+        records, intent, status="attempting", attempts=(previous.attempts if previous else 0) + 1,
+        last_attempt_at=now or utc_now(), last_error="", retry_delay_seconds=None,
     )
-    return updated
 
 
-def mark_bootstrap_success(
-    records: dict[str, VmBootstrapRecord],
-    intent: VmBootstrapIntent,
-    *,
-    now: datetime | None = None,
+def finish_bootstrap_attempt(
+    records: dict[str, VmBootstrapRecord], intent: VmBootstrapIntent, *,
+    succeeded: bool, error: str = "", retry_delay_seconds: int | None = None, now: datetime | None = None,
 ) -> dict[str, VmBootstrapRecord]:
-    if now is None:
-        now = utc_now()
-    existing = records.get(intent.job_id)
-    updated = dict(records)
-    updated[intent.job_id] = VmBootstrapRecord(
-        job_id=intent.job_id,
-        node_id=intent.node_id,
-        role=intent.role,
-        status="succeeded",
-        attempts=existing.attempts
-        if existing is not None
-        else intent.previous_attempts,
-        last_attempt_at=existing.last_attempt_at if existing is not None else now,
-        last_success_at=now,
-        last_access_refresh_at=(
-            existing.last_access_refresh_at if existing is not None else None
-        ),
-        last_error="",
-        retry_delay_seconds=None,
+    now = now or utc_now()
+    previous = records.get(intent.job_id)
+    return _update_record(
+        records, intent, status="succeeded" if succeeded else "failed",
+        last_attempt_at=previous.last_attempt_at if previous else now,
+        last_success_at=now if succeeded else (previous.last_success_at if previous else None),
+        last_error="" if succeeded else error,
+        retry_delay_seconds=None if succeeded or retry_delay_seconds is None else max(0, retry_delay_seconds),
     )
-    return updated
-
-
-def mark_bootstrap_failure(
-    records: dict[str, VmBootstrapRecord],
-    intent: VmBootstrapIntent,
-    error: str,
-    *,
-    retry_delay_seconds: int | None = None,
-    now: datetime | None = None,
-) -> dict[str, VmBootstrapRecord]:
-    if now is None:
-        now = utc_now()
-    existing = records.get(intent.job_id)
-    updated = dict(records)
-    updated[intent.job_id] = VmBootstrapRecord(
-        job_id=intent.job_id,
-        node_id=intent.node_id,
-        role=intent.role,
-        status="failed",
-        attempts=existing.attempts
-        if existing is not None
-        else intent.previous_attempts,
-        last_attempt_at=existing.last_attempt_at if existing is not None else now,
-        last_success_at=existing.last_success_at if existing is not None else None,
-        last_access_refresh_at=(
-            existing.last_access_refresh_at if existing is not None else None
-        ),
-        last_error=error,
-        retry_delay_seconds=(
-            max(0, retry_delay_seconds) if retry_delay_seconds is not None else None
-        ),
-    )
-    return updated
 
 
 def prune_bootstrap_records(
@@ -376,23 +265,7 @@ def _is_builder(node: SandboxNode) -> bool:
     ) == "true" or node.job.name.startswith("ucloud-sandbox-builder")
 
 
-def _string(value: object, *, field: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"bootstrap record {field} must be a string.")
-    return value
-
-
-def _required_string(value: object, *, field: str) -> str:
-    parsed = _string(value, field=field)
-    if not parsed.strip():
-        raise ValueError(f"bootstrap record {field} must not be empty.")
-    return parsed
-
-
-def _nonnegative_integer(value: object, *, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"bootstrap record {field} must be a non-negative integer.")
-    return value
+_TIMESTAMPS = ("last_attempt_at", "last_success_at", "last_access_refresh_at")
 
 
 def _parse_iso(value: object, *, field: str) -> datetime | None:

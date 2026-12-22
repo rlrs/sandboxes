@@ -27,7 +27,6 @@ from ..pools import (
     WorkerPoolConfig,
     evaluate_named_pool_scale,
     gpu_job_queue_demand,
-    partition_pool_demands,
 )
 from ..providers.base import (
     ComputeProvider,
@@ -164,7 +163,7 @@ def reconcile_named_pools(
     *,
     providers: Mapping[str, ComputeProvider],
     heartbeats: Mapping[str, NodeHeartbeat],
-    sandbox_demand: SandboxDemand,
+    sandbox_demands: Mapping[str, SandboxDemand],
     queued_gpu_jobs: Sequence[Mapping[str, Any]] = (),
     base_policy: ScalePolicy,
     deployment_id: str = "",
@@ -180,7 +179,6 @@ def reconcile_named_pools(
     if not enabled_pools:
         return []
 
-    _unmatched, sandbox_demands = partition_pool_demands(sandbox_demand, enabled_pools)
     job_demands = gpu_job_queue_demand(queued_gpu_jobs, enabled_pools, now=ts)
 
     outcomes: list[PoolReconcileOutcome] = []

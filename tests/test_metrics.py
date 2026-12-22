@@ -12,6 +12,7 @@ from sandboxes.metrics import (
     MetricsStore,
     build_live_scale_signals,
     build_metrics_snapshot,
+    record_autoscaler_cycle,
 )
 from sandboxes.models import (
     ResourceQuantity,
@@ -96,6 +97,19 @@ class MetricsTests(unittest.TestCase):
         for event in events:
             event.data["actual_usage"].pop("memory_working_set_mb")
         self.assertEqual(build_live_scale_signals(events, ScalePolicy()).pressure_samples, 0)
+
+    def test_submitted_vm_role_follows_the_accepted_operation(self) -> None:
+        with TemporaryDirectory() as root:
+            store = MetricsStore(postgres_routing_file(self, Path(root) / "routes.sqlite"))
+            record_autoscaler_cycle(store, cycle=2, result={
+                "providerOperationResults": [
+                    {"kind": "create", "role": "sandbox", "state": "failed", "jobIds": []},
+                    {"kind": "create", "role": "builder", "state": "accepted", "jobIds": ["builder-1"]},
+                    {"kind": "stop", "role": "sandbox", "state": "accepted", "jobIds": ["old"]},
+                ],
+            })
+            events = store.load_events(max_events=10, kinds=("vm_submitted",))
+        self.assertEqual([event.data for event in events], [{"cycle": 2, "job_id": "builder-1", "role": "builder"}])
 
     def test_metrics_store_filters_indexed_recent_events(self) -> None:
         with TemporaryDirectory() as raw_dir:

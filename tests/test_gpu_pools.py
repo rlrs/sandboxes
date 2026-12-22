@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 import random
 import unittest
 
-from sandboxes.autoscaler.reconcile import partition_sandbox_demand
 from sandboxes.capabilities import (
     CONTAINER_POD_CAPABILITY,
     GPU_CAPABILITY,
@@ -302,7 +301,7 @@ class GpuPlacementTests(unittest.TestCase):
 
 
 class MultiProviderPoolConfigAndAutoscalerTests(unittest.TestCase):
-    def _sample_pools(self) -> dict[str, WorkerPoolConfig]:
+    def sample_pools(self) -> dict[str, WorkerPoolConfig]:
         return {
             "ucloud-b200-mig": WorkerPoolConfig(
                 name="ucloud-b200-mig",
@@ -375,10 +374,15 @@ class MultiProviderPoolConfigAndAutoscalerTests(unittest.TestCase):
         self.assertEqual(reparsed.pools, parsed.pools)
 
     def test_gpu_demand_never_leaks_into_cpu_pools(self) -> None:
-        pools = self._sample_pools()
+        pools = self.sample_pools()
         demand = SandboxDemand(
             pending_resources=ResourceQuantity(vcpu=14.0, memory_mb=32000, disk_mb=30000),
             pending_count=3,
+            suppressed_pending_count=2,
+            prepared_placement_requests=(
+                SandboxPlacementRequest(resources=ResourceQuantity(vcpu=1), count=4, resource_class="dedicated"),
+                SandboxPlacementRequest(resources=ResourceQuantity(vcpu=2), gpu=GpuSpec(model="unmatched")),
+            ),
             oldest_pending_seconds=15,
             oldest_capacity_pending_seconds=15,
             placement_requests=(
@@ -389,22 +393,26 @@ class MultiProviderPoolConfigAndAutoscalerTests(unittest.TestCase):
                 ),
                 SandboxPlacementRequest(
                     resources=ResourceQuantity(vcpu=4.0, memory_mb=11520, disk_mb=10000),
-                    gpu=GpuSpec(model="b200-mig-1g", count=1),
+                    gpu=GpuSpec(model="b200-mig-1g", count=1), sandbox_id="pending-gpu",
                 ),
             ),
         )
-        shared, dedicated = partition_sandbox_demand(demand)
-        self.assertEqual(shared.pending_count, 1)
-        self.assertEqual(dedicated.pending_count, 1)
-
-        cpu_remaining, by_pool = partition_pool_demands(demand, pools)
-        self.assertEqual(cpu_remaining.pending_count, 2)
+        split = partition_pool_demands(demand, pools)
+        self.assertEqual(split.shared.pending_count, 1)
+        self.assertEqual(split.dedicated.pending_count, 1)
+        self.assertEqual(split.shared.suppressed_pending_count, 2)
+        self.assertEqual(split.dedicated.suppressed_pending_count, 0)
+        self.assertEqual(split.dedicated.prepared_resources.vcpu, 4)
+        self.assertEqual(split.shared.prepared_resources, ResourceQuantity())
+        by_pool = split.named
         self.assertEqual(by_pool["ucloud-b200-mig"].pending_count, 1)
+        self.assertEqual(by_pool["ucloud-b200-mig"].placement_requests[0].sandbox_id, "pending-gpu")
+        self.assertFalse(any(pool.prepared_placement_requests for pool in by_pool.values()))
         self.assertEqual(by_pool["ucloud-b200-full"].pending_count, 0)
         self.assertEqual(by_pool["ucloud-b200-serverless"].pending_count, 0)
 
     def test_pre_expiry_drain_and_single_use_retirement(self) -> None:
-        pool = self._sample_pools()["ucloud-b200-mig"]
+        pool = self.sample_pools()["ucloud-b200-mig"]
         expiring_job = ProviderInstance(
             id="job-expiring",
             name="gpu-exp",
@@ -466,7 +474,7 @@ class MultiProviderPoolConfigAndAutoscalerTests(unittest.TestCase):
         self.assertEqual(plan.scale_up_count, 1)
 
     def test_gpu_job_queue_demand_routes_to_serverless_pool(self) -> None:
-        pools = self._sample_pools()
+        pools = self.sample_pools()
         demands = gpu_job_queue_demand(
             [
                 {"gpu_model": "b200-mig-1g", "gpu_count": 1, "created_at": (NOW - timedelta(seconds=42)).isoformat()},

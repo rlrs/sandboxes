@@ -7,10 +7,8 @@ import json
 import random
 import unittest
 
-from sandboxes.autoscaler.reconcile import (
-    dedicated_scale_policy,
-    partition_sandbox_demand,
-)
+from sandboxes.autoscaler.reconcile import dedicated_scale_policy
+from sandboxes.pools import partition_pool_demands
 from sandboxes.capabilities import (
     DEDICATED_ONLY_CAPABILITY,
     DEDICATED_RESOURCES_CAPABILITY,
@@ -474,7 +472,8 @@ class DedicatedConfigAndScalingTests(unittest.TestCase):
             oldest_capacity_pending_seconds=12,
             placement_requests=(shared_req, ded_req),
         )
-        shared_demand, dedicated_demand = partition_sandbox_demand(combined)
+        pools = partition_pool_demands(combined, {})
+        shared_demand, dedicated_demand = pools.shared, pools.dedicated
         self.assertEqual(shared_demand.pending_count, 1)
         self.assertEqual(shared_demand.pending_resources, shared_req.resources)
         self.assertEqual(dedicated_demand.pending_count, 1)

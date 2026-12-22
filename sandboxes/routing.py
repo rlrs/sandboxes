@@ -658,6 +658,7 @@ def _build_sandbox_demand(
         placement_requests.append(
             SandboxPlacementRequest(
                 resources=item.resources,
+                sandbox_id=item.sandbox_id,
                 excluded_job_ids=excluded_job_ids,
                 image=_route_image(owner) if include_owner_image else "",
                 resource_class=item.resource_class,

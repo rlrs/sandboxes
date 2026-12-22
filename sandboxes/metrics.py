@@ -17,7 +17,6 @@ from .models import (
     parse_iso_datetime,
     utc_now,
 )
-from .providers.base import InstanceCreateIntent
 from .routing import (
     PendingSandboxDemand,
     ProgramRequestState,
@@ -261,13 +260,10 @@ def record_autoscaler_cycle(store: MetricsStore | None, *, cycle: int, result: d
         },
     )
 
-
-def record_vm_submitted(
-    store: MetricsStore | None, *, cycle: int, job_id: str, intent: InstanceCreateIntent,
-) -> None:
-    if store is None:
-        return
-    store.append("vm_submitted", {"cycle": cycle, "job_id": job_id, "role": intent.role})
+    for operation in result.get("providerOperationResults", ()):
+        if operation["kind"] == "create" and operation["state"] == "accepted":
+            for job_id in operation["jobIds"]:
+                store.append("vm_submitted", {"cycle": cycle, "job_id": job_id, "role": operation["role"]})
 
 
 def record_node_heartbeat(
