@@ -1,13 +1,10 @@
-//! The exec fence shared with the Python agent through the kernel (phase 2a;
-//! sandboxes/exec_fence.py). Per sandbox id, in the Warden's lock
-//! directory:
+//! Per-sandbox locks in the warden directory.
 //!
-//! - `.<id>.transition` (T): Python holds it exclusively for a lifecycle
-//!   transition. The daemon takes it shared and non-blocking only while it
-//!   takes A; busy means "send the exec to the agent".
-//! - `.<id>.activity` (A): the daemon holds it shared for a whole exec session,
-//!   from before its running check until the session is reaped. Park and pause
-//!   need it exclusively and fail fast; delete and wake never take it.
+//! - `.<id>.transition` (T) is exclusive during lifecycle changes. Guest
+//!   commands take it shared and non-blocking only while acquiring A.
+//! - `.<id>.activity` (A) is shared for the lifetime of the guest command.
+//!   Park and pause need it exclusively and fail fast. Delete and wake
+//!   never take it.
 //!
 //! Lock order is T, then A. A's mtime is the activity clock. Delete unlinks A,
 //! then T, under T, so every locker checks after locking that the path still
@@ -35,33 +32,13 @@ impl ActivityLease {
 #[derive(Debug)]
 pub enum Fenced {
     Held(ActivityLease),
-    /// A transition or a holder of A is in the way: forward to the agent.
+    /// A transition or a holder of A is in the way.
     Busy,
 }
 
 #[derive(Clone, Debug)]
 pub struct ExecFence {
     directory: PathBuf,
-}
-
-/// Python's SANDBOX_ID_RE: `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`.
-fn safe_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
-fn open(path: &Path) -> std::io::Result<File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)
 }
 
 /// T and A held exclusively; dropping releases A first, then T.
@@ -79,7 +56,7 @@ impl ExclusiveHold {
     }
 }
 
-/// Open and flock without blocking; `None` when busy. Retries while the lock
+/// Open and flock, returning `None` on nonblocking contention. Retry if the lock
 /// landed on an inode the path no longer names.
 fn locked_with(path: &Path, operation: libc::c_int, create: bool) -> std::io::Result<Option<File>> {
     loop {
@@ -92,10 +69,11 @@ fn locked_with(path: &Path, operation: libc::c_int, create: bool) -> std::io::Re
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)?;
         // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
             let error = std::io::Error::last_os_error();
             return match error.raw_os_error() {
-                Some(libc::EWOULDBLOCK) => Ok(None),
+                Some(libc::EINTR) => continue,
+                Some(libc::EWOULDBLOCK) if operation & libc::LOCK_NB != 0 => Ok(None),
                 _ => Err(error),
             };
         }
@@ -110,7 +88,7 @@ fn locked_with(path: &Path, operation: libc::c_int, create: bool) -> std::io::Re
 }
 
 pub(crate) fn locked(path: &Path, operation: libc::c_int) -> std::io::Result<Option<File>> {
-    locked_with(path, operation, true)
+    locked_with(path, operation | libc::LOCK_NB, true)
 }
 
 /// A held exclusive T lock for a lifecycle transition (e.g. delete).
@@ -129,36 +107,13 @@ impl TransitionGuard {
     }
 }
 
-/// Open and flock (blocking if `nonblocking` is false), retrying while the
-/// lock landed on an unlinked or replaced inode.
-fn locked_blocking(path: &Path, operation: libc::c_int) -> std::io::Result<File> {
-    loop {
-        let file = open(path)?;
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        let held = file.metadata()?;
-        match std::fs::symlink_metadata(path) {
-            Ok(current) if (current.dev(), current.ino()) == (held.dev(), held.ino()) => return Ok(file),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 impl ExecFence {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         ExecFence { directory: directory.into() }
     }
 
     fn path(&self, sandbox_id: &str, kind: &str) -> Option<PathBuf> {
-        safe_id(sandbox_id).then(|| self.directory.join(format!(".{sandbox_id}.{kind}")))
+        crate::registry::is_sandbox_id(sandbox_id).then(|| self.directory.join(format!(".{sandbox_id}.{kind}")))
     }
 
     /// T shared, then A shared, then release T. Non-blocking throughout.
@@ -178,15 +133,15 @@ impl ExecFence {
         let (Some(transition), Some(activity)) = (self.path(sandbox_id, "transition"), self.path(sandbox_id, "activity")) else {
             return Ok(None);
         };
-        let transition = match locked_with(&transition, libc::LOCK_EX, true) {
+        let transition = match locked(&transition, libc::LOCK_EX) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 crate::fsutil::ensure_private_dir(&self.directory)?;
-                locked_with(&transition, libc::LOCK_EX, true)?
+                locked(&transition, libc::LOCK_EX)?
             }
             other => other?,
         };
         let Some(transition) = transition else { return Ok(None) };
-        let activity = match locked_with(&activity, libc::LOCK_EX, false) {
+        let activity = match locked_with(&activity, libc::LOCK_EX | libc::LOCK_NB, false) {
             Ok(Some(activity)) => Some(activity),
             Ok(None) => return Ok(None),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -210,7 +165,7 @@ impl ExecFence {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "sandbox id is invalid"));
         };
         std::fs::create_dir_all(&self.directory)?;
-        let transition = locked_blocking(&transition_path, libc::LOCK_EX)?;
+        let transition = locked_with(&transition_path, libc::LOCK_EX, true)?.expect("blocking flock");
         Ok(TransitionGuard { _transition: transition, activity_path, transition_path })
     }
 }

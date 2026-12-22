@@ -17,7 +17,6 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::admission::port::LocalAdmission;
 use crate::control_front::ControlFront;
 use crate::create::CreateFront;
 use crate::ed25519::load_trusted_keys;
@@ -26,7 +25,7 @@ use crate::files_front::FilesFront;
 use crate::heartbeat::{HeartbeatConfig, HeartbeatFront, HeartbeatPusher};
 use crate::image::EnvironmentResolver;
 use crate::images_front::{EnvironmentPuller, ImageCatalog, ImagesFront, PullMetrics};
-use crate::jobs::{JobFront, JobLimits, NodeJobs};
+use crate::jobs::{JobFront, JobLimits};
 use crate::lifecycle_front::{LifecycleFront, LifecycleNode};
 use crate::node_lifecycle::NodeLifecycle;
 use crate::node_pipeline::NodePipeline;
@@ -427,13 +426,7 @@ pub async fn start_standalone(config: StandaloneConfig, token: &str) -> Result<S
         .admission()
         .cloned()
         .ok_or("standalone node requires Rust admission service")?;
-    let job_node = Arc::new(NodeJobs { node: node.clone() });
-    let jobs = JobFront::with_admission(
-        job_node,
-        Arc::new(LocalAdmission::new(admission)),
-        token,
-        JobLimits::default(),
-    );
+    let jobs = JobFront::with_admission(node.clone(), admission, token, JobLimits::default());
 
     let sess = &config.create.exec.sessions;
     let exec_limits = crate::exec::ExecLimits {

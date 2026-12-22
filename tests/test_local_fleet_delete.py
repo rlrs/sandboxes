@@ -11,10 +11,13 @@ PostgreSQL create path and registry references, which the harness does not
 model.
 """
 
+import fcntl
 import threading
 import unittest
+from pathlib import Path
 
 from tests.harness import LocalFleet, process_alive
+from tests.support import wait_until
 
 TEST_TIER = "contract"
 
@@ -29,6 +32,34 @@ def in_background(call):
 
 
 class DeleteRaceTests(unittest.TestCase):
+    def test_upload_waiting_for_the_warden_loses_ownership_to_delete(self):
+        with LocalFleet() as fleet:
+            node = fleet.nodes[0]
+            fleet.create("alpha")
+            locks = node.runtime_root / "warden-locks"
+
+            with (locks / ".alpha.sandbox-1.warden.lock").open("a+b") as warden:
+                fcntl.flock(warden, fcntl.LOCK_EX)
+                inode = Path(warden.name).stat().st_ino
+
+                def upload_is_waiting():
+                    # Observe the blocked flock without competing for the activity lease.
+                    return any("-> FLOCK" in row and f":{inode} " in row
+                               for row in Path("/proc/locks").read_text().splitlines())
+
+                upload, uploaded = in_background(lambda: node.request(
+                    "PUT", "/v1/sandboxes/alpha/files?path=/workspace/a.json", payload={"value": 1},
+                    headers={"X-UCloud-Sandbox-Generation": "1"}))
+                wait_until(upload_is_waiting)
+                delete, deleted = in_background(lambda: fleet.delete("alpha"))
+                wait_until(lambda: node.registration("alpha").phase == "deleting")
+
+            upload.join(15)
+            delete.join(15)
+            self.assertEqual(uploaded["response"].status, 409, uploaded["response"].body)
+            self.assertEqual(deleted["response"].status, 200, deleted["response"].body)
+            self.assert_gone(fleet, node, "alpha")
+
     def assert_gone(self, fleet: LocalFleet, node, name: str) -> None:
         self.assertIsNone(fleet.route(name))
         self.assertIsNone(node.registration(name))

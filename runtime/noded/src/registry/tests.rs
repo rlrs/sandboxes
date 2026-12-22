@@ -481,7 +481,6 @@ fn runtime_compatibility_and_drain() {
     let drain = DrainState { draining: true, token: "t".into(), drain_activity_epoch: 3, admission_open: false };
     registry.save_drain(&drain).unwrap();
     assert_eq!(registry.load_drain().unwrap(), drain);
-    assert_eq!(registry.drain_since(Instant::now()).unwrap(), drain);
     let bad = DrainState { admission_open: true, ..drain };
     assert_eq!(message(registry.save_drain(&bad)), "direct registry metadata is invalid");
     assert_eq!(registry.activity_revision().unwrap(), 1);

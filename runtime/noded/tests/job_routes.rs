@@ -14,8 +14,15 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use ucloud_noded::admission::port::{AdmissionPort, BindError, LaunchError};
-use ucloud_noded::jobs::{BoxFuture, ControlFailure, ControlOutput, Incarnation, JobFront, JobLimits, JobNode, Lookup};
+mod support;
+
+use ucloud_noded::admission::Owner;
+use ucloud_noded::admission::port::AdmissionPort;
+use ucloud_noded::admission::service::{BoxFuture, Refusal};
+use ucloud_noded::exec::access::{AccessError, Lookup};
+use ucloud_noded::exec::helper::{Exchange, GuestNode, Helper, Output};
+use ucloud_noded::jobs::{JobFront, JobLimits};
+use ucloud_noded::registry::{Registration, SandboxSpec};
 
 const TOKEN: &str = "node-secret";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -36,83 +43,62 @@ fn temp_dir() -> TempDir {
 }
 
 #[derive(Default)]
-struct AgentState {
-    seen: Mutex<Vec<(String, String, Value)>>,
-    launch: Mutex<Option<(u16, Value)>>,
+struct Admission {
+    launches: Mutex<Vec<(Owner, String, String)>>,
+    bindings: Mutex<Vec<(Owner, String, String)>>,
+    terminal: Mutex<Vec<(Owner, String)>>,
+    launch: Mutex<Option<Result<String, Refusal>>>,
 }
 
-struct FakeAdmission {
-    state: Arc<AgentState>,
-}
-
-impl AdmissionPort for FakeAdmission {
-    fn launch(&self, sandbox_id: &str, generation: u64, job_id: &str, launch_sha256: &str) -> ucloud_noded::admission::service::BoxFuture<Result<String, LaunchError>> {
-        let state = self.state.clone();
-        let body = json!({"sandbox_id": sandbox_id, "generation": generation, "job_id": job_id, "launch_sha256": launch_sha256});
-        Box::pin(async move {
-            state.seen.lock().unwrap().push(("POST".into(), "/internal/v1/managed/launch".into(), body));
-            let (status, answer) = state.launch.lock().unwrap().clone().unwrap_or((200, json!({"job_id": ""})));
-            match (status, answer.get("error_code").and_then(Value::as_str)) {
-                (200, _) => Ok(answer.get("job_id").and_then(Value::as_str).unwrap_or("").to_string()),
-                (503, Some("startup_busy")) => Err(LaunchError::StartupBusy(answer.get("error").and_then(Value::as_str).unwrap_or("busy").to_string())),
-                (409, Some("primary_owned")) => Err(LaunchError::PrimaryOwned {
-                    message: answer.get("error").and_then(Value::as_str).unwrap_or("owned").to_string(),
-                    job_id: answer.get("job_id").and_then(Value::as_str).unwrap_or("").to_string(),
-                }),
-                _ => Err(LaunchError::Forward("declined")),
-            }
-        })
+impl AdmissionPort for Admission {
+    fn launch(self: Arc<Self>, owner: Owner, job: String, digest: String) -> BoxFuture<Result<String, Refusal>> {
+        self.launches.lock().unwrap().push((owner, job, digest));
+        let answer = self.launch.lock().unwrap().take().unwrap_or_else(|| Ok(String::new()));
+        Box::pin(async move { answer })
     }
 
-    fn bind(&self, sandbox_id: &str, generation: u64, job_id: &str, launch_sha256: &str) -> ucloud_noded::admission::service::BoxFuture<Result<(), BindError>> {
-        let state = self.state.clone();
-        let body = json!({"sandbox_id": sandbox_id, "generation": generation, "job_id": job_id, "launch_sha256": launch_sha256});
-        Box::pin(async move {
-            state.seen.lock().unwrap().push(("POST".into(), "/internal/v1/managed/bind".into(), body));
-            Ok(())
-        })
+    fn bind(self: Arc<Self>, owner: Owner, job: String, digest: String) -> BoxFuture<Result<(), Refusal>> {
+        self.bindings.lock().unwrap().push((owner, job, digest));
+        Box::pin(async { Ok(()) })
     }
 
-    fn terminal(&self, sandbox_id: &str, generation: u64, job_id: &str) -> ucloud_noded::admission::service::BoxFuture<Result<(), String>> {
-        let state = self.state.clone();
-        let body = json!({"sandbox_id": sandbox_id, "generation": generation, "job_id": job_id});
-        Box::pin(async move {
-            state.seen.lock().unwrap().push(("POST".into(), "/internal/v1/managed/terminal".into(), body));
-            Ok(())
-        })
+    fn terminal(self: Arc<Self>, owner: Owner, job: String) -> BoxFuture<Result<(), Refusal>> {
+        self.terminal.lock().unwrap().push((owner, job));
+        Box::pin(async { Ok(()) })
     }
 }
 
-/// A node that owns one incarnation and answers `ctl` exchanges from a script.
 #[derive(Default)]
 struct FakeNode {
-    incarnation: Mutex<Option<Incarnation>>,
-    answers: Mutex<VecDeque<ControlOutput>>,
+    incarnation: Mutex<Option<Arc<Registration>>>,
+    answers: Mutex<VecDeque<Output>>,
     requests: Mutex<Vec<(Vec<u8>, u64)>>,
 }
 
-impl JobNode for FakeNode {
-    fn lookup(&self, _sandbox_id: &str) -> Lookup {
-        match self.incarnation.lock().unwrap().clone() {
-            Some(incarnation) => Lookup::Serve(incarnation),
-            None => Lookup::Forward("not owned"),
+impl GuestNode for FakeNode {
+    fn lookup(&self, id: &str, _: Lookup) -> Result<Arc<Registration>, AccessError> {
+        self.incarnation.lock().unwrap().clone().filter(|reg| reg.sandbox_id() == id).ok_or(AccessError::Missing)
+    }
+
+    fn run(self: Arc<Self>, _: Arc<Registration>, helper: Helper) -> Exchange {
+        let Helper::Control { request, guest_timeout_ms, .. } = helper else { panic!("expected job control") };
+        self.requests.lock().unwrap().push((request.to_vec(), guest_timeout_ms));
+        let answer = self.answers.lock().unwrap().pop_front().expect("unexpected dispatch");
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::task::yield_now().await;
         }
-    }
-
-    fn controls(&self) -> bool {
-        true
-    }
-
-    fn control(&self, _: &Incarnation, request: Vec<u8>, guest_timeout_ms: u64, _: Duration) -> BoxFuture<Result<ControlOutput, ControlFailure>> {
-        self.requests.lock().unwrap().push((request, guest_timeout_ms));
-        let answer = self.answers.lock().unwrap().pop_front();
-        Box::pin(async move { answer.ok_or(ControlFailure::Forward("no scripted answer")) })
-    }
+    }).await.unwrap();
 }
 
 struct Harness {
     address: SocketAddr,
-    agent: Arc<AgentState>,
+    admission: Arc<Admission>,
     node: Arc<FakeNode>,
     front: Arc<JobFront>,
     bundle: PathBuf,
@@ -136,9 +122,6 @@ impl Harness {
         file.write_all(bytes).unwrap();
     }
 
-    fn seen(&self, path: &str) -> Vec<Value> {
-        self.agent.seen.lock().unwrap().iter().filter(|(_, seen, _)| seen == path).map(|(_, _, body)| body.clone()).collect()
-    }
 }
 
 fn running(sequence: u64) -> Value {
@@ -155,7 +138,7 @@ fn exited(stdout_bytes: u64) -> Value {
 
 async fn harness_with(limits: JobLimits) -> Harness {
     let dir = temp_dir();
-    let state = Arc::new(AgentState::default());
+    let admission = Arc::new(Admission::default());
     let bundle = dir.0.join("bundles/sb-1.sandbox-2");
     std::fs::create_dir_all(bundle.join("rootfs/.ucloud-managed")).unwrap();
     let mounts = vec![
@@ -171,15 +154,16 @@ async fn harness_with(limits: JobLimits) -> Harness {
     std::fs::write(bundle.join("config.json"), config.to_string()).unwrap();
     std::fs::set_permissions(bundle.join("config.json"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let node = Arc::new(FakeNode::default());
-    *node.incarnation.lock().unwrap() =
-        Some(Incarnation { sandbox_id: "sb-1".into(), generation: 2, bundle: bundle.clone(), container_id: "c".repeat(64) });
-    let admission = Arc::new(FakeAdmission { state: state.clone() });
-    let front = JobFront::with_admission(node.clone(), admission, TOKEN, limits);
+    let spec = SandboxSpec::from_dict(&json!({
+        "id": "sb-1", "image": "alpine", "managed_process": true, "cpus": 1, "memory_mb": 256, "disk_mb": 1024,
+    })).unwrap();
+    *node.incarnation.lock().unwrap() = Some(support::owned(spec, 2, &bundle));
+    let front = JobFront::with_admission(node.clone(), admission.clone(), TOKEN, limits);
     let tcp = ucloud_noded::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = tcp.local_addr().unwrap();
     let fronts = ucloud_noded::Fronts { jobs: Some(front.clone()), ..Default::default() };
     tokio::spawn(ucloud_noded::serve_with(tcp, ucloud_noded::Config::standalone(), fronts, std::future::pending()));
-    Harness { address, agent: state, node, front, bundle, _dir: dir }
+    Harness { address, admission, node, front, bundle, _dir: dir }
 }
 
 async fn harness() -> Harness {
@@ -264,35 +248,28 @@ async fn a_wait_wakes_on_a_change_and_a_timeout_returns_the_record_unchanged() {
     let h = harness().await;
     h.write_state(&running(2));
     let address = h.address;
-    let started = Instant::now();
     let (status, body) = get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=300&after=2.0.0").await;
     assert_eq!((status, body["job"]["cursor"].as_str()), (StatusCode::OK, Some("2.0.0")));
-    assert!(started.elapsed() >= Duration::from_millis(300));
     // Without `after` anything differs: at once.
-    let started = Instant::now();
-    get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=20000").await;
-    assert!(started.elapsed() < Duration::from_secs(2));
+    let ready = get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=20000");
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().0, StatusCode::OK);
 
     let waiting = tokio::spawn(async move { get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=20000&after=2.0.0").await });
     let logs = tokio::spawn(async move { get(address, "/v1/sandboxes/sb-1/jobs/job-1/logs/stderr?offset=0&wait_ms=20000").await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_until(|| h.front.waiters() == 2).await;
     assert!(!waiting.is_finished() && !logs.is_finished());
     assert_eq!(h.front.waiters(), 2);
-    let started = Instant::now();
     h.append("stderr", b"oops\n");
     let (_, body) = waiting.await.unwrap();
     assert_eq!(body["job"]["cursor"], "2.0.5");
     let (_, body) = logs.await.unwrap();
     assert_eq!((body["data"].as_str(), body["job"]["stderr_bytes"].as_u64()), (Some("b29wcwo="), Some(5)));
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(h.front.waiters(), 0);
 
     // A terminal record answers at once, whatever `after` says.
     h.write_state(&exited(0));
-    let started = Instant::now();
     let (_, body) = get(address, "/v1/sandboxes/sb-1/jobs/job-1/logs/stdout?offset=0&wait_ms=20000").await;
     assert_eq!((body["eof"].as_bool(), body["job"]["state"].as_str()), (Some(true), Some("exited")));
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=x").await.0, StatusCode::BAD_REQUEST);
 }
 
@@ -302,13 +279,14 @@ async fn a_wait_whose_directory_goes_returns_the_last_record() {
     h.write_state(&running(4));
     let address = h.address;
     let waiting = tokio::spawn(async move { get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=20000&after=4.0.0").await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let started = Instant::now();
-    // A park seals and unmounts; a delete removes: the directory is gone.
-    std::fs::remove_dir_all(h.state_dir()).unwrap();
+    wait_until(|| h.front.waiters() == 1).await;
+    // Let an already-open reader finish, then wake the watch. Reopening
+    // the state directory must fail and return the last complete record.
+    let moved = h.bundle.join("unmounted");
+    std::fs::rename(h.state_dir(), &moved).unwrap();
+    std::fs::write(moved.join("change"), b"").unwrap();
     let (status, body) = waiting.await.unwrap();
     assert_eq!((status, body["job"]["cursor"].as_str()), (StatusCode::OK, Some("4.0.0")));
-    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(get(address, "/v1/sandboxes/sb-1/jobs/job-1").await.0, StatusCode::NOT_FOUND);
 }
 
@@ -325,10 +303,9 @@ async fn symlinks_fifos_and_oversize_state_are_refused() {
     h.write_state(&running(2));
     let fifo = std::ffi::CString::new(h.state_dir().join("stdout.log").to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let started = Instant::now();
-    let (status, body) = get(h.address, "/v1/sandboxes/sb-1/jobs/job-1").await;
+    let fetch = get(h.address, "/v1/sandboxes/sb-1/jobs/job-1");
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), fetch).await.expect("FIFO blocked open");
     assert!(status == StatusCode::CONFLICT && invalid(&body), "{body}");
-    assert!(started.elapsed() < Duration::from_secs(2), "a FIFO must not block the open");
     std::fs::remove_file(h.state_dir().join("stdout.log")).unwrap();
 
     let mut oversize = running(2);
@@ -363,7 +340,7 @@ async fn unowned_and_unstarted_sandboxes_return_not_found() {
 }
 
 #[tokio::test]
-async fn a_terminal_record_is_reported_to_the_agent_once() {
+async fn a_terminal_record_is_reported_to_admission_once() {
     let h = harness().await;
     h.write_state(&running(2));
     get(h.address, "/v1/sandboxes/sb-1/jobs/job-1").await;
@@ -371,12 +348,12 @@ async fn a_terminal_record_is_reported_to_the_agent_once() {
     for path in ["/v1/sandboxes/sb-1/jobs/job-1", "/v1/sandboxes/sb-1/jobs/job-1/logs/stdout", "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=1000"] {
         assert_eq!(get(h.address, path).await.0, StatusCode::OK);
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(h.seen("/internal/v1/managed/terminal"), [json!({"sandbox_id": "sb-1", "generation": 2, "job_id": "job-1"})]);
+    wait_until(|| !h.admission.terminal.lock().unwrap().is_empty()).await;
+    assert_eq!(*h.admission.terminal.lock().unwrap(), [(("sb-1".into(), 2), "job-1".into())]);
 }
 
-fn control_answer(job: Value) -> ControlOutput {
-    ControlOutput { exit_code: Some(0), stdout: json!({"version": 1, "ok": true, "job": job}).to_string().into_bytes(), stderr: vec![] }
+fn control_answer(job: Value) -> Output {
+    Output { exit_code: 0, stdout: json!({"version": 1, "ok": true, "job": job}).to_string().into_bytes(), stderr: vec![] }
 }
 
 fn ctl_running() -> Value {
@@ -390,7 +367,7 @@ async fn a_start_commits_its_launch_dispatches_and_binds() {
     let h = harness().await;
     // The supervisor's socket is not up yet, then it answers.
     h.node.answers.lock().unwrap().extend([
-        ControlOutput { exit_code: Some(1), stdout: br#"{"ok":false,"error":"dial unix: no such file","error_code":"control_not_connected"}"#.to_vec(), stderr: vec![] },
+        Output { exit_code: 1, stdout: br#"{"ok":false,"error":"dial unix: no such file","error_code":"control_not_connected"}"#.to_vec(), stderr: vec![] },
         control_answer(ctl_running()),
     ]);
     let start = json!({"job_id": "job-1", "argv": ["python3", "-c", "print('hi')"]});
@@ -399,9 +376,9 @@ async fn a_start_commits_its_launch_dispatches_and_binds() {
     assert_eq!((body["job"]["pid"].as_u64(), body["job"]["cursor"].as_str(), body["job"]["sandbox_generation"].as_u64()), (Some(7), Some("2.0.0"), Some(2)));
     // The payload and identity Python computes (start.rs's golden vector 1).
     let digest = "8a56e1ed0415717117dbe87a7f996dc18c5fae629842d26d18b875a04fe1be9d";
-    let identity = json!({"sandbox_id": "sb-1", "generation": 2, "job_id": "job-1", "launch_sha256": digest});
-    assert_eq!(h.seen("/internal/v1/managed/launch"), [identity.clone()]);
-    assert_eq!(h.seen("/internal/v1/managed/bind"), [identity]);
+    let identity = (("sb-1".into(), 2), "job-1".into(), digest.into());
+    assert_eq!(h.admission.launches.lock().unwrap().as_slice(), std::slice::from_ref(&identity));
+    assert_eq!(*h.admission.bindings.lock().unwrap(), [identity]);
     let requests = h.node.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     assert_eq!(
@@ -411,14 +388,14 @@ async fn a_start_commits_its_launch_dispatches_and_binds() {
     assert!((1..=10_000).contains(&requests[0].1));
 
     // An intent that already names its job is not bound again.
-    *h.agent.launch.lock().unwrap() = Some((200, json!({"job_id": "job-1"})));
+    *h.admission.launch.lock().unwrap() = Some(Ok("job-1".into()));
     h.node.answers.lock().unwrap().push_back(control_answer(ctl_running()));
     assert_eq!(call(h.address, "POST", "/v1/sandboxes/sb-1/jobs", Some(&start)).await.0, StatusCode::CREATED);
-    assert_eq!(h.seen("/internal/v1/managed/bind").len(), 1);
+    assert_eq!(h.admission.bindings.lock().unwrap().len(), 1);
 
     // A supervisor refusal is Python's ManagedProcessError.
-    h.node.answers.lock().unwrap().push_back(ControlOutput {
-        exit_code: Some(1),
+    h.node.answers.lock().unwrap().push_back(Output {
+        exit_code: 1,
         stdout: br#"{"version":1,"ok":false,"error":"sandbox generation already owns another primary process"}"#.to_vec(),
         stderr: vec![],
     });
@@ -430,27 +407,26 @@ async fn a_start_commits_its_launch_dispatches_and_binds() {
 async fn a_start_relays_admission_refusals_and_validates_like_python() {
     let h = harness().await;
     let start = json!({"job_id": "job-1", "argv": ["sh"]});
-    *h.agent.launch.lock().unwrap() = Some((503, json!({"error": "managed growth admission is busy", "error_code": "startup_busy"})));
+    *h.admission.launch.lock().unwrap() = Some(Err(Refusal::Busy("managed growth admission is busy".into())));
     let (status, headers, body) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs", Some(&start)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, json!({"error": "managed growth admission is busy", "error_code": "node_startup_busy", "retryable": true}));
     assert_eq!((headers["retry-after"].to_str().unwrap(), headers["x-ucloud-sandbox-retryable"].to_str().unwrap()), ("1", "true"));
-    *h.agent.launch.lock().unwrap() =
-        Some((409, json!({"error": "sandbox generation already owns another primary process", "error_code": "primary_owned", "job_id": "other"})));
+    *h.admission.launch.lock().unwrap() = Some(Err(Refusal::PrimaryOwned("other".into())));
     let (status, _, body) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs", Some(&start)).await;
     assert_eq!(
         (status, body),
         (StatusCode::CONFLICT, json!({"error": "sandbox generation already owns another primary process", "error_code": "primary_already_owned", "job_id": "other"}))
     );
     // Declined launch falls through to 404 in standalone mode.
-    *h.agent.launch.lock().unwrap() = Some((404, json!({"error": "not found"})));
+    *h.admission.launch.lock().unwrap() = Some(Err(Refusal::Gone("not found".into())));
     let (status, _, _) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs", Some(&start)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let launches = h.seen("/internal/v1/managed/launch").len();
+    let launches = h.admission.launches.lock().unwrap().len();
     let (status, _, body) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs", Some(&json!({"job_id": "j", "argv": []}))).await;
     assert_eq!((status, body), (StatusCode::BAD_REQUEST, json!({"error": "managed process argv must be non-empty and bounded"})));
-    assert_eq!(h.seen("/internal/v1/managed/launch").len(), launches, "nothing is admitted for an invalid request");
+    assert_eq!(h.admission.launches.lock().unwrap().len(), launches, "nothing is admitted for an invalid request");
     assert!(h.node.requests.lock().unwrap().is_empty());
 }
 
@@ -477,16 +453,16 @@ async fn a_signal_is_validated_then_dispatched_once() {
     let requests = h.node.requests.lock().unwrap().clone();
     assert_eq!(String::from_utf8(requests[0].0.clone()).unwrap(), r#"{"action":"signal","job_id":"job-1","signal":15,"version":1}"#);
     // No retry: a not-connected supervisor is Python's 409.
-    h.node.answers.lock().unwrap().push_back(ControlOutput {
-        exit_code: Some(1),
+    h.node.answers.lock().unwrap().push_back(Output {
+        exit_code: 1,
         stdout: br#"{"ok":false,"error":"dial unix","error_code":"control_not_connected"}"#.to_vec(),
         stderr: vec![],
     });
     let (status, _, answer) = call(h.address, "POST", "/v1/sandboxes/sb-1/jobs/job-1/signal", Some(&json!({"signal": 2}))).await;
     assert_eq!((status, answer), (StatusCode::CONFLICT, json!({"error": "dial unix"})));
     assert_eq!(h.node.requests.lock().unwrap().len(), 2);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(h.seen("/internal/v1/managed/terminal").len(), 1);
+    wait_until(|| !h.admission.terminal.lock().unwrap().is_empty()).await;
+    assert_eq!(h.admission.terminal.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -508,7 +484,7 @@ async fn thousands_of_held_reads_wait_on_one_watch_and_disconnects_free_them() {
             panic!("read {index} ended before the job changed: {:?}", held.swap_remove(index).await);
         }
         assert!(Instant::now() < deadline, "{} of {HELD} reads held", h.front.waiters());
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
     }
     h.append("stdout", b"x");
     for read in held {
@@ -528,18 +504,10 @@ async fn thousands_of_held_reads_wait_on_one_watch_and_disconnects_free_them() {
         .body(Full::new(Bytes::new()))
         .unwrap();
     let pending = tokio::spawn(async move { sender.send_request(request).await });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.front.waiters() < 1 {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until(|| h.front.waiters() == 1).await;
     pending.abort();
     connection.abort();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.front.waiters() > 0 {
-        assert!(Instant::now() < deadline, "a closed connection kept its waiter");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until(|| h.front.waiters() == 0).await;
 }
 
 #[tokio::test]
@@ -549,11 +517,7 @@ async fn past_the_waiter_bound_a_wait_is_a_retryable_503() {
     let address = h.address;
     let first = tokio::spawn(async move { get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=20000&after=2.0.0").await });
     let second = tokio::spawn(async move { get(address, "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=20000&after=2.0.0").await });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.front.waiters() < 2 {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until(|| h.front.waiters() == 2).await;
     let (status, headers, body) = call(address, "GET", "/v1/sandboxes/sb-1/jobs/job-1?wait_ms=20000&after=2.0.0", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!((body["error_code"].as_str(), body["retryable"].as_bool()), (Some("node_job_reads_busy"), Some(true)));

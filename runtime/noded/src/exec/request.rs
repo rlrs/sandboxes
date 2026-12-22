@@ -31,9 +31,7 @@ impl ExecRequest {
     /// R1 up to the point where Python takes the lifecycle fence, in Python's
     /// order: body JSON, `from_dict`, `initial_wait_seconds`, `validate()`.
     ///
-    /// `sandbox_id` is the decoded path segment. `query` is the raw query
-    /// string (without `?`). Errors are [`ExecError::BadRequest`] with Python's
-    /// message, or [`ExecError::Forward`] where the message would differ.
+    /// `sandbox_id` is the decoded path segment. `query` is the raw query string.
     pub fn parse(sandbox_id: &str, body: &[u8], query: &str, session_prefix: Option<&str>) -> Result<Self, ExecError> {
         let raw = read_json_body(body)?;
         let Value::Object(raw) = raw else {
@@ -70,7 +68,7 @@ impl ExecRequest {
                 let Some(value) = py_float(text) else {
                     return Err(match py_repr(text) {
                         Some(repr) => bad(&format!("could not convert string to float: {repr}")),
-                        None => ExecError::Forward(format!("could not convert string to float: {text:?}")),
+                        None => ExecError::BadRequest(format!("could not convert string to float: {text:?}")),
                     });
                 };
                 if !value.is_finite() || !(0.0..=0.05).contains(&value) {
@@ -243,15 +241,15 @@ pub fn parse_signal(body: &[u8]) -> Result<i32, ExecError> {
 }
 
 /// http_server.py `_read_json_body` after the framing checks: UTF-8, not
-/// empty, `json.loads`. Decoder failures are [`ExecError::Forward`]: Python's
+/// empty, `json.loads`. Decoder failures are [`ExecError::BadRequest`]: Python's
 /// text differs (`invalid JSON: Expecting value: line 1 column 1 (char 0)`),
 /// and `json.loads` takes NaN and Infinity, which serde does not.
 fn read_json_body(body: &[u8]) -> Result<Value, ExecError> {
-    let text = std::str::from_utf8(body).map_err(|error| ExecError::Forward(format!("invalid UTF-8 body: {error}")))?;
+    let text = std::str::from_utf8(body).map_err(|error| ExecError::BadRequest(format!("invalid UTF-8 body: {error}")))?;
     if text.is_empty() {
         return Err(bad("empty request body"));
     }
-    serde_json::from_str(text).map_err(|error| ExecError::Forward(format!("invalid JSON: {error}")))
+    serde_json::from_str(text).map_err(|error| ExecError::BadRequest(format!("invalid JSON: {error}")))
 }
 
 fn bad(message: &str) -> ExecError {
@@ -486,7 +484,7 @@ mod tests {
         assert_eq!(error(&with("[]"), "initial_wait_seconds=nan"), "initial_wait_seconds must be between 0 and 0.05");
         assert_eq!(error(&with("[]"), "initial_wait_seconds="), "exec command cannot be empty.");
         assert_eq!(error(&with(r#"["a\u0000"]"#), ""), "exec command cannot contain NUL bytes.");
-        assert!(matches!(ExecRequest::parse("sbx", b"{", "", None), Err(ExecError::Forward(_))));
+        assert!(matches!(ExecRequest::parse("sbx", b"{", "", None), Err(ExecError::BadRequest(_))));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use axum::extract::State;
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Request, Response, StatusCode};
 use axum::middleware::Next;
+use axum::response::IntoResponse;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -101,10 +102,69 @@ pub async fn require_bearer(
     }
 }
 
-pub fn retryable_503(message: &str, code: &str) -> Response<Body> {
-    json_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        json!({"error": message, "error_code": code, "retryable": true}),
-        &[("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
-    )
+pub type HttpResult<T = Reply> = Result<T, Reply>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+    pub headers: Vec<(&'static str, &'static str)>,
+}
+
+impl Reply {
+    pub fn new(status: u16, body: Value) -> Self {
+        Reply { status, body, headers: Vec::new() }
+    }
+
+    pub fn ok(body: Value) -> Self {
+        Reply::new(200, body)
+    }
+
+    pub fn error(status: u16, message: impl ToString) -> Self {
+        Self::new(status, json!({"error": message.to_string()}))
+    }
+
+    pub fn not_found() -> Self {
+        Self::error(404, "not found")
+    }
+
+    pub fn retryable(message: &str, code: &str) -> Self {
+        Self {
+            status: 503,
+            body: json!({"error": message, "error_code": code, "retryable": true}),
+            headers: vec![("Retry-After", "1"), ("X-UCloud-Sandbox-Retryable", "true")],
+        }
+    }
+
+    /// Compact JSON in insertion order, matching the original wire format.
+    pub fn body_bytes(&self) -> Vec<u8> {
+        crate::pyjson::dumps_ordered(&self.body).into_bytes()
+    }
+}
+
+impl IntoResponse for Reply {
+    fn into_response(self) -> Response<Body> {
+        let mut response = Response::new(full(self.body_bytes()));
+        *response.status_mut() = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        for (name, value) in self.headers {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        response
+    }
+}
+
+/// Guest routes accept fixed-length requests only.
+pub async fn require_fixed_body(request: Request<Body>, next: Next) -> Response<Body> {
+    if request.headers().contains_key(header::TRANSFER_ENCODING) {
+        return not_found();
+    }
+    next.run(request).await
+}
+
+pub async fn read_guest_body(body: Body) -> Result<Bytes, &'static str> {
+    use http_body_util::{BodyExt, Limited};
+    Limited::new(body, 16 * 1024 * 1024).collect().await.map(|c| c.to_bytes())
+        .map_err(|_| "request body ended before Content-Length bytes were read")
 }

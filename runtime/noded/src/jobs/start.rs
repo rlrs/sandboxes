@@ -157,14 +157,11 @@ impl ManagedStart {
     }
 }
 
-/// `control_request_bytes`: sorted keys, compact, ASCII escapes.
-pub fn control_request_bytes(payload: &Value) -> Vec<u8> {
-    crate::pyjson::dumps(payload).into_bytes()
-}
-
-/// The launch identity: `sha256(control_request_bytes(payload))`.
-pub fn launch_sha256(payload: &Value) -> String {
-    crate::pyjson::sha256_hex(&crate::pyjson::dumps(payload))
+/// Hash exactly the canonical bytes that will be sent to the supervisor.
+pub fn launch_request(payload: &Value) -> (bytes::Bytes, String) {
+    let request = crate::pyjson::dumps(payload);
+    let digest = crate::pyjson::sha256_hex(&request);
+    (request.into(), digest)
 }
 
 /// `_managed_workload_credentials` and the default cwd, from the bundle's
@@ -221,8 +218,9 @@ mod tests {
         for (raw, (uid, gid), cwd, bytes, digest) in cases {
             let start = ManagedStart::from_value(&raw).unwrap();
             let payload = start.control_payload(uid, gid, cwd.as_ref()).unwrap();
-            assert_eq!(String::from_utf8(control_request_bytes(&payload)).unwrap(), bytes);
-            assert_eq!(launch_sha256(&payload), digest);
+            let (request, identity) = launch_request(&payload);
+            assert_eq!(request, bytes);
+            assert_eq!(identity, digest);
         }
     }
 

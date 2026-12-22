@@ -1,105 +1,36 @@
-//! Managed-process job routes in the daemon (docs/architecture.md):
-//! status and logs read from the supervisor's files through the state mount,
-//! with held waits; start and signal dispatch the supervisor's `ctl` under the
-//! exec fences. Growth admission (launch, bind, terminal) goes through an
-//! [`AdmissionPort`]: the agent's `/internal/v1/managed/{launch,bind,terminal}`,
-//! or noded's own admission with `--rust-admission` (step 3c.2).
-//!
-//! The daemon answers for owned sandboxes that are running (paused included);
-//! every managed-process sandbox carries the state mount. Everything else goes
-//! to the agent unchanged: parked or transitioning sandboxes, and requests it
-//! cannot read exactly as Python does.
-//!
-//! Reads never enter, thaw or lock the guest and do not count as activity.
+//! Status and logs read the managed state mount without guest access.
+//! Starts and signals use a fenced supervisor exchange.
 
 pub mod files;
 pub mod start;
 pub mod watch;
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::io;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
-use axum::http::header::{self, HeaderMap, HeaderValue};
-use axum::http::{Response, StatusCode, Uri};
+use axum::http::Uri;
 use axum::routing::{get, post};
 use axum::{Router, middleware};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::Body;
-use crate::admission::port::{AdmissionPort, BindError, LaunchError};
-use crate::exec_fence::{ExecFence, Fenced};
-use crate::http_util::{full, not_found, require_bearer};
-use crate::node_pipeline::NodePipeline;
-use crate::registry::Phase;
-use crate::warden::Sandbox;
+use crate::admission::port::AdmissionPort;
+use crate::admission::service::Refusal;
+use crate::exec::access::Lookup;
+use crate::exec::helper::{Failure, GuestNode, Helper};
+use crate::http_util::{HttpResult, Reply, read_guest_body, require_bearer, require_fixed_body};
+use crate::registry::Registration;
 use files::{ControlAnswerError, JobRecord, ReadError, StateDir};
 use start::ManagedStart;
 use watch::{Change, WatchError, Waiter, Watcher};
 
-pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_CONTROL_STDOUT: usize = 2 * 1024 * 1024;
-const MAX_CONTROL_STDERR: usize = 64 * 1024;
 const TERMINAL_SEEN_ENTRIES: usize = 64 * 1024;
-
-/// An owned, running incarnation of a managed sandbox.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Incarnation {
-    pub sandbox_id: String,
-    pub generation: u64,
-    pub bundle: PathBuf,
-    pub container_id: String,
-}
-
-pub enum Lookup {
-    Serve(Incarnation),
-    /// The agent answers, as it always has.
-    Forward(&'static str),
-}
-
-/// One `/.ucloud-job-init ctl` exchange's process result.
-#[derive(Clone, Debug, Default)]
-pub struct ControlOutput {
-    pub exit_code: Option<i32>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-#[derive(Debug)]
-pub enum ControlFailure {
-    /// Nothing was dispatched: the agent answers instead.
-    Forward(&'static str),
-    /// Dispatched, and no answer within the deadline: ambiguous.
-    TimedOut,
-    Failed(String),
-}
-
-/// What the routes need from the node; the daemon's is [`NodeJobs`].
-pub trait JobNode: Send + Sync + 'static {
-    /// Blocking (registry, journal, /proc): called off the reactor.
-    fn lookup(&self, sandbox_id: &str) -> Lookup;
-    /// Whether starts and signals can run here: the node is loaded, and the
-    /// exec fence is shared with the agent.
-    fn controls(&self) -> bool;
-    /// One `ctl` exchange with `request` on stdin, under the exec fences,
-    /// thawing a paused sandbox (with prefetch) and leaving it running.
-    /// Marks activity when the helper exits 0.
-    fn control(&self, incarnation: &Incarnation, request: Vec<u8>, guest_timeout_ms: u64, timeout: Duration)
-    -> BoxFuture<Result<ControlOutput, ControlFailure>>;
-}
 
 #[derive(Clone, Debug)]
 pub struct JobLimits {
@@ -121,8 +52,6 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').filter_map(|field| field.split_once('=')).find(|(name, _)| *name == key).map(|(_, value)| value)
 }
 
-/// Python `int(value)` for what this port reads exactly; anything else is
-/// the agent's (its own `ValueError` message).
 fn query_int(value: &str) -> Option<i64> {
     if value.contains(['%', '+']) || value.bytes().filter(u8::is_ascii_digit).count() > 18 {
         return None;
@@ -130,64 +59,25 @@ fn query_int(value: &str) -> Option<i64> {
     crate::exec::py_int(value)
 }
 
-fn reply(status: u16, body: Value) -> Response<Body> {
-    let mut response = Response::new(full(crate::pyjson::dumps_ordered(&body)));
-    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    response
+fn read_unavailable(message: &str) -> Reply {
+    Reply::retryable(message, "managed_process_read_unavailable")
 }
 
-fn retryable(status: u16, body: Value) -> Response<Body> {
-    let mut response = reply(status, body);
-    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    response.headers_mut().insert("x-ucloud-sandbox-retryable", HeaderValue::from_static("true"));
-    response
+fn startup_busy(message: &str) -> Reply {
+    Reply::retryable(message, "node_startup_busy")
 }
 
-fn error(status: u16, message: &str) -> Response<Body> {
-    reply(status, json!({"error": message}))
+fn primary_owned(job_id: String) -> Reply {
+    let message = Refusal::PrimaryOwned(job_id.clone()).message();
+    Reply::new(409, json!({"error": message, "error_code": "primary_already_owned", "job_id": job_id}))
 }
 
-/// `ManagedProcessReadUnavailable` (`_write_exception`).
-fn read_unavailable(message: &str) -> Response<Body> {
-    retryable(503, json!({"error": message, "error_code": "managed_process_read_unavailable", "retryable": true}))
-}
-
-/// `SandboxStartupBusyError` (`_write_exception`).
-fn startup_busy(message: &str) -> Response<Body> {
-    retryable(503, json!({"error": message, "error_code": "node_startup_busy", "retryable": true}))
-}
-
-/// `ManagedPrimaryOwnedError` (`_start_managed_process`).
-fn primary_owned(message: &str, job_id: &str) -> Response<Body> {
-    reply(409, json!({"error": message, "error_code": "primary_already_owned", "job_id": job_id}))
-}
-
-fn read_error(error: ReadError) -> Response<Body> {
+fn read_error(error: ReadError) -> Reply {
     match error {
         ReadError::Invalid(message) => {
-            reply(409, json!({"error": message, "error_code": "managed_process_state_invalid", "retryable": false}))
+            Reply::new(409, json!({"error": message, "error_code": "managed_process_state_invalid", "retryable": false}))
         }
         other => read_unavailable(&other.to_string()),
-    }
-}
-
-/// Counts forwards per reason; logs the first of each and every 1,000th.
-fn forwarded(reason: &'static str) {
-    static COUNTS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
-    let mut counts = COUNTS.lock().expect("not poisoned");
-    let count = match counts.iter_mut().find(|(name, _)| *name == reason) {
-        Some((_, count)) => {
-            *count += 1;
-            *count
-        }
-        None => {
-            counts.push((reason, 1));
-            1
-        }
-    };
-    if count == 1 || count % 1000 == 0 {
-        eprintln!("ucloud-noded: job request forwarded to the agent ({reason}): {count}");
     }
 }
 
@@ -209,10 +99,10 @@ impl TerminalQueue {
         tokio::spawn(async move {
             let mut failures = 0u64;
             while let Some((sandbox_id, generation, job_id)) = receiver.recv().await {
-                if let Err(problem) = admission.terminal(&sandbox_id, generation, &job_id).await {
+                if let Err(problem) = admission.clone().terminal((sandbox_id, generation), job_id).await {
                     failures += 1;
-                    if failures == 1 || failures % 1000 == 0 {
-                        eprintln!("ucloud-noded: terminal job observation not recorded ({failures}): {problem}");
+                    if failures == 1 || failures.is_multiple_of(1000) {
+                        eprintln!("ucloud-noded: terminal job observation not recorded ({failures}): {problem:?}");
                     }
                 }
             }
@@ -221,7 +111,7 @@ impl TerminalQueue {
     }
 
     /// Python's `_observe_managed_terminal`, once per job. A repeat after the
-    /// set is cleared is harmless: the agent's transition is idempotent.
+    /// set is cleared is harmless because admission is idempotent.
     fn observe(&self, record: &JobRecord) {
         if !record.terminal() {
             return;
@@ -264,18 +154,18 @@ enum ReadKind {
 /// One pass: open the state directory, register the waiter first when asked
 /// (so no change after the read is missed), then read.
 fn read_pass(
-    incarnation: &Incarnation,
+    incarnation: &Registration,
     job_id: &str,
     kind: &ReadKind,
     watcher: Option<&Watcher>,
 ) -> (Result<Pass, PassError>, Option<Result<Waiter, WatchError>>) {
-    let dir = match StateDir::open(&incarnation.bundle) {
+    let dir = match StateDir::open(incarnation.bundle.as_ref()) {
         Ok(dir) => dir,
         Err(error) => return (Err(PassError::Read(error)), None),
     };
     let waiter = watcher.map(|watcher| watcher.watch(dir.fd()));
     let pass = (|| {
-        let record = dir.record(&incarnation.sandbox_id, incarnation.generation).map_err(PassError::Read)?;
+        let record = dir.record(incarnation.sandbox_id(), incarnation.sandbox_generation as u64).map_err(PassError::Read)?;
         if record.state.job_id != job_id {
             return Err(PassError::NotFound);
         }
@@ -294,8 +184,8 @@ fn read_pass(
     (pass, waiter)
 }
 
-fn pass_reply(pass: &Pass, stream: Option<&str>) -> Response<Body> {
-    let Some((offset, data, size, exists)) = &pass.chunk else { return reply(200, json!({"job": pass.record.to_json()})) };
+fn pass_reply(pass: &Pass, stream: Option<&str>) -> Reply {
+    let Some((offset, data, size, exists)) = &pass.chunk else { return Reply::new(200, json!({"job": pass.record.to_json()})) };
     let next = offset + data.len() as u64;
     let mut body = Map::new();
     body.insert("stream".into(), json!(stream.unwrap_or("stdout")));
@@ -305,11 +195,11 @@ fn pass_reply(pass: &Pass, stream: Option<&str>) -> Response<Body> {
     // The node's definition, which the gateway's cached chunks share.
     body.insert("eof".into(), json!(!exists || next >= *size));
     body.insert("job".into(), pass.record.to_json());
-    reply(200, Value::Object(body))
+    Reply::new(200, Value::Object(body))
 }
 
 pub struct JobFront {
-    node: Arc<dyn JobNode>,
+    node: Arc<dyn GuestNode>,
     admission: Arc<dyn AdmissionPort>,
     terminal: TerminalQueue,
     watcher: OnceLock<Option<Arc<Watcher>>>,
@@ -323,7 +213,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 impl JobFront {
-    pub fn with_admission(node: Arc<dyn JobNode>, admission: Arc<dyn AdmissionPort>, token: &str, limits: JobLimits) -> Arc<JobFront> {
+    pub fn with_admission(node: Arc<dyn GuestNode>, admission: Arc<dyn AdmissionPort>, token: &str, limits: JobLimits) -> Arc<JobFront> {
         Arc::new(JobFront {
             node,
             terminal: TerminalQueue::start(admission.clone()),
@@ -352,151 +242,66 @@ impl JobFront {
     }
 
     pub fn router(self: Arc<Self>) -> Router {
-        let token = self.token.clone();
         Router::new()
-            .route(
-                "/v1/sandboxes/{sandbox_id}/jobs",
-                post(
-                    |State(f): State<Arc<Self>>,
-                     uri: Uri,
-                     Path(sandbox_id): Path<String>,
-                     headers: HeaderMap,
-                     body: Body| async move {
-                        let Some(inc) = f.lookup_plain(&uri, &headers, &sandbox_id, None, true).await else {
-                            return not_found();
-                        };
-                        f.start(body, &inc).await
-                    },
-                ),
-            )
-            .route(
-                "/v1/sandboxes/{sandbox_id}/jobs/{job_id}",
-                get(
-                    |State(f): State<Arc<Self>>,
-                     uri: Uri,
-                     Path((sandbox_id, job_id)): Path<(String, String)>,
-                     headers: HeaderMap| async move {
-                        let Some(inc) = f.lookup_plain(&uri, &headers, &sandbox_id, Some(&job_id), false).await else {
-                            return not_found();
-                        };
-                        let query = uri.query().unwrap_or("");
-                        f.status(&inc, &job_id, query).await
-                    },
-                ),
-            )
-            .route(
-                "/v1/sandboxes/{sandbox_id}/jobs/{job_id}/logs/{stream}",
-                get(
-                    |State(f): State<Arc<Self>>,
-                     uri: Uri,
-                     Path((sandbox_id, job_id, stream)): Path<(String, String, String)>,
-                     headers: HeaderMap| async move {
-                        let stream = match stream.as_str() {
-                            "stdout" => "stdout",
-                            "stderr" => "stderr",
-                            _ => return not_found(),
-                        };
-                        let Some(inc) = f.lookup_plain(&uri, &headers, &sandbox_id, Some(&job_id), false).await else {
-                            return not_found();
-                        };
-                        let query = uri.query().unwrap_or("");
-                        f.logs(&inc, &job_id, stream, query).await
-                    },
-                ),
-            )
-            .route(
-                "/v1/sandboxes/{sandbox_id}/jobs/{job_id}/signal",
-                post(
-                    |State(f): State<Arc<Self>>,
-                     uri: Uri,
-                     Path((sandbox_id, job_id)): Path<(String, String)>,
-                     headers: HeaderMap,
-                     body: Body| async move {
-                        let Some(inc) = f.lookup_plain(&uri, &headers, &sandbox_id, Some(&job_id), true).await else {
-                            return not_found();
-                        };
-                        f.signal(body, &inc, &job_id).await
-                    },
-                ),
-            )
-            .route_layer(middleware::from_fn_with_state(token, require_bearer))
+            .route("/v1/sandboxes/{sandbox_id}/jobs", post(Self::start))
+            .route("/v1/sandboxes/{sandbox_id}/jobs/{job_id}", get(Self::status))
+            .route("/v1/sandboxes/{sandbox_id}/jobs/{job_id}/logs/{stream}", get(Self::logs))
+            .route("/v1/sandboxes/{sandbox_id}/jobs/{job_id}/signal", post(Self::signal))
+            .route_layer(middleware::from_fn(require_fixed_body))
+            .route_layer(middleware::from_fn_with_state(self.token.clone(), require_bearer))
             .with_state(self)
     }
 
-    async fn lookup_plain(
-        &self,
-        uri: &Uri,
-        headers: &HeaderMap,
-        sandbox_id: &str,
-        job_id: Option<&str>,
-        controls: bool,
-    ) -> Option<Incarnation> {
-        if uri.path().contains('%') || !files::is_job_id(sandbox_id) || job_id.is_some_and(|id| !files::is_job_id(id)) {
-            return None;
+    async fn lookup(&self, uri: &Uri, id: String, job: Option<&str>) -> HttpResult<Arc<Registration>> {
+        if uri.path().contains('%') || !files::is_job_id(&id) || job.is_some_and(|job| !files::is_job_id(job)) {
+            return Err(Reply::not_found());
         }
-        if headers.contains_key(header::TRANSFER_ENCODING) {
-            forwarded("transfer-encoding");
-            return None;
-        }
-        if controls && !self.node.controls() {
-            forwarded("node does not run managed starts");
-            return None;
-        }
-        let (node, sid) = (self.node.clone(), sandbox_id.to_string());
-        let lookup = blocking(move || node.lookup(&sid)).await.unwrap_or(Lookup::Forward("lookup worker"));
-        match lookup {
-            Lookup::Serve(incarnation) => Some(incarnation),
-            Lookup::Forward(reason) => {
-                forwarded(reason);
-                None
-            }
-        }
+        self.node.resolve(id, Lookup::Job).await.map_err(|_| Reply::not_found())
     }
 
     /// `wait_ms`, clamped to 0..=max_wait; `Err` is the 400 for a malformed one.
-    fn wait(&self, query: &str) -> Result<Option<Duration>, Response<Body>> {
+    fn wait(&self, query: &str) -> HttpResult<Option<Duration>> {
         let Some(raw) = query_value(query, "wait_ms") else { return Ok(None) };
-        let Some(ms) = query_int(raw) else { return Err(error(400, "wait_ms must be an integer")) };
+        let Some(ms) = query_int(raw) else { return Err(Reply::error(400, "wait_ms must be an integer")) };
         Ok(Some(Duration::from_millis(ms.max(0) as u64).min(self.limits.max_wait)))
     }
 
-    async fn status(&self, incarnation: &Incarnation, job_id: &str, query: &str) -> Response<Body> {
-        let wait = match self.wait(query) {
-            Ok(wait) => wait,
-            Err(response) => return response,
-        };
+    async fn status(
+        State(front): State<Arc<Self>>, Path((id, job)): Path<(String, String)>, uri: Uri,
+    ) -> HttpResult {
+        let target = front.lookup(&uri, id, Some(&job)).await?;
+        let query = uri.query().unwrap_or("");
         let after = query_value(query, "after").map(str::to_string);
-        self.read(incarnation, job_id, ReadKind::Status { after }, wait).await
+        Ok(front.read(target, &job, ReadKind::Status { after }, front.wait(query)?).await)
     }
 
-    async fn logs(&self, incarnation: &Incarnation, job_id: &str, stream: &'static str, query: &str) -> Response<Body> {
-        // Python's defaults and checks, in its order.
-        let parse = |key: &str, default: i64| match query_value(query, key) {
-            None => Some(default),
-            Some(raw) => query_int(raw),
+    async fn logs(
+        State(front): State<Arc<Self>>, Path((id, job, stream)): Path<(String, String, String)>, uri: Uri,
+    ) -> HttpResult {
+        let stream = match stream.as_str() {
+            "stdout" => "stdout",
+            "stderr" => "stderr",
+            _ => return Err(Reply::not_found()),
         };
-        let (Some(offset), Some(limit)) = (parse("offset", 0), parse("limit", files::MAX_LOG_READ_BYTES as i64)) else {
-            forwarded("log query Python reads differently");
-            return not_found();
-        };
+        let target = front.lookup(&uri, id, Some(&job)).await?;
+        let query = uri.query().unwrap_or("");
+        let parse = |key: &str, default| query_value(query, key).map_or(Some(default), query_int).ok_or_else(Reply::not_found);
+        let offset = parse("offset", 0)?;
+        let limit = parse("limit", files::MAX_LOG_READ_BYTES as i64)?;
         if offset < 0 {
-            return error(400, "managed process log offset cannot be negative");
+            return Err(Reply::error(400, "managed process log offset cannot be negative"));
         }
         if !(1..=files::MAX_LOG_READ_BYTES as i64).contains(&limit) {
-            return error(400, &format!("managed process log limit must be in [1, {}]", files::MAX_LOG_READ_BYTES));
+            return Err(Reply::error(400, format!("managed process log limit must be in [1, {}]", files::MAX_LOG_READ_BYTES)));
         }
-        let wait = match self.wait(query) {
-            Ok(wait) => wait,
-            Err(response) => return response,
-        };
         let kind = ReadKind::Logs { stream, offset: offset as u64, limit: limit as u64 };
-        self.read(incarnation, job_id, kind, wait).await
+        Ok(front.read(target, &job, kind, front.wait(query)?).await)
     }
 
     /// Answer at once without `wait`; with it, when the record's cursor
     /// differs from `after` (status), the stream has bytes past the offset
     /// (logs), the job is terminal, or the wait ends (the current answer).
-    async fn read(&self, incarnation: &Incarnation, job_id: &str, kind: ReadKind, wait: Option<Duration>) -> Response<Body> {
+    async fn read(&self, incarnation: Arc<Registration>, job_id: &str, kind: ReadKind, wait: Option<Duration>) -> Reply {
         let deadline = wait.map(|wait| tokio::time::Instant::now() + wait);
         let watcher = deadline.and_then(|_| self.watcher());
         let stream = match &kind {
@@ -515,10 +320,7 @@ impl JobFront {
             match registered {
                 Some(Ok(registered)) => waiter = Some(registered),
                 Some(Err(WatchError::Full)) => {
-                    return retryable(
-                        503,
-                        json!({"error": "node holds too many waiting job reads", "error_code": "node_job_reads_busy", "retryable": true}),
-                    );
+                    return Reply::retryable("node holds too many waiting job reads", "node_job_reads_busy");
                 }
                 Some(Err(WatchError::Io(error))) => eprintln!("ucloud-noded: job read answers without waiting: {error}"),
                 None => {}
@@ -529,15 +331,12 @@ impl JobFront {
                     // Parked or deleted mid-wait: the last record read stands.
                     return match last {
                         Some(last) => pass_reply(&last, stream),
-                        None => {
-                            forwarded("no managed state on the host");
-                            not_found()
-                        }
+                        None => Reply::not_found(),
                     };
                 }
                 Err(PassError::Read(error)) => return read_error(error),
-                Err(PassError::NotFound) => return error(409, "primary process not found"),
-                Err(PassError::OffsetBeyond) => return error(409, "log offset exceeds retained data"),
+                Err(PassError::NotFound) => return Reply::error(409, "primary process not found"),
+                Err(PassError::OffsetBeyond) => return Reply::error(409, "log offset exceeds retained data"),
             };
             self.terminal.observe(&pass.record);
             let changed = match &kind {
@@ -549,173 +348,121 @@ impl JobFront {
                 return pass_reply(&pass, stream);
             }
             let Some(registered) = waiter.as_mut() else { return pass_reply(&pass, stream) };
-            last = Some(pass);
             tokio::select! {
                 change = registered.changed() => if change == Change::Gone {
-                    return pass_reply(last.as_ref().expect("set above"), stream);
+                    return pass_reply(&pass, stream);
                 },
                 () = tokio::time::sleep_until(deadline) => final_pass = true,
             }
+            last = Some(pass);
         }
     }
 
-    async fn read_body(body: Body) -> Result<Bytes, Response<Body>> {
-        match Limited::new(body, MAX_BODY_BYTES).collect().await {
-            Ok(collected) => Ok(collected.to_bytes()),
-            Err(_) => Err(error(400, "request body ended before Content-Length bytes were read")),
-        }
+    async fn read_body(body: Body) -> HttpResult<Value> {
+        let bytes = read_guest_body(body).await.map_err(|msg| Reply::error(400, msg))?;
+        serde_json::from_slice(&bytes).map_err(|_| Reply::not_found())
     }
 
-    /// `POST /v1/sandboxes/{id}/jobs` (`start_managed_process`).
-    async fn start(&self, body: Body, incarnation: &Incarnation) -> Response<Body> {
-        let bytes = match Self::read_body(body).await {
-            Ok(bytes) => bytes,
-            Err(resp) => return resp,
-        };
-        let decline = |reason: &'static str| {
-            forwarded(reason);
-            not_found()
-        };
-        let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else { return decline("start body") };
-        let spec = match ManagedStart::from_value(&raw) {
-            Ok(spec) => spec,
-            Err(message) => return error(400, &message),
-        };
-        let bundle = incarnation.bundle.clone();
-        let config = blocking(move || read_config(&bundle)).await.and_then(|config| config.ok().flatten()).unwrap_or(Value::Null);
-        let (uid, gid) = match start::workload_credentials(&config) {
-            Ok(ids) => ids,
-            Err(message) => return error(409, &message),
-        };
-        let default_cwd = match spec.cwd {
+    async fn start(State(front): State<Arc<Self>>, Path(id): Path<String>, uri: Uri, body: Body) -> HttpResult {
+        let target = front.lookup(&uri, id, None).await?;
+        let raw = Self::read_body(body).await?;
+        let spec = ManagedStart::from_value(&raw).map_err(|msg| Reply::error(400, msg))?;
+        let reg = target.clone();
+        let config = blocking(move || read_config(reg.bundle.as_ref())).await
+            .and_then(|config| config.ok().flatten()).unwrap_or(Value::Null);
+        let (uid, gid) = start::workload_credentials(&config).map_err(|msg| Reply::error(409, msg))?;
+        let cwd = match spec.cwd {
             Some(_) => None,
-            None => match start::default_cwd(&config) {
-                Ok(cwd) => Some(cwd.clone()),
-                Err(message) => return error(409, &message),
-            },
+            None => Some(start::default_cwd(&config).map_err(|msg| Reply::error(409, msg))?),
         };
-        let payload = match spec.control_payload(uid, gid, default_cwd.as_ref()) {
-            Ok(payload) => payload,
-            Err(message) => return error(400, &message),
-        };
-        let digest = start::launch_sha256(&payload);
-        // The launch intent commits before the ambiguous dispatch.
-        let launch = self.admission.launch(&incarnation.sandbox_id, incarnation.generation, &spec.job_id, &digest).await;
-        let intent_job = match launch {
-            Ok(job_id) => job_id,
-            Err(LaunchError::StartupBusy(message)) => return startup_busy(&message),
-            Err(LaunchError::PrimaryOwned { message, job_id }) => return primary_owned(&message, &job_id),
-            Err(LaunchError::Forward(reason)) => return decline(reason),
-        };
-        let request_bytes = start::control_request_bytes(&payload);
-        let raw = match self.control(incarnation, request_bytes, true).await {
-            Ok(raw) => raw,
-            Err(ControlError::Forward(reason)) => return decline(reason),
-            Err(ControlError::Response(response)) => return response,
-        };
-        let record = match JobRecord::from_control(&raw, &incarnation.sandbox_id, incarnation.generation) {
-            Ok(record) => record,
-            Err(ControlAnswerError::Conflict(message)) => return error(409, &message),
-            Err(ControlAnswerError::Invalid(message)) => return error(400, &message),
-        };
+        let payload = spec.control_payload(uid, gid, cwd).map_err(|msg| Reply::error(400, msg))?;
+        let (request, digest) = start::launch_request(&payload);
+        let owner = (target.sandbox_id().to_owned(), target.sandbox_generation as u64);
+
+        // Commit the intent before dispatch. Bind a supervisor-assigned job
+        // before reporting any terminal observation.
+        let intent_job = front.admission.clone().launch(owner.clone(), spec.job_id, digest.clone()).await
+            .map_err(|refusal| match refusal {
+                Refusal::Busy(msg) | Refusal::Capacity(msg) => startup_busy(&msg),
+                Refusal::PrimaryOwned(job) => primary_owned(job),
+                _ => Reply::not_found(),
+            })?;
+        let record = front.control(target, request, true).await?;
         if intent_job.is_empty() {
-            match self.admission.bind(&incarnation.sandbox_id, incarnation.generation, &record.state.job_id, &digest).await {
-                Ok(()) => {}
-                Err(BindError::PrimaryOwned { message, job_id }) => return primary_owned(&message, &job_id),
-                Err(BindError::Failed(message)) => return error(503, &message),
-            }
+            front.admission.clone().bind(owner, record.state.job_id.clone(), digest).await
+                .map_err(|refusal| match refusal {
+                    Refusal::PrimaryOwned(job) => primary_owned(job),
+                    other => Reply::error(503, other.message()),
+                })?;
         }
-        self.terminal.observe(&record);
-        reply(201, json!({"job": record.to_json()}))
+        front.terminal.observe(&record);
+        Ok(Reply::new(201, json!({"job": record.to_json()})))
     }
 
-    /// `POST /v1/sandboxes/{id}/jobs/{job}/signal` (`signal_managed_process`).
-    async fn signal(&self, body: Body, incarnation: &Incarnation, job_id: &str) -> Response<Body> {
-        let bytes = match Self::read_body(body).await {
-            Ok(bytes) => bytes,
-            Err(resp) => return resp,
+    async fn signal(
+        State(front): State<Arc<Self>>, Path((id, job)): Path<(String, String)>, uri: Uri, body: Body,
+    ) -> HttpResult {
+        let target = front.lookup(&uri, id, Some(&job)).await?;
+        let Value::Object(raw) = Self::read_body(body).await? else {
+            return Err(Reply::error(400, "signal payload must be a JSON object"));
         };
-        let decline = |reason: &'static str| {
-            forwarded(reason);
-            not_found()
-        };
-        let Ok(raw) = serde_json::from_slice::<Value>(&bytes) else { return decline("signal body") };
-        let Value::Object(raw) = raw else { return error(400, "signal payload must be a JSON object") };
-        // int(raw.get("signal") or 15)
         let signal = match raw.get("signal") {
-            Some(value) if start::truthy(value) => match value.as_i64() {
-                Some(signal) => signal,
-                None => return decline("signal Python converts differently"),
-            },
+            Some(value) if start::truthy(value) => value.as_i64().ok_or_else(Reply::not_found)?,
             _ => 15,
         };
-        // The supervisor's own refusal, without entering the guest.
         if !(1..=64).contains(&signal) || signal == i64::from(libc::SIGKILL) || signal == i64::from(libc::SIGSTOP) {
-            return error(409, "signal is not supported");
+            return Err(Reply::error(409, "signal is not supported"));
         }
-        let payload = json!({"version": 1, "action": "signal", "job_id": job_id, "signal": signal});
-        let raw = match self.control(incarnation, start::control_request_bytes(&payload), false).await {
-            Ok(raw) => raw,
-            Err(ControlError::Forward(reason)) => return decline(reason),
-            Err(ControlError::Response(response)) => return response,
-        };
-        match JobRecord::from_control(&raw, &incarnation.sandbox_id, incarnation.generation) {
-            Ok(record) => {
-                self.terminal.observe(&record);
-                reply(200, json!({"job": record.to_json()}))
-            }
-            Err(ControlAnswerError::Conflict(message)) => error(409, &message),
-            Err(ControlAnswerError::Invalid(message)) => error(400, &message),
-        }
+        let payload = json!({"version": 1, "action": "signal", "job_id": job, "signal": signal});
+        let record = front.control(target, crate::pyjson::dumps(&payload).into(), false).await?;
+        front.terminal.observe(&record);
+        Ok(Reply::new(200, json!({"job": record.to_json()})))
     }
 
-    /// `_managed_control` for start (`retry_not_ready`) and signal: the
-    /// supervisor's JSON answer, or the response Python gives.
-    async fn control(&self, incarnation: &Incarnation, request: Vec<u8>, retry_not_ready: bool) -> Result<Value, ControlError> {
+    async fn control(&self, target: Arc<Registration>, request: Bytes, retry_not_ready: bool) -> HttpResult<JobRecord> {
         let deadline = Instant::now() + self.limits.control_deadline;
-        let busy = || ControlError::Response(startup_busy("managed process control admission deadline exceeded"));
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(busy());
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(startup_busy("managed process control admission deadline exceeded"));
             }
-            let guest_timeout_ms = (remaining.as_millis() as i64 - 100).clamp(1, 10_000) as u64;
-            let output = match self.node.control(incarnation, request.clone(), guest_timeout_ms, remaining).await {
-                Ok(output) => output,
-                Err(ControlFailure::Forward(reason)) => return Err(ControlError::Forward(reason)),
-                Err(ControlFailure::TimedOut) => return Err(ControlError::Response(error(503, "direct sandbox exec timed out"))),
-                Err(ControlFailure::Failed(message)) => return Err(ControlError::Response(error(503, &message))),
-            };
-            let parsed = serde_json::from_slice::<Value>(&output.stdout).ok().filter(Value::is_object);
-            if output.exit_code == Some(0) {
-                return match serde_json::from_slice::<Value>(&output.stdout) {
-                    Ok(value) if value.is_object() => Ok(value),
-                    Ok(_) => Err(ControlError::Response(error(409, "managed process returned a non-object response"))),
-                    Err(_) => Err(ControlError::Response(error(409, "managed process returned invalid JSON"))),
-                };
+            let guest_timeout_ms = (timeout.as_millis() as i64 - 100).clamp(1, 10_000) as u64;
+            let helper = Helper::Control { request: request.clone(), guest_timeout_ms, timeout };
+            let output = self.node.clone().run(target.clone(), helper).await.map_err(|failure| match failure {
+                Failure::Access(_) => Reply::not_found(),
+                Failure::TimedOut => Reply::error(503, "direct sandbox exec timed out"),
+                Failure::OutputTooLarge => Reply::error(503, "managed process control response exceeds its limit"),
+                Failure::Failed(msg) => Reply::error(503, msg),
+            })?;
+            let parsed = serde_json::from_slice::<Value>(&output.stdout);
+            if output.exit_code == 0 {
+                let raw = parsed.map_err(|_| Reply::error(409, "managed process returned invalid JSON"))?;
+                if !raw.is_object() {
+                    return Err(Reply::error(409, "managed process returned a non-object response"));
+                }
+                return JobRecord::from_control(&raw, target.sandbox_id(), target.sandbox_generation as u64)
+                    .map_err(|problem| match problem {
+                        ControlAnswerError::Conflict(msg) => Reply::error(409, msg),
+                        ControlAnswerError::Invalid(msg) => Reply::error(400, msg),
+                    });
             }
-            let mut last_error =
-                parsed.as_ref().and_then(|failed| failed.get("error")).map(error_text).unwrap_or_default().trim().to_string();
-            if last_error.is_empty() {
-                last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let failed = parsed.ok().filter(Value::is_object);
+            let disconnected = failed.as_ref().is_some_and(|v| v["error_code"] == "control_not_connected");
+            // Only this helper answer proves no bytes reached the supervisor.
+            if retry_not_ready && disconnected {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+                continue;
             }
-            let not_connected =
-                parsed.as_ref().is_some_and(|failed| failed.get("error_code").and_then(Value::as_str) == Some("control_not_connected"));
-            if parsed.is_some() && !not_connected {
-                // An authoritative supervisor rejection.
-                let message = if last_error.is_empty() { "managed process control request failed" } else { &last_error };
-                return Err(ControlError::Response(error(409, message)));
+            let mut message = failed.as_ref().and_then(|v| v.get("error")).map(error_text).unwrap_or_default();
+            if message.trim().is_empty() {
+                message = String::from_utf8_lossy(&output.stderr).into_owned();
             }
-            if !(retry_not_ready && not_connected) {
-                let message = if last_error.is_empty() { "managed process control exchange failed" } else { &last_error };
-                return Err(ControlError::Response(error(409, message)));
-            }
-            // Only the helper can prove no request byte reached the supervisor.
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(busy());
-            }
-            tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+            return Err(Reply::error(409, match message.trim() {
+                "" if failed.is_some() && !disconnected => "managed process control request failed",
+                "" => "managed process control exchange failed",
+                msg => msg,
+            }));
         }
     }
 }
@@ -729,159 +476,12 @@ fn error_text(value: &Value) -> String {
     }
 }
 
-enum ControlError {
-    Forward(&'static str),
-    Response(Response<Body>),
-}
-
-/// The daemon's node: ownership from the registry, liveness from the
-/// journal, and `ctl` exchanges under the exec fences.
-pub struct NodeJobs {
-    pub node: Arc<NodePipeline>,
-}
-
-impl NodeJobs {
-    fn sandbox(node: &NodePipeline, incarnation: &Incarnation) -> Option<Sandbox> {
-        let registration = node.registry().get(&incarnation.sandbox_id).ok().flatten()?;
-        (registration.phase == Phase::Owned && registration.sandbox_generation as u64 == incarnation.generation).then(|| Sandbox {
-            sandbox_id: incarnation.sandbox_id.clone(),
-            generation: incarnation.generation,
-            container_id: registration.container_id.clone(),
-            bundle: PathBuf::from(&registration.bundle),
-            memory_directory: registration.memory_directory.clone(),
-            spec_sha256: registration.spec_sha256(),
-        })
-    }
-}
-
-impl JobNode for NodeJobs {
-    fn lookup(&self, sandbox_id: &str) -> Lookup {
-        let node = &self.node;
-        let Ok(Some(registration)) = node.registry().get(sandbox_id) else { return Lookup::Forward("not registered") };
-        if registration.phase != Phase::Owned {
-            return Lookup::Forward("not an owned registration");
-        }
-        if !registration.spec.managed_process() {
-            return Lookup::Forward("not a managed-process sandbox");
-        }
-        let sandbox = Sandbox {
-            sandbox_id: sandbox_id.to_string(),
-            generation: registration.sandbox_generation as u64,
-            container_id: registration.container_id.clone(),
-            bundle: PathBuf::from(&registration.bundle),
-            memory_directory: registration.memory_directory.clone(),
-            spec_sha256: registration.spec_sha256(),
-        };
-        if !crate::exec_front::running(node, &sandbox) {
-            return Lookup::Forward("not running");
-        }
-        Lookup::Serve(Incarnation {
-            sandbox_id: sandbox.sandbox_id,
-            generation: sandbox.generation,
-            bundle: sandbox.bundle,
-            container_id: sandbox.container_id,
-        })
-    }
-
-    fn controls(&self) -> bool {
-        true
-    }
-
-    fn control(&self, incarnation: &Incarnation, request: Vec<u8>, guest_timeout_ms: u64, timeout: Duration)
-    -> BoxFuture<Result<ControlOutput, ControlFailure>> {
-        let (node, incarnation) = (self.node.clone(), incarnation.clone());
-        Box::pin(async move {
-            let config = node.config().exec.clone();
-            // The exec start's fences: A held for the exchange keeps pauses
-            // and parks out; the warden flock spans it, as in Python.
-            let fence = ExecFence::new(&config.warden_locks_dir);
-            let lease = match fence.acquire(&incarnation.sandbox_id) {
-                Ok(Fenced::Held(lease)) => lease,
-                Ok(Fenced::Busy) => return Err(ControlFailure::Forward("lifecycle fence busy")),
-                Err(_) => return Err(ControlFailure::Forward("lifecycle fence unreadable")),
-            };
-            let (lookup_node, lookup_incarnation) = (node.clone(), incarnation.clone());
-            let sandbox = blocking(move || {
-                let sandbox = Self::sandbox(&lookup_node, &lookup_incarnation)?;
-                crate::exec_front::running(&lookup_node, &sandbox).then_some(sandbox)
-            })
-            .await
-            .flatten()
-            .ok_or(ControlFailure::Forward("not running"))?;
-            let marker = config.warden_paused_dir.join(format!("{}.sandbox-{}", sandbox.sandbox_id, sandbox.generation));
-            let lock = node.warden().lock(&sandbox).await.map_err(|_| ControlFailure::Forward("warden lock"))?;
-            if marker.exists() {
-                node.pause_tier().thaw_locked(&sandbox, &lock, true).await.map_err(|_| ControlFailure::Forward("thaw failed"))?;
-            }
-            let argv = [
-                config.runsc.to_string_lossy().into_owned(),
-                format!("--root={}", config.runtime_root.display()),
-                "exec".into(),
-                "--user=0:0".into(),
-                sandbox.container_id.clone(),
-                "/.ucloud-job-init".into(),
-                "ctl".into(),
-                "--timeout".into(),
-                format!("{guest_timeout_ms}ms"),
-            ];
-            let output = run_control(&argv, request, timeout).await;
-            if output.as_ref().is_ok_and(|output| output.exit_code == Some(0)) {
-                lease.touch();
-            }
-            drop(lock);
-            output
-        })
-    }
-}
-
-/// Spawn `argv`, write `request` to its stdin, collect bounded output.
-pub async fn run_control(argv: &[String], request: Vec<u8>, timeout: Duration) -> Result<ControlOutput, ControlFailure> {
-    let mut child = tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| ControlFailure::Failed(format!("managed process control could not start: {error}")))?;
-    let (mut stdin, mut stdout, mut stderr) =
-        (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-    let exchange = async {
-        let write = async move {
-            let _ = stdin.write_all(&request).await;
-            drop(stdin);
-        };
-        let (out, err, ()) = tokio::join!(read_prefix(&mut stdout, MAX_CONTROL_STDOUT + 1), read_prefix(&mut stderr, MAX_CONTROL_STDERR), write);
-        let out = out.map_err(|error| ControlFailure::Failed(error.to_string()))?;
-        let err = err.unwrap_or_default();
-        if out.len() > MAX_CONTROL_STDOUT {
-            return Err(ControlFailure::Failed("managed process control response exceeds its limit".into()));
-        }
-        let status = child.wait().await.map_err(|error| ControlFailure::Failed(error.to_string()))?;
-        Ok(ControlOutput { exit_code: status.code(), stdout: out, stderr: err })
-    };
-    tokio::time::timeout(timeout, exchange).await.map_err(|_| ControlFailure::TimedOut)?
-}
-
-/// Read to the end, keeping the first `keep` bytes (the writer never blocks).
-async fn read_prefix(reader: &mut (impl tokio::io::AsyncRead + Unpin), keep: usize) -> io::Result<Vec<u8>> {
-    let (mut kept, mut buffer) = (Vec::new(), vec![0u8; 64 * 1024]);
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            return Ok(kept);
-        }
-        let room = keep.saturating_sub(kept.len());
-        kept.extend_from_slice(&buffer[..read.min(room)]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn queries_read_like_parse_qs_or_go_to_python() {
+    fn query_values_and_supported_integers() {
         assert_eq!(query_value("offset=5&limit=&offset=7", "offset"), Some("5"));
         assert_eq!(query_value("offset=5&limit=", "limit"), Some(""));
         assert_eq!(query_value("x=1", "offset"), None);

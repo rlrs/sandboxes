@@ -21,7 +21,8 @@
 //! Locking: the table lock may be held while taking a session's state lock,
 //! never the reverse. Output appends take only their session's lock.
 
-use std::any::Any;
+use crate::exec_fence::ActivityLease;
+use crate::fsutil::FileLock;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -37,22 +38,10 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::decode::Utf8Decoder;
-use super::error::{ExecError, Reply};
+use super::{ExecError, Reply};
 use crate::pyjson::encoded_str_len;
 use super::request::{EventsQuery, ExecRequest, StdinRequest, parse_signal, py_repr};
 use super::time::isoformat;
-
-/// Held for the life of a session's process: dropped once the process is
-/// reaped and the session's cleanup is done (or when `start` fails). The
-/// caller puts its lifecycle fences (the activity flock) in it.
-pub type Guard = Box<dyn Any + Send>;
-
-/// Called with the sandbox id and the session's guard when an exec starts and
-/// when it completes, before the guard drops (Python's `mark_activity` at
-/// `acquire_shared` and `release_shared`). The guard lets the caller touch its
-/// own fence, e.g. `guard.downcast_ref::<ActivityLease>().map(|l| l.touch())`.
-/// Runs on a runtime thread: keep it short (a `futimens`).
-pub type ActivityHook = Arc<dyn Fn(&str, &(dyn Any + Send)) + Send + Sync>;
 
 const BACKPRESSURE_ABORT: &str = "exec output consumer stopped advancing; output backpressure timed out";
 const CAPACITY_REACHED: &str = "exec session capacity reached";
@@ -274,13 +263,12 @@ struct State {
     updated_mono: Instant,
     /// Python: `_sessions.get(id) is not session`.
     evicted: bool,
-    completing: bool,
     process: Option<Process>,
 }
 
 struct Session {
     id: String,
-    request: ExecRequest,
+    interactive: bool,
     spec: Value,
     argv: Vec<String>,
     created_at: SystemTime,
@@ -289,7 +277,6 @@ struct Session {
     changed: Notify,
     /// Python's `stdin_lock` with the pipe it guards.
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    guard: Mutex<Option<Guard>>,
 }
 
 impl Session {
@@ -375,41 +362,29 @@ struct Table {
     terminal: HashMap<String, Arc<Session>>,
 }
 
-struct Inner {
+/// The exec session table and the route handlers over it.
+pub struct ExecManager {
     limits: ExecLimits,
-    on_activity: Option<ActivityHook>,
     table: Mutex<Table>,
 }
 
-/// The exec session table and the route handlers over it.
-pub struct ExecManager {
-    inner: Arc<Inner>,
-}
-
 impl ExecManager {
-    pub fn new(limits: ExecLimits, on_activity: Option<ActivityHook>) -> Arc<Self> {
-        Arc::new(ExecManager {
-            inner: Arc::new(Inner { limits: limits.normalized(), on_activity, table: Mutex::default() }),
-        })
+    pub fn new(limits: ExecLimits) -> Arc<Self> {
+        Arc::new(Self { limits: limits.normalized(), table: Mutex::default() })
     }
 
-    pub fn limits(&self) -> &ExecLimits {
-        &self.inner.limits
-    }
-
-    /// Whether `session_id` is this manager's (else forward the route to Python).
     pub fn owns(&self, session_id: &str) -> bool {
-        lock(&self.inner.table).sessions.contains_key(session_id)
+        lock(&self.table).sessions.contains_key(session_id)
     }
 
     /// Sessions held, running and terminal.
     pub fn session_count(&self) -> usize {
-        lock(&self.inner.table).sessions.len()
+        lock(&self.table).sessions.len()
     }
 
     /// Sessions whose process has not completed.
     pub fn running_count(&self) -> usize {
-        let table = lock(&self.inner.table);
+        let table = lock(&self.table);
         table.sessions.len() - table.terminal.len()
     }
 
@@ -424,31 +399,27 @@ impl ExecManager {
     /// Python. The only error is [`ExecError::ExecDeferred`] at capacity, when
     /// nothing started and `guard` has been dropped.
     ///
-    /// `spawn_fence`, if any, is dropped as soon as the spawn returns, before
-    /// the initial snapshot wait: the warden flock goes there (Python releases
-    /// it in `exec_started`, right after `Popen`).
+    /// The warden lock ends at spawn. The process waiter owns the activity
+    /// lease through output drainage.
     ///
     /// Cancel-safe: once called, the session starts even if the caller's
     /// future is dropped.
     pub async fn start(
-        &self,
+        self: &Arc<Self>,
         request: ExecRequest,
         argv: Vec<String>,
-        guard: Guard,
-        spawn_fence: Option<Guard>,
+        guard: ActivityLease,
+        spawn_fence: FileLock,
         timings: StartTimings,
     ) -> Result<Reply, ExecError> {
-        self.inner.activity(&request.sandbox_id, &*guard);
+        guard.touch();
         let initial_wait = request.initial_wait;
-        let launched = tokio::spawn(self.inner.clone().launch(request, argv, guard, spawn_fence));
-        let (session, session_start) = launched
-            .await
-            .map_err(|error| ExecError::Unavailable(format!("exec start failed: {error}")))??;
+        let (session, session_start) = self.launch(request, argv, guard, spawn_fence)?;
         let start_ms = timings.received_at.elapsed().as_millis() as u64;
         let mut body = Map::new();
         match initial_wait {
             Some(wait) => {
-                let (session, events) = self.inner.initial_events(&session, wait).await;
+                let (session, events) = self.initial_events(&session, wait).await;
                 body.insert("session".into(), session);
                 body.insert("events".into(), Value::Array(events));
             }
@@ -465,7 +436,7 @@ impl ExecManager {
 
     /// R2: 200 `{"session"}`, or 404 `{"error":"exec session not found"}`.
     pub fn get(&self, session_id: &str) -> Reply {
-        match self.inner.lookup(session_id) {
+        match self.lookup(session_id) {
             Some(session) => Reply::ok(json!({"session": session.json()})),
             None => ExecError::NotFound("exec session not found".into()).reply(),
         }
@@ -476,28 +447,19 @@ impl ExecManager {
     /// `{"error":"exec session not found: <sid>"}`.
     pub async fn events(&self, session_id: &str, query: &str) -> Reply {
         let query = EventsQuery::parse(query);
-        let Some(session) = self.inner.lookup(session_id) else {
+        let Some(session) = self.lookup(session_id) else {
             return ExecError::NotFound(format!("exec session not found: {session_id}")).reply();
         };
-        let events = self.inner.events_after(&session, query).await;
-        let session = self.inner.lookup(session_id).map_or(Value::Null, |session| session.json());
+        let events = self.events_after(&session, query).await;
+        let session = self.lookup(session_id).map_or(Value::Null, |session| session.json());
         Reply::ok(json!({"session": session, "events": events}))
     }
 
     /// R4: `{"data", "eof"}` written to the process's stdin. 400 for every
     /// error, including an unknown session.
     pub async fn stdin(&self, session_id: &str, body: &[u8]) -> Reply {
-        let result = async {
-            let request = StdinRequest::parse(body)?;
-            let mut session = self.inner.write_stdin(session_id, &request.data).await?;
-            if request.eof {
-                session = self.inner.close_stdin(session_id).await?;
-            }
-            Ok::<_, ExecError>(session)
-        }
-        .await;
-        match result {
-            Ok(session) => Reply::ok(json!({"session": session.json()})),
+        match StdinRequest::parse(body) {
+            Ok(request) => self.stdin_raw(session_id, &request.data, request.eof).await,
             Err(error) => error.reply(),
         }
     }
@@ -505,9 +467,9 @@ impl ExecManager {
     /// R4 (raw binary): `Content-Type: application/octet-stream` with optional `?eof=1`.
     pub async fn stdin_raw(&self, session_id: &str, data: &[u8], eof: bool) -> Reply {
         let result = async {
-            let mut session = self.inner.write_stdin(session_id, data).await?;
+            let mut session = self.write_stdin(session_id, data).await?;
             if eof {
-                session = self.inner.close_stdin(session_id).await?;
+                session = self.close_pipe(session_id).await?;
             }
             Ok::<_, ExecError>(session)
         }
@@ -520,7 +482,7 @@ impl ExecManager {
 
     /// R5: idempotent; 400 for an unknown session.
     pub async fn close_stdin(&self, session_id: &str) -> Reply {
-        match self.inner.close_stdin(session_id).await {
+        match self.close_pipe(session_id).await {
             Ok(session) => Reply::ok(json!({"session": session.json()})),
             Err(error) => error.reply(),
         }
@@ -529,18 +491,10 @@ impl ExecManager {
     /// R6: `{"signal": n}` to the client process; a no-op once the session is
     /// terminal. 400 for every error, including an unknown session.
     pub async fn signal(&self, session_id: &str, body: &[u8]) -> Reply {
-        let result = parse_signal(body).and_then(|signal| self.inner.signal(session_id, signal));
+        let result = parse_signal(body).and_then(|signal| self.send_signal(session_id, signal));
         match result {
             Ok(session) => Reply::ok(json!({"session": session.json()})),
             Err(error) => error.reply(),
-        }
-    }
-}
-
-impl Inner {
-    fn activity(&self, sandbox_id: &str, guard: &(dyn Any + Send)) {
-        if let Some(hook) = &self.on_activity {
-            hook(sandbox_id, guard);
         }
     }
 
@@ -548,12 +502,12 @@ impl Inner {
         lock(&self.table).sessions.get(session_id).cloned()
     }
 
-    async fn launch(
-        self: Arc<Self>,
+    fn launch(
+        self: &Arc<Self>,
         request: ExecRequest,
         argv: Vec<String>,
-        guard: Guard,
-        spawn_fence: Option<Guard>,
+        guard: ActivityLease,
+        spawn_fence: FileLock,
     ) -> Result<(Arc<Session>, Value), ExecError> {
         let started = Instant::now();
         let now = SystemTime::now();
@@ -578,14 +532,15 @@ impl Inner {
                 updated_at: now,
                 updated_mono: Instant::now(),
                 evicted: false,
-                completing: false,
                 process: None,
             }),
-            request,
+            interactive: request.stdin || request.tty,
             changed: Notify::new(),
             stdin: tokio::sync::Mutex::new(None),
-            guard: Mutex::new(Some(guard)),
         });
+        // Take the pipe lock before publishing. Nothing can contend for it
+        // yet, so there is no cancellation point until the waiter owns the lease.
+        let mut stdin = session.stdin.try_lock().expect("unpublished session");
         {
             let mut table = lock(&self.table);
             self.make_room(&mut table)?;
@@ -595,9 +550,7 @@ impl Inner {
         }
         let registry_ms = millis(started);
         let mark = Instant::now();
-        // Held across the spawn, so a racing stdin write finds the pipe.
-        let mut stdin = session.stdin.lock().await;
-        let spawned = spawn(&session.argv, session.request.stdin).await;
+        let spawned = spawn(&session.argv, request.stdin);
         drop(spawn_fence);
         let popen_ms = millis(mark);
         let mark = Instant::now();
@@ -609,7 +562,7 @@ impl Inner {
                     let mut state = session.state();
                     session.append(&mut state, "error", message, None);
                 }
-                self.complete(&session, 1);
+                self.complete(&session, 1, guard);
             }
             Ok(mut child) => {
                 *stdin = child.stdin.take();
@@ -617,7 +570,7 @@ impl Inner {
                 session.state().process = child.id().map(Process::new);
                 let stdout = tokio::spawn(self.clone().pump(session.clone(), "stdout", child.stdout.take()));
                 let stderr = tokio::spawn(self.clone().pump(session.clone(), "stderr", child.stderr.take()));
-                tokio::spawn(self.clone().wait(session.clone(), child, [stdout, stderr]));
+                tokio::spawn(self.clone().wait(session.clone(), child, [stdout, stderr], guard));
             }
         }
         let timings = json!({
@@ -652,17 +605,16 @@ impl Inner {
         if table.sessions.len() < self.limits.max_sessions {
             return Ok(());
         }
-        let mut aged: Vec<(Instant, String)> =
-            table.terminal.values().map(|session| (session.state().updated_mono, session.id.clone())).collect();
-        aged.sort();
-        for (updated, id) in aged {
-            if now.duration_since(updated) < self.limits.completed_retention {
-                break;
-            }
+        // A start needs one free slot. Find the oldest eligible session
+        // without cloning and sorting the entire terminal table.
+        let oldest = table.terminal.values()
+            .map(|session| (session.state().updated_mono, &session.id)).min();
+        if let Some((updated, id)) = oldest
+            && now.duration_since(updated) >= self.limits.completed_retention
+        {
+            let id = id.clone();
             evict(table, &id);
-            if table.sessions.len() < self.limits.max_sessions {
-                return Ok(());
-            }
+            return Ok(());
         }
         Err(ExecError::ExecDeferred(CAPACITY_REACHED.into()))
     }
@@ -742,7 +694,7 @@ impl Inner {
     }
 
     /// `_wait_process_unobserved`, then `_complete`.
-    async fn wait(self: Arc<Self>, session: Arc<Session>, mut child: Child, pumps: [JoinHandle<()>; 2]) {
+    async fn wait(self: Arc<Self>, session: Arc<Session>, mut child: Child, pumps: [JoinHandle<()>; 2], guard: ActivityLease) {
         let mut exit_code = match child.wait().await {
             Ok(status) => status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
             Err(_) => 1,
@@ -786,31 +738,19 @@ impl Inner {
                 exit_code = 1;
             }
         }
-        self.complete(&session, exit_code);
+        self.complete(&session, exit_code, guard);
         drop(stdin);
     }
 
-    /// `_complete`, once per session: activity, release the guard, then the
-    /// terminal status and the `exit` event.
-    fn complete(&self, session: &Arc<Session>, exit_code: i32) {
+    /// Consuming the lease makes completion single-use. Release it before
+    /// publishing the terminal event so a subsequent park sees the activity.
+    fn complete(&self, session: &Arc<Session>, exit_code: i32, guard: ActivityLease) {
         {
             let mut state = session.state();
-            if state.status.terminal() || state.completing {
-                return;
-            }
-            state.completing = true;
             state.stdin_open = false;
             state.process = None;
-        }
-        // Touch the activity clock while the fences are still held, so a
-        // parker that wins the fence next sees this activity.
-        let guard = lock(&session.guard).take();
-        if let Some(guard) = &guard {
-            self.activity(&session.request.sandbox_id, &**guard);
-        }
-        drop(guard);
-        {
-            let mut state = session.state();
+            guard.touch();
+            drop(guard);
             state.exit_code = Some(exit_code);
             state.status = if exit_code == 0 { Status::Exited } else { Status::Failed };
             session.append(&mut state, "exit", String::new(), Some(exit_code));
@@ -873,7 +813,7 @@ impl Inner {
                     break;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() || session.request.stdin || session.request.tty {
+                if remaining.is_zero() || session.interactive {
                     break;
                 }
                 remaining
@@ -920,7 +860,7 @@ impl Inner {
     }
 
     /// `close_stdin`: idempotent.
-    async fn close_stdin(&self, session_id: &str) -> Result<Arc<Session>, ExecError> {
+    async fn close_pipe(&self, session_id: &str) -> Result<Arc<Session>, ExecError> {
         let session = self.lookup(session_id).ok_or_else(|| not_found(session_id))?;
         let mut stdin = session.stdin.lock().await;
         {
@@ -939,7 +879,7 @@ impl Inner {
     }
 
     /// `signal`, after the body check.
-    fn signal(&self, session_id: &str, signal: i32) -> Result<Arc<Session>, ExecError> {
+    fn send_signal(&self, session_id: &str, signal: i32) -> Result<Arc<Session>, ExecError> {
         let session = self.lookup(session_id).ok_or_else(|| not_found(session_id))?;
         {
             let state = session.state();
@@ -984,7 +924,7 @@ fn python_os_error(error: &io::Error, filename: Option<&str>) -> String {
 /// about 19 ms of daemon CPU per exec and stalled every other thread. The unit
 /// runs with `KillMode=control-group`, so children still die with the daemon,
 /// as the Python agent's always did.
-async fn spawn(argv: &[String], stdin: bool) -> io::Result<Child> {
+fn spawn(argv: &[String], stdin: bool) -> io::Result<Child> {
     let Some((program, args)) = argv.split_first() else {
         return Err(io::Error::from_raw_os_error(libc::ENOENT));
     };

@@ -222,10 +222,19 @@ pub enum ArchiveSource<'a> {
     File(&'a File),
 }
 
-/// Normalized plain PAX tar ready for the extraction helper's stdin.
-pub enum NormalizedArchive {
-    Bytes(Vec<u8>),
+/// An upload or normalized archive. The file owns its staging reservation.
+pub enum Upload {
+    Bytes(bytes::Bytes),
     File(ManagedStagedFile),
+}
+
+impl Upload {
+    pub fn source(&self) -> ArchiveSource<'_> {
+        match self {
+            Self::Bytes(bytes) => ArchiveSource::Bytes(bytes),
+            Self::File(staged) => ArchiveSource::File(&staged.file),
+        }
+    }
 }
 
 pub fn canonical_member_name(raw: &str) -> Result<String, ArchiveError> {
@@ -330,7 +339,7 @@ pub fn normalized_archive(
     plan: &ArchivePlan,
     spool: Option<&std::sync::Arc<UploadSpool>>,
     max_bytes: u64,
-) -> Result<NormalizedArchive, ArchiveError> {
+) -> Result<Upload, ArchiveError> {
     let bound = plan
         .total_bytes
         .saturating_add((plan.files as u64).saturating_mul(2048))
@@ -341,11 +350,11 @@ pub fn normalized_archive(
         let mut staged = spool.staging(bound)?;
         write_normalized_tar(source, max_bytes, &mut staged.file)?;
         staged.file.seek(SeekFrom::Start(0))?;
-        return Ok(NormalizedArchive::File(staged));
+        return Ok(Upload::File(staged));
     }
     let mut buffer = Vec::with_capacity((bound as usize).min(IN_MEMORY_ARCHIVE_BYTES as usize));
     write_normalized_tar(source, max_bytes, &mut buffer)?;
-    Ok(NormalizedArchive::Bytes(buffer))
+    Ok(Upload::Bytes(buffer.into()))
 }
 
 fn write_normalized_tar<W: Write>(source: ArchiveSource<'_>, max_bytes: u64, writer: &mut W) -> Result<(), ArchiveError> {
@@ -629,7 +638,7 @@ mod tests {
                     empty_directories: vec!["empty/leaf".into()],
                 }
             );
-            let NormalizedArchive::Bytes(normalized) =
+            let Upload::Bytes(normalized) =
                 normalized_archive(ArchiveSource::Bytes(&payload), &plan, None, 1024 * 1024).unwrap()
             else {
                 panic!("expected in-memory normalized archive");
@@ -701,7 +710,7 @@ mod tests {
         let plan = plan_archive(ArchiveSource::Bytes(&tar), 1024).unwrap();
         assert_eq!(plan.files, 1);
         assert_eq!(plan.total_bytes, 5);
-        let NormalizedArchive::Bytes(norm) = normalized_archive(ArchiveSource::Bytes(&tar), &plan, None, 1024).unwrap()
+        let Upload::Bytes(norm) = normalized_archive(ArchiveSource::Bytes(&tar), &plan, None, 1024).unwrap()
         else {
             panic!();
         };

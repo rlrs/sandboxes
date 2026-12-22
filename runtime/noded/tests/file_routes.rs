@@ -17,11 +17,13 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-use ucloud_noded::files_front::{
-    BoxFuture, ExecStdin, FileExecError, FileExecResult, FileLookup, FileNode, FileTarget, FilesFront, run_bounded_exec,
-};
-use ucloud_noded::registry::SandboxSpec;
-use ucloud_noded::upload_archive::{TRANSFER_CHUNK_BYTES, UploadSpool};
+mod support;
+
+use ucloud_noded::exec::access::{AccessError, Lookup};
+use ucloud_noded::exec::helper::{Exchange, Failure, GuestNode, Helper, Limits, Output, run_bounded};
+use ucloud_noded::files_front::FilesFront;
+use ucloud_noded::registry::{Registration, SandboxSpec};
+use ucloud_noded::upload_archive::{TRANSFER_CHUNK_BYTES, Upload, UploadSpool};
 use ucloud_noded::{Config, Fronts, serve_with};
 
 const TOKEN: &str = "test-file-token";
@@ -36,9 +38,9 @@ struct RecordedCall {
 }
 
 struct FakeFileNode {
-    targets: Mutex<HashMap<String, FileTarget>>,
+    targets: Mutex<HashMap<String, (Arc<Registration>, bool)>>,
     calls: Mutex<Vec<RecordedCall>>,
-    next_result: Mutex<Option<Result<FileExecResult, FileExecError>>>,
+    next_result: Mutex<Option<Result<Output, Failure>>>,
     max_file_body_bytes: u64,
     spool: Arc<UploadSpool>,
 }
@@ -67,23 +69,11 @@ impl FakeFileNode {
             raw["filesystem"] = json!({"management_helper": "static"});
         }
         let spec = SandboxSpec::from_dict(&raw).unwrap();
-        let target = FileTarget {
-            sandbox_id: id.to_string(),
-            generation,
-            container_id: format!("ctr-{id}-{generation}"),
-            bundle: PathBuf::from(format!("/tmp/bundle-{id}")),
-            memory_directory: String::new(),
-            spec_sha256: spec.sha256(),
-            spec,
-            static_helper,
-            running,
-            admission_open: true,
-            memory_floor_ok: true,
-        };
-        self.targets.lock().unwrap().insert(id.to_string(), target);
+        let target = support::owned(spec, generation, self.spool.directory());
+        self.targets.lock().unwrap().insert(id.to_owned(), (target, running));
     }
 
-    fn set_next(&self, res: Result<FileExecResult, FileExecError>) {
+    fn set_next(&self, res: Result<Output, Failure>) {
         *self.next_result.lock().unwrap() = Some(res);
     }
 
@@ -92,58 +82,29 @@ impl FakeFileNode {
     }
 }
 
-impl FileNode for FakeFileNode {
-    fn ready(&self) -> bool {
-        true
+impl GuestNode for FakeFileNode {
+    fn lookup(&self, id: &str, kind: Lookup) -> Result<Arc<Registration>, AccessError> {
+        let (target, running) = self.targets.lock().unwrap().get(id).cloned().ok_or(AccessError::Missing)?;
+        if kind == Lookup::File && !running {
+            return Err(AccessError::State("parked".into()));
+        }
+        Ok(target)
     }
 
-    fn max_file_body_bytes(&self) -> u64 {
-        self.max_file_body_bytes
-    }
-
-    fn max_read_concurrency(&self) -> usize {
-        4
-    }
-
-    fn admission_wait(&self) -> Duration {
-        Duration::from_secs(5)
-    }
-
-    fn upload_spool(&self) -> Option<Arc<UploadSpool>> {
-        Some(self.spool.clone())
-    }
-
-    fn lookup(&self, sandbox_id: &str) -> BoxFuture<FileLookup> {
-        let found = self.targets.lock().unwrap().get(sandbox_id).cloned();
-        Box::pin(async move {
-            match found {
-                Some(target) => FileLookup::Owned(target),
-                None => FileLookup::NotFound,
-            }
-        })
-    }
-
-    fn exec_file(
-        &self,
-        target: &FileTarget,
-        expected_generation: i64,
-        argv: Vec<String>,
-        stdin: ExecStdin,
-        _max_stdout: usize,
-        _max_stderr: usize,
-    ) -> BoxFuture<Result<FileExecResult, FileExecError>> {
-        let (bytes, from_file) = match stdin {
-            ExecStdin::None => (Vec::new(), false),
-            ExecStdin::Bytes(b) => (b.to_vec(), false),
-            ExecStdin::File(mut f) => {
+    fn run(self: Arc<Self>, target: Arc<Registration>, helper: Helper) -> Exchange {
+        let Helper::File { argv, input, .. } = helper else { panic!("expected file helper") };
+        let (bytes, from_file) = match input {
+            None => (Vec::new(), false),
+            Some(Upload::Bytes(b)) => (b.to_vec(), false),
+            Some(Upload::File(mut staged)) => {
                 let mut buf = Vec::new();
-                f.read_to_end(&mut buf).unwrap();
+                staged.file.read_to_end(&mut buf).unwrap();
                 (buf, true)
             }
         };
         self.calls.lock().unwrap().push(RecordedCall {
-            sandbox_id: target.sandbox_id.clone(),
-            expected_generation,
+            sandbox_id: target.sandbox_id().into(),
+            expected_generation: target.sandbox_generation,
             argv,
             stdin: bytes,
             from_file,
@@ -153,7 +114,7 @@ impl FileNode for FakeFileNode {
             .lock()
             .unwrap()
             .take()
-            .unwrap_or_else(|| Ok(FileExecResult { exit_code: 0, stdout: b"ok-content".to_vec(), stderr: Vec::new() }));
+            .unwrap_or_else(|| Ok(Output { exit_code: 0, stdout: b"ok-content".to_vec(), stderr: Vec::new() }));
         Box::pin(async move { outcome })
     }
 }
@@ -180,7 +141,7 @@ async fn start_server(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let fronts = Fronts {
-        files: Some(FilesFront::with_node(node, TOKEN)),
+        files: Some(FilesFront::with_node(node.clone(), TOKEN, node.spool.clone(), node.max_file_body_bytes, 4, Duration::from_secs(5))),
         ..Fronts::default()
     };
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -312,7 +273,7 @@ async fn environment_download_and_upload_routes_match_contract() {
     let call = node.calls().pop().unwrap();
     assert_eq!(call.argv, vec!["/.ucloud-job-init", "files", "write", "/work/b.txt", "4"]);
 
-    // Generation mismatch -> 409 without calling exec_file
+    // Generation mismatch -> 409 before dispatch
     let before = node.calls().len();
     let (status, _, _) = send(
         addr,
@@ -345,7 +306,7 @@ async fn environment_download_and_upload_routes_match_contract() {
     assert_eq!(std::fs::read_dir(&spool_dir).unwrap().count(), 0);
 
     // 4. GET /files returns raw bytes + headers
-    node.set_next(Ok(FileExecResult { exit_code: 0, stdout: b"file-payload".to_vec(), stderr: vec![] }));
+    node.set_next(Ok(Output { exit_code: 0, stdout: b"file-payload".to_vec(), stderr: vec![] }));
     let (status, resp_hdrs, body) =
         send(addr, Method::GET, "/v1/sandboxes/static-1/files?path=%2Fwork%2Fb.txt", &hdrs, vec![]).await;
     assert_eq!(status, StatusCode::OK);
@@ -391,7 +352,7 @@ async fn environment_download_and_upload_routes_match_contract() {
     let call = node.calls().pop().unwrap();
     assert_eq!(call.argv.last().unwrap(), "empty");
 
-    // Unsafe archive (symlink) -> 400 without calling exec_file
+    // Unsafe archive (symlink) -> 400 before dispatch
     let before = node.calls().len();
     let bad = make_simple_tar(&[("link", b"", b'2', 0o777)]);
     let (status, _, _) = send(addr, Method::PUT, "/v1/sandboxes/shell-1/archive?path=/work", &hdrs, bad).await;
@@ -399,7 +360,7 @@ async fn environment_download_and_upload_routes_match_contract() {
     assert_eq!(node.calls().len(), before);
 
     // Shell helper missing tar (exit 69) -> 501 archive_upload_unsupported
-    node.set_next(Ok(FileExecResult { exit_code: 69, stdout: vec![], stderr: b"tar is unavailable\n".to_vec() }));
+    node.set_next(Ok(Output { exit_code: 69, stdout: vec![], stderr: b"tar is unavailable\n".to_vec() }));
     let (status, _, body) = send(addr, Method::PUT, "/v1/sandboxes/shell-1/archive?path=/work", &hdrs, tar).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     let parsed: Value = serde_json::from_slice(&body).unwrap();
@@ -411,24 +372,25 @@ async fn environment_download_and_upload_routes_match_contract() {
 }
 
 #[tokio::test]
-async fn run_bounded_exec_streams_stdin_and_enforces_output_limits() {
-    let ok = run_bounded_exec(
-        &["/bin/cat".into()],
-        ExecStdin::Bytes(Bytes::from_static(b"hello bounded world")),
-        1024,
-        1024,
-    )
-    .await
-    .unwrap();
+async fn bounded_helpers_stream_stdin_and_stop_on_overflow() {
+    let input = Upload::Bytes(Bytes::from_static(b"hello bounded world"));
+    let ok = run_bounded(&["/bin/cat".into()], Some(&input), Limits::File(1024)).await.unwrap();
     assert_eq!(ok.exit_code, 0);
     assert_eq!(ok.stdout, b"hello bounded world");
 
-    let too_big = run_bounded_exec(
-        &["/bin/sh".into(), "-c".into(), "head -c 4096 /dev/zero".into()],
-        ExecStdin::None,
-        512,
-        1024,
-    )
-    .await;
-    assert!(matches!(too_big, Err(FileExecError::OutputTooLarge(_))));
+    // Writers keep stderr open and fill stdout (or vice versa). Joining
+    // both reads after overflow would deadlock even with a finite writer.
+    for script in ["head -c 4194304 /dev/zero", "head -c 4194304 /dev/zero >&2"] {
+        let argv = ["/bin/sh".into(), "-c".into(), script.into()];
+        let result = tokio::time::timeout(Duration::from_secs(5), run_bounded(&argv, None, Limits::File(512))).await;
+        assert!(matches!(result, Ok(Err(Failure::OutputTooLarge))));
+    }
+}
+
+#[tokio::test]
+async fn control_preserves_the_answer_when_diagnostics_are_truncated() {
+    let argv = ["/bin/sh".into(), "-c".into(), "head -c 4194304 /dev/zero >&2; printf '{}'".into()];
+    let output = run_bounded(&argv, None, Limits::Control(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(output.stdout, b"{}");
+    assert_eq!(output.stderr.len(), 65536);
 }

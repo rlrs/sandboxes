@@ -4,28 +4,54 @@
 //! and the route answers for unknown sessions.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use ucloud_noded::exec::{ActivityHook, ExecError, ExecLimits, ExecManager, ExecRequest, Reply, StartTimings};
+use ucloud_noded::exec::{ExecError, ExecLimits, ExecManager, ExecRequest, Reply, StartTimings};
+
+use ucloud_noded::exec_fence::{ActivityLease, ExecFence, Fenced};
+use ucloud_noded::fsutil::FileLock;
 
 const SESSION_KEYS: [&str; 9] =
     ["id", "spec", "argv", "status", "exit_code", "stdin_open", "created_at", "updated_at", "final_sequence"];
 const EVENT_KEYS: [&str; 5] = ["sequence", "stream", "data", "exit_code", "created_at"];
 
-/// Dropped exactly once, when the session releases its guard.
-struct Fence(Arc<AtomicBool>);
+struct Locks(PathBuf);
 
-impl Drop for Fence {
-    fn drop(&mut self) {
-        assert!(!self.0.swap(true, Ordering::SeqCst), "guard dropped twice");
+impl Locks {
+    fn can_park(&self) -> bool {
+        ExecFence::new(&self.0).try_exclusive("sbx").unwrap().is_some()
+    }
+
+    // A concurrent process spawn can inherit the descriptor between fork
+    // and exec. Observe the released kernel lock, not the instant of close.
+    async fn wait_released(&self) {
+        eventually("activity lease release", || self.can_park()).await;
+    }
+
+    fn reset_activity(&self) {
+        let file = std::fs::File::open(self.0.join(".sbx.activity")).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+
+    fn touched(&self) -> bool {
+        ExecFence::new(&self.0).activity_mtime("sbx").unwrap() > 0.0
     }
 }
 
-fn fence() -> (Box<Fence>, Arc<AtomicBool>) {
-    let released = Arc::new(AtomicBool::new(false));
-    (Box::new(Fence(released.clone())), released)
+impl Drop for Locks {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fence() -> (ActivityLease, FileLock, Locks) {
+    let locks = Locks(std::env::temp_dir().join(ucloud_noded::exec::new_session_id(None)));
+    std::fs::create_dir(&locks.0).unwrap();
+    let Fenced::Held(lease) = ExecFence::new(&locks.0).acquire("sbx").unwrap() else { panic!("busy") };
+    let lock = FileLock::acquire(&locks.0.join("warden"), false).unwrap();
+    (lease, lock, locks)
 }
 
 fn request(script: &str, stdin: bool, initial_wait: Option<f64>) -> ExecRequest {
@@ -40,15 +66,15 @@ fn argv(script: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), script.into()]
 }
 
-async fn start(manager: &ExecManager, script: &str, stdin: bool, initial_wait: Option<f64>) -> (String, Value, Arc<AtomicBool>) {
-    let (guard, released) = fence();
+async fn start(manager: &Arc<ExecManager>, script: &str, stdin: bool, initial_wait: Option<f64>) -> (String, Value, Locks) {
+    let (guard, lock, locks) = fence();
     let reply = manager
-        .start(request(script, stdin, initial_wait), argv(script), guard, None, StartTimings::now())
+        .start(request(script, stdin, initial_wait), argv(script), guard, lock, StartTimings::now())
         .await
         .unwrap();
     assert_eq!(reply.status, 201);
     let id = reply.body["session"]["id"].as_str().unwrap().to_owned();
-    (id, reply.body, released)
+    (id, reply.body, locks)
 }
 
 async fn events(manager: &ExecManager, id: &str, after: i64, wait: f64) -> Reply {
@@ -90,18 +116,18 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
 }
 
 fn manager() -> Arc<ExecManager> {
-    ExecManager::new(ExecLimits::default(), None)
+    ExecManager::new(ExecLimits::default())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_short_command_reports_its_output_and_exit_in_order() {
     let manager = manager();
-    let (id, body, released) =
+    let (id, body, locks) =
         start(&manager, "printf 'hello\\n'; printf 'oops' >&2; exit 3", false, Some(0.05)).await;
     assert!(id.starts_with("exec-") && id.len() == 37, "{id}");
     assert_eq!(keys(&body), ["session", "events", "timings"]);
@@ -122,7 +148,7 @@ async fn a_short_command_reports_its_output_and_exit_in_order() {
     assert_eq!(session["final_sequence"], last["sequence"]);
     assert_eq!(session["stdin_open"], false);
     assert!(session["created_at"].as_str().unwrap().ends_with("+00:00"));
-    assert!(released.load(Ordering::SeqCst));
+    locks.wait_released().await;
     // R2 answers the same session; without an initial wait R1 has no events.
     assert_eq!(manager.get(&id).body["session"]["id"], id.as_str());
     let (_, body, _) = start(&manager, "true", false, None).await;
@@ -152,13 +178,16 @@ async fn events_page(manager: &ExecManager, id: &str, after: i64) -> Vec<Value> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledgement_releases_a_full_buffer_without_gaps() {
-    let limits = ExecLimits { max_events_per_session: 4, ..ExecLimits::default() };
-    let manager = ExecManager::new(limits, None);
-    let (id, _, _) = start(&manager, "i=0; while [ $i -lt 20 ]; do echo $i; i=$((i+1)); sleep 0.01; done", false, None).await;
+    let limits = ExecLimits { read_chunk_bytes: 2, max_events_per_session: 4, ..ExecLimits::default() };
+    let manager = ExecManager::new(limits);
+    let (id, _, _) = start(&manager, "i=0; while [ $i -lt 20 ]; do echo $i; i=$((i+1)); done", false, None).await;
     // Unacknowledged, the producer stops at four held events.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let held = events_page(&manager, &id, 0).await;
-    assert_eq!(held.len(), 4);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events_page(&manager, &id, 0).await.len() < 4 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(events_page(&manager, &id, 0).await.len(), 4);
     assert_eq!(manager.get(&id).body["session"]["status"], "running");
     let (events, session) = drain(&manager, &id, 0).await;
     let lines: String = (0..20).map(|i| format!("{i}\n")).collect();
@@ -176,9 +205,10 @@ async fn an_abandoned_reader_aborts_the_command() {
         output_idle_timeout: Duration::from_millis(300),
         ..ExecLimits::default()
     };
-    let manager = ExecManager::new(limits, None);
-    let (id, _, released) = start(&manager, "while true; do echo x; sleep 0.01; done", false, None).await;
-    eventually("the abort", || released.load(Ordering::SeqCst)).await;
+    let manager = ExecManager::new(limits);
+    let (id, _, locks) = start(&manager, "while true; do echo x; sleep 0.01; done", false, None).await;
+    eventually("the abort", || manager.running_count() == 0).await;
+    locks.wait_released().await;
     let page = events_page(&manager, &id, 0).await;
     let streams: Vec<&str> = page.iter().map(|event| event["stream"].as_str().unwrap()).collect();
     assert_eq!(streams, ["status", "stdout", "stdout", "error", "exit"]);
@@ -261,13 +291,13 @@ async fn close_stdin_ends_the_input() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signalled_process_exits_128_plus_the_signal() {
     let manager = manager();
-    let (id, _, released) = start(&manager, "exec sleep 30", false, None).await;
+    let (id, _, locks) = start(&manager, "exec sleep 30", false, None).await;
     let reply = manager.signal(&id, br#"{"signal":15}"#).await;
     assert_eq!(reply.status, 200);
     let (events, session) = drain(&manager, &id, 0).await;
     assert_eq!(events.last().unwrap()["exit_code"], 143);
     assert_eq!((session["status"].as_str(), session["exit_code"].as_i64()), (Some("failed"), Some(143)));
-    assert!(released.load(Ordering::SeqCst));
+    locks.wait_released().await;
     // Terminal: signals are a no-op; bodies are still checked first.
     assert_eq!(manager.signal(&id, br#"{"signal":9}"#).await.status, 200);
     let reply = manager.signal(&id, br#"{"signal":0}"#).await;
@@ -297,9 +327,9 @@ async fn unknown_sessions_are_404_on_reads_and_400_on_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spawn_failure_is_a_failed_session_not_an_http_error() {
     let manager = manager();
-    let (guard, released) = fence();
+    let (guard, lock, locks) = fence();
     let reply = manager
-        .start(request("true", false, Some(0.05)), vec!["/nonexistent/runsc".into(), "exec".into()], guard, None, StartTimings::now())
+        .start(request("true", false, Some(0.05)), vec!["/nonexistent/runsc".into(), "exec".into()], guard, lock, StartTimings::now())
         .await
         .unwrap();
     assert_eq!(reply.status, 201);
@@ -315,17 +345,17 @@ async fn a_spawn_failure_is_a_failed_session_not_an_http_error() {
     // Python never marks the output closed on this path.
     assert_eq!(reply.body["session"]["final_sequence"], Value::Null);
     assert_eq!(reply.body["session"]["status"], "failed");
-    assert!(released.load(Ordering::SeqCst));
+    locks.wait_released().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capacity_evicts_delivered_results_and_never_running_sessions() {
-    let limits = ExecLimits { max_sessions: 2, ..ExecLimits::default() };
-    let manager = ExecManager::new(limits, None);
+    let limits = ExecLimits { max_sessions: 2, delivered_grace: Duration::ZERO, ..ExecLimits::default() };
+    let manager = ExecManager::new(limits);
     let (first, _, _) = start(&manager, "exec sleep 30", false, None).await;
     let (second, _, _) = start(&manager, "exec sleep 30", false, None).await;
-    let (guard, released) = fence();
-    let refused = manager.start(request("true", false, None), argv("true"), guard, None, StartTimings::now()).await;
+    let (guard, lock, locks) = fence();
+    let refused = manager.start(request("true", false, None), argv("true"), guard, lock, StartTimings::now()).await;
     assert_eq!(refused, Err(ExecError::ExecDeferred("exec session capacity reached".into())));
     let reply = refused.unwrap_err().reply();
     assert_eq!(reply.status, 503);
@@ -334,16 +364,15 @@ async fn capacity_evicts_delivered_results_and_never_running_sessions() {
         json!({"error": "exec session capacity reached", "error_code": "node_active_exec_deferred", "retryable": true})
     );
     assert_eq!(reply.headers, [("Retry-After", "1")]);
-    assert!(released.load(Ordering::SeqCst), "a refused start drops its guard");
+    locks.wait_released().await;
     // Terminal but undelivered and recent: kept, still refused.
     manager.signal(&first, br#"{"signal":9}"#).await;
     manager.signal(&second, br#"{"signal":9}"#).await;
     eventually("both terminal", || manager.running_count() == 0).await;
-    let (guard, _) = fence();
-    assert!(manager.start(request("true", false, None), argv("true"), guard, None, StartTimings::now()).await.is_err());
-    // Delivering the first's final event makes it evictable after the grace.
+    let (guard, lock, _locks) = fence();
+    assert!(manager.start(request("true", false, None), argv("true"), guard, lock, StartTimings::now()).await.is_err());
+    // The test configures zero grace after delivery.
     drain(&manager, &first, 0).await;
-    tokio::time::sleep(Duration::from_millis(2_100)).await;
     let (third, _, _) = start(&manager, "true", false, None).await;
     assert!(!manager.owns(&first));
     assert!(manager.owns(&second) && manager.owns(&third));
@@ -352,16 +381,16 @@ async fn capacity_evicts_delivered_results_and_never_running_sessions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_initial_snapshot_result_is_evictable_at_once() {
-    let limits = ExecLimits { max_sessions: 1, ..ExecLimits::default() };
-    let manager = ExecManager::new(limits, None);
-    let (first, body, _) = start(&manager, "echo hi", false, Some(0.05)).await;
-    if body["session"]["final_sequence"].is_null() {
-        // A slow machine missed the 50 ms window: deliver the final event instead.
-        drain(&manager, &first, 0).await;
-        tokio::time::sleep(Duration::from_millis(2_100)).await;
-    }
+    let limits = ExecLimits { max_sessions: 1, initial_wait_max: Duration::from_secs(5), ..ExecLimits::default() };
+    let manager = ExecManager::new(limits);
+    let mut command = request("echo hi", false, None);
+    command.initial_wait = Some(5.0);
+    let (lease, lock, _locks) = fence();
+    let reply = manager.start(command, argv("echo hi"), lease, lock, StartTimings::now()).await.unwrap();
+    let first = reply.body["session"]["id"].as_str().unwrap();
+    assert!(reply.body["session"]["final_sequence"].is_number());
     let (second, _, _) = start(&manager, "true", false, None).await;
-    assert!(!manager.owns(&first) && manager.owns(&second));
+    assert!(!manager.owns(first) && manager.owns(&second));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -376,9 +405,10 @@ async fn utf8_is_decoded_across_reads_with_replacement() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_descendant_holding_output_leaves_no_final_sequence() {
     let limits = ExecLimits { output_quiet_grace: Duration::from_millis(200), ..ExecLimits::default() };
-    let manager = ExecManager::new(limits, None);
-    let (id, _, released) = start(&manager, "sleep 2 & echo done", false, None).await;
-    eventually("completion", || released.load(Ordering::SeqCst)).await;
+    let manager = ExecManager::new(limits);
+    let (id, _, locks) = start(&manager, "sleep 2 & echo done", false, None).await;
+    eventually("completion", || manager.running_count() == 0).await;
+    locks.wait_released().await;
     let session = &manager.get(&id).body["session"];
     assert_eq!((session["status"].as_str(), session["exit_code"].as_i64()), (Some("exited"), Some(0)));
     assert_eq!(session["final_sequence"], Value::Null);
@@ -389,14 +419,16 @@ async fn a_descendant_holding_output_leaves_no_final_sequence() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_poll_wakes_on_output_and_pages_are_capped_by_bytes() {
-    let limits = ExecLimits { page_bytes: 2_000, ..ExecLimits::default() };
-    let manager = ExecManager::new(limits, None);
-    let (id, _, _) = start(&manager, "sleep 0.2; head -c 1000 /dev/zero | tr '\\0' a; sleep 0.1; head -c 1000 /dev/zero | tr '\\0' b; sleep 0.1; echo", false, None).await;
-    let started = Instant::now();
-    let page = events_page(&manager, &id, 1).await;
-    assert!(page.is_empty());
-    let reply = events(&manager, &id, 1, 10.0).await;
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let limits = ExecLimits { page_bytes: 2_000, read_chunk_bytes: 1000, ..ExecLimits::default() };
+    let manager = ExecManager::new(limits);
+    let (id, _, _) = start(&manager, "cat", true, None).await;
+    assert!(events_page(&manager, &id, 1).await.is_empty());
+    let payload = vec![b'a'; 2000];
+    let (reply, written) = tokio::join!(
+        events(&manager, &id, 1, 10.0),
+        manager.stdin_raw(&id, &payload, true)
+    );
+    assert_eq!(written.status, 200);
     assert!(!reply.body["events"].as_array().unwrap().is_empty());
     let (_, session) = drain(&manager, &id, 1).await;
     assert_eq!(session["status"], "exited");
@@ -407,19 +439,17 @@ async fn a_long_poll_wakes_on_output_and_pages_are_capped_by_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_activity_hook_runs_at_start_and_at_completion_with_the_guard() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let seen = calls.clone();
-    let hook: ActivityHook = Arc::new(move |sandbox_id, guard| {
-        assert_eq!(sandbox_id, "sbx");
-        let fence = guard.downcast_ref::<Fence>().expect("the session's guard");
-        assert!(!fence.0.load(Ordering::SeqCst), "the hook runs before the guard drops");
-        seen.fetch_add(1, Ordering::SeqCst);
-    });
-    let manager = ExecManager::new(ExecLimits::default(), Some(hook));
-    let (_, _, released) = start(&manager, "true", false, None).await;
-    eventually("completion", || released.load(Ordering::SeqCst)).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+async fn session_advances_the_activity_clock_at_launch_and_completion() {
+    let manager = manager();
+    let (guard, lock, locks) = fence();
+    locks.reset_activity();
+    let reply = manager.start(request("cat", true, None), argv("cat"), guard, lock, StartTimings::now()).await.unwrap();
+    assert!(locks.touched());
+    locks.reset_activity();
+    let id = reply.body["session"]["id"].as_str().unwrap();
+    manager.close_stdin(id).await;
+    drain(&manager, id, 0).await;
+    assert!(locks.touched());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -428,8 +458,8 @@ async fn a_gateway_prefix_names_the_session() {
     let prefix = format!("xr1.{}.{}", "p".repeat(40), "m".repeat(22));
     let body = json!({"command": ["true"], "env": {"B": "1"}, "working_dir": "/", "stdin": false, "tty": false});
     let request = ExecRequest::parse("sbx", body.to_string().as_bytes(), "", Some(&prefix)).unwrap();
-    let (guard, _) = fence();
-    let reply = manager.start(request, argv("true"), guard, None, StartTimings::now()).await.unwrap();
+    let (guard, lock, _locks) = fence();
+    let reply = manager.start(request, argv("true"), guard, lock, StartTimings::now()).await.unwrap();
     let id = reply.body["session"]["id"].as_str().unwrap();
     assert_eq!(id.len(), prefix.len() + 33);
     assert!(id.starts_with(&format!("{prefix}.")));
@@ -440,13 +470,13 @@ async fn a_gateway_prefix_names_the_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capacity_evicts_the_oldest_retained_result_first() {
-    let limits = ExecLimits { max_sessions: 2, completed_retention: Duration::from_millis(200), ..ExecLimits::default() };
-    let manager = ExecManager::new(limits, None);
+    let limits = ExecLimits { max_sessions: 2, completed_retention: Duration::ZERO, ..ExecLimits::default() };
+    let manager = ExecManager::new(limits);
     let (first, _, first_done) = start(&manager, "true", false, None).await;
-    eventually("the first exit", || first_done.load(Ordering::SeqCst)).await;
+    first_done.wait_released().await;
     let (second, _, second_done) = start(&manager, "true", false, None).await;
-    eventually("the second exit", || second_done.load(Ordering::SeqCst)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    second_done.wait_released().await;
+    eventually("both results retained", || manager.running_count() == 0).await;
     let (third, _, _) = start(&manager, "exec sleep 30", false, None).await;
     assert!(!manager.owns(&first), "least recently updated goes first");
     assert!(manager.owns(&second) && manager.owns(&third));
@@ -456,15 +486,15 @@ async fn capacity_evicts_the_oldest_retained_result_first() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_spawn_fence_is_released_after_the_spawn_and_the_guard_after_the_process() {
     let manager = manager();
-    let (guard, released) = fence();
-    let (spawn_fence, spawn_released) = fence();
+    let (guard, lock, locks) = fence();
     let reply = manager
-        .start(request("exec sleep 30", false, Some(0.05)), argv("exec sleep 30"), guard, Some(spawn_fence), StartTimings::now())
+        .start(request("exec sleep 30", false, Some(0.05)), argv("exec sleep 30"), guard, lock, StartTimings::now())
         .await
         .unwrap();
-    assert!(spawn_released.load(Ordering::SeqCst));
-    assert!(!released.load(Ordering::SeqCst));
+    assert!(FileLock::try_acquire(&locks.0.join("warden"), false).unwrap().is_some());
+    assert!(!locks.can_park());
     let id = reply.body["session"]["id"].as_str().unwrap();
     manager.signal(id, br#"{"signal":9}"#).await;
-    eventually("completion", || released.load(Ordering::SeqCst)).await;
+    eventually("completion", || manager.running_count() == 0).await;
+    locks.wait_released().await;
 }
