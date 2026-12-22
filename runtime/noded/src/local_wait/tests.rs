@@ -265,6 +265,59 @@ fn an_idle_outstanding_call_pauses_once_and_its_answer_thaws() {
 }
 
 #[test]
+fn paused_calls_stop_cpu_sampling_and_wake_independently() {
+    let mut h = Harness::new();
+    h.send();
+    for i in 2..=400 {
+        let guest = Ipv4Addr::from(u32::from(GUEST) + i);
+        h.candidates.candidates.lock().unwrap().push(WaitCandidate {
+            sandbox: sandbox(&format!("s{i}"), 1), guest, cpu_stat: h.cpu.clone(),
+        });
+        h.scheduler.observe(&RelayPacket { guest, ..request(300) }, h.now);
+    }
+    h.run_for(0.1);
+    assert_eq!(h.scheduler.snapshot()["pauses"], 400);
+    let reads = h.scheduler.snapshot()["cpu_stat_reads"].as_u64().unwrap();
+    assert!(reads > 0);
+    h.run_for(2.0); // Multiple candidate refreshes while paused.
+    assert_eq!(h.scheduler.snapshot()["cpu_stat_reads"], reads);
+    h.answer();
+    assert!(!h.paused());
+    assert_eq!(h.actions.paused.lock().unwrap().len(), 399);
+}
+
+#[test]
+fn an_external_thaw_restarts_idle_detection_with_a_fresh_window() {
+    let mut h = Harness::new();
+    h.send();
+    h.run_for(0.2);
+    assert!(h.paused());
+    h.set_paused(false);
+    h.run_for(0.84); // Four samples after the candidate refresh.
+    assert!(!h.paused());
+    h.usage(10000);
+    h.run_for(0.04);
+    assert!(!h.paused());
+    h.run_for(0.04);
+    assert!(h.paused());
+    h.answer();
+    assert!(!h.paused());
+}
+
+#[test]
+fn a_reassigned_address_does_not_inherit_the_previous_guests_call() {
+    let mut h = Harness::new();
+    h.send();
+    h.run_for(0.2);
+    h.candidates.candidates.lock().unwrap()[0].sandbox = sandbox("s1", 2);
+    h.run_for(1.1);
+    assert!(!h.actions.is_paused("s1", 2));
+    h.send();
+    h.run_for(0.1);
+    assert!(h.actions.is_paused("s1", 2));
+}
+
+#[test]
 fn a_busy_sandbox_is_not_paused() {
     let mut h = Harness::new();
     h.run_for(0.01);

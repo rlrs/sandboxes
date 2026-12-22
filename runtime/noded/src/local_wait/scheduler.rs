@@ -43,6 +43,10 @@ impl WaitCandidate {
     pub fn key(&self) -> (String, u64) {
         (self.sandbox.sandbox_id.clone(), self.sandbox.generation)
     }
+
+    fn same_owner(&self, other: &Self) -> bool {
+        self.sandbox.generation == other.sandbox.generation && self.sandbox.sandbox_id == other.sandbox.sandbox_id
+    }
 }
 
 /// The node's waitable sandboxes: owned, parkable, managed-process
@@ -152,6 +156,7 @@ pub(crate) struct Stats {
     pub packets: AtomicU64,
     pub nflog_drops: AtomicU64,
     pub read_errors: AtomicU64,
+    pub cpu_stat_reads: AtomicU64,
     pub pauses: AtomicU64,
     pub thaws: AtomicU64,
     pub busy: AtomicU64,
@@ -170,6 +175,8 @@ impl Stats {
 #[derive(Default)]
 struct State {
     flows: HashMap<Ipv4Addr, Flow>,
+    /// Only calls awaiting an idle window and replies under the thaw watch.
+    polling: HashSet<Ipv4Addr>,
     waits: HashMap<Ipv4Addr, WaitCandidate>,
     busy: HashSet<(String, u64)>,
     logged: HashMap<(String, u64), f64>,
@@ -255,6 +262,8 @@ impl Scheduler {
             if packet.outbound {
                 if packet.payload > 0 {
                     flow.last_out = now;
+                    flow.answered_until = 0.0;
+                    state.polling.insert(packet.guest);
                 }
                 return;
             }
@@ -262,8 +271,10 @@ impl Scheduler {
                 return;
             }
             flow.last_in = now;
+            flow.cpu.clear();
             let Some(wait) = state.waits.get(&packet.guest).cloned() else { return };
             flow.answered_until = now + ANSWERED_WATCH_SECONDS;
+            state.polling.insert(packet.guest);
             // The continuation runs from its answer on, however it was thawed
             // (spec §9 #1): an exec's thaw records no activate.
             if let Some(request_id) = state.requests.remove(&wait.key()) {
@@ -365,8 +376,8 @@ impl Scheduler {
         if kind == Kind::Pause && self.actions.is_paused(&key.0, key.1) {
             let answered = {
                 let state = self.lock();
-                let guest = state.waits.iter().find(|(_, candidate)| candidate.key() == key).map(|(guest, _)| *guest);
-                guest.and_then(|guest| state.flows.get(&guest)).is_some_and(|flow| flow.last_in >= flow.last_out)
+                state.waits.get(&wait.guest).is_some_and(|current| current.same_owner(&wait))
+                    && state.flows.get(&wait.guest).is_some_and(|flow| !flow.open())
             };
             if answered {
                 self.submit(wait, Kind::Thaw); // The answer raced the pause: thaw now.
@@ -378,12 +389,16 @@ impl Scheduler {
     pub fn tick(&self, now: f64) {
         if now - self.lock().refreshed >= self.refresh_seconds {
             let listed = self.candidates.candidates();
-            let mut state = self.lock();
+            let mut guard = self.lock();
+            let state = &mut *guard;
             match listed {
                 Ok(listed) => {
                     let waits: HashMap<Ipv4Addr, WaitCandidate> = listed.into_iter().map(|wait| (wait.guest, wait)).collect();
                     let keys: HashSet<(String, u64)> = waits.values().map(WaitCandidate::key).collect();
-                    state.flows.retain(|guest, _| waits.contains_key(guest));
+                    state.flows.retain(|guest, _| {
+                        let Some(new) = waits.get(guest) else { return false };
+                        state.waits.get(guest).is_none_or(|old| new.same_owner(old))
+                    });
                     state.requests.retain(|key, _| keys.contains(key));
                     state.logged.retain(|key, _| keys.contains(key));
                     state.waits = waits;
@@ -396,6 +411,9 @@ impl Scheduler {
                     }
                 }
             }
+            // An exec or a lifecycle operation can thaw a guest without a
+            // relay packet. Recheck its marker at the slow candidate cadence.
+            state.polling.extend(state.flows.keys());
             state.refreshed = now;
         }
         let (answered, pending) = {
@@ -403,21 +421,17 @@ impl Scheduler {
             let state = &mut *guard;
             let mut answered = Vec::new();
             let mut pending = Vec::new();
-            for (guest, flow) in &state.flows {
-                let Some(wait) = state.waits.get(guest) else { continue };
+            state.polling.retain(|guest| {
+                let (Some(flow), Some(wait)) = (state.flows.get(guest), state.waits.get(guest)) else { return false };
                 if flow.open() {
-                    pending.push(wait.clone());
+                    pending.push((wait.clone(), flow.last_out));
                 } else if flow.answered_until > now {
                     answered.push(wait.clone());
-                }
-            }
-            for flow in state.flows.values_mut() {
-                if flow.open() {
-                    flow.answered_until = 0.0; // The next request went out: that answer was consumed.
                 } else {
-                    flow.cpu.clear();
+                    return false;
                 }
-            }
+                true
+            });
             (answered, pending)
         };
         for wait in answered {
@@ -426,16 +440,26 @@ impl Scheduler {
                 self.submit(wait, Kind::Thaw);
             }
         }
-        for wait in pending {
+        for (wait, sent) in pending {
+            if self.actions.is_paused(&wait.sandbox.sandbox_id, wait.sandbox.generation) {
+                // A reply or a new call may have arrived during the marker lookup.
+                let mut state = self.lock();
+                if let Some(flow) = state.flows.get_mut(&wait.guest).filter(|f| f.open() && f.last_out == sent) {
+                    flow.cpu.clear();
+                    state.polling.remove(&wait.guest);
+                }
+                continue;
+            }
+            Stats::add(&self.stats.cpu_stat_reads);
             let Ok(usage) = cpu_usage_usec(&wait.cpu_stat) else { continue };
             let due = match self.lock().flows.get_mut(&wait.guest) {
-                Some(flow) => {
+                Some(flow) if flow.open() && flow.last_out == sent => {
                     flow.sample(now, usage);
                     flow.outstanding(now) && flow.idle(now)
                 }
-                None => false,
+                _ => false,
             };
-            if due && !self.actions.is_paused(&wait.sandbox.sandbox_id, wait.sandbox.generation) {
+            if due {
                 self.submit(wait, Kind::Pause);
             }
         }
@@ -452,6 +476,7 @@ impl Scheduler {
             ("packets", load(&stats.packets)),
             ("nflog_drops", load(&stats.nflog_drops)),
             ("read_errors", load(&stats.read_errors)),
+            ("cpu_stat_reads", load(&stats.cpu_stat_reads)),
             ("busy_skips", load(&stats.busy)),
             ("failures", load(&stats.failures)),
             ("wake_fallbacks", load(&stats.wake_fallbacks)),
