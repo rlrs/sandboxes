@@ -28,12 +28,15 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .environment_artifact import ENVIRONMENT_ANNOTATION
 from .managed_registry import (
+    REFERENCE_PRUNE_BATCH,
     RegistryClient,
     RegistryImageUsage,
     RegistryRequestError,
     RegistryTag,
     RegistryUsageStore,
     _registry_repository_name_unknown,
+    delete_manifests,
+    group_tags,
     manifest_digest_from_image_ref,
     normalize_manifest_digest,
     registry_repository_tag_from_image_ref,
@@ -43,10 +46,6 @@ from .models import parse_iso_datetime
 
 SNAPSHOT_REASON = "unreferenced_snapshot"
 ENVIRONMENT_REASON = "unreferenced_environment"
-# Each batch's registry DELETEs run inside one write transaction on the usage
-# database, the lease fence. 64 held it near a minute: other writers (switch,
-# release, leases) timed out after 60 s, and a gateway start's read failed.
-REFERENCE_PRUNE_BATCH = 8
 # The snapshot repository holds tens of thousands of tags; keep output bounded.
 DECISION_SAMPLE_SIZE = 20
 _MAX_ENVIRONMENT_ROOT_BYTES = 1024 * 1024
@@ -221,13 +220,10 @@ def select_unreferenced(
 
     reference = now or datetime.now(timezone.utc)
     cutoff = reference.astimezone(timezone.utc) - timedelta(seconds=grace_seconds)
-    aliases: dict[str, list[RegistryTag]] = {}
-    for record in records:
-        if record.repository == repository:
-            aliases.setdefault(record.digest, []).append(record)
+    aliases = group_tags(record for record in records if record.repository == repository)
     kept = {"live": 0, "grace": 0, "leased": 0, "age_unknown": 0}
     delete: list[RegistryTag] = []
-    for digest, digest_aliases in aliases.items():
+    for (_, digest), digest_aliases in aliases.items():
         if digest in live or any(alias.tag in live for alias in digest_aliases):
             kept["live"] += 1
             continue
@@ -487,10 +483,7 @@ def managed_images(
     blobs: Callable[[str, str], Mapping[str, int]] | None = None,
     environment_root: Callable[[RegistryTag], str] | None = None,
 ) -> list[ManagedImage]:
-    grouped: dict[tuple[str, str], list[RegistryTag]] = {}
-    for record in records:
-        if record.repository.startswith(MANAGED_IMAGE_REPOSITORY_PREFIX):
-            grouped.setdefault((record.repository, record.digest), []).append(record)
+    grouped = group_tags(r for r in records if r.repository.startswith(MANAGED_IMAGE_REPOSITORY_PREFIX))
     images: list[ManagedImage] = []
     for (repository, digest), tags in grouped.items():
         times = [tag_time(tag) for tag in tags]
@@ -606,74 +599,20 @@ def execute_reference_prune(
     batch_size: int = REFERENCE_PRUNE_BATCH,
     now: datetime | None = None,
 ) -> list[RegistryTag]:
-    """Delete selected digests, fenced by active leases in bounded batches.
+    aliases = group_tags(records.delete if isinstance(records, ReferenceRetentionDecision) else records)
 
-    Unlike age pruning there is no usage-generation precondition: every image
-    touch advances the generation, and thousands of snapshot deletions would
-    never finish. Liveness is revalidated by the caller's fresh reference set;
-    each digest's leases, and with ``unused_since`` its aliases' last use, are
-    checked inside the writer transaction that also covers the DELETE.
-    """
+    def eligible(key, snapshot):
+        return all(
+            still_unreferenced(tag) and (
+                unused_since is None or not _used_since(snapshot.records.get((tag.repository, tag.tag)), unused_since)
+            )
+            for tag in aliases[key]
+        )
 
-    if isinstance(records, ReferenceRetentionDecision):
-        records = records.delete
-    grouped: dict[tuple[str, str], list[RegistryTag]] = {}
-    for record in records:
-        grouped.setdefault((record.repository, record.digest), []).append(record)
-    keys = list(grouped)
-    step = max(1, batch_size)
-    deleted: list[RegistryTag] = []
-    for start in range(0, len(keys), step):
-        batch = keys[start:start + step]
-        if usage_store is None:
-            deleted.extend(_delete_batch(
-                client, batch, grouped, leased=set(), usage={},
-                unused_since=None, still_unreferenced=still_unreferenced,
-            ))
-            continue
-        with usage_store.lease_fence(now=now) as snapshot:
-            deleted.extend(_delete_batch(
-                client, batch, grouped,
-                leased=snapshot.active_lease_digests(now=now),
-                usage=snapshot.records,
-                unused_since=unused_since,
-                still_unreferenced=still_unreferenced,
-            ))
-    return deleted
-
-
-def _delete_batch(
-    client: RegistryClient,
-    keys: list[tuple[str, str]],
-    grouped: Mapping[tuple[str, str], list[RegistryTag]],
-    *,
-    leased: set[tuple[str, str]],
-    usage: Mapping[tuple[str, str], RegistryImageUsage],
-    unused_since: datetime | None,
-    still_unreferenced: Callable[[RegistryTag], bool],
-) -> list[RegistryTag]:
-    deleted: list[RegistryTag] = []
-    for repository, digest in keys:
-        aliases = grouped[(repository, digest)]
-        if (repository, digest) in leased or not all(
-            still_unreferenced(alias) for alias in aliases
-        ):
-            continue
-        if unused_since is not None and any(
-            _used_since(usage.get((alias.repository, alias.tag)), unused_since)
-            for alias in aliases
-        ):
-            # A create touched this image after planning.
-            continue
-        try:
-            client.delete_manifest(repository, digest)
-        except RegistryRequestError as exc:
-            if exc.status_code != 404:
-                raise
-            # Already gone: another prune or an operator deleted it.
-            continue
-        deleted.extend(aliases)
-    return deleted
+    deleted = delete_manifests(
+        client, usage_store, aliases, revalidate=eligible, batch_size=batch_size, now=now,
+    )
+    return [tag for key in deleted for tag in aliases[key]]
 
 
 def _used_since(usage: RegistryImageUsage | None, cutoff: datetime) -> bool:

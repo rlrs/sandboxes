@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import astuple, dataclass, field
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+from itertools import batched
 import json
 import math
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 import re
 import time
 from threading import RLock
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping
 from urllib import error, request
 from urllib.parse import quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
@@ -81,6 +82,8 @@ _MANIFEST_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DIGEST_PROTECTION_TAG_RE = re.compile(r"^ucloud-digest-sha256-[0-9a-f]{64}$")
 _REGISTRY_USAGE_ERROR = "registry usage database is invalid or unavailable"
 
+type ManifestKey = tuple[str, str]  # repository, digest
+
 
 @dataclass(frozen=True)
 class RegistryTag:
@@ -89,6 +92,10 @@ class RegistryTag:
     digest: str
     created_at: str = ""
     last_used_at: str = ""
+
+    @property
+    def key(self) -> ManifestKey:
+        return self.repository, self.digest
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1073,43 +1080,76 @@ class RegistryUsageStore:
         )
 
 
-def registry_prune_plan(
+# Each batch holds the usage writer lock through the remote deletes. At 64
+# deletes the lock used to stall gateway startup and lease renewal for a minute.
+REFERENCE_PRUNE_BATCH = 8
+
+
+def group_tags(records: Iterable[RegistryTag]) -> dict[ManifestKey, list[RegistryTag]]:
+    groups: dict[ManifestKey, list[RegistryTag]] = {}
+    for record in records:
+        groups.setdefault(record.key, []).append(record)
+    return groups
+
+
+def delete_manifests(
     client: RegistryClient,
+    usage_store: RegistryUsageStore | None,
+    keys: Iterable[ManifestKey],
     *,
-    keep_per_repository: int,
-    repository_prefix: str = "",
-    max_age_days: float | None = None,
-    usage_records: dict[tuple[str, str], RegistryImageUsage] | None = None,
-    active_leases: Mapping[tuple[str, str, str], RegistryImageLease] | None = None,
-    usage_generation: int | None = None,
+    revalidate: Callable[[ManifestKey, RegistryUsageSnapshot], bool] | None = None,
+    expected_generation: int | None = None,
     now: datetime | None = None,
-    exclude_repositories: Iterable[str] = (),
-) -> dict[str, Any]:
-    records = list_registry_tags(
-        client,
-        repository_prefix=repository_prefix,
-        exclude_repositories=exclude_repositories,
-    )
-    records = apply_registry_usage(records, usage_records)
-    use_last_used_at = usage_records is not None
-    candidates = select_prune_candidates(
-        records,
-        keep_per_repository=keep_per_repository,
-        max_age_days=max_age_days,
-        use_last_used_at=use_last_used_at,
-        active_leases=active_leases,
-        now=now,
-    )
-    return {
-        "age_basis": "last_used_at" if use_last_used_at else "created_at",
-        "keep_per_repository": keep_per_repository,
-        "repository_prefix": repository_prefix,
-        "max_age_days": max_age_days,
-        "usage_generation": usage_generation,
-        "active_lease_count": len(_active_leases(active_leases, now=now)),
-        "tags": [record.to_dict() for record in records],
-        "delete": [record.to_dict() for record in candidates],
-    }
+    batch_size: int = REFERENCE_PRUNE_BATCH,
+    execute: bool = True,
+    exempt_owners: tuple[str, ...] = (),
+    blocked: dict[ManifestKey, str] | None = None,
+    errors: dict[str, str] | None = None,
+    missing: Literal["raise", "skip", "released"] = "skip",
+) -> list[ManifestKey]:
+    """Check current leases and policy preconditions under the same lock as DELETE.
+
+    Age retention requires the planned usage generation. Reference retention
+    rechecks individual digests so unrelated writes cannot starve a long sweep.
+    Only OCI release can satisfy an owner without the source manifest.
+    """
+    deleted = []
+    for batch in batched(keys, max(1, batch_size)):
+        if usage_store is None:
+            fence = nullcontext(RegistryUsageSnapshot(0, {}))
+        elif execute:
+            fence = usage_store.lease_fence(expected_generation=expected_generation, now=now)
+        else:
+            fence = nullcontext(usage_store.snapshot(now=now))
+        with fence as snapshot:
+            # Both snapshot and lease_fence remove expired leases.
+            holders: dict[ManifestKey, str] = {}
+            for lease in snapshot.leases.values():
+                if not lease.owner.startswith(exempt_owners):
+                    holders.setdefault((lease.repository, lease.digest), lease.owner)
+            for key in batch:
+                if key in holders:
+                    if blocked is not None:
+                        blocked[key] = holders[key]
+                    continue
+                if revalidate is not None and not revalidate(key, snapshot):
+                    continue
+                try:
+                    if execute:
+                        client.delete_manifest(*key)
+                except (OSError, RegistryRequestError) as exc:
+                    if isinstance(exc, RegistryRequestError) and exc.status_code == 404:
+                        if missing == "raise":
+                            raise
+                        if missing == "skip":
+                            continue
+                    elif errors is None:
+                        raise
+                    else:
+                        errors["@".join(key)] = f"{type(exc).__name__}: {exc}"[:300]
+                        continue
+                deleted.append(key)
+    return deleted
 
 
 def execute_registry_prune(
@@ -1122,52 +1162,22 @@ def execute_registry_prune(
     all_records: list[RegistryTag],
     now: datetime | None = None,
 ) -> list[RegistryTag]:
-    grouped: dict[tuple[str, str], list[RegistryTag]] = {}
-    for record in records:
-        key = (record.repository, record.digest)
-        grouped.setdefault(key, []).append(record)
-    all_grouped: dict[tuple[str, str], list[RegistryTag]] = {}
-    for record in all_records:
-        all_grouped.setdefault((record.repository, record.digest), []).append(record)
-    deleted: list[RegistryTag] = []
-    for (repository, digest), aliases in grouped.items():
-        digest_aliases = all_grouped.get((repository, digest))
-        if digest_aliases is None:
-            # A candidate absent from the supplied complete inventory is stale
-            # or the inventory is incomplete. Either way, deleting is unsafe.
-            continue
-        selected_aliases = {(record.repository, record.tag) for record in aliases}
-        known_aliases = {
-            (record.repository, record.tag) for record in digest_aliases
-        }
-        if selected_aliases != known_aliases:
-            # Deleting one manifest digest invalidates every tag alias. When a
-            # complete inventory is available, fail closed unless planning
-            # independently selected every alias of this digest.
-            continue
-        if usage_store is not None:
-            # The write transaction remains held through this bounded remote
-            # delete, serializing new leases and references with the decision.
-            with usage_store.lease_fence(
-                expected_generation=expected_usage_generation,
-                now=now,
-            ) as snapshot:
-                leased_digests = snapshot.active_lease_digests(now=now)
-                if (repository, digest) in leased_digests:
-                    continue
-                if revalidate is not None and not all(
-                    revalidate(record) for record in digest_aliases
-                ):
-                    continue
-                client.delete_manifest(repository, digest)
-        else:
-            if revalidate is not None and not all(
-                revalidate(record) for record in digest_aliases
-            ):
-                continue
-            client.delete_manifest(repository, digest)
-        deleted.extend(aliases)
-    return deleted
+    candidates = group_tags(records)
+    inventory = group_tags(all_records)
+
+    def complete(key: ManifestKey, _snapshot: RegistryUsageSnapshot) -> bool:
+        # A DELETE removes every alias, even a retained tag or one absent
+        # from a stale plan. Fail closed unless the full sets match.
+        aliases = inventory.get(key, ())
+        return {r.tag for r in candidates[key]} == {r.tag for r in aliases} and (
+            revalidate is None or all(revalidate(record) for record in aliases)
+        )
+
+    deleted = delete_manifests(
+        client, usage_store, candidates, revalidate=complete, now=now,
+        expected_generation=expected_usage_generation, batch_size=1, missing="raise",
+    )
+    return [record for key in deleted for record in candidates[key]]
 
 
 @contextmanager
@@ -1335,21 +1345,9 @@ def select_prune_candidates(
             key=lambda item: _tag_sort_key(item, use_last_used_at=use_last_used_at),
             reverse=True,
         )
-        protected_digests: set[str] = set()
-        for record in ordered:
-            if len(protected_digests) >= keep:
-                break
-            protected_digests.add(record.digest)
-        protected_digests.update(
-            record.digest
-            for record in ordered
-            if (record.repository, record.digest) in leased_digests
-        )
-        aliases_by_digest: dict[str, list[RegistryTag]] = {}
-        for record in ordered:
-            aliases_by_digest.setdefault(record.digest, []).append(record)
-        for digest, aliases in aliases_by_digest.items():
-            if digest in protected_digests:
+        # Groups retain the order of their newest alias. Count each digest once.
+        for rank, (key, aliases) in enumerate(group_tags(ordered).items()):
+            if rank < keep or key in leased_digests:
                 continue
             if cutoff is not None and not all(
                 _tag_age_before(

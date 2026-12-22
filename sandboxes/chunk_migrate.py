@@ -1,13 +1,18 @@
 """Chunk-store OCI manifest release and base regeneration helpers."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections import Counter
+from itertools import batched
 import json
-import os
 from pathlib import Path
 
+from .managed_registry import (
+    REFERENCE_PRUNE_BATCH, RegistryRequestError, delete_manifests, group_tags,
+    is_digest_protection_tag, manifest_digest_from_image_ref, registry_repository_tag_from_image_ref,
+)
+from .registry_retention import list_repository_tags
+
 DURABLE_OWNERS = ("image-pool:", "image-foundation:", "shared-task:", "shared-source:")
-CLI = "import sys; from sandboxes.cli import main; sys.exit(main(sys.argv[1:]))"
 # Lease owners a released image serves without its OCI manifest: catalog
 # owners (image_roots answers for the image), and routes and create pulls (both
 # carry the dispatched root). Any other owner (a build's FROM, an image pull,
@@ -19,7 +24,6 @@ def manifest_readers(routing_store):
     """(repository, digest or tag) that may still resolve through the manifest:
     a route without a pinned root (it predates dispatch, and a wake or move
     reads the annotation), and every prepared sandbox."""
-    from .managed_registry import manifest_digest_from_image_ref, registry_repository_tag_from_image_ref
     state = routing_store.load()
     refs = [str(route.spec.get("image") or "") for route in state.sandboxes.values()
             if isinstance(route.spec, dict) and not route.spec.get("environment_root")]
@@ -32,13 +36,10 @@ def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute
     """Delete the OCI manifest of each released image that is not a build input,
     after remembering its tags, so its tag and digest references resolve from
     image_roots. Deletes are fenced inside the usage store's writer transaction."""
-    from datetime import datetime, timezone
-    from .managed_registry import RegistryRequestError, is_digest_protection_tag
-    from .registry_retention import REFERENCE_PRUNE_BATCH, list_repository_tags
     readers, done = manifest_readers(routing_store), roots.oci_released()
     summary = {"wave": wave, "execute": execute, "images": 0, "build_inputs": 0, "gone": 0, "read_by_routes": 0,
                "leased": {}, "released": 0, "layer_bytes": 0, "unique_layer_bytes": 0, "errors": {}}
-    listed, pending, sizes = {}, [], {}
+    listed, pending, sizes = {}, {}, {}
     for row in roots.rows(wave=wave, state="released"):
         key = (row["repository"], row["manifest_digest"])
         if keys is not None and key not in keys:
@@ -49,9 +50,8 @@ def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute
             continue
         try:
             if key[0] not in listed:
-                listed[key[0]] = list_repository_tags(client, key[0])
-            tags = sorted(record.tag for record in listed[key[0]]
-                          if record.digest == key[1] and not is_digest_protection_tag(record.tag))
+                listed[key[0]] = group_tags(list_repository_tags(client, key[0]))
+            tags = sorted(t.tag for t in listed[key[0]].get(key, ()) if not is_digest_protection_tag(t.tag))
             layers = client.manifest_layers(*key)
         except RegistryRequestError as exc:
             if exc.status_code != 404:
@@ -67,103 +67,64 @@ def release_oci(roots, client, usage, wave, *, routing_store, keys=None, execute
         if any((key[0], name) in readers for name in (key[1], *tags)):
             summary["read_by_routes"] += 1
             continue
-        pending.append((key, tags, layers))
-    for start in range(0, len(pending), REFERENCE_PRUNE_BATCH):
-        batch, deleted = pending[start:start + REFERENCE_PRUNE_BATCH], []
+        pending[key] = (tags, layers)
+    blocked = {}
+    for batch in batched(pending, REFERENCE_PRUNE_BATCH):
         if execute:
-            for key, tags, _layers in batch:  # Remembered before any delete.
-                roots.record_tags(*key, tags)
-        with usage.lease_fence() if execute else nullcontext(usage.snapshot()) as snapshot:
-            now, holders = datetime.now(timezone.utc), {}
-            for lease in snapshot.leases.values():
-                if lease.is_active(now) and not lease.owner.startswith(OCI_FREE_OWNERS):
-                    holders.setdefault((lease.repository, lease.digest), lease.owner.split(":", 1)[0])
-            for key, tags, layers in batch:
-                if key in holders:
-                    summary["leased"][holders[key]] = summary["leased"].get(holders[key], 0) + 1
-                    continue
-                if execute:
-                    try:
-                        client.delete_manifest(*key)
-                    except (OSError, RegistryRequestError) as exc:
-                        if getattr(exc, "status_code", None) != 404:
-                            summary["errors"]["@".join(key)] = f"{type(exc).__name__}: {exc}"[:300]
-                            continue
-                deleted.append((key, layers))
-        for key, layers in deleted:
+            for key in batch:
+                roots.record_tags(*key, pending[key][0])
+        deleted = delete_manifests(
+            client, usage, batch, execute=execute, exempt_owners=OCI_FREE_OWNERS,
+            errors=summary["errors"], blocked=blocked, missing="released",
+        )
+        for key in deleted:
+            layers = pending[key][1]
             if execute:
                 roots.mark_oci_released(*key, layer_bytes=layers.total_size)
             summary["released"] += 1
             summary["layer_bytes"] += layers.total_size
             sizes.update((layer.digest, layer.size) for layer in layers.layers)
+    summary["leased"] = dict(Counter(owner.split(":", 1)[0] for owner in blocked.values()))
     summary["unique_layer_bytes"] = sum(sizes.values())
     return summary
 
 
-def linked_revisions(repositories_dir):
-    """(repository) -> the manifest digests Distribution still links in it, untagged
-    ones included: the registry API lists tags only."""
-    def revisions(repository):
-        path = Path(repositories_dir).joinpath(*repository.split("/"), "_manifests", "revisions", "sha256")
-        try:
-            return sorted("sha256:" + name for name in os.listdir(path) if (path / name / "link").exists())
-        except FileNotFoundError:
-            return []
-    return revisions
-
-
 def release_originals(roots, client, usage, *, revisions, execute=False):
-    """After release-oci: delete an OCI-released image's untagged manifests that
-    carry its exact config (the build's output before the environment
-    annotation moved its tags)."""
-    from datetime import datetime, timezone
-    from .managed_registry import RegistryRequestError
-    from .registry_retention import REFERENCE_PRUNE_BATCH, list_repository_tags
-    configs = {(row["repository"], row["manifest_digest"]): row["config_digest"]
-               for row in roots.rows(state="released")}
+    """Match untagged build outputs against all released configs in one pass per repository."""
+    done = roots.oci_released()
+    configs = {}
     summary = {"execute": execute, "images": 0, "originals": 0, "other_config": 0, "leased": 0, "released": 0,
                "layer_bytes": 0, "errors": {}}
-    pending, listed = [], {}
-    for (repository, digest) in sorted(roots.oci_released()):
-        config = configs.get((repository, digest))
-        if config is None:
-            continue
-        summary["images"] += 1
-        for candidate in revisions(repository):
-            if candidate == digest:
-                continue
+    for row in roots.rows(state="released"):
+        repo = row["repository"]
+        if (repo, row["manifest_digest"]) in done:
+            configs.setdefault(repo, set()).add(row["config_digest"])
+            summary["images"] += 1
+
+    pending = {}
+    for repo, sources in configs.items():
+        tagged = None
+        for digest in revisions(repo):
             try:
-                document, _ = client.manifest_document(repository, candidate)
-                if repository not in listed:
-                    listed[repository] = list_repository_tags(client, repository)
-                tags = [record.tag for record in listed[repository] if record.digest == candidate]
+                if tagged is None:
+                    tagged = {tag.digest for tag in list_repository_tags(client, repo)}
+                if digest in tagged:
+                    continue
+                doc, _ = client.manifest_document(repo, digest)
             except RegistryRequestError as exc:
                 if exc.status_code != 404:
-                    summary["errors"][f"{repository}@{candidate}"] = f"{type(exc).__name__}: {exc}"[:300]
+                    summary["errors"][f"{repo}@{digest}"] = f"{type(exc).__name__}: {exc}"[:300]
                 continue
-            if tags or (document.get("config") or {}).get("digest") != config:
-                summary["other_config"] += not tags
-                continue
-            summary["originals"] += 1
-            pending.append((repository, candidate, sum(int(item.get("size", 0)) for item in document.get("layers", []))))
-    for start in range(0, len(pending), REFERENCE_PRUNE_BATCH):
-        batch = pending[start:start + REFERENCE_PRUNE_BATCH]
-        with usage.lease_fence() if execute else nullcontext(usage.snapshot()) as snapshot:
-            now = datetime.now(timezone.utc)
-            held = {(lease.repository, lease.digest) for lease in snapshot.leases.values() if lease.is_active(now)}
-            for repository, candidate, size in batch:
-                if (repository, candidate) in held:
-                    summary["leased"] += 1
-                    continue
-                if execute:
-                    try:
-                        client.delete_manifest(repository, candidate)
-                    except (OSError, RegistryRequestError) as exc:
-                        if getattr(exc, "status_code", None) != 404:
-                            summary["errors"][f"{repository}@{candidate}"] = f"{type(exc).__name__}: {exc}"[:300]
-                            continue
-                summary["released"] += 1
-                summary["layer_bytes"] += size
+            if (doc.get("config") or {}).get("digest") not in sources:
+                summary["other_config"] += 1
+            elif (repo, digest) not in done:
+                pending[repo, digest] = sum(int(item.get("size", 0)) for item in doc.get("layers", []))
+    blocked = {}
+    deleted = delete_manifests(
+        client, usage, pending, execute=execute, errors=summary["errors"], blocked=blocked, missing="released",
+    )
+    summary.update(originals=len(pending), leased=len(blocked), released=len(deleted),
+                   layer_bytes=sum(pending[key] for key in deleted))
     return summary
 
 

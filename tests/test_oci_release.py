@@ -140,17 +140,21 @@ class OciReleaseTests(unittest.TestCase):
         for tag in ("o", "l", "x"):
             del self.oci.tags[(repo, tag)]  # Untagged, as the annotation's re-tag leaves the build output.
         usage.acquire_reference(repo, "keep-l", "prepared-build:v1:z", digest=leased)
-        self.released(roots, repo, released)
-        self.oci.delete(repo, released)
-        roots.mark_oci_released(repo, released, layer_bytes=100)
+        # Two releases with the same config still have just one set of originals.
+        second = self.oci.push(repo, "v2", self.source, ((D["6"], 120),))
+        for digest, size in ((released, 100), (second, 120)):
+            self.released(roots, repo, digest)
+            self.oci.delete(repo, digest)
+            roots.mark_oci_released(repo, digest, layer_bytes=size)
         revisions = lambda repository: sorted(d for r, d in self.oci.manifests if r == repository)  # noqa: E731
         dry = release_originals(roots, client, usage, revisions=revisions)
         self.assertEqual({key: dry[key] for key in ("images", "originals", "other_config", "leased", "released",
                                                      "layer_bytes", "errors")},
-                         {"images": 1, "originals": 2, "other_config": 1, "leased": 1, "released": 1,
+                         {"images": 2, "originals": 2, "other_config": 1, "leased": 1, "released": 1,
                           "layer_bytes": 30, "errors": {}})
         self.assertEqual(len(self.oci.manifests), 4)  # A dry run deletes nothing.
-        release_originals(roots, client, usage, revisions=revisions, execute=True)
+        result = release_originals(roots, client, usage, revisions=revisions, execute=True)
+        self.assertEqual(result, dict(dry, execute=True))
         self.assertEqual({d for r, d in self.oci.manifests if r == repo}, {leased, other, tagged})
 
     def test_creates_by_tag_and_digest_dispatch_the_root_after_the_manifest_is_deleted(self):

@@ -152,6 +152,12 @@ class ImageRootsStore:
             )
             self._journal(db, repository, manifest_digest, current and current[0], "converted", new_root, detail)
 
+    def release_built_root(self, repository, manifest_digest, state, *, detail):
+        """Finish a verified import or recipe publication, preserving the journal."""
+        steps = {"converted": ("switched", "released"), "switched": ("released",)}
+        for next_state in steps.get(state, ()):
+            self.transition(repository, manifest_digest, next_state, detail=detail)
+
     def transition(self, repository, manifest_digest, to_state, *, detail=""):
         with self._routing.advisory_transaction("image-roots") as db:
             row = db.execute("SELECT state, new_root FROM image_roots WHERE repository = %s AND manifest_digest = %s",

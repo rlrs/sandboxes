@@ -475,6 +475,42 @@ class RunRegistryPruneTests(unittest.TestCase):
 
     deleted: list[tuple[str, str]] = []
 
+    def test_age_pruning_replans_after_concurrent_use_and_counts_aliases_once(self):
+        from sandboxes.config import DeploymentConfig
+        from sandboxes.registry_prune import run_registry_prune
+
+        with TemporaryDirectory() as raw:
+            config = DeploymentConfig.from_dict({
+                **DeploymentConfig.default("project").to_dict(),
+                "data_root": raw, "registry_keep_per_repository": 0,
+            })
+            store = RegistryUsageStore(postgres_routing_file(self, config.routing_file()))
+            old = datetime.now(timezone.utc) - timedelta(days=60)
+            for name in ("a", "alias", "b"):
+                store.touch_image(f"localhost:5000/repo:{name}", when=old)
+
+            class Registry(self.Client):
+                tags_by_repository = {"repo": {"a": digest("1"), "alias": digest("1"), "b": digest("2")}}
+                touched = False
+
+                def tag_record(self, repository, tag):
+                    if not self.touched:
+                        self.touched = True
+                        store.touch_image("localhost:5000/repo:b")
+                    return RegistryTag(repository, tag, self.manifest_digest(repository, tag))
+
+                def delete_manifest(self, repository, manifest):
+                    tags = self.tags_by_repository[repository]
+                    self.tags_by_repository[repository] = {t: d for t, d in tags.items() if d != manifest}
+
+            client = Registry(config.registry_url)
+            plan = run_registry_prune(config, execute=True, client_factory=lambda _: client, disk_usage_fn=lambda _: None)
+
+        self.assertEqual(client.tags("repo"), ["b"])
+        self.assertEqual([r["tag"] for r in plan["delete"]], ["a", "alias"])
+        self.assertEqual(plan["delete"], plan["deleted"])
+        self.assertEqual(plan["deleted_manifest_count"], 1)
+
     def test_unreferenced_old_snapshots_are_deleted_and_counted(self) -> None:
         from sandboxes import cli
         from sandboxes.config import DeploymentConfig
