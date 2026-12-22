@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime
+from itertools import chain
 import json
 from pathlib import Path
 from threading import Lock
@@ -14,11 +15,13 @@ from .models import (
     OPERATOR_DRAIN_LABEL, SOFT_DRAIN_LABEL, NodeHeartbeat, epoch_retirements, parse_iso_datetime,
 )
 from .registry import (
+    HeartbeatIdentityError,
     HeartbeatReceiptResult,
-    _assert_heartbeat_binding,
+    heartbeat_binding,
     heartbeat_from_dict,
     heartbeat_to_dict,
     normalize_idle_since,
+    validate_heartbeat_bindings,
 )
 from .routing import RoutingUnavailable, open_routing_store
 
@@ -26,7 +29,7 @@ from .routing import RoutingUnavailable, open_routing_store
 _ERROR = "control state is unreadable"
 # These bound retained decoding work, not fleet size or admission. PostgreSQL is
 # still queried on every lookup; only unchanged validated records are reused.
-_HEARTBEAT_CACHE_ENTRIES = 64
+_HEARTBEAT_CACHE_ENTRIES = 512
 _HEARTBEAT_CACHE_BYTES = 16 * 1024**2
 _ABSENT = object()
 # Controller-owned metadata uses the existing extensible heartbeat labels so
@@ -125,15 +128,12 @@ class ControlStateStore:
         each inventory entry. Callers must not mutate labels or snapshot descriptors.
         """
         with self._routing.read_connection() as connection:
-            rows = connection.execute(
-                "SELECT record_id, payload FROM control_records "
-                "WHERE namespace = 'heartbeat' ORDER BY record_id"
-            ).fetchall()
-        result = {}
-        for job_id, raw in rows:
-            heartbeat = self._read_heartbeat(job_id, raw, shared=shared)
-            _assert_heartbeat_binding(result, heartbeat)
-            result[job_id] = _placement_heartbeat(heartbeat)
+            rows = self._records(connection, "heartbeat")
+        result = {
+            job_id: _placement_heartbeat(self._read_heartbeat(job_id, raw, shared=shared))
+            for job_id, raw in rows
+        }
+        validate_heartbeat_bindings(result.values())
         return result
 
     def get_heartbeat(
@@ -143,21 +143,36 @@ class ControlStateStore:
         if not job_id:
             return None
         with self._routing.read_connection() as connection:
-            row = connection.execute(
-                "SELECT payload FROM control_records "
-                "WHERE namespace = 'heartbeat' AND record_id = %s",
-                (job_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        return _placement_heartbeat(self._read_heartbeat(
-            job_id, row[0], include_inventory=include_inventory,
-        ))
+            stored = self._stored_heartbeat(connection, job_id, include_inventory=include_inventory)
+        return _placement_heartbeat(stored) if stored is not None else None
+
+    def _stored_heartbeat(
+        self, connection, job_id: str, *, include_inventory: bool = True,
+    ) -> NodeHeartbeat | None:
+        """Return the raw record, without projecting controller labels onto admission."""
+        row = connection.execute(
+            "SELECT payload FROM control_records WHERE namespace = 'heartbeat' AND record_id = %s",
+            (job_id,),
+        ).fetchone()
+        return self._read_heartbeat(job_id, row[0], include_inventory=include_inventory) if row else None
+
+    def _previous_heartbeat(self, connection, heartbeat: NodeHeartbeat) -> NodeHeartbeat | None:
+        # Under the control_records lock, only a new job can acquire a node
+        # or URL. Existing jobs must preserve their entire binding.
+        previous = self._stored_heartbeat(connection, heartbeat.job_id)
+        if previous is not None:
+            if heartbeat_binding(previous) != heartbeat_binding(heartbeat):
+                raise HeartbeatIdentityError("heartbeat job_id is already bound")
+        else:
+            existing = (self._read_heartbeat(job_id, raw, shared=True)
+                        for job_id, raw in self._records(connection, "heartbeat"))
+            validate_heartbeat_bindings(chain(existing, (heartbeat,)))
+        return previous
 
     def quarantine_node(self, job_id: str, reason: str) -> NodeHeartbeat | None:
         """Close placement durably without discarding authenticated inventory."""
         with self._routing.advisory_transaction("control_records") as connection:
-            current = self._load_heartbeats(connection).get(job_id)
+            current = self._stored_heartbeat(connection, job_id)
             if current is None:
                 return None
             labels = quarantined_labels(current, reason)
@@ -183,7 +198,7 @@ class ControlStateStore:
 
     def _set_controller_label(self, job_id: str, key: str, value: str | None) -> bool:
         with self._routing.advisory_transaction("control_records") as connection:
-            current = self._load_heartbeats(connection).get(job_id)
+            current = self._stored_heartbeat(connection, job_id)
             if current is None or current.labels.get(key) == value:
                 return False
             labels = dict(current.labels)
@@ -200,10 +215,10 @@ class ControlStateStore:
     ) -> NodeHeartbeat | None:
         """Commit verified continuity only if no newer boot/revision intervened."""
         with self._routing.advisory_transaction("control_records") as connection:
-            current = self._load_heartbeats(connection).get(heartbeat.job_id)
+            current = self._stored_heartbeat(connection, heartbeat.job_id)
             if current is None or (
-                (current.node_id, current.node_epoch, current.deployment_id)
-                != (heartbeat.node_id, heartbeat.node_epoch, heartbeat.deployment_id)
+                heartbeat_binding(current) != heartbeat_binding(heartbeat)
+                or current.node_epoch != heartbeat.node_epoch
                 or current.activity_epoch > heartbeat.activity_epoch
                 or current.freshness_at > heartbeat.freshness_at
             ):
@@ -220,13 +235,9 @@ class ControlStateStore:
 
     def upsert_heartbeat(self, heartbeat: NodeHeartbeat) -> None:
         with self._routing.advisory_transaction("control_records") as connection:
-            heartbeats = self._load_heartbeats(connection)
-            _assert_heartbeat_binding(heartbeats, heartbeat)
+            previous = self._previous_heartbeat(connection, heartbeat)
             stored, payload = _encode_heartbeat(
-                normalize_idle_since(
-                    _controller_labels(heartbeat, heartbeats.get(heartbeat.job_id)),
-                    previous=heartbeats.get(heartbeat.job_id),
-                )
+                normalize_idle_since(_controller_labels(heartbeat, previous), previous=previous)
             )
             self._upsert(connection, "heartbeat", stored.job_id, payload)
 
@@ -234,9 +245,7 @@ class ControlStateStore:
         if heartbeat.received_at is None:
             raise ValueError("received heartbeat requires a gateway receipt timestamp")
         with self._routing.advisory_transaction("control_records") as connection:
-            heartbeats = self._load_heartbeats(connection)
-            previous = heartbeats.get(heartbeat.job_id)
-            _assert_heartbeat_binding(heartbeats, heartbeat)
+            previous = self._previous_heartbeat(connection, heartbeat)
             if (
                 previous is not None
                 and previous.received_at is not None
@@ -279,20 +288,11 @@ class ControlStateStore:
         if not target_ids:
             return {}
         with self._routing.advisory_transaction("control_records") as connection:
-            heartbeats = self._load_heartbeats(connection)
-            removed = {
-                job_id: heartbeats[job_id]
-                for job_id in sorted(target_ids)
-                if job_id in heartbeats
-            }
-            if removed:
-                with connection.cursor() as cur:
-                    cur.executemany(
-                        "DELETE FROM control_records "
-                        "WHERE namespace = 'heartbeat' AND record_id = %s",
-                        [(job_id,) for job_id in removed],
-                    )
-            return removed
+            rows = connection.execute(
+                "DELETE FROM control_records WHERE namespace = 'heartbeat' AND record_id = ANY(%s) "
+                "RETURNING record_id, payload", (sorted(target_ids),),
+            ).fetchall()
+            return {job_id: self._read_heartbeat(job_id, raw) for job_id, raw in sorted(rows, key=lambda r: r[0])}
 
     def load_bootstrap_records(self) -> dict[str, VmBootstrapRecord]:
         with self._routing.read_connection() as connection:
@@ -338,14 +338,6 @@ class ControlStateStore:
             "WHERE namespace = %s ORDER BY record_id",
             (namespace,),
         ).fetchall()
-
-    def _load_heartbeats(self, connection) -> dict[str, NodeHeartbeat]:
-        result = {}
-        for job_id, payload in self._records(connection, "heartbeat"):
-            heartbeat = self._read_heartbeat(job_id, payload)
-            _assert_heartbeat_binding(result, heartbeat)
-            result[job_id] = heartbeat
-        return result
 
     def _read_heartbeat(
         self, job_id: str, payload: str, *, include_inventory: bool = True,

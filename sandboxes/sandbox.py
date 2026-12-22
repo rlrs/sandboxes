@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from typing import Annotated, Any, Protocol
 
-from pydantic import AfterValidator, ConfigDict, StrictBool, StrictInt, StrictStr
+from pydantic import AfterValidator, PlainValidator, StrictBool, StrictInt, StrictStr, with_config
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from .guest_paths import (
@@ -121,17 +121,11 @@ class SandboxSecuritySpec:
             raise ValueError("pids_limit must be positive.")
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "user": self.user,
-            "cap_drop": list(self.cap_drop),
-            "cap_add": list(self.cap_add),
-            "no_new_privileges": self.no_new_privileges,
-            "pids_limit": self.pids_limit,
-            "read_only_rootfs": self.read_only_rootfs,
-            "init": self.init,
-        }
+        out = {**vars(self), "cap_drop": list(self.cap_drop), "cap_add": list(self.cap_add)}
         if self.supplementary_groups:
             out["supplementary_groups"] = list(self.supplementary_groups)
+        else:
+            del out["supplementary_groups"]
         return out
 
 
@@ -167,19 +161,8 @@ class SandboxFilesystemSpec:
             raise ValueError("run_tmpfs_mb must be positive.")
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "enforce_disk_quota": self.enforce_disk_quota,
-            "workspace_path": self.workspace_path,
-            "tmpfs_mb": self.tmpfs_mb,
-            "run_tmpfs_mb": self.run_tmpfs_mb,
-        }
-        if self.management_helper != "shell":
-            out["management_helper"] = self.management_helper
-        if self.shm_mb != 64:
-            out["shm_mb"] = self.shm_mb
-        if self.workspace_storage is not None:
-            out["workspace_storage"] = self.workspace_storage
-        return out
+        defaults = {"management_helper": "shell", "shm_mb": 64, "workspace_storage": None}
+        return {key: value for key, value in vars(self).items() if key not in defaults or value != defaults[key]}
 
     @property
     def workspace_is_tmpfs(self) -> bool:
@@ -243,13 +226,14 @@ class SandboxSshSpec:
         return raw
 
 
-@pydantic_dataclass(frozen=True, config=ConfigDict(extra="forbid"))
-class _SandboxSpecPayload:
-    id: StrictStr = ""
-    image: StrictStr = ""
+@with_config(STRICT_CONFIG)
+@dataclass(frozen=True)
+class SandboxSpec:
+    id: StrictStr
+    image: StrictStr
     profile: StrictStr = "container"
     resource_class: StrictStr = "shared"
-    gpu: Any = None
+    gpu: Annotated[GpuSpec, PlainValidator(GpuSpec.from_dict)] | None = None
     required_features: _StrictStrList = ()
     command: _StrictStrList = ()
     env: dict[StrictStr, StrictStr] = field(default_factory=dict)
@@ -259,110 +243,48 @@ class _SandboxSpecPayload:
     disk_mb: StrictInt | None = None
     network: StrictStr = "bridge"
     dns_servers: _StrictStrList = ()
-    network_policy: Any = field(default_factory=dict)
+    network_policy: Annotated[SandboxNetworkPolicy, PlainValidator(SandboxNetworkPolicy.from_dict)] = field(
+        default_factory=SandboxNetworkPolicy, kw_only=True)
     ttl_seconds: StrictInt | None = None
     parkable: StrictBool = False
     managed_process: StrictBool = False
-    ssh: Any = None
-    security: Any = None
-    filesystem: Any = None
-    linux_host: Any = None
+    ssh: Annotated[SandboxSshSpec, PlainValidator(SandboxSshSpec.from_dict)] = SandboxSshSpec()
+    security: SandboxSecuritySpec | None = None
+    filesystem: SandboxFilesystemSpec | None = None
+    linux_host: SandboxLinuxHostSpec | None = None
     labels: dict[StrictStr, StrictStr] = field(default_factory=dict)
     environment_root: StrictStr | None = None
     toolkits: _StrictStrList = ()
 
-
-@dataclass(frozen=True)
-class SandboxSpec:
-    id: str
-    image: str
-    profile: str = "container"
-    resource_class: str = "shared"
-    gpu: GpuSpec | None = None
-    required_features: tuple[str, ...] = ()
-    command: tuple[str, ...] = ()
-    env: dict[str, str] = field(default_factory=dict)
-    working_dir: str | None = None
-    memory_mb: int | None = None
-    cpus: float | None = None
-    disk_mb: int | None = None
-    network: str = "bridge"
-    dns_servers: tuple[str, ...] = ()
-    network_policy: SandboxNetworkPolicy = field(default_factory=SandboxNetworkPolicy, kw_only=True)
-    ttl_seconds: int | None = None
-    parkable: bool = False
-    managed_process: bool = False
-    ssh: SandboxSshSpec = SandboxSshSpec()
-    security: SandboxSecuritySpec | None = None
-    filesystem: SandboxFilesystemSpec | None = None
-    linux_host: SandboxLinuxHostSpec | None = None
-    labels: dict[str, str] = field(default_factory=dict)
-    environment_root: str | None = None
-    toolkits: tuple[str, ...] = ()
+    @staticmethod
+    def _profile_defaults(profile):
+        return {
+            "security": _HOST_SECURITY if profile == "linux_host" else _DEFAULT_SECURITY,
+            "filesystem": _HOST_FILESYSTEM if profile in ("linux_host", "linux_session") else _DEFAULT_FILESYSTEM,
+            "linux_host": _SESSION_HOST if profile == "linux_session" else _DEFAULT_HOST,
+        }
 
     def __post_init__(self) -> None:
-        if self.security is None:
-            object.__setattr__(
-                self,
-                "security",
-                linux_host_default_security() if self.profile == "linux_host" else SandboxSecuritySpec(),
-            )
-        if self.filesystem is None:
-            object.__setattr__(
-                self,
-                "filesystem",
-                linux_host_default_filesystem()
-                if self.profile in {"linux_host", "linux_session"}
-                else SandboxFilesystemSpec(),
-            )
-        if self.linux_host is None:
-            object.__setattr__(
-                self,
-                "linux_host",
-                SandboxLinuxHostSpec(writable_paths=())
-                if self.profile == "linux_session"
-                else SandboxLinuxHostSpec(),
-            )
+        if self.security is None or self.filesystem is None or self.linux_host is None:
+            for name, default in self._profile_defaults(self.profile).items():
+                if getattr(self, name) is None:
+                    object.__setattr__(self, name, default)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "SandboxSpec":
-        p = validate_dict(_SandboxSpecPayload, raw, label="sandbox")
-        sec_raw = p.security
-        if p.profile == "linux_host" and (sec_raw is None or isinstance(sec_raw, dict)):
-            sec_raw = {**linux_host_default_security().to_dict(), **(sec_raw or {})}
-        fs_raw = p.filesystem
-        if p.profile in {"linux_host", "linux_session"} and (fs_raw is None or isinstance(fs_raw, dict)):
-            fs_raw = {**linux_host_default_filesystem().to_dict(), **(fs_raw or {})}
-        lh_raw = p.linux_host
-        if p.profile == "linux_session" and (lh_raw is None or isinstance(lh_raw, dict)):
-            lh_raw = {"writable_paths": [], **(lh_raw or {})}
-        return cls(
-            id=p.id,
-            image=p.image,
-            profile=p.profile,
-            resource_class=p.resource_class,
-            gpu=GpuSpec.from_dict(p.gpu) if p.gpu is not None else None,
-            required_features=p.required_features,
-            command=p.command,
-            env=dict(p.env),
-            working_dir=p.working_dir,
-            memory_mb=p.memory_mb,
-            cpus=p.cpus,
-            disk_mb=p.disk_mb,
-            network=p.network,
-            dns_servers=p.dns_servers,
-            network_policy=SandboxNetworkPolicy.from_dict(p.network_policy),
-            ttl_seconds=p.ttl_seconds,
-            parkable=p.parkable,
-            managed_process=p.managed_process,
-            ssh=SandboxSshSpec.from_dict(p.ssh),
-            security=SandboxSecuritySpec.from_dict(sec_raw),
-            filesystem=SandboxFilesystemSpec.from_dict(fs_raw),
-            linux_host=SandboxLinuxHostSpec.from_dict(lh_raw),
-            labels=dict(p.labels),
-            environment_root=p.environment_root,
-            toolkits=p.toolkits,
-        )
+        if not isinstance(raw, dict):
+            raise ValueError("sandbox must be a JSON object")
+        values = {"id": "", "image": "", **raw}
+        # Partial overrides inherit the same profile defaults as direct construction.
+        for name, default in cls._profile_defaults(raw.get("profile")).items():
+            supplied = raw.get(name)
+            if supplied is None:
+                values[name] = default
+            elif isinstance(supplied, dict):
+                values[name] = {**default.to_dict(), **supplied}
+            else:
+                raise ValueError(f"{name} must be a JSON object")
+        return validate_dict(cls, values, label="sandbox")
 
     def _validate_identity_and_env(self) -> None:
         if not SANDBOX_ID_RE.match(self.id):
@@ -482,7 +404,7 @@ class SandboxSpec:
         self._validate_networking_and_subspecs()
 
     def to_dict(self) -> dict[str, Any]:
-        raw = asdict(self)
+        raw = {**vars(self), "env": dict(self.env), "labels": dict(self.labels)}
         if self.network_policy.egress == "direct":
             raw.pop("network_policy")
         else:
@@ -613,6 +535,15 @@ def linux_host_default_filesystem() -> SandboxFilesystemSpec:
     return SandboxFilesystemSpec(
         enforce_disk_quota=False, workspace_path="/workspace", tmpfs_mb=256, run_tmpfs_mb=64,
     )
+
+
+# These frozen specifications contain only immutable values.
+_DEFAULT_SECURITY = SandboxSecuritySpec()
+_DEFAULT_FILESYSTEM = SandboxFilesystemSpec()
+_DEFAULT_HOST = SandboxLinuxHostSpec()
+_HOST_SECURITY = linux_host_default_security()
+_HOST_FILESYSTEM = linux_host_default_filesystem()
+_SESSION_HOST = SandboxLinuxHostSpec(writable_paths=())
 
 
 def sandbox_spec_fingerprint(spec: SandboxSpec) -> str:

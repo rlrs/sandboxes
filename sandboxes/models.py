@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import MISSING, asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import math
 import re
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, ValidationError, field_validator, model_validator
+from pydantic import (
+    BeforeValidator, Field, PlainValidator, StrictBool, StrictInt, StrictStr,
+    StringConstraints, field_validator, model_validator, with_config,
+)
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from .resource_evidence import MemoryBackingCapacity, ResourceEvidence
@@ -17,6 +20,7 @@ from .validation import (
     PosInt,
     STRICT_ARBITRARY_CONFIG,
     STRICT_CONFIG,
+    StrictFiniteFloat,
     UnitFloat,
     WeightFloat,
     validate_dict,
@@ -79,28 +83,16 @@ def sandbox_route_state_from_observation(value: object) -> str | None:
     return observation.route_state if observation is not None else None
 
 
-class _ResourceQuantityPayload(BaseModel):
-    model_config = STRICT_CONFIG
-
-    vcpu: NonNegFloat
-    memory_mb: NonNegInt
-    disk_mb: NonNegInt
-
-
+@with_config(STRICT_CONFIG)
 @dataclass(frozen=True)
 class ResourceQuantity:
-    vcpu: float = 0.0
-    memory_mb: int = 0
-    disk_mb: int = 0
+    vcpu: NonNegFloat = 0.0
+    memory_mb: NonNegInt = 0
+    disk_mb: NonNegInt = 0
 
     @classmethod
     def from_dict(cls, raw: object) -> "ResourceQuantity":
-        parsed = validate_dict(_ResourceQuantityPayload, raw, label="resource quantity")
-        return cls(
-            vcpu=parsed.vcpu,
-            memory_mb=parsed.memory_mb,
-            disk_mb=parsed.disk_mb,
-        )
+        return validate_dict(cls, raw, label="resource quantity", require_all=True)
 
     @property
     def is_valid(self) -> bool:
@@ -112,7 +104,7 @@ class ResourceQuantity:
         )
 
     def to_dict(self) -> dict[str, float | int]:
-        return asdict(self)
+        return vars(self).copy()
 
     def scaled(self, *, cpu: float, memory: float, disk: float) -> "ResourceQuantity":
         return ResourceQuantity(
@@ -258,25 +250,11 @@ _SNAPSHOT_KEYS = frozenset({
 })
 
 
-class _SandboxInventoryPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    sandbox_id: Any
-    generation: Any
-    operation_id: StrictStr
-    spec_hash: StrictStr
-    state: StrictStr = Field(min_length=1)
-    resources: Any
-    storage_schema: StrictStr = ""
-    snapshot_manifest_digest: StrictStr = ""
-    snapshot_repository: StrictStr = ""
-    snapshot_tag: StrictStr = ""
-    storage_snapshot: dict[str, Any] = Field(default_factory=dict)
-    storage_dependency: dict[str, Any] | None = None
-    memory_observation: Any = None
-    managed_process: Any = None
+_Resources = Annotated[ResourceQuantity, PlainValidator(ResourceQuantity.from_dict)]
+_Timestamp = Annotated[datetime, BeforeValidator(parse_iso_datetime)]
 
 
+@with_config(STRICT_CONFIG)
 @dataclass(frozen=True)
 class SandboxInventoryEntry:
     """A versioned node-side observation of one sandbox.
@@ -285,16 +263,16 @@ class SandboxInventoryEntry:
     response from the current incarnation of a sandbox with the same public ID.
     """
 
-    sandbox_id: str
-    generation: int
-    operation_id: str
-    spec_hash: str
-    state: str = ""
-    resources: ResourceQuantity = ResourceQuantity()
-    storage_schema: str = ""
-    snapshot_manifest_digest: str = ""
-    snapshot_repository: str = ""
-    snapshot_tag: str = ""
+    sandbox_id: StrictStr
+    generation: StrictInt
+    operation_id: StrictStr
+    spec_hash: StrictStr
+    state: StrictStr = ""
+    resources: _Resources = ResourceQuantity()
+    storage_schema: StrictStr = ""
+    snapshot_manifest_digest: StrictStr = ""
+    snapshot_repository: StrictStr = ""
+    snapshot_tag: StrictStr = ""
     storage_snapshot: dict[str, Any] = field(default_factory=dict)
     storage_dependency: dict[str, Any] | None = None
     memory_observation: SandboxMemoryObservation | None = None
@@ -336,38 +314,25 @@ class SandboxInventoryEntry:
     def from_dict(cls, raw: object) -> "SandboxInventoryEntry | None":
         if not isinstance(raw, dict):
             return None
-        supplied_snapshot = set(raw) & _SNAPSHOT_KEYS
-        if supplied_snapshot and supplied_snapshot != _SNAPSHOT_KEYS:
+        supplied = raw.keys() & _SNAPSHOT_KEYS
+        if supplied and supplied != _SNAPSHOT_KEYS:
             return None
+        if "resources" not in raw or isinstance(raw.get("generation"), bool):
+            return None
+        # Malformed optional observations must not discard an otherwise valid entry.
+        values = dict(raw)
+        values["sandbox_id"] = str(raw.get("sandbox_id") or "").strip()
+        values["memory_observation"] = SandboxMemoryObservation.from_dict(raw.get("memory_observation"))
+        if not isinstance(raw.get("managed_process"), dict):
+            values["managed_process"] = None
         try:
-            p = _SandboxInventoryPayload.model_validate(raw)
-            if isinstance(p.generation, bool):
-                return None
-            generation = int(p.generation)
-            sandbox_id = str(p.sandbox_id or "").strip()
-            resources = ResourceQuantity.from_dict(p.resources)
-            return cls(
-                sandbox_id=sandbox_id,
-                generation=generation,
-                operation_id=p.operation_id,
-                spec_hash=p.spec_hash,
-                state=p.state,
-                resources=resources,
-                storage_schema=p.storage_schema,
-                snapshot_manifest_digest=p.snapshot_manifest_digest,
-                snapshot_repository=p.snapshot_repository,
-                snapshot_tag=p.snapshot_tag,
-                storage_snapshot=dict(p.storage_snapshot),
-                storage_dependency=dict(p.storage_dependency) if p.storage_dependency is not None else None,
-                memory_observation=SandboxMemoryObservation.from_dict(p.memory_observation),
-                # Evidence for the gateway's job cache only: a malformed record
-                # never costs the sandbox its inventory entry.
-                managed_process=dict(p.managed_process) if isinstance(p.managed_process, dict) else None,
-            )
-        except (ValidationError, TypeError, ValueError):
+            values["generation"] = int(raw.get("generation"))
+            return validate_dict(cls, values)
+        except (TypeError, ValueError, OverflowError):
             return None
 
     def to_dict(self) -> dict[str, object]:
+        # Most entries have no snapshot. Only copy optional records when present.
         payload: dict[str, object] = {
             "sandbox_id": self.sandbox_id,
             "generation": self.generation,
@@ -376,89 +341,68 @@ class SandboxInventoryEntry:
             "state": self.state,
             "resources": self.resources.to_dict(),
         }
+        if self.storage_snapshot:
+            payload.update({key: getattr(self, key) for key in _SNAPSHOT_KEYS})
+            payload["storage_snapshot"] = dict(self.storage_snapshot)
         if self.storage_dependency is not None:
             payload["storage_dependency"] = dict(self.storage_dependency)
-        if self.memory_observation is not None:
-            payload["memory_observation"] = asdict(self.memory_observation)
         if self.managed_process is not None:
             payload["managed_process"] = dict(self.managed_process)
-        if self.storage_snapshot:
-            payload.update(
-                {
-                    "storage_schema": self.storage_schema,
-                    "snapshot_manifest_digest": self.snapshot_manifest_digest,
-                    "snapshot_repository": self.snapshot_repository,
-                    "snapshot_tag": self.snapshot_tag,
-                    "storage_snapshot": dict(self.storage_snapshot),
-                }
-            )
+        if self.memory_observation is not None:
+            payload["memory_observation"] = asdict(self.memory_observation)
         return payload
 
 
+@with_config(STRICT_CONFIG)
 @dataclass(frozen=True)
 class ResidentWaitMetrics:
-    resident_waits: int
-    checkpoint_inflight: int
-    checkpoints_completed: int
-    reclaim_target_bytes: int
-    projected_reclaim_bytes: int
-    reason: str
-    cache_reclaim_inflight: int = 0
-    cache_reclaim_attempts: int = 0
-    cache_reclaimed_bytes: int = 0
-    cache_refault_backoffs: int = 0
-    admitted_demand_bytes: int | None = None
-    pending_demand_bytes: int | None = None
-    unknown_transition_memory_costs: int | None = None
-    admitted_ram_backing_bytes: int | None = None
-    pending_ram_backing_bytes: int | None = None
+    resident_waits: NonNegInt
+    checkpoint_inflight: NonNegInt
+    checkpoints_completed: NonNegInt
+    reclaim_target_bytes: NonNegInt
+    projected_reclaim_bytes: NonNegInt
+    reason: Literal[
+        "resident_headroom", "storage_backpressure", "queued_demand", "memory_headroom",
+        "memory_reclaim", "memory_backing_headroom", "memory_backing_unavailable",
+    ]
+    cache_reclaim_inflight: NonNegInt = 0
+    cache_reclaim_attempts: NonNegInt = 0
+    cache_reclaimed_bytes: NonNegInt = 0
+    cache_refault_backoffs: NonNegInt = 0
+    admitted_demand_bytes: NonNegInt | None = None
+    pending_demand_bytes: NonNegInt | None = None
+    unknown_transition_memory_costs: NonNegInt | None = None
+    admitted_ram_backing_bytes: NonNegInt | None = None
+    pending_ram_backing_bytes: NonNegInt | None = None
     # Pause tier (C1.1). Readers accept these before pause-tier nodes emit them.
-    paused_sandboxes: int = 0
-    pauses: int = 0
-    thaws: int = 0
-    thaw_ms_total: int = 0
-    thaw_ms_max: int = 0
-    pause_reclaims: int = 0
-    pause_reclaimed_bytes: int = 0
-    pause_reclaim_ms_total: int = 0
-    pause_reclaim_cancellations: int = 0
-    pause_reclaim_stalls: int = 0
-    pause_escalations: int = 0
-    thaw_prefetches: int = 0
-    thaw_prefetched_bytes: int = 0
-    thaw_prefetch_ms_total: int = 0
+    paused_sandboxes: NonNegInt = 0
+    pauses: NonNegInt = 0
+    thaws: NonNegInt = 0
+    thaw_ms_total: NonNegInt = 0
+    thaw_ms_max: NonNegInt = 0
+    pause_reclaims: NonNegInt = 0
+    pause_reclaimed_bytes: NonNegInt = 0
+    pause_reclaim_ms_total: NonNegInt = 0
+    pause_reclaim_cancellations: NonNegInt = 0
+    pause_reclaim_stalls: NonNegInt = 0
+    pause_escalations: NonNegInt = 0
+    thaw_prefetches: NonNegInt = 0
+    thaw_prefetched_bytes: NonNegInt = 0
+    thaw_prefetch_ms_total: NonNegInt = 0
     # Why pause reclaims ended (pause_tier.STOP_COUNTERS).
-    pause_reclaim_target_reached: int = 0
-    pause_reclaim_not_shrinking: int = 0
-    pause_reclaim_partial: int = 0
-    pause_reclaim_errors: int = 0
+    pause_reclaim_target_reached: NonNegInt = 0
+    pause_reclaim_not_shrinking: NonNegInt = 0
+    pause_reclaim_partial: NonNegInt = 0
+    pause_reclaim_errors: NonNegInt = 0
 
     @classmethod
     def from_dict(cls, raw: object) -> "ResidentWaitMetrics | None":
         if not isinstance(raw, dict):
             return None
-        # Every defaulted field was added after the first writers shipped.
-        raw = {item.name: item.default for item in fields(cls)
-               if item.default is not MISSING} | raw
-        optional = {item.name for item in fields(cls) if item.default is None}
-        if set(raw) != {item.name for item in fields(cls)}:
+        try:
+            return validate_dict(cls, raw)
+        except ValueError:
             return None
-        if not isinstance(raw["reason"], str) or raw["reason"] not in {
-            "resident_headroom",
-            "storage_backpressure",
-            "queued_demand",
-            "memory_headroom",
-            "memory_reclaim",
-            "memory_backing_headroom",
-            "memory_backing_unavailable",
-        }:
-            return None
-        for name, value in raw.items():
-            if name in optional and value is None:
-                continue
-            if name != "reason" and (type(value) is not int or value < 0):
-                return None
-        return cls(**raw)
 
 
 # Attach-time prefetch, startup traces and metadata hints are gone. Their
@@ -510,123 +454,98 @@ NODE_RUNTIME_METRIC_DEFAULTS: dict[str, object] = {
 }
 
 
+def _parsed(parser):
+    """Adapt optional wire parsers so malformed non-null input fails validation."""
+    def parse(value):
+        result = parser(value)
+        if result is None:
+            raise ValueError("invalid observation")
+        return result
+    return PlainValidator(parse)
+
+
+@with_config(STRICT_CONFIG)
 @dataclass(frozen=True)
 class NodeRuntimeMetrics:
-    collected_at: datetime
-    cpu_percent: float | None = None
-    cpu_vcpu: float | None = None
-    cpu_count: int = 0
-    memory_total_mb: int = 0
-    memory_used_mb: int = 0
-    memory_available_mb: int = 0
-    memory_percent: float | None = None
-    memory_working_set_mb: int = 0
-    swap_total_mb: int = 0
-    swap_used_mb: int = 0
-    swap_free_mb: int = 0
-    memory_psi_some_avg10: float | None = None
-    memory_psi_full_avg10: float | None = None
-    io_psi_some_avg10: float | None = None
-    io_psi_full_avg10: float | None = None
-    load_average_1m: float | None = None
-    load_average_5m: float | None = None
-    load_average_15m: float | None = None
-    storage_hard_capacity_mb: int = 0
-    storage_hard_reserved_mb: int = 0
-    storage_cache_mb: int = 0
-    storage_active_operations: int = 0
-    storage_waiting_operations: int = 0
-    storage_max_concurrent_operations: int = 0
-    storage_publication_active: int = 0
-    storage_publication_waiting: int = 0
-    storage_publication_limit: int = 0
-    storage_publication_queue_wait_ms_total: int = 0
-    storage_publication_queue_wait_ms_max: int = 0
-    storage_publication_duration_ms_total: int = 0
-    storage_publication_duration_ms_max: int = 0
-    storage_snapshot_publications: int = 0
-    storage_snapshot_compactions: int = 0
-    storage_snapshot_uploaded_bytes: int = 0
-    storage_published_volumes: int = 0
-    storage_error_volumes: int = 0
-    storage_device_pool_enabled: bool = False
-    storage_device_pool_low_watermark: int = 0
-    storage_device_pool_high_watermark: int = 0
-    storage_device_pool_idle_devices: int = 0
-    storage_ublk_active_devices: int = 0
-    storage_ublk_live_devices: int = 0
-    storage_ublk_max_devices: int = 0
-    storage_device_pool_acquires: int = 0
-    storage_device_pool_reused_acquires: int = 0
-    storage_device_pool_new_acquires: int = 0
-    storage_device_pool_releases: int = 0
-    storage_device_pool_discards: int = 0
+    collected_at: _Timestamp
+    cpu_percent: StrictFiniteFloat | None = None
+    cpu_vcpu: StrictFiniteFloat | None = None
+    cpu_count: NonNegInt = 0
+    memory_total_mb: NonNegInt = 0
+    memory_used_mb: NonNegInt = 0
+    memory_available_mb: NonNegInt = 0
+    memory_percent: StrictFiniteFloat | None = None
+    memory_working_set_mb: NonNegInt = 0
+    swap_total_mb: NonNegInt = 0
+    swap_used_mb: NonNegInt = 0
+    swap_free_mb: NonNegInt = 0
+    memory_psi_some_avg10: StrictFiniteFloat | None = None
+    memory_psi_full_avg10: StrictFiniteFloat | None = None
+    io_psi_some_avg10: StrictFiniteFloat | None = None
+    io_psi_full_avg10: StrictFiniteFloat | None = None
+    load_average_1m: StrictFiniteFloat | None = None
+    load_average_5m: StrictFiniteFloat | None = None
+    load_average_15m: StrictFiniteFloat | None = None
+    storage_hard_capacity_mb: NonNegInt = 0
+    storage_hard_reserved_mb: NonNegInt = 0
+    storage_cache_mb: NonNegInt = 0
+    storage_active_operations: NonNegInt = 0
+    storage_waiting_operations: NonNegInt = 0
+    storage_max_concurrent_operations: NonNegInt = 0
+    storage_publication_active: NonNegInt = 0
+    storage_publication_waiting: NonNegInt = 0
+    storage_publication_limit: NonNegInt = 0
+    storage_publication_queue_wait_ms_total: NonNegInt = 0
+    storage_publication_queue_wait_ms_max: NonNegInt = 0
+    storage_publication_duration_ms_total: NonNegInt = 0
+    storage_publication_duration_ms_max: NonNegInt = 0
+    storage_snapshot_publications: NonNegInt = 0
+    storage_snapshot_compactions: NonNegInt = 0
+    storage_snapshot_uploaded_bytes: NonNegInt = 0
+    storage_published_volumes: NonNegInt = 0
+    storage_error_volumes: NonNegInt = 0
+    storage_device_pool_enabled: StrictBool = False
+    storage_device_pool_low_watermark: NonNegInt = 0
+    storage_device_pool_high_watermark: NonNegInt = 0
+    storage_device_pool_idle_devices: NonNegInt = 0
+    storage_ublk_active_devices: NonNegInt = 0
+    storage_ublk_live_devices: NonNegInt = 0
+    storage_ublk_max_devices: NonNegInt = 0
+    storage_device_pool_acquires: NonNegInt = 0
+    storage_device_pool_reused_acquires: NonNegInt = 0
+    storage_device_pool_new_acquires: NonNegInt = 0
+    storage_device_pool_releases: NonNegInt = 0
+    storage_device_pool_discards: NonNegInt = 0
     # Dynamic disk claims (docs/architecture.md). A zero grant means new
     # workspaces are full size; a zero idle claim means the formula applies.
-    storage_workspace_grant_mb: int = 0
-    storage_memory_idle_claim_mb: int = 0
-    storage_workspace_growths: int = 0
-    storage_workspace_growth_refusals: int = 0
-    image_materialization_active_operations: int = 0
-    image_materialization_waiting_operations: int = 0
-    image_materialization_max_concurrent_operations: int = 0
-    image_pull_active_operations: int = 0
-    image_pull_waiting_operations: int = 0
-    image_pull_max_concurrent_operations: int = 0
-    resource_evidence: ResourceEvidence | None = None
-    memory_backing: MemoryBackingCapacity | None = None
-    resident_wait: ResidentWaitMetrics | None = None
+    storage_workspace_grant_mb: NonNegInt = 0
+    storage_memory_idle_claim_mb: NonNegInt = 0
+    storage_workspace_growths: NonNegInt = 0
+    storage_workspace_growth_refusals: NonNegInt = 0
+    image_materialization_active_operations: NonNegInt = 0
+    image_materialization_waiting_operations: NonNegInt = 0
+    image_materialization_max_concurrent_operations: NonNegInt = 0
+    image_pull_active_operations: NonNegInt = 0
+    image_pull_waiting_operations: NonNegInt = 0
+    image_pull_max_concurrent_operations: NonNegInt = 0
+    resource_evidence: Annotated[ResourceEvidence, _parsed(ResourceEvidence.from_dict)] | None = None
+    memory_backing: Annotated[MemoryBackingCapacity, _parsed(MemoryBackingCapacity.from_dict)] | None = None
+    resident_wait: Annotated[ResidentWaitMetrics, _parsed(ResidentWaitMetrics.from_dict)] | None = None
     # None on Docker workers and while the backend is unreachable or predates
     # its metrics RPC (it outlives agent upgrades).
-    environment_io: dict[str, int | float | bool] | None = None
+    environment_io: Annotated[dict[str, int | float | bool], _parsed(environment_io_metrics)] | None = None
     # A fixed loop timed once at agent start (runtime_metrics.cpu_check_ms);
     # 0 is unknown. The scale policy retires a node over max_cpu_check_ms.
-    cpu_check_ms: int = 0
+    cpu_check_ms: NonNegInt = 0
     # Host hypervisor CPU steal percentage sampled from /proc/stat (field 8).
-    cpu_steal_percent: float | None = None
+    cpu_steal_percent: StrictFiniteFloat | None = None
 
     @classmethod
     def from_dict(cls, raw: object) -> "NodeRuntimeMetrics | None":
-        field_names = {item.name for item in fields(cls)}
-        if not isinstance(raw, dict):
+        try:
+            return validate_dict(cls, raw, require_all=True, optional=NODE_RUNTIME_METRIC_DEFAULTS.keys())
+        except ValueError:
             return None
-        raw = {**NODE_RUNTIME_METRIC_DEFAULTS, **raw}
-        if set(raw) != field_names or (collected_at := parse_iso_datetime(raw["collected_at"])) is None:
-            return None
-        nested_parsers = (
-            ("resource_evidence", ResourceEvidence.from_dict),
-            ("resident_wait", ResidentWaitMetrics.from_dict),
-            ("memory_backing", MemoryBackingCapacity.from_dict),
-            ("environment_io", environment_io_metrics),
-        )
-        values: dict[str, object] = {"collected_at": collected_at}
-        for name, parser in nested_parsers:
-            val = raw[name]
-            if val is not None:
-                val = parser(val)
-                if val is None:
-                    return None
-            values[name] = val
-        float_fields = {
-            "cpu_percent", "cpu_steal_percent", "cpu_vcpu", "memory_percent",
-            "memory_psi_some_avg10", "memory_psi_full_avg10",
-            "io_psi_some_avg10", "io_psi_full_avg10",
-            "load_average_1m", "load_average_5m", "load_average_15m",
-        }
-        for name in float_fields:
-            val = raw[name]
-            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val)):
-                return None
-            values[name] = None if val is None else float(val)
-        if not isinstance(raw["storage_device_pool_enabled"], bool):
-            return None
-        values["storage_device_pool_enabled"] = raw["storage_device_pool_enabled"]
-        for name in field_names - float_fields - set(values):
-            val = raw[name]
-            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                return None
-            values[name] = val
-        return cls(**values)
 
     def to_dict(self) -> dict[str, object]:
         raw = asdict(self)
@@ -702,42 +621,62 @@ class ProviderInstance:
         return self.phase is InstancePhase.UNAVAILABLE
 
 
+def _wire_list(value):
+    if not isinstance(value, list):
+        raise ValueError("expected a list")
+    return value
+
+
+def _unique_names(value):
+    names = _wire_list(value)
+    if any(not isinstance(n, str) or not n or n != n.strip() for n in names) or len(names) != len(set(names)):
+        raise ValueError("expected distinct non-empty names")
+    return tuple(names)
+
+
+_Identity = Annotated[StrictStr, Field(min_length=1)]
+_Trimmed = Annotated[StrictStr, StringConstraints(strip_whitespace=True, min_length=1)]
+_Names = Annotated[tuple[str, ...], PlainValidator(_unique_names)]
+_InventoryItem = Annotated[SandboxInventoryEntry, _parsed(SandboxInventoryEntry.from_dict)]
+
+
+@with_config(STRICT_CONFIG)
 @dataclass(frozen=True)
 class NodeHeartbeat:
-    node_id: str
-    job_id: str
-    updated_at: datetime
-    active_sandboxes: int
-    active_image_builds: int = 0
-    active_sandbox_creates: int = 0
-    idle_since: datetime | None = None
-    draining: bool = False
-    node_url: str | None = None
-    agent_version: str = ""
-    deployment_id: str = ""
-    init_version: str = ""
-    capabilities: tuple[str, ...] = ()
-    total_resources: ResourceQuantity = ResourceQuantity()
-    resources_known: bool = False
-    used_resources: ResourceQuantity = ResourceQuantity()
-    labels: dict[str, str] = field(default_factory=dict)
-    cached_images: tuple[str, ...] = ()
-    cached_images_known: bool = False
-    runtime_metrics: NodeRuntimeMetrics | None = None
-    reported_at: datetime | None = None
-    received_at: datetime | None = None
-    node_epoch: str = ""
-    retired_node_epochs: tuple[str, ...] = ()
-    activity_epoch: int = 0
-    inventory: tuple[SandboxInventoryEntry, ...] = ()
-    inventory_complete: bool = False
-    reserved_resources: ResourceQuantity = ResourceQuantity()
-    build_reserved_resources: ResourceQuantity = ResourceQuantity()
-    physical_disk_total_mb: int = 0
-    physical_disk_free_mb: int = 0
-    drain_token: str = ""
-    drain_activity_epoch: int = 0
-    admission_open: bool = True
+    node_id: _Identity
+    job_id: _Identity
+    updated_at: _Timestamp
+    active_sandboxes: NonNegInt
+    active_image_builds: NonNegInt = 0
+    active_sandbox_creates: NonNegInt = 0
+    idle_since: _Timestamp | None = None
+    draining: StrictBool = False
+    node_url: _Trimmed | None = None
+    agent_version: StrictStr = ""
+    deployment_id: _Trimmed = ""
+    init_version: StrictStr = ""
+    capabilities: _Names = ()
+    total_resources: _Resources = ResourceQuantity()
+    resources_known: StrictBool = False
+    used_resources: _Resources = ResourceQuantity()
+    labels: dict[StrictStr, StrictStr] = field(default_factory=dict)
+    cached_images: _Names = ()
+    cached_images_known: StrictBool = False
+    runtime_metrics: Annotated[NodeRuntimeMetrics, _parsed(NodeRuntimeMetrics.from_dict)] | None = None
+    reported_at: _Timestamp | None = None
+    received_at: _Timestamp | None = None
+    node_epoch: StrictStr = ""
+    retired_node_epochs: _Names = ()
+    activity_epoch: NonNegInt = 0
+    inventory: Annotated[tuple[_InventoryItem, ...], BeforeValidator(_wire_list)] = ()
+    inventory_complete: StrictBool = False
+    reserved_resources: _Resources = ResourceQuantity()
+    build_reserved_resources: _Resources = ResourceQuantity()
+    physical_disk_total_mb: NonNegInt = 0
+    physical_disk_free_mb: NonNegInt = 0
+    drain_token: StrictStr = ""
+    drain_activity_epoch: NonNegInt = 0
+    admission_open: StrictBool = True
 
     def is_fresh(self, now: datetime, ttl_seconds: int) -> bool:
         age = (now - self.freshness_at).total_seconds()

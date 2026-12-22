@@ -389,6 +389,32 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(len(stored), 1)
         self.assertEqual(next(iter(stored.values())).node_id, "shared-node")
 
+    def test_quarantine_recovery_cannot_rebind_an_existing_job(self) -> None:
+        with TemporaryDirectory() as raw_dir:
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes"))
+            first = build_heartbeat(job_id="a", node_id="one", node_url="http://one:8090")
+            second = build_heartbeat(job_id="b", node_id="two", node_url="http://two:8090")
+            store.upsert_heartbeat(first)
+            store.upsert_heartbeat(second)
+            store.quarantine_node("a", "probe")
+            self.assertIsNone(store.recover_quarantined_node(replace(first, node_url=second.node_url)))
+            self.assertFalse(store.get_heartbeat("a").admission_open)
+            recovered = store.recover_quarantined_node(replace(first, node_url="HTTP://ONE:8090/"))
+            self.assertTrue(recovered.admission_open)
+            self.assertEqual(set(store.load_heartbeats()), {"a", "b"})
+
+    def test_only_removed_jobs_release_their_identities(self) -> None:
+        with TemporaryDirectory() as raw_dir:
+            store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes"))
+            for name in ("a", "b", "c"):
+                store.upsert_heartbeat(build_heartbeat(job_id=name, node_id=name))
+            removed = store.remove_heartbeats(["c", "missing", "a", "a"])
+            self.assertEqual(list(removed), ["a", "c"])
+            store.upsert_heartbeat(replace(removed["a"], job_id="other"))
+            with self.assertRaises(HeartbeatIdentityError):
+                store.upsert_heartbeat(build_heartbeat(job_id="new", node_id="b"))
+            self.assertEqual(set(store.load_heartbeats()), {"b", "other"})
+
     def test_canonical_node_url_binding_is_atomic(self) -> None:
         with TemporaryDirectory() as raw_dir:
             store = ControlStateStore(postgres_routing_file(self, Path(raw_dir) / "routes.sqlite"))

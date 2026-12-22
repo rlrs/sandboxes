@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Set
 from dataclasses import fields
 from functools import lru_cache
 from pathlib import Path
@@ -91,13 +92,18 @@ def _adapter_for(cls: type[Any]) -> TypeAdapter[Any]:
     return TypeAdapter(cls)
 
 
+@lru_cache(maxsize=64)
+def _field_names(cls: type[Any]) -> frozenset[str]:
+    return frozenset(item.name for item in fields(cls))
+
+
 def validate_dict(
     cls: type[T],
     raw: object,
     *,
     label: str = "",
     require_all: bool = False,
-    optional: set[str] | frozenset[str] = frozenset(),
+    optional: Set[str] = frozenset(),
 ) -> T:
     """Validate a JSON object dict against a Pydantic dataclass or BaseModel.
 
@@ -109,10 +115,9 @@ def validate_dict(
     if not isinstance(raw, dict):
         raise ValueError(f"{name} must be a JSON object")
     if require_all:
-        expected = {item.name for item in fields(cls)} - set(optional)
-        missing = sorted(expected - set(raw))
+        missing = _field_names(cls).difference(raw, optional)
         if missing:
-            raise ValueError(f"{name} fields do not match schema (missing: {', '.join(missing)})")
+            raise ValueError(f"{name} fields do not match schema (missing: {', '.join(sorted(missing))})")
     return _adapter_for(cls).validate_python(raw)
 
 
