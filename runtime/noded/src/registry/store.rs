@@ -2,9 +2,8 @@
 //! flock, in-memory registration index, and group-committed write transactions.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
@@ -15,7 +14,7 @@ use super::error::{RegistryError, Result};
 use super::index::Index;
 use super::record::{MIB, Registration};
 use super::schema::{self, Metadata};
-use crate::fsutil::{euid, fsync_dir};
+use crate::fsutil::{FileLock, euid, fsync_dir};
 
 /// Writers one group-commit transaction serves at most.
 pub const GROUP_COMMIT_MAX: usize = 64;
@@ -58,8 +57,9 @@ impl Group {
 /// State behind the writer turn.
 #[derive(Default)]
 struct Turn {
-    owner_lock: Option<File>,
     writer: Option<Connection>,
+    // Drop the writer before releasing ownership, including on implicit close.
+    owner_lock: Option<FileLock>,
     group: Option<Arc<Group>>,
     members: usize,
     staged: HashMap<String, Option<Arc<Registration>>>,
@@ -332,14 +332,19 @@ impl Store {
         self.turn_waiters.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn duplicate_owner_file(&self) -> std::fs::File {
+        lock(&self.turn).owner_lock.as_ref().unwrap().duplicate_file()
+    }
+
     pub(crate) fn close(&self) {
         let mut turn = lock(&self.turn);
         if turn.group.is_some() {
             self.abandon_group(&mut turn, RegistryError::registry("direct registry was closed"));
         }
         *lock(&self.claims) = None;
-        turn.owner_lock = None;
         turn.writer = None;
+        turn.owner_lock = None;
     }
 }
 
@@ -372,31 +377,17 @@ fn prepare_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn acquire_owner_lock(path: &Path) -> Result<File> {
+fn acquire_owner_lock(path: &Path) -> Result<FileLock> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(OWNER_SUFFIX);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path.with_file_name(name))?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != euid() || meta.mode() & 0o077 != 0 {
-        return Err(RegistryError::registry("direct registry owner lock must be private and owned"));
+    match FileLock::try_acquire(&path.with_file_name(name), true) {
+        Ok(Some(guard)) => Ok(guard),
+        Ok(None) => Err(RegistryError::registry("direct registry has another live owner")),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(RegistryError::registry("direct registry owner lock must be private and owned"))
+        }
+        Err(e) => Err(e.into()),
     }
-    // SAFETY: descriptor is valid for the lifetime of `file`.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            RegistryError::registry("direct registry has another live owner")
-        } else {
-            error.into()
-        });
-    }
-    Ok(file)
 }
 
 fn read_index(connection: &Connection, revision: i64) -> Result<Index> {

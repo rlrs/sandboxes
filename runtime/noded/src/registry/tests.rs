@@ -430,8 +430,12 @@ fn ownership_is_exclusive_and_moves_with_reopen() {
     let owner = Registry::owner(dir.registry(), 0).unwrap();
     assert_eq!(message(Registry::owner(dir.registry(), 0)), "direct registry has another live owner");
     owned(&owner, &dir.0, "a", 1);
+    // A concurrent fork shares this open file description until exec closes it.
+    let inherited = owner.store.duplicate_owner_file();
     owner.close();
     let next = Registry::owner(dir.registry(), 0).unwrap();
+    drop(inherited);
+    assert_eq!(message(Registry::owner(dir.registry(), 0)), "direct registry has another live owner");
     assert_eq!(next.get("a").unwrap().unwrap().phase, Phase::Owned);
     drop(next);
     let lock = dir.0.join("registry.sqlite.owner");

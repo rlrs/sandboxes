@@ -40,6 +40,11 @@ impl FileLock {
         Self::flocked(path, require_private, libc::LOCK_EX | libc::LOCK_NB)
     }
 
+    #[cfg(test)]
+    pub(crate) fn duplicate_file(&self) -> File {
+        self.file.try_clone().unwrap()
+    }
+
     fn flocked(path: &Path, require_private: bool, operation: libc::c_int) -> io::Result<Option<FileLock>> {
         let file = OpenOptions::new()
             .read(true)
@@ -66,7 +71,8 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        // SAFETY: as above; closing the file would release the lock anyway.
+        // A forked child can still hold the same open file description until exec.
+        // SAFETY: the file is live until this destructor returns.
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
