@@ -141,15 +141,14 @@ class BuilderNodeRuntime:
             current = self._drain
             if current.draining and current.token != token:
                 raise SandboxConflictError("node is draining with another token")
-            if not draining and current.token != token:
-                raise SandboxConflictError("node is not draining with this token")
-            self._drain = NodeDrainState(
-                draining=draining,
-                token=token,
-                drain_activity_epoch=0,
-                admission_open=not draining,
-            )
-            self._state_store.save_drain(self._drain)
+            if current.token == token and current.draining == draining:
+                return self._snapshot_locked(active_build_count)
+            # As on sandbox workers, cancellation can precede the drain.
+            if draining and current.token == token:
+                raise SandboxConflictError("drain already canceled")
+            state = NodeDrainState(draining=draining, token=token, admission_open=not draining)
+            self._state_store.save_drain(state)
+            self._drain = state
             return self._snapshot_locked(active_build_count)
 
     @contextmanager

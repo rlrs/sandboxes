@@ -52,6 +52,17 @@ Each piece of state has one source of truth. PostgreSQL owns sandbox routes, gen
 6. **Dedicated sandboxes (`resource_class: "dedicated"`).** Dedicated sandboxes run on workers with the `dedicated-resources-v1` capability (and dedicated-only pools add `dedicated-only-v1` so shared sandboxes never land on them). `ucloud-noded` reserves whole physical CPU cores (including every hardware thread on each core) for host daemons, pins each dedicated sandbox to exclusive whole physical cores through `cpuset.cpus` without CPU throttling, reserves its full `memory_mb` with swap disabled, and excludes it from automatic pause and reclaim. Set `dedicated_sandbox.max_sandboxes_per_node = 1` to allow at most one sandbox per dedicated VM. Worker heartbeats also report host CPU steal (`cpu_steal_percent`) so benchmark harnesses can detect hypervisor interference.
 7. **GPU sandboxes and multi-provider pools (`pools`).** Named pools in `deployment.json` can mix independent cloud/HPC providers alongside the primary CPU pool. GPU workers advertise `gpu-v1`, `gpu-only-v1` (preventing CPU sandboxes from landing on GPU nodes), `gpu-model:<model>`, and `ucloud-sandboxes/gpu-{model,count,vram-mb}` labels, with hard non-overcommitted CPU/RAM/GPU admission and `parkable: false`. `ucloud-gatewayd` supports three worker transports on its loopback proxy (`--tunnel-proxy-listen 127.0.0.1:18091`): direct private HTTP (VMs), outbound `HTTP/1.1 Upgrade` reverse tunnels (`/v1/worker-tunnel` → `/tunnel/<node_id>`, for NATted GPU containers such as SDU UCloud), and gateway-initiated SOCKS5 forward tunnels (`/forward/<site>/<host>:<port>` + inward `GET /v1/heartbeat` polling, for air-gapped HPC compute nodes such as JSC JUPITER that have no outbound internet). Bounded batch GPU runs from CPU sandboxes can also target pooled `gpu_job_worker` nodes through the durable `/v1/gpu-jobs` queue (`gpu-run`).
 
+### Canceling an autoscaler drain
+
+The autoscaler records a fresh token for each drain before contacting the
+worker. A cancellation can arrive even if the drain never did. An open
+worker persists and acknowledges the cancellation, then rejects a late
+drain with that token while it remains the most recent cancellation.
+Only the matching token can reopen a draining worker. The autoscaler waits
+for an explicit cancellation acknowledgement before retiring the intent.
+A subsequent idle shutdown requires a fresh drain and an empty heartbeat
+with the new token and matching activity epoch.
+
 ## Automated verification
 
 CI runs four verification suites on the core state machines:

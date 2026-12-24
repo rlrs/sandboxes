@@ -9,14 +9,30 @@ from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from sandboxes.builder_agent import build_builder_node_agent_server
+from sandboxes.builder_agent import BuilderNodeRuntime, NodeStateStore, build_builder_node_agent_server
 from sandboxes.images import DockerImageRuntime
 from sandboxes.models import ResourceQuantity
+from sandboxes.sandbox import SandboxConflictError
 
 TEST_TIER = "unit"
 
 
 class BuilderAgentTest(unittest.TestCase):
+    def test_cancel_before_drain_is_durable_and_cannot_reopen_another_drain(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = NodeStateStore(Path(tmp) / "builder.json")
+            runtime = BuilderNodeRuntime(store)
+            for token in ("first", "second", "second"):
+                ack = runtime.configure_drain(token, False, active_build_count=lambda: 0)
+                self.assertEqual((ack.drain.token, ack.drain.admission_open, ack.ready), (token, True, False))
+            runtime = BuilderNodeRuntime(store)
+            with self.assertRaises(SandboxConflictError):
+                runtime.configure_drain("second", True, active_build_count=lambda: 0)
+            runtime.configure_drain("third", True, active_build_count=lambda: 0)
+            with self.assertRaises(SandboxConflictError):
+                runtime.configure_drain("second", False, active_build_count=lambda: 0)
+            self.assertTrue(store.load_drain().draining)
+
     def test_builder_agent_has_no_sandbox_worker_imports(self) -> None:
         source = Path("sandboxes/builder_agent.py").read_text(encoding="utf-8")
         tree = ast.parse(source)

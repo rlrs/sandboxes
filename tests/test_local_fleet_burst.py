@@ -117,10 +117,10 @@ class CreateBurstTests(unittest.TestCase):
             # the demand stays queued, never pinned to that worker.
             for name, refused_at in (("cold", "/v1/images/pull"), ("warm", "/v1/sandboxes")):
                 if name == "warm":
-                    self.assertEqual(node.drain("solo", draining=False).status, 200)
+                    self.assertEqual(node.drain("cold", draining=False).status, 200)
                     fleet.create("seed")
                     fleet.heartbeat()
-                self.assertEqual(node.drain("solo").status, 200)
+                self.assertEqual(node.drain(name).status, 200)
                 before = len(node.requests)
                 refused = fleet.request("POST", "/v1/sandboxes", payload={"id": name, **SPEC, "image": fleet.image}, token="sandbox")
                 self.assertEqual(refused.status, 503, refused.body)

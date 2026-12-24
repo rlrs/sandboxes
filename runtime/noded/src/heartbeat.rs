@@ -238,45 +238,31 @@ impl HeartbeatFront {
     pub fn configure_drain(&self, token: &str, draining: bool) -> Result<DrainSnapshot, (StatusCode, String)> {
         let _guard = self.drain_guard.lock().expect("not poisoned");
         let current = self.load_drain();
-        let next = if draining {
-            if current.draining && current.token != token {
-                return Err((StatusCode::CONFLICT, "node is draining with another token".into()));
-            }
-            if !current.draining {
-                if let Some(admission) = self.node.as_ref().and_then(|n| n.admission()) {
-                    admission.close();
-                }
-                let state = DrainState {
-                    draining: true,
-                    token: token.to_string(),
-                    drain_activity_epoch: 0,
-                    admission_open: false,
-                };
-                self.save_drain(&state)?;
-                state
-            } else {
-                current
-            }
-        } else {
-            if current.token != token {
-                return Err((StatusCode::CONFLICT, "node is not draining with this token".into()));
-            }
-            if current.draining {
-                if let Some(admission) = self.node.as_ref().and_then(|n| n.admission()) {
-                    admission.open_admission();
-                }
-                let state = DrainState {
-                    draining: false,
-                    token: token.to_string(),
-                    drain_activity_epoch: 0,
-                    admission_open: true,
-                };
-                self.save_drain(&state)?;
-                state
-            } else {
-                current
-            }
+        if current.draining && current.token != token {
+            return Err((StatusCode::CONFLICT, "node is draining with another token".into()));
+        }
+        if current.token == token && current.draining == draining {
+            return Ok(self.drain_snapshot_locked(current));
+        }
+        // Cancellation can arrive before the drain. Persist its token even on
+        // an open node so a delayed copy cannot close admission after restart.
+        if draining && current.token == token {
+            return Err((StatusCode::CONFLICT, "drain already canceled".into()));
+        }
+        let next = DrainState {
+            draining,
+            token: token.to_string(),
+            drain_activity_epoch: 0,
+            admission_open: !draining,
         };
+        self.save_drain(&next)?;
+        if current.draining != draining && let Some(admission) = self.node.as_ref().and_then(|n| n.admission()) {
+            if draining {
+                admission.close();
+            } else {
+                admission.open_admission();
+            }
+        }
         Ok(self.drain_snapshot_locked(next))
     }
 

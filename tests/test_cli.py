@@ -44,6 +44,8 @@ from sandboxes.providers.hetzner import (
     HetznerCreateProfile,
     HetznerProvider,
 )
+from tests.harness import LocalFleet
+from tests.harness.assembly import write_private_file
 from tests.support import postgres_routing_file, requires_postgres, routing_store_for
 
 TEST_TIER = "contract"
@@ -1191,6 +1193,39 @@ class CliTests(unittest.TestCase):
             [True, False, False],
         )
         self.assertIsNone(intent)
+
+    def test_cancellation_before_drain_delivery_allows_a_fresh_scale_down(self) -> None:
+        with LocalFleet() as fleet, temporary_root() as root:
+            node = fleet.nodes[0]
+            config = ucloud_config(
+                project_id="project-1", deployment_id="prod-a", data_root=str(root),
+                ucloud_session_file=str(root / "session.json"),
+                policy=ScalePolicy(min_nodes=0, scale_down_idle_seconds=0),
+            )
+            write_private_file(config.node_control_token_file(), fleet.tokens.node_control)
+            routes = postgres_routing_file(self, config.routing_file())
+            args = autoscaler_args(write_jobs(root, owned_node_job(agent_version=True)), routes)
+            save_heartbeats(routes, {"owned": owned_heartbeat(node_url=node.url, resources_known=True)})
+            journal = AutoscalerStateStore(routes)
+            # The controller committed the intent but the request never reached noded.
+            old = journal.prepare_drain_intent(deployment_id="prod-a", job_id="owned", role="sandbox")
+            journal.begin_drain_cancellation(deployment_id="prod-a", job_id="owned")
+            canceled = reconcile(config, args, journal)
+            self.assertEqual(canceled["canceledDrainJobIds"], ["owned"])
+            self.assertIsNone(journal.get_drain_intent("prod-a", "owned"))
+            self.assertEqual(journal.list_operations(kind="stop"), [])
+
+            node.restart()
+            self.assertEqual(node.drain(old.token).status, 409)
+            self.assertTrue(node.post_heartbeat()["node"]["admission_open"])
+            save_heartbeats(routes, {"owned": owned_heartbeat(node_url=node.url, resources_known=True)})
+            fresh = reconcile(config, args, journal)
+            self.assertEqual(fresh["drainingJobIds"], ["owned"])
+            current = journal.get_drain_intent("prod-a", "owned")
+            self.assertNotEqual(current.token, old.token)
+            self.assertEqual(node.drain(old.token, draining=False).status, 409)
+            self.assertEqual(node.post_heartbeat()["node"]["drain_token"], current.token)
+            self.assertEqual(journal.list_operations(kind="stop"), [])
 
     def test_ambiguous_stop_retries_same_journal_and_preserves_heartbeat(self) -> None:
         terminate_calls: list[tuple[str, ...]] = []
