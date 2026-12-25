@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12.13 - 2026-12-25 (model relay, gateway operations)
+
+- Limit the relay's HTTP shutdown wait to five seconds. Save interrupted callers' retry state before closing PostgreSQL and leave unfinished sandbox wakes available for recovery.
+- Verify gateway health before restarting the relay and document how to restart the relay independently.
+
 ## 0.12.12 - 2026-12-25 (gateway, autoscaler, builders, workers)
 
 - Share placement and retry handling across single and group creates. Deduplicate concurrent GPU job submissions and fence worker writes.
