@@ -14,7 +14,6 @@ from .chunk_migrate import OCI_FREE_OWNERS, manifest_readers, release_oci, relea
 from .config import DeploymentConfig
 from .environment_artifact import EnvironmentArtifactRegistry, RafsEnvironmentComponent, load_image_environment
 from .environment_config import load_trusted_keys
-from .gateway.image_resolution import GatewayImageStore
 from .gateway.image_roots import ImageRootsStore, released_lookup, retention_view
 from .managed_registry import (
     REFERENCE_PRUNE_BATCH, ManifestKey, RegistryClient, RegistryTag,
@@ -63,6 +62,8 @@ class _RegistryPrune:
     """
 
     def __init__(self, config: DeploymentConfig, client: RegistryClient, execute: bool, prefix: str):
+        from .gateway.image_resolution import GatewayImageStore
+
         self.config = config
         self.client = client
         self.execute = execute
