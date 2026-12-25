@@ -88,6 +88,10 @@ sudo python -m sandboxes.systemd gateway-reconcile --config /etc/ucloud-sandboxe
 
 ## Upgrades
 
+Restart the relay independently with `sudo systemctl restart ucloud-sandbox-relay.service` for relay-only changes. Keep the gateway running so wakes can complete. During a full rollout, `gateway-reconcile` restarts services individually and verifies gateway health before restarting the relay.
+
+On shutdown, the relay allows five seconds for HTTP requests to finish and up to ten more for interrupted callers to save retry state. Retry a `503` with the same request and request ID. This shutdown grace period leaves the normal inference timeout unchanged.
+
 1. Build a new release directory (`uv run python scripts/release/build_release.py --out dist/releases/<tag>`).
 2. If worker binaries or Python code changed, update the worker and builder tarballs (`sandbox-node-package.tar.gz`, `builder-node-package.tar.gz`) without rebuilding OS packages:
 

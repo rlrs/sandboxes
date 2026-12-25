@@ -225,6 +225,30 @@ class SystemdHelperTests(unittest.TestCase):
         self.assertIn(["systemctl", "enable", "ucloud-sandbox-gateway.service"], commands)
         self.assertEqual(health, ["registry", "gateway", "relay"])
 
+    def test_gateway_is_ready_even_if_relay_restart_fails(self) -> None:
+        running = set()
+        healthy = set()
+
+        def systemctl(command, *, check, text):
+            _, action, *units = command
+            if action in ("stop", "restart"):
+                running.difference_update(units)
+                if "ucloud-sandbox-relay.service" in units:
+                    raise subprocess.CalledProcessError(1, command)
+                if action == "restart":
+                    running.update(units)
+            return subprocess.CompletedProcess(command, 0)
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            reconcile_gateway_services(
+                config=DeploymentConfig.default("project"), runner=systemctl,
+                wait_for=lambda name, url: healthy.add(name),
+                gatewayd_binary=Path(__file__), gatewayd_unit=Path(__file__),
+            )
+        self.assertIn("gateway", healthy)
+        for name in ("gateway", "gatewayd", "placement", "autoscaler"):
+            self.assertIn(f"ucloud-sandbox-{name}.service", running)
+
     def test_gateway_reconcile_manages_gatewayd_when_installed(self) -> None:
         with TemporaryDirectory() as raw_dir:
             root = Path(raw_dir)

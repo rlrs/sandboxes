@@ -37,6 +37,7 @@ REGISTRY_CONFIG_PATH = "/etc/distribution/config.yml"
 REGISTRY_S3_CHUNK_BYTES = 32 * 1024 * 1024
 REGISTRY_SERVICE = "ucloud-sandbox-registry.service"
 GATEWAYD_SERVICE = "ucloud-sandbox-gatewayd.service"
+RELAY_SERVICE = "ucloud-sandbox-relay.service"
 GATEWAYD_BINARY = Path("/usr/local/libexec/ucloud-gatewayd")
 GATEWAYD_UNIT = Path("/etc/systemd/system") / GATEWAYD_SERVICE
 CHUNK_INDEX_SERVICE = "ucloud-sandbox-chunk-index.service"
@@ -53,7 +54,7 @@ SYSTEMD_UNIT_NAMES = (
     "ucloud-sandbox-gateway.service",
     "ucloud-sandbox-gatewayd.service",
     "ucloud-sandbox-placement.service",
-    "ucloud-sandbox-relay.service",
+    RELAY_SERVICE,
     "ucloud-sandbox-registry.service",
     "ucloud-sandbox-registry-prune.service",
     "ucloud-sandbox-registry-prune.timer",
@@ -378,7 +379,6 @@ def reconcile_gateway_services(
         "ucloud-sandbox-placement.service",
         "ucloud-sandbox-gateway.service",
         *((GATEWAYD_SERVICE,) if gatewayd_present else ()),
-        "ucloud-sandbox-relay.service",
         "ucloud-sandbox-autoscaler.service",
     )
 
@@ -387,7 +387,7 @@ def reconcile_gateway_services(
     systemctl("enable", "--now", "ucloud-sandbox-registry-prune.timer")
     systemctl("enable", "--now", "ucloud-sandbox-registry-gc.timer")
     systemctl("enable", "--now", "ucloud-sandbox-registry-pressure.timer")
-    for service in core_services:
+    for service in (*core_services, RELAY_SERVICE):
         systemctl("enable", service)
     # ucloud-chunk-index (decision 5: on the gateway until C2.6), only once
     # immutable_environments.chunk_store is configured.
@@ -415,11 +415,14 @@ def reconcile_gateway_services(
     for service in core_services:
         systemctl("restart", service)
     wait_for("gateway", f"http://127.0.0.1:{config.gateway_port}/healthz")
-    wait_for("relay", f"http://127.0.0.1:{config.relay_port}/healthz")
     if chunk_store is not None:
         systemctl("restart", CHUNK_INDEX_SERVICE)
         if index_here:
             wait_for("chunk index", chunk_store.index_url.rstrip("/") + "/healthz")
+    # Keep the API available to in-flight wakes while the old relay drains.
+    # A slow or failed relay restart must not block the rest of the rollout.
+    systemctl("restart", RELAY_SERVICE)
+    wait_for("relay", f"http://127.0.0.1:{config.relay_port}/healthz")
 
 
 def _registry_settings(config: DeploymentConfig, environ=None) -> dict[str, str]:
