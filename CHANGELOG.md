@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.12 - 2026-12-25 (gateway, autoscaler, builders, workers)
+
+- Share placement and retry handling across single and group creates. Deduplicate concurrent GPU job submissions and fence worker writes.
+- Acknowledge a canceled drain even when the original request never arrived. Persist the cancellation across restarts so idle workers and builders can scale down again.
+- Restore per-sandbox memory observations for cold starts and stop polling CPU counters while model calls are paused.
+- Recover park and wake operations from worker and storage journals. Release the registry owner lock after closing SQLite even if a child inherited its descriptor.
+- Publish image roots atomically, protect dependencies during cleanup and use the same conversion path for OCI archives and registry images.
+- Keep the base CLI usable without gateway dependencies by loading the image store only when registry pruning starts.
+
 ## 0.12.11 - 2026-12-21 (gateway, gatewayd, builders, store)
 
 - **Fix `path_ordered_layer()` PAX header corruption on long hardlinks and surface `nydus-image` stderr (`sandboxes/chunk_convert.py`):**
