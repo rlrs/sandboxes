@@ -695,11 +695,7 @@ def cmd_serve_model_relay(args: argparse.Namespace) -> int:
         raise ValueError(RELAY_POSTGRES_REQUIRED)
     import uvicorn
 
-    from .model_relay import (
-        RelayRequest,
-        create_model_relay_app,
-        relay_uvicorn_config,
-    )
+    from .model_relay import create_model_relay_app, relay_uvicorn_config
     from .relay_lifecycle import RelayLifecycleDispatcher
 
     telemetry = telemetry_from_config(config, "ucloud-sandboxes-model-relay")
@@ -714,9 +710,6 @@ def cmd_serve_model_relay(args: argparse.Namespace) -> int:
         candidates: set[tuple[str, int]],
     ) -> dict[tuple[str, int], str]:
         return await asyncio.to_thread(routes.terminal_sandbox_incarnations, candidates)
-
-    async def result_notifier(relay_request: RelayRequest) -> str | None:
-        return await lifecycle.notify(relay_request)
 
     from .shared_control.credentials import read_private_dsn
     from .shared_control.database import (
@@ -753,7 +746,8 @@ def cmd_serve_model_relay(args: argparse.Namespace) -> int:
         postgres_storage_budget_bytes=(
             config.relay_postgres.storage_budget_bytes
         ),
-        result_notifier=result_notifier,
+        result_notifier=lifecycle.notify,
+        stop_wakes=lifecycle.stop,
         unavailable_callers=unavailable_callers,
         telemetry=telemetry,
         on_shutdown=shutdown_relay,

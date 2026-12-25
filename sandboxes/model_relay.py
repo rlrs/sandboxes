@@ -210,6 +210,7 @@ class _RelayAppSettings:
     request_timeout: float
     lease_seconds: float
     defer_delivery: bool
+    callers: set[asyncio.Task] = field(default_factory=set)
 
 
 class _RelayTelemetryMiddleware:
@@ -275,11 +276,13 @@ def relay_uvicorn_config(
 
             self.app = _with_transport
 
-    # Repeated park/resume cycles must release ingress connection capacity;
-    # timeout_keep_alive only applies between requests, never to active calls.
+    # Keep-alive only covers idle sockets. A long poll or a peer that stops
+    # reading a response can otherwise hold SIGTERM ahead of lifespan cleanup
+    # indefinitely. This grace period only starts when the server stops.
     return uvicorn.Config(
         app, host=host, port=port, http=_RelayH11Protocol,
-        timeout_keep_alive=keepalive_timeout, access_log=False, log_config=None,
+        timeout_keep_alive=keepalive_timeout, timeout_graceful_shutdown=5,
+        access_log=False,
     )
 
 
@@ -298,6 +301,7 @@ def create_model_relay_app(
     result_notifier: Callable[[RelayRequest], Awaitable[str | None]] | None = None,
     unavailable_callers: Callable[[set[tuple[str, int]]], Awaitable[dict[tuple[str, int], str]]] | None = None,
     telemetry: Telemetry | None = None,
+    stop_wakes: Callable[[], None] | None = None,
     on_shutdown: Callable[[], Awaitable[None]] | None = None,
 ) -> FastAPI:
     from fastapi import APIRouter, Depends, FastAPI
@@ -332,8 +336,19 @@ def create_model_relay_app(
             try:
                 # A consumed cancel would leave the loop sleeping between passes.
                 await cancel_until_done(task)
+                # Uvicorn cancels outstanding requests at the drain deadline
+                # and starts lifespan shutdown without awaiting their cleanup.
+                # Let callers persist their retry identities before closing PG.
+                if callers := _app.state.relay.callers:
+                    _, pending = await asyncio.wait(callers, timeout=10)
+                    if pending:
+                        LOGGER.warning("Relay shutdown still has %d unfinished callers", len(pending))
             finally:
                 try:
+                    # Wake HTTP attempts are shielded from ordinary caller
+                    # cancellation. Interrupt them before joining dispatchers.
+                    if stop_wakes is not None:
+                        stop_wakes()
                     await state.aclose()
                 finally:
                     if on_shutdown is not None:
@@ -739,6 +754,9 @@ async def _wait_for_worker_response(
             _state(request).wait_for_response(relay_request, timeout_seconds=_settings(request).request_timeout)
         )
         disconnect_task = asyncio.create_task(_wait_until_disconnect(request))
+        caller = asyncio.current_task()
+        callers = _settings(request).callers
+        callers.add(caller)
         try:
             done, pending = await asyncio.wait({wait_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
@@ -768,7 +786,9 @@ async def _wait_for_worker_response(
             await asyncio.gather(wait_task, disconnect_task, return_exceptions=True)
             span.set_attribute("relay.outcome", "caller_detached")
             await _state(request).mark_caller_detached(relay_request.request_id)
-            raise
+            raise RelayHttpError(503, "relay interrupted", headers={"Retry-After": "1"}) from None
+        finally:
+            callers.discard(caller)
 
 
 _ADMISSION_SAFE_HANDLERS = frozenset({worker_poll, worker_respond, worker_renew, unregister_rollout})

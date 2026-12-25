@@ -82,9 +82,14 @@ class RelayLifecycleDispatcher:
 
             raise RelayLifecycleDeferred(retry.delay_seconds) from retry
 
-    async def close(self) -> None:
+    def stop(self) -> None:
+        """Interrupt HTTP waits on service shutdown. Unfinished claims expire in PostgreSQL."""
         self._closed = True
-        # Finish already-dispatched operations before closing their transport.
+        for task in self._active:
+            task.cancel()
+
+    async def close(self) -> None:
+        self.stop()
         await asyncio.gather(*tuple(self._active), return_exceptions=True)
         if self._wake_session is not None:
             await self._wake_session.aclose()
